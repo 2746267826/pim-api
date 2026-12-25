@@ -594,7 +594,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         // Re-leasing the same attempt must not redo segments that already have durable success
         // evidence from an earlier fence; that history stays authoritative for coverage.
         var proven = (await AcceptedEvidenceAsync(owner, attempt, state, ct)).Keys.ToList();
-        var segments = state.Steps.Where(x => !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
+        var segments = state.Steps.Where(x => !x.NoContentMarked && !x.AwaitingExplicitRetranscription && !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
             x.RecordingSegment, x.ChunkIndex, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples,
             $"/api/v1/native-notes/asr-routing/leases/{lease.Id:D}/segments/{x.Index}/content",
             NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,
@@ -624,6 +624,9 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             segmentIndex < 0 || segmentIndex >= state.Steps.Count)
             throw new DomainException(40901, "固定输入快照不匹配或分片不存在");
         var step = state.Steps[segmentIndex];
+        if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+            !await legacyTasks.IsCurrentSegmentRetryAsync(state, ct))
+            throw new DomainException(40901, "片段处置已变化，不能继续读取本片输入");
         var sources = NoteAsrPlan.SourcesOrLegacy(step);
         var bytes = await materials.ReadAudioRangeAsync(owner, attempt.VersionId, sources, 0,
             step.Samples, ct,
@@ -686,7 +689,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 x => x.OrderByDescending(r => r.ReceivedAt).ToArray());
         // One route-aware acceptance rule for Claim, Complete, Repair and Segments.
         var acceptedByIndex = await AcceptedEvidenceAsync(owner, attempt, state, ct);
-        var successful = acceptedByIndex.Keys.ToHashSet();
+        var successful = acceptedByIndex.Keys.Concat(state.Steps.Where(x => x.NoContentMarked).Select(x => x.Index)).ToHashSet();
         var complete = terminal is { Kind: "complete", Result: "Succeeded" } &&
             attempt.State == "Succeeded" && successful.Count == attempt.ExpectedSegments &&
             Enumerable.Range(0, attempt.ExpectedSegments).All(successful.Contains);
@@ -719,6 +722,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             foreach (var (index, value) in projected)
             {
                 if (index < 0 || index >= current.Steps.Count) continue;
+                if (current.Steps[index].NoContentMarked || current.Steps[index].AwaitingExplicitRetranscription) continue;
                 if (current.Steps[index].Current.Status == "Succeeded" && value.Status != "Succeeded") continue;
                 var step = current.Steps[index].Current;
                 // ACK text is a claim until exact attempt evidence exists; a proven segment is terminal.
@@ -729,7 +733,8 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             // Preserve a recycle stop that raced this projection repair. A retry clears the
             // stop explicitly before its own repair, so a legitimate manual resume still works.
             current.StopRequested = current.StopRequested || (stopped && !complete);
-            current.CompletionAcknowledged = complete;
+            current.CompletionAcknowledged = complete || current.Steps.All(x =>
+                x.Current.Status is "Succeeded" or "NoContent");
         }, ct);
     }
 
@@ -952,7 +957,8 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                     if (plan.Request.VersionId != attempt.VersionId || plan.InputSha256 != attempt.InputSha256 ||
                         plan.Steps.Count != attempt.ExpectedSegments)
                         throw new DomainException(40901, "固定材料与执行快照不一致，不能完成");
-                    var succeeded = (await AcceptedEvidenceAsync(owner, attempt, plan, token)).Keys.ToList();
+                    var succeeded = (await AcceptedEvidenceAsync(owner, attempt, plan, token)).Keys
+                        .Concat(plan.Steps.Where(x => x.NoContentMarked).Select(x => x.Index)).ToList();
                     var missing = Enumerable.Range(0, attempt.ExpectedSegments).Except(succeeded).Take(5).ToArray();
                     if (missing.Length > 0)
                         throw new DomainException(40901, $"尚缺分片 {string.Join(",", missing)} 的成功结果，不能完成；已有结果保留");
@@ -1104,6 +1110,8 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             if (state.AttemptId != attempt.Id) return;
             if (request.Kind == "segment" && request.SegmentIndex < state.Steps.Count)
             {
+                if (state.Steps[request.SegmentIndex].NoContentMarked ||
+                    state.Steps[request.SegmentIndex].AwaitingExplicitRetranscription) return;
                 var current = state.Steps[request.SegmentIndex].Current;
                 current.Status = request.Result;
                 current.ErrorMessage = request.ErrorMessage;
@@ -1125,6 +1133,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 state.CompletionAcknowledged = false;
             }
         }, linked.Token);
+
     }
 
     private async Task<bool> HasEarlierFenceAcceptedAsync(Guid owner, NoteAsrAttemptEntity attempt,
@@ -1834,18 +1843,37 @@ internal static class NoteAsrAcceptedEvidence
             {
                 "local" => attempt.Route == NoteAsrRoute.Local && receipts.Any(r =>
                     r.FencingToken == row.FencingToken && r.SegmentIndex == row.SegmentIndex &&
-                    r.ProviderHandle?.Trim() == row.ProviderHandle && r.ResultText == row.ResultText),
+                        r.ProviderHandle?.Trim() == row.ProviderHandle && r.ResultText == row.ResultText) &&
+                        state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id,
                 "batch" => attempt.Route == NoteAsrRoute.CloudMultimodal &&
-                    attempt.ExecutionMode == NoteAsrExecutionMode.Batch,
+                        attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
+                        state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id,
                 "adaptive" => NoteAsrRoute.IsCloud(attempt.Route) &&
                     state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id &&
                     row.ProviderHandle == AdaptiveProviderHandle(
                         state.Steps[row.SegmentIndex].Current.RequestId) &&
                     AdaptiveCoverageMatches(row.CoverageJson, state.Steps[row.SegmentIndex]),
-                _ => false
+                    "inherited" => NoteAsrRoute.IsCloud(attempt.Route) &&
+                        state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id &&
+                        InheritedCoverageMatches(row.CoverageJson, row),
+                    _ => false
             };
             if (valid) accepted[row.SegmentIndex] = row;
         }
         return accepted;
+
+        static bool InheritedCoverageMatches(string? coverageJson, NoteAsrSegmentEvidenceEntity row)
+        {
+            if (string.IsNullOrWhiteSpace(coverageJson)) return false;
+            try
+            {
+                using var document = JsonDocument.Parse(coverageJson);
+                return document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("inherited", out var inherited) &&
+                    inherited.ValueKind == JsonValueKind.True &&
+                    row.ProviderHandle.StartsWith("inherit:", StringComparison.Ordinal);
+            }
+            catch (JsonException) { return false; }
+        }
     }
 }

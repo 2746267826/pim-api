@@ -64,7 +64,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         int segmentIndex, string receiptKind, string providerHandle, string resultText,
         string? coverageJson, bool updateAttemptCounters, CancellationToken ct)
     {
-        if (receiptKind is not ("local" or "batch") || string.IsNullOrWhiteSpace(providerHandle) ||
+        if (receiptKind is not ("local" or "batch" or "inherited") || string.IsNullOrWhiteSpace(providerHandle) ||
             providerHandle.Length > 256 || string.IsNullOrWhiteSpace(resultText) ||
             resultText.Length > MaxResultChars || coverageJson?.Length > MaxCoverageChars)
             throw new DomainException(40001, "分片回执来源、handle、结果或覆盖范围无效");
@@ -259,21 +259,24 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         if (attempt.Route != NoteAsrRoute.CloudMultimodal || attempt.ExecutionMode != "batch")
             throw new DomainException(40901, "该执行快照不是 Batch 多模态路径");
         var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
-            x.AttemptId == attemptId && x.FencingToken == attempt.FencingToken && x.ReceiptKind == "batch")
+            x.AttemptId == attemptId && x.FencingToken == attempt.FencingToken && (x.ReceiptKind == "batch" || x.ReceiptKind == "inherited"))
             .OrderBy(x => x.SegmentIndex).ToListAsync(ct);
         var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
         var acceptedEvidence = evidence.Where(row => row.SegmentIndex >= 0 &&
-            row.SegmentIndex < state.Steps.Count &&
+            row.SegmentIndex < state.Steps.Count && !state.Steps[row.SegmentIndex].NoContentMarked &&
+            !state.Steps[row.SegmentIndex].AwaitingExplicitRetranscription &&
             NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex])).ToArray();
         var indexes = acceptedEvidence.Select(x => x.SegmentIndex).Distinct().OrderBy(x => x).ToArray();
-        var complete = providerTerminalSuccess && indexes.Length == attempt.ExpectedSegments &&
-            indexes.SequenceEqual(Enumerable.Range(0, attempt.ExpectedSegments));
+        var noContent = state.Steps.Where(x => x.NoContentMarked).Select(x => x.Index).ToHashSet();
+        var processed = indexes.Concat(noContent).Distinct().OrderBy(x => x).ToArray();
+        var complete = providerTerminalSuccess && processed.Length == attempt.ExpectedSegments &&
+            processed.SequenceEqual(Enumerable.Range(0, attempt.ExpectedSegments));
         var now = DateTimeOffset.UtcNow;
         await db.NoteAsrAttempts.Where(x => x.Id == attemptId && x.OwnerId == owner &&
                 x.FencingToken == attempt.FencingToken && x.State != "Succeeded")
             .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.CompletedSegments, indexes.Length)
-                .SetProperty(x => x.FailedSegments, complete ? 0 : Math.Max(0, attempt.ExpectedSegments - indexes.Length))
+                .SetProperty(x => x.CompletedSegments, processed.Length)
+                .SetProperty(x => x.FailedSegments, complete ? 0 : Math.Max(0, attempt.ExpectedSegments - processed.Length))
                 .SetProperty(x => x.State, complete ? "Succeeded" : "Failed")
                 .SetProperty(x => x.LastErrorCode, complete ? null : "batch_partial_or_failed")
                 .SetProperty(x => x.LastErrorMessage, complete ? null :
@@ -286,6 +289,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             if (current.AttemptId != attempt.Id) return;
             foreach (var step in current.Steps)
             {
+                if (step.NoContentMarked || step.AwaitingExplicitRetranscription)
+                    continue;
                 var row = acceptedEvidence.LastOrDefault(x => x.SegmentIndex == step.Index);
                 if (row is not null)
                 {
@@ -293,7 +298,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
                     step.Current.EvidenceId = row.Id;
                     step.Current.ErrorMessage = null;
                 }
-                else if (!providerTerminalSuccess)
+                else if (!complete)
                 {
                     step.Current.Status = "Failed";
                     step.Current.ErrorMessage = "Batch 未返回该固定分片的成功结果";
@@ -302,7 +307,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             current.StopRequested |= !complete;
             current.CompletionAcknowledged = complete;
         }, linked.Token);
-        return new(attempt.ExpectedSegments, indexes.Length, complete);
+        return new(attempt.ExpectedSegments, processed.Length, complete);
     }
 
     private async Task RecoverTaskEvidenceAsync(Guid owner, NoteAsrState state, NoteAsrAttemptEntity attempt,
@@ -364,6 +369,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             {
                 if (row.SegmentIndex < 0 || row.SegmentIndex >= current.Steps.Count) continue;
                 var step = current.Steps[row.SegmentIndex];
+                if (step.NoContentMarked || step.AwaitingExplicitRetranscription) continue;
                 step.Current.EvidenceId = row.Id;
                 step.Current.Status = "Succeeded";
                 step.Current.ErrorMessage = null;

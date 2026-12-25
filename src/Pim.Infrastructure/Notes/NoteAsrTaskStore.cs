@@ -28,7 +28,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         Path.Combine(Folder(owner), "chains", versionId.ToString("D") + ".json");
     internal async Task<NoteAsrState> CreateAsync(Guid owner, StartNoteAsrRequest request,
         NoteMaterialVersionDto version, List<NoteAsrStep> steps, NoteAsrRouteConsent? route,
-        string? executionMode, int samplesPerCall, CancellationToken ct)
+        string? executionMode, int samplesPerCall, CancellationToken ct, NoteAsrSegmentRetry? segmentRetry = null)
     {
         await using var lease = await LockAsync(owner, ct);
         await using var lifecycle = await Materials.LockActiveNoteAsync(owner, version.Upload.NoteId, ct);
@@ -59,6 +59,40 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
                 request.TaskId, ct);
             return existing;
         }
+        NoteAsrState? source = null;
+        NoteAsrStep? sourceStep = null;
+        if (segmentRetry is not null)
+        {
+            source = await ReadAsync(owner, request.ParentTaskId!.Value, ct);
+            if (source.NoteId != version.Upload.NoteId || source.Request.VersionId != request.VersionId ||
+                source.InputSha256 != NoteMaterialManifestValidator.Hash(version.InputJson) ||
+                source.ManifestSha256 != NoteMaterialManifestValidator.Hash(version.ManifestJson) ||
+                source.SegmentRetry is not null || segmentRetry.SourceIndex < 0 ||
+                segmentRetry.SourceIndex >= source.Steps.Count)
+                throw new DomainException(40901, "单片重转与原任务的固定材料不一致");
+            sourceStep = source.Steps[segmentRetry.SourceIndex];
+            if (sourceStep.SegmentRetryTaskId is { } previousId && File.Exists(FilePath(owner, previousId)))
+            {
+                var previous = await ReadAsync(owner, previousId, ct);
+                var status = previous.Steps[0].Current.Status;
+                if (status == "Unknown" || !previous.StopRequested &&
+                    (status is "Queued" or "Running" || AwaitingRoutedCommit(previous)) ||
+                    status == "Succeeded" && sourceStep.ProjectedSegmentRetryTaskId != previousId &&
+                    sourceStep.ExecutionEpoch == previous.SourceExecutionEpoch)
+                    throw new DomainException(40901, "本片已有重转任务，请先核对原任务");
+            }
+            var recorded = source.SegmentOperations.TryGetValue(request.TaskId, out var reserved);
+            if (recorded && reserved != segmentRetry.Fingerprint)
+                throw new DomainException(40901, "操作标识已绑定另一片段操作");
+            if ((source.Revision != segmentRetry.SourceRevision &&
+                 !(recorded && sourceStep.SegmentRetryTaskId == request.TaskId)) || sourceStep.NoContentMarked ||
+                !(sourceStep.Current.Status == "Succeeded" || sourceStep.AwaitingExplicitRetranscription) ||
+                sourceStep.PendingTranscript is not null)
+                throw new DomainException(40901, "片段已变化或已有待采用结果，请刷新后重新确认");
+            if (sourceStep.Samples <= 0 || sourceStep.Samples > samplesPerCall)
+                throw new DomainException(40901, "所选目标不支持原片段的固定音频长度");
+            steps = [NoteAsrStep.ForSegmentRetry(sourceStep)];
+        }
         var files = Directory.GetFiles(Folder(owner), "*.json");
         if (files.Length >= 200) throw new DomainException(41301, "转写任务数量达到200，请联系管理员归档后继续");
         var active = 0;
@@ -74,7 +108,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             Route = route?.Route, RouteConfigRevision = route?.ConfigRevision ?? Guid.Empty,
             RouteConsentVersion = route?.ConsentVersion ?? "", ExecutionMode = executionMode,
             ParentTaskId = request.ParentTaskId, ReprocessReason = request.ReprocessReason,
-            SamplesPerCall = samplesPerCall };
+            SamplesPerCall = samplesPerCall, SegmentRetry = segmentRetry,
+            SourceExecutionEpoch = sourceStep?.ExecutionEpoch, SourceSamplesPerCall = source?.SamplesPerCall };
+        if (source is not null && sourceStep is not null)
+        {
+            source.SegmentOperations[request.TaskId] = segmentRetry!.Fingerprint;
+            sourceStep.SegmentRetryTaskId = request.TaskId;
+            await SaveCheckpointLockedAsync(source, ct);
+        }
         await SaveAsync(state, ct);
         if (initial) await WriteChainUnlockedAsync(owner, request.VersionId, request.TaskId, ct);
         return state;
@@ -82,6 +123,19 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
     internal Task<NoteAsrState> CreateAsync(Guid owner, StartNoteAsrRequest request,
         NoteMaterialVersionDto version, List<NoteAsrStep> steps, CancellationToken ct) =>
         CreateAsync(owner, request, version, steps, null, null, NoteAsrPlan.SamplesPerCall, ct);
+    internal async Task<bool> IsCurrentSegmentRetryAsync(NoteAsrState child, CancellationToken ct)
+    {
+        if (child.SegmentRetry is not { } binding) return true;
+        if (child.Request.ParentTaskId is not { } parentId || child.Steps.Count != 1) return false;
+        var source = await ReadAsync(child.Owner, parentId, ct);
+        if (binding.SourceIndex < 0 || binding.SourceIndex >= source.Steps.Count) return false;
+        var step = source.Steps[binding.SourceIndex];
+        return source.Request.VersionId == child.Request.VersionId && source.InputSha256 == child.InputSha256 &&
+            source.ManifestSha256 == child.ManifestSha256 && step.SameAudio(child.Steps[0]) &&
+            step.SegmentRetryTaskId == child.Request.TaskId && step.ExecutionEpoch == child.SourceExecutionEpoch &&
+            !step.NoContentMarked;
+    }
+
     internal async Task<NoteAsrState> ReadAsync(Guid owner, Guid id, CancellationToken ct)
     {
         var path = FilePath(owner, id);
@@ -340,6 +394,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         !state.StopRequested &&
         !state.CompletionAcknowledged
             ? state.Steps.FirstOrDefault(x =>
+                !x.NoContentMarked && !x.AwaitingExplicitRetranscription &&
                 (x.Current.Status is "Succeeded" or "Incomplete") &&
                 (x.Current.Status != "Succeeded" || x.Current.EvidenceId is null))
             : null;
@@ -348,8 +403,9 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
     internal static NoteAsrTaskDto Describe(NoteAsrState state,
         Guid? canonicalInitialTaskId = null)
     {
-        var done = state.Steps.Where(x => x.Current.Status == "Succeeded").ToArray();
-        var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded"));
+        var done = state.Steps.Where(x => x.Current.Status is "Succeeded" or "NoContent").ToArray();
+        var noContent = state.Steps.Count(x => x.Current.Status == "NoContent");
+        var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
         var complete = done.Length == state.Steps.Count &&
             (state.Route is null || state.CompletionAcknowledged);
         var phase = complete ? "Succeeded" : state.StopRequested ? "Stopped"
@@ -364,7 +420,8 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             Route: state.Route, AttemptId: state.AttemptId,
             RouteConfigRevision: state.RouteConfigRevision, RouteConsentVersion: state.RouteConsentVersion,
             ExecutionMode: state.ExecutionMode,
-            CanonicalInitialTaskId: canonicalInitialTaskId);
+            CanonicalInitialTaskId: canonicalInitialTaskId, NoContentSegments: noContent,
+            SourceSegmentIndex: state.SegmentRetry?.SourceIndex);
     }
     private async Task SaveAsync(NoteAsrState state, CancellationToken ct)
     {

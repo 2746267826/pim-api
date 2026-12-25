@@ -143,10 +143,13 @@ internal static class NoteAsrPlan
     internal static List<NoteAsrStep> BuildPersistedPlan(NoteMaterialVersionDto version,
         NoteAsrState state)
     {
-        var samplesPerCall = BudgetOrDefault(state.SamplesPerCall);
-        return state.Steps.Count > 0 && state.Steps.All(step => step.Sources.Count == 0)
+        var samplesPerCall = BudgetOrDefault(state.SourceSamplesPerCall ?? state.SamplesPerCall);
+        var plan = state.Steps.Count > 0 && state.Steps.All(step => step.Sources.Count == 0)
             ? BuildLegacyPerPhysicalFile(version, samplesPerCall)
             : Build(version, samplesPerCall);
+        if (state.SegmentRetry is not { } retry) return plan;
+        if (retry.SourceIndex < 0 || retry.SourceIndex >= plan.Count) return [];
+        return [NoteAsrStep.ForSegmentRetry(plan[retry.SourceIndex])];
     }
 
     internal static IReadOnlyList<NoteAsrSourceSlice> SourcesOrLegacy(NoteAsrStep step) =>
@@ -261,6 +264,8 @@ internal sealed record NoteAsrSourceSlice(int FileIndex, string Path, string Sha
     long RecordingOffset, long TimelineOffset, long Samples,
     NoteRecordingAudioMetadata? AudioMetadata, bool RequiresSourceAudit = false);
 
+internal sealed record NoteAsrSegmentRetry(int SourceIndex, Guid SourceRevision, string Fingerprint);
+
 internal sealed class NoteAsrState
 {
     public int SchemaVersion { get; set; } = 1;
@@ -289,6 +294,11 @@ internal sealed class NoteAsrState
     public string? ReprocessReason { get; set; }
     public bool CompletionAcknowledged { get; set; }
     public int SamplesPerCall { get; set; }
+    // Operation ids survive a lost HTTP response and a later task revision.
+    public Dictionary<Guid, string> SegmentOperations { get; set; } = [];
+    public NoteAsrSegmentRetry? SegmentRetry { get; set; }
+    public Guid? SourceExecutionEpoch { get; set; }
+    public int? SourceSamplesPerCall { get; set; }
 }
 
 internal sealed class NoteAsrRetryIntent
@@ -328,6 +338,63 @@ internal sealed class NoteAsrStep
     public string? ProviderAudioSha256 { get; set; }
     public string? DecoderVersion { get; set; }
     public List<NoteAsrAttempt> Attempts { get; set; } = [];
+    // The currently displayed transcript is kept separately from the latest provider evidence.
+    // This lets a quality retry run without making the old text disappear and lets a manual
+    // no-content decision survive a late receipt.
+    public string? DisplayedTranscript { get; set; }
+    public Guid? DisplayedEvidenceId { get; set; }
+    public Guid? DisplayedLogId { get; set; }
+    public string? DisplayedReceiptKind { get; set; }
+    public string? DisplayedProviderHandle { get; set; }
+    public string? DisplayedCoverageJson { get; set; }
+    public bool TranscriptManuallyModified { get; set; }
+    public string? PendingTranscript { get; set; }
+    public string? MachineTranscript { get; set; }
+    public Guid? SegmentRetryTaskId { get; set; }
+    public Guid? ProjectedSegmentRetryTaskId { get; set; }
+    public Guid? AdoptedSegmentRetryTaskId { get; set; }
+    public bool AwaitingExplicitRetranscription { get; set; }
+
+    internal static NoteAsrStep ForSegmentRetry(NoteAsrStep source) => new()
+    {
+        Index = 0, ExecutionEpoch = Guid.NewGuid(), RecordingId = source.RecordingId,
+        RecordingSegment = source.RecordingSegment, ChunkIndex = source.ChunkIndex,
+        FileIndex = source.FileIndex, Path = source.Path, Sha256 = source.Sha256,
+        SourceOffset = source.SourceOffset, RecordingOffset = source.RecordingOffset,
+        TimelineOffset = source.TimelineOffset, Samples = source.Samples,
+        Sources = [.. source.Sources], Attempts = [new()]
+    };
+
+    internal bool SameAudio(NoteAsrStep other) => RecordingId == other.RecordingId &&
+        RecordingSegment == other.RecordingSegment && ChunkIndex == other.ChunkIndex &&
+        FileIndex == other.FileIndex && Path == other.Path && Sha256 == other.Sha256 &&
+        SourceOffset == other.SourceOffset && RecordingOffset == other.RecordingOffset &&
+        TimelineOffset == other.TimelineOffset && Samples == other.Samples &&
+        NoteAsrPlan.SameSources(this, other);
+
+    internal void ReceiveTranscript(string text)
+    {
+        if (TranscriptManuallyModified && !string.Equals(DisplayedTranscript, MachineTranscript, StringComparison.Ordinal))
+            PendingTranscript = text;
+        else
+            AdoptTranscript(text);
+    }
+
+    internal void AdoptTranscript(string text)
+    {
+        MachineTranscript = DisplayedTranscript = text;
+        TranscriptManuallyModified = false;
+        PendingTranscript = null;
+    }
+    public bool NoContentMarked { get; set; }
+    public Guid? NoContentOperationId { get; set; }
+    public Guid? LastDispositionOperationId { get; set; }
+    public string? NoContentPreviousTranscript { get; set; }
+    public Guid? NoContentPreviousEvidenceId { get; set; }
+    public Guid? NoContentPreviousLogId { get; set; }
+    public string? NoContentPreviousStatus { get; set; }
+    public string? NoContentPreviousError { get; set; }
+    public bool NoContentPreviousTranscriptManuallyModified { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public NoteAsrAttempt Current => Attempts[^1];
 }

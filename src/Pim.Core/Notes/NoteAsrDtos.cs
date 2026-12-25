@@ -7,7 +7,17 @@ public sealed record StartNoteAsrRequest(Guid TaskId, Guid ExpectedUserId, Guid 
     Guid? ParentTaskId = null, string? ReprocessReason = null);
 
 public sealed record RetryNoteAsrRequest(Guid RetryId, Guid ExpectedUserId, Guid ExpectedRevision,
-    IReadOnlyList<int> SegmentIndexes, AiAsrDestinationConsent? Consent, bool AcknowledgePossibleDuplicateCharge);
+    IReadOnlyList<int> SegmentIndexes, AiAsrDestinationConsent? Consent, bool AcknowledgePossibleDuplicateCharge,
+    NoteAsrRouteConsent? Route = null);
+
+public sealed record NoteAsrSegmentDispositionRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision);
+
+public sealed record NoteAsrSegmentTranscriptRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, string Transcript);
+
+public sealed record NoteAsrSegmentResultRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, string Choice);
 
 public sealed record NoteAsrTaskDto(Guid TaskId, Guid Revision, Guid NoteId, Guid VersionId,
     string InputSha256, string ManifestSha256, string Phase, string Language,
@@ -17,7 +27,7 @@ public sealed record NoteAsrTaskDto(Guid TaskId, Guid Revision, Guid NoteId, Gui
     bool BackgroundProcessingAvailable = false,
     string? Route = null, Guid? AttemptId = null, Guid RouteConfigRevision = default,
     string RouteConsentVersion = "", string? ExecutionMode = null,
-    Guid? CanonicalInitialTaskId = null);
+    Guid? CanonicalInitialTaskId = null, int NoContentSegments = 0, int? SourceSegmentIndex = null);
 
 public sealed record NoteAsrAttemptDto(Guid RequestId, Guid? LogId, string Status, string? ErrorMessage,
     Guid? EvidenceId = null, string? ReceiptKind = null, string? ProviderHandle = null,
@@ -29,7 +39,13 @@ public sealed record NoteAsrSegmentDto(int Index, Guid RecordingId, int Recordin
     string? Transcript, IReadOnlyList<NoteAsrAttemptDto> Attempts, Guid? EvidenceId = null,
     string? ReceiptKind = null, string? ProviderHandle = null, string? CoverageJson = null,
     IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null, string? ProviderAudioSha256 = null,
-    string? DecoderVersion = null, string? ProviderAudioFormat = null);
+    string? DecoderVersion = null, string? ProviderAudioFormat = null,
+    bool TranscriptManuallyModified = false, string? PendingTranscript = null,
+    bool NoContentMarked = false, bool HasPreviousTranscript = false,
+    Guid? RetranscriptionTaskId = null, string? RetranscriptionStatus = null,
+    string? RetranscriptionError = null, bool AwaitingExplicitRetranscription = false,
+    AiAsrDestinationConsent? AdoptedDestination = null, string? AdoptedExecutionMode = null,
+    string? AdoptedRoute = null);
 
 public sealed record NoteAsrSourceSpanDto(int RecordingSegment, int ChunkIndex, int SourceFileIndex,
     string SourcePath, string SourceSha256, string SourceFormat, long SourceOffsetSamples,
