@@ -241,7 +241,7 @@ public sealed class NotificationDeliveryRealDbTests
         await using var _ = temp;
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
         {
-            _ = await NotificationTestSupport.SubscribeAsync(
+            await NotificationTestSupport.SubscribeAsync(
                 db, user, fake, clock, deviceId: "device-read-before-fanout");
             Assert.Equal(
                 NotificationEnqueueOutcome.Enqueued,
