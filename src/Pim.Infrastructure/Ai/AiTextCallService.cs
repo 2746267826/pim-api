@@ -21,7 +21,8 @@ namespace Pim.Infrastructure.Ai;
 
 public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets, IAiProfileChatClientFactory clients,
     ICurrentUserService currentUser, AiTextCallGate gate, AiVisionMaterialService? visionMaterials = null,
-    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null) : IAiPurposeTextCallService
+    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null,
+    AiProviderDispatchScheduler? dispatchScheduler = null) : IAiPurposeTextCallService
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal const int MaxAudioContextBytes = 8 * 1024 * 1024;
@@ -182,9 +183,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             Model = profile?.Model ?? "未选择", ModelProfileId = profile?.Id, ModelProfileName = profile?.Name,
             ProviderConnectionId = profile?.ProviderConnectionId,
             ModelRevision = profile?.Revision, ModelEndpoint = profile?.BaseUrl,
-            CorrelationId = Guid.NewGuid().ToString("N"), Status = configurationError is null ? "running" : "blocked",
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = configurationError is null
+                ? profile?.ProviderConnectionId is not null && dispatchScheduler is not null ? "queued" : "running"
+                : "blocked",
             AttemptNumber = 1, MaxAttempts = 1, StartedAt = started,
-            ExecutionExpiresAt = started.AddSeconds((profile?.TimeoutSeconds ?? 60) + 60),
+            ExecutionExpiresAt = configurationError is null &&
+                (profile?.ProviderConnectionId is null || dispatchScheduler is null)
+                ? started.AddSeconds((profile?.TimeoutSeconds ?? 60) + 60) : null,
             RequestMessagesJson = capturedMessages, InputChars = request.Prompt.Length + (request.SystemPrompt?.Length ?? 0),
             RequestPayloadJson = JsonSerializer.Serialize(new { model = profile?.Model,
                 maxOutputTokens = profile?.MaxOutputTokens, stream = false, recordFormat,
@@ -251,9 +257,19 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         var activeProfile = profile!;
 
         var gateEntered = false;
+        AiProviderDispatchLease? dispatchLease = null;
         try
         {
-            if (!gate.TryEnter(vision))
+            if (activeProfile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+            {
+                dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
+                    row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
+                    TimeSpan.FromSeconds(activeProfile.TimeoutSeconds + 60), ct);
+                row.Status = "running";
+                row.ExecutionExpiresAt = Now.AddSeconds(activeProfile.TimeoutSeconds + 60);
+                await db.SaveChangesAsync(ct);
+            }
+            else if (!gate.TryEnter(vision))
             {
                 row.Status = "blocked";
                 row.ErrorCode = "busy";
@@ -261,7 +277,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 MarkProviderNotAttempted(row);
                 return await FinishAsync(row);
             }
-            gateEntered = true;
+            if (dispatchLease is null) gateEntered = true;
 
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));
@@ -387,6 +403,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
         finally
         {
+            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
             if (gateEntered) gate.Exit(vision);
         }
     }
