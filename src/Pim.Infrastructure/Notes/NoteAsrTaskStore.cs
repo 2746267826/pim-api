@@ -319,6 +319,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         try { return new(FilePath(owner, id) + ".running", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException) { return null; }
     }
+    internal FileStream? TryStepLease(Guid owner, Guid id, int stepIndex)
+    {
+        if (stepIndex < 0) throw new ArgumentOutOfRangeException(nameof(stepIndex));
+        Directory.CreateDirectory(Folder(owner));
+        var path = FilePath(owner, id) + $".step-{stepIndex:D6}.running";
+        try { return new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException) { return null; }
+    }
     internal static bool CloudPipeline(NoteAsrState state) =>
         state.ExecutionMode != NoteAsrExecutionMode.Batch &&
         state.Route is null or NoteAsrRoute.CloudAsr or NoteAsrRoute.CloudMultimodal;
@@ -361,6 +369,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             if (state.NoteId == noteId) matching.Add((id, path));
         }
         var runLeases = new List<FileStream>();
+        var stepLeases = new List<FileStream>();
         try
         {
             foreach (var item in matching)
@@ -371,17 +380,33 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
                 runLeases.Add(lease);
             }
 
+            foreach (var item in matching)
+            {
+                var state = await ReadAsync(owner, item.Id, ct);
+                for (var stepIndex = 0; stepIndex < state.Steps.Count; stepIndex++)
+                {
+                    var lease = TryStepLease(owner, item.Id, stepIndex);
+                    if (lease is null)
+                        throw new DomainException(40901, "笔记的转写分片正在执行，请等待分片结束或停止后重试永久删除");
+                    stepLeases.Add(lease);
+                }
+            }
+
             foreach (var item in matching) File.Delete(item.Path);
         }
         finally
         {
             foreach (var lease in runLeases) await lease.DisposeAsync();
+            foreach (var lease in stepLeases) await lease.DisposeAsync();
         }
 
         foreach (var item in matching)
         {
             var running = item.Path + ".running";
             if (File.Exists(running)) File.Delete(running);
+            foreach (var stepLease in Directory.EnumerateFiles(Folder(owner),
+                         Path.GetFileName(item.Path) + ".step-*.running"))
+                File.Delete(stepLease);
         }
 
         return matching.Select(item => item.Id).ToArray();
