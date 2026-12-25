@@ -10,6 +10,7 @@ API 提供账号级站内通知偏好、设备级浏览器推送偏好与订阅�
 - `note.transcription.attention`：笔记语音转写失败或需要人工处理。
 - `note.derived.completed`：笔记完整记录与独立分析任务成功结束。
 - `note.derived.attention`：笔记整理结果不完整或需要人工复核。
+- `upload.attention_digest`：笔记材料上传版本被显式标记为失败。
 - `notification.test`：设置页“发送测试通知”。
 
 Android FCM 与 Windows WNS 不在本仓库范围内；本仓库只提供 Web Push 与 SSE。两者的真实设备/系统通道必须由各自客户端仓库验证。
@@ -23,10 +24,8 @@ Android FCM 与 Windows WNS 不在本仓库范围内；本仓库只提供 Web Pu
 | `notes.summary_ready` | `note.derived.completed` | 已接入扫描器与投递 |
 | `notes.transcription_attention` | `note.transcription.attention` | 已接入扫描器与投递 |
 | `notes.organizing_review` | `note.derived.attention` | 已接入扫描器与投递 |
-| `uploads.attention_digest` | `upload.attention_digest` | 仅保留稳定契约；本切片没有上传失败生产者 |
+| `uploads.attention_digest` | `upload.attention_digest` | 笔记材料上传失败入口已接入 |
 
-`uploads.attention_digest` 不属于 `NotificationEventTypes.All`，不会出现在
-`GET /api/v1/notifications/capabilities` 的 `eventTypes` 中，也不会被本切片实际投递。
 Web Push payload 的 `data.categoryKey` 携带上述精确键；站内通知记录仍保存内部
 `type`，客户端按同一映射得到分类键。QA、Android 与 Windows 对接以本表和仓库内
 `NotificationCategoryKeys` / Web `categories.ts` 为准。

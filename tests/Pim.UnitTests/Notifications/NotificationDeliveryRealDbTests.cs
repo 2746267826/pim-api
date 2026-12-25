@@ -235,6 +235,78 @@ public sealed class NotificationDeliveryRealDbTests
     }
 
     [SkippableFact]
+    public async Task MarkAllRead_BeforeFanout_PreventsLaterDeliveryInsertion()
+    {
+        var (temp, clock, user, fake) = await NewDatabaseAsync();
+        await using var _ = temp;
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            _ = await NotificationTestSupport.SubscribeAsync(
+                db, user, fake, clock, deviceId: "device-read-before-fanout");
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.TaskCompleted(
+                        Guid.NewGuid(), clock.UtcNow, "先已读后 fanout"),
+                    CancellationToken.None));
+        }
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            var query = new NotificationQueryService(
+                db, new FixedCurrentUser(user), clock);
+            Assert.Equal(1, (await query.MarkAllReadAsync(CancellationToken.None)).Updated);
+        }
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            await NotificationTestSupport.NewWorker(db, fake, clock)
+                .FanoutOnceAsync(CancellationToken.None);
+            Assert.Empty(await db.NotificationDeliveries.IgnoreQueryFilters().ToListAsync());
+        }
+    }
+
+    [SkippableFact]
+    public async Task MarkAllRead_WaitsForInFlightDeliveryBeforeReturning()
+    {
+        var (temp, clock, user, fake) = await NewDatabaseAsync();
+        await using var _ = temp;
+        var deliveryId = await PrepareOneDeliveryAsync(temp, clock, user, fake);
+        var sendStarted = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSend = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        fake.Handler = async (_, _, ct) =>
+        {
+            sendStarted.TrySetResult(true);
+            await releaseSend.Task.WaitAsync(ct);
+            return PushSendResult.Delivered();
+        };
+
+        await using var workerDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var worker = NotificationTestSupport.NewWorker(workerDb, fake, clock);
+        var deliverTask = worker.DeliverOnceAsync(CancellationToken.None);
+        await sendStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await using var readDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var query = new NotificationQueryService(readDb, new FixedCurrentUser(user), clock);
+        var readTask = query.MarkAllReadAsync(CancellationToken.None);
+        var early = await Task.WhenAny(readTask, Task.Delay(TimeSpan.FromMilliseconds(300)));
+
+        releaseSend.TrySetResult(true);
+        await deliverTask.WaitAsync(TimeSpan.FromSeconds(10));
+        var result = await readTask.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotSame(readTask, early);
+        Assert.Equal(1, result.Updated);
+        Assert.Equal(1, fake.Calls);
+        Assert.Equal(
+            NotificationDeliveryStatuses.Delivered,
+            (await NotificationTestSupport.ReadDeliveryAsync(
+                temp.ConnectionString, deliveryId)).Status);
+    }
+
+    [SkippableFact]
     public async Task Revocation_SuppressesPendingDelivery_WithoutSending()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();

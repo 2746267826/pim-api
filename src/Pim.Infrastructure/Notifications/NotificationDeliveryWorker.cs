@@ -135,7 +135,7 @@ public sealed class NotificationDeliveryWorker(
                 .IgnoreQueryFilters()
                 .AsNoTracking()
                 .Where(d => d.Id == deliveryId)
-                .Select(d => new { d.SubscriptionId, d.UserId })
+                .Select(d => new { d.EventId, d.SubscriptionId, d.UserId })
                 .SingleOrDefaultAsync(ct);
             if (target is null)
             {
@@ -143,9 +143,24 @@ public sealed class NotificationDeliveryWorker(
                 return;
             }
 
-            // Lock ordering is subscription -> delivery everywhere. Revocation
-            // therefore either happens before this send or waits until the
-            // delivery transaction has committed.
+            // Lock the event before the subscription and delivery. Mark-all-read
+            // updates event rows before suppressing deliveries, so it either wins
+            // before this send or waits until the bounded provider call commits.
+            var notification = await db.NotificationEvents
+                .FromSqlInterpolated($"""
+                    SELECT * FROM notification_events
+                    WHERE id = {target.EventId}
+                    FOR UPDATE
+                    """)
+                .IgnoreQueryFilters()
+                .SingleOrDefaultAsync(ct);
+            if (notification is null || notification.UserId != target.UserId)
+            {
+                await transaction.CommitAsync(ct);
+                return;
+            }
+
+            // Revocation uses subscription -> delivery ordering.
             var subscription = await db.NotificationSubscriptions
                 .FromSqlInterpolated($"""
                     SELECT * FROM notification_subscriptions
@@ -167,7 +182,7 @@ public sealed class NotificationDeliveryWorker(
                 await transaction.CommitAsync(ct);
                 return;
             }
-            await db.Entry(delivery).Reference(d => d.Event).LoadAsync(ct);
+            delivery.Event = notification;
             // A worker that lost its lease (for example because the batch ran longer than the
             // lease) must not send after another worker has re-claimed the row.
             if (!OwnsClaim(delivery, claim))
@@ -307,7 +322,7 @@ public sealed class NotificationDeliveryWorker(
             try
             {
                 // Bounded provider call while the delivery transaction holds
-                // subscription → delivery locks. CancelAfter lets a cooperative provider
+                // event → subscription → delivery locks. CancelAfter lets a cooperative provider
                 // stop; WaitAsync also bounds a provider that ignores its token, so a hung
                 // transport cannot hold revocation locks indefinitely.
                 sendBudget.CancelAfter(sendTimeout);
@@ -514,20 +529,28 @@ public sealed class NotificationDeliveryWorker(
     {
         var id = Guid.NewGuid();
         await db.Database.ExecuteSqlInterpolatedAsync($"""
-            WITH active_subscription AS (
-                SELECT s.id AS subscription_id, s.device_id
-                FROM notification_subscriptions s
+            WITH unread_event AS MATERIALIZED (
+                SELECT e.id, e.user_id
+                FROM notification_events e
+                WHERE e.id = {notification.Id}
+                  AND e.user_id = {notification.UserId}
+                  AND e.read_at IS NULL
+                  AND e.invalidated_at IS NULL
+                FOR UPDATE
+            ), active_subscription AS MATERIALIZED (
+                SELECT e.id AS event_id, s.id AS subscription_id, s.device_id
+                FROM unread_event e
+                JOIN notification_subscriptions s ON s.user_id = e.user_id
                 WHERE s.id = {subscription.Id}
-                  AND s.user_id = {notification.UserId}
                   AND s.channel = {NotificationChannels.WebPush}
                   AND s.status = 'Active'
-                FOR SHARE
+                FOR SHARE OF s
             )
             INSERT INTO notification_deliveries
                 (id, event_id, subscription_id, user_id, channel, device_id, status,
                  attempt_count, next_attempt_at, created_at, updated_at)
             SELECT
-                {id}, {notification.Id}, a.subscription_id, {notification.UserId},
+                {id}, a.event_id, a.subscription_id, {notification.UserId},
                 {NotificationChannels.WebPush}, a.device_id,
                 {NotificationDeliveryStatuses.Pending}, 0, {nextAttemptAt}, {nextAttemptAt}, {nextAttemptAt}
             FROM active_subscription a

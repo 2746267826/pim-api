@@ -9,7 +9,7 @@ public static class NotificationEventTypes
     public const string NoteDerivedCompleted = "note.derived.completed";
     public const string NoteDerivedAttention = "note.derived.attention";
     public const string Test = "notification.test";
-    /// <summary>Q06 upload attention digest. Reserved until F11 provides an upload-failure source.</summary>
+    /// <summary>Q06 upload attention digest emitted when a note material upload fails.</summary>
     public const string UploadAttentionDigest = "upload.attention_digest";
 
     public static readonly string[] All =
@@ -20,7 +20,8 @@ public static class NotificationEventTypes
         NoteTranscriptionAttention,
         NoteDerivedCompleted,
         NoteDerivedAttention,
-        Test
+        Test,
+        UploadAttentionDigest
     ];
 }
 
