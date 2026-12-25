@@ -98,7 +98,7 @@ public abstract record MimoBatchCreateOutcome
 /// <summary>Immutable intent snapshot supplied by the routing layer when a handle is persisted.</summary>
 public sealed record MimoBatchIntent(Guid Owner, string MaterialVersion, string Segment, int Attempt,
     string ProviderHandle, string CredentialConfigId, string CredentialConfigRevision, string BaseUrl,
-    string Model, string CompletionWindow, string ConsentRef);
+    string Model, string CompletionWindow, string ConsentRef, Guid? ProviderConnectionId = null);
 
 public sealed record MimoBatchClientOptions(Uri BaseAddress, TimeSpan CreateTimeout,
     long MaxResponseBytes = 64L * 1024 * 1024, long MaxJsonlBytes = MimoBatchDefaults.MaxJsonlBytes,

@@ -43,6 +43,7 @@ public sealed class NoteAsrBatchPollJob(
         var settings = options.Value.Normalized();
         var now = DateTimeOffset.UtcNow;
         await MarkStaleCreatingUnknownAsync(now, settings, ct);
+        await service.ReconcileTerminalBatchAttemptsAsync(ct);
         var seen = new HashSet<Guid>();
         for (var page = 0; page < settings.MaxPagesPerRun; page++)
         {
@@ -122,6 +123,7 @@ public sealed class NoteAsrBatchPollJob(
             .OrderBy(x => x.UpdatedAt).ThenBy(x => x.Id).Take(200).ToListAsync(ct);
         foreach (var candidate in stale)
         {
+            ct.ThrowIfCancellationRequested();
             using var submissionLease = service.TryAcquireTaskRunLease(candidate.OwnerId, candidate.TaskId);
             if (submissionLease is null) continue;
             var updated = await db.NoteAsrBatchJobs
