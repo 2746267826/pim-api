@@ -31,7 +31,6 @@ public sealed class NoteAsrAdaptiveTranscriptionTests
     [Theory]
     [InlineData((int)NoteAsrAdaptiveOutcome.Truncated)]
     [InlineData((int)NoteAsrAdaptiveOutcome.LengthLimit)]
-    [InlineData((int)NoteAsrAdaptiveOutcome.Empty)]
     [InlineData((int)NoteAsrAdaptiveOutcome.Repetition)]
     [InlineData((int)NoteAsrAdaptiveOutcome.ProvenProviderFailure)]
     public async Task Only_proven_deterministic_failures_are_split(int outcomeValue)
@@ -48,6 +47,7 @@ public sealed class NoteAsrAdaptiveTranscriptionTests
     }
 
     [Theory]
+    [InlineData((int)NoteAsrAdaptiveOutcome.Empty)]
     [InlineData((int)NoteAsrAdaptiveOutcome.Unknown)]
     [InlineData((int)NoteAsrAdaptiveOutcome.UnconfirmedTimeout)]
     [InlineData((int)NoteAsrAdaptiveOutcome.Cancelled)]

@@ -1753,6 +1753,187 @@ public sealed class NoteAsrBatchPersistenceTests
         await CleanupAsync(owner);
     }
 
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Segment_batch_retranscription_sends_only_the_selected_audio_and_honors_disposition(bool markBeforeUpload)
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate, "segment-batch");
+        var (source, route) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+        var parent = await Tasks(owner).UpdateAsync(owner, source.TaskId, current =>
+        {
+            foreach (var step in current.Steps)
+            {
+                step.Current.Status = "Succeeded";
+                step.AdoptTranscript($"original {step.Index}");
+            }
+            current.CompletionAcknowledged = true;
+        }, CancellationToken.None);
+        var selected = parent.Steps[1];
+        var expectedAudio = await Materials(owner).ReadAudioRangeAsync(owner, material.Upload.VersionId,
+            NoteAsrPlan.SourcesOrLegacy(selected), 0, selected.Samples, CancellationToken.None);
+        var factory = new SyntheticFactory((request, _) => Task.FromResult((request.Method.Method, request.Path) switch
+        {
+            ("POST", "/v1/files") => UploadOk(),
+            ("POST", "/v1/batches") => BatchOk("batch-segment-retry", total: 1),
+            ("GET", "/v1/batches/batch-segment-retry") => BatchOk("batch-segment-retry", "completed",
+                "file-segment-out", total: 1, completed: 1),
+            ("GET", "/v1/files/file-segment-out/content") => FileContent(SuccessJsonl("seg-0")),
+            _ => throw new InvalidOperationException("Unexpected Batch request " + request.Path)
+        })) { CaptureUploads = true };
+        try
+        {
+            await using var db = NewDb(owner);
+            var asr = RealNoteAsr(db, owner);
+            var batches = NewService(db, owner, factory, noteAsr: asr);
+            var retry = new RetryNoteAsrRequest(Guid.NewGuid(), owner, parent.Revision, [1], Consent(profile),
+                true, new NoteAsrRouteConsent(NoteAsrRoute.CloudMultimodal, route.Revision, route.ConsentVersion,
+                    true, NoteAsrExecutionMode.Batch, true));
+            var child = await asr.RetranscribeSegmentAsync(source.TaskId, 1, retry, CancellationToken.None);
+            Assert.Equal(1, child.SourceSegmentIndex);
+            Assert.Equal(1, child.TotalSegments);
+            var state = await Tasks(owner).ReadAsync(owner, child.TaskId, CancellationToken.None);
+            if (markBeforeUpload)
+            {
+                batches.BeforeUploadForTests = async ct =>
+                {
+                    var current = await Tasks(owner).ReadAsync(owner, source.TaskId, ct);
+                    await asr.MarkNoContentAsync(source.TaskId, 1,
+                        new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision), ct);
+                };
+            }
+            await batches.DispatchSegmentRetryAsync(owner, state, CancellationToken.None);
+            var job = await db.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.TaskId == child.TaskId);
+            if (markBeforeUpload)
+            {
+                Assert.Equal("batch_segment_superseded", job.LastErrorCode);
+                Assert.Empty(factory.Requests);
+                return;
+            }
+
+            Assert.Equal(1, factory.CreateCalls);
+            var jsonl = Assert.Single(factory.Requests.Where(x => x.Path == "/v1/files")).Jsonl;
+            using var line = JsonDocument.Parse(Assert.Single(jsonl!.Split('\n', StringSplitOptions.RemoveEmptyEntries)));
+            Assert.Equal("seg-0", line.RootElement.GetProperty("custom_id").GetString());
+            var audio = line.RootElement.GetProperty("body").GetProperty("messages")[0]
+                .GetProperty("content")[0].GetProperty("input_audio").GetProperty("data").GetString();
+            Assert.Equal(MimoAudioFormats.DataUrl("wav", expectedAudio), audio);
+
+            await batches.PollAsync(job.Id, CancellationToken.None);
+            var segments = await asr.SegmentsAsync(source.TaskId, 0, 20, CancellationToken.None);
+            Assert.Equal("original 0", segments.Items[0].Transcript);
+            Assert.Equal("Succeeded", segments.Items[1].RetranscriptionStatus);
+            Assert.NotEqual("original 1", segments.Items[1].Transcript);
+            Assert.False(string.IsNullOrWhiteSpace(segments.Items[1].Transcript));
+            await batches.DispatchSegmentRetryAsync(owner, state, CancellationToken.None);
+            Assert.Equal(1, factory.UploadCalls);
+            Assert.Equal(1, factory.CreateCalls);
+        }
+        finally { await CleanupAsync(owner); }
+    }
+
+    [SkippableFact]
+    public async Task Initial_batch_submission_excludes_segments_marked_no_content()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate,
+            "initial-no-content-batch");
+        try
+        {
+            var (source, route) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+            var firstAudio = await Materials(owner).ReadAudioRangeAsync(owner, material.Upload.VersionId,
+                NoteAsrPlan.SourcesOrLegacy((await Tasks(owner).ReadAsync(owner, source.TaskId,
+                    CancellationToken.None)).Steps[0]), 0, NoteAsrPlan.SampleRate, CancellationToken.None);
+            var current = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+            await using var db = NewDb(owner);
+            var asr = RealNoteAsr(db, owner);
+            var marked = await asr.MarkNoContentAsync(source.TaskId, 0,
+                new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision), CancellationToken.None);
+            var factory = new SyntheticFactory((request, _) => Task.FromResult((request.Method.Method, request.Path) switch
+            {
+                ("POST", "/v1/files") => UploadOk(),
+                ("POST", "/v1/batches") => BatchOk("batch-initial-no-content", total: 1),
+                _ => throw new InvalidOperationException("Unexpected Batch request " + request.Path)
+            })) { CaptureUploads = true };
+            var batch = NewService(db, owner, factory, noteAsr: asr);
+            var result = await batch.StartFromTaskAsync(new StartNoteAsrBatchFromTaskRequest(
+                source.TaskId, source.TaskId, marked.Revision, owner,
+                new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, route.Revision,
+                    route.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
+                new NoteAsrBatchTarget(profile.Id, profile.Revision, "consent-initial-no-content", true, true),
+                new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Manual, "skip confirmed empty")),
+                CancellationToken.None);
+            Assert.Equal(1, result.Job.TotalItems);
+            var line = JsonDocument.Parse(Assert.Single(factory.Requests.Single(x => x.Path == "/v1/files")
+                .Jsonl!.Split('\n', StringSplitOptions.RemoveEmptyEntries)));
+            using (line)
+            {
+                Assert.Equal("seg-1", line.RootElement.GetProperty("custom_id").GetString());
+                var audio = line.RootElement.GetProperty("body").GetProperty("messages")[0]
+                    .GetProperty("content")[0].GetProperty("input_audio").GetProperty("data").GetString();
+                Assert.NotEqual(MimoAudioFormats.DataUrl("wav", firstAudio), audio);
+            }
+        }
+        finally { await CleanupAsync(owner); }
+    }
+
+    [SkippableFact]
+    public async Task Full_batch_reprocess_preserves_no_content_disposition_and_submits_only_remaining_audio()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate,
+            "full-reprocess-no-content-batch");
+        try
+        {
+            var (source, route) = await StartViaRealServiceAsync(owner, material, Guid.NewGuid(), profile);
+            var firstStep = (await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None)).Steps[0];
+            var firstAudio = await Materials(owner).ReadAudioRangeAsync(owner, material.Upload.VersionId,
+                NoteAsrPlan.SourcesOrLegacy(firstStep), 0, firstStep.Samples, CancellationToken.None);
+            var current = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+            await using var db = NewDb(owner);
+            var asr = RealNoteAsr(db, owner);
+            await asr.MarkNoContentAsync(source.TaskId, 0,
+                new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision), CancellationToken.None);
+            var finished = await Tasks(owner).UpdateAsync(owner, source.TaskId, state =>
+            {
+                state.Steps[1].Current.Status = "Succeeded";
+                state.Steps[1].AdoptTranscript("existing transcript");
+                state.CompletionAcknowledged = true;
+            }, CancellationToken.None);
+            var factory = new SyntheticFactory((request, _) => Task.FromResult((request.Method.Method, request.Path) switch
+            {
+                ("POST", "/v1/files") => UploadOk(),
+                ("POST", "/v1/batches") => BatchOk("batch-full-no-content", total: 1),
+                _ => throw new InvalidOperationException("Unexpected Batch request " + request.Path)
+            })) { CaptureUploads = true };
+            var batch = NewService(db, owner, factory, noteAsr: asr);
+            var result = await batch.StartFromTaskAsync(new StartNoteAsrBatchFromTaskRequest(
+                source.TaskId, Guid.NewGuid(), finished.Revision, owner,
+                new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, route.Revision,
+                    route.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
+                new NoteAsrBatchTarget(profile.Id, profile.Revision, "consent-full-no-content", true, true),
+                new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Manual, "reprocess remaining content")),
+                CancellationToken.None);
+
+            Assert.Equal(1, result.Job.TotalItems);
+            var line = JsonDocument.Parse(Assert.Single(factory.Requests.Single(x => x.Path == "/v1/files")
+                .Jsonl!.Split('\n', StringSplitOptions.RemoveEmptyEntries)));
+            using (line)
+            {
+                Assert.Equal("seg-1", line.RootElement.GetProperty("custom_id").GetString());
+                var audio = line.RootElement.GetProperty("body").GetProperty("messages")[0]
+                    .GetProperty("content")[0].GetProperty("input_audio").GetProperty("data").GetString();
+                Assert.NotEqual(MimoAudioFormats.DataUrl("wav", firstAudio), audio);
+            }
+            var child = await Tasks(owner).ReadAsync(owner, result.Task.TaskId, CancellationToken.None);
+            Assert.True(child.Steps[0].NoContentMarked);
+            Assert.Equal("NoContent", child.Steps[0].Current.Status);
+            Assert.Equal("Queued", child.Steps[1].Current.Status);
+        }
+        finally { await CleanupAsync(owner); }
+    }
+
     [SkippableFact]
     public async Task Missing_ffmpeg_during_service_generation_keeps_child_queued_without_batch_or_provider()
     {
@@ -2142,6 +2323,13 @@ public sealed class NoteAsrBatchPersistenceTests
                 .Where(x => x.OwnerId == seed.Owner && x.TaskId == firstChildTaskId).ToListAsync();
             Assert.Single(attempts);
             Assert.NotEqual(seed.AttemptId, attempts[0].Id);
+            var inherited = await db.NoteAsrSegmentEvidence.AsNoTracking().SingleAsync(x =>
+                x.AttemptId == attempts[0].Id && x.SegmentIndex == 0);
+            Assert.Equal("inherited", inherited.ReceiptKind);
+            using var coverage = JsonDocument.Parse(inherited.CoverageJson!);
+            Assert.Equal(seed.AttemptId, coverage.RootElement.GetProperty("parentAttemptId").GetGuid());
+            Assert.True(NoteAsrSourceAudit.MatchesSourceSpans(coverage.RootElement.GetProperty("sourceSpans"),
+                NoteAsrPlan.ToSourceSpans(child.Steps[0])));
         }
         Assert.Equal(2, factory.UploadCalls);
         Assert.Equal(2, factory.CreateCalls);
@@ -2264,7 +2452,8 @@ public sealed class NoteAsrBatchPersistenceTests
         var presets = new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]);
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["DisableHangfire"] = "true"
+            ["DisableHangfire"] = "true",
+            ["NativeNotes:Batch:AllowUnverifiedAudioBatch"] = "true"
         }).Build();
         var routing = new NoteAsrRoutingService(db, user, materials, presets, tasks,
             new NoteAsrEvidenceService(db, tasks, user), new PassthroughSecrets(),
@@ -2819,7 +3008,7 @@ public sealed class NoteAsrBatchPersistenceTests
         public string Unprotect(string protectedValue) => protectedValue;
     }
 
-    private sealed record SyntheticRequest(HttpMethod Method, string Path, string ApiKey);
+    private sealed record SyntheticRequest(HttpMethod Method, string Path, string ApiKey, string? Jsonl);
 
     private sealed class SyntheticFactory(
         Func<SyntheticRequest, CancellationToken, Task<HttpResponseMessage>> responder) : IMimoBatchClientFactory
@@ -2831,6 +3020,7 @@ public sealed class NoteAsrBatchPersistenceTests
         private readonly List<string> _keys = [];
 
         public TimeSpan CreateTimeout { get; init; } = TimeSpan.FromSeconds(2);
+        public bool CaptureUploads { get; init; }
         public IReadOnlyList<SyntheticRequest> Requests
         {
             get { lock (_gate) return _requests.ToArray(); }
@@ -2879,9 +3069,13 @@ public sealed class NoteAsrBatchPersistenceTests
             protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
                 CancellationToken cancellationToken)
             {
+                var jsonl = owner.CaptureUploads && request.Content is MultipartFormDataContent form
+                    ? await form.Single(part => part.Headers.ContentType?.MediaType == "application/jsonl")
+                        .ReadAsStringAsync(cancellationToken)
+                    : null;
                 var synthetic = new SyntheticRequest(request.Method,
                     request.RequestUri?.AbsolutePath ?? "",
-                    request.Headers.Authorization?.Parameter ?? "");
+                    request.Headers.Authorization?.Parameter ?? "", jsonl);
                 lock (owner._gate) owner._requests.Add(synthetic);
                 return await owner._responder(synthetic, cancellationToken);
             }

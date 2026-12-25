@@ -1843,8 +1843,7 @@ internal static class NoteAsrAcceptedEvidence
             {
                 "local" => attempt.Route == NoteAsrRoute.Local && receipts.Any(r =>
                     r.FencingToken == row.FencingToken && r.SegmentIndex == row.SegmentIndex &&
-                        r.ProviderHandle?.Trim() == row.ProviderHandle && r.ResultText == row.ResultText) &&
-                        state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id,
+                        r.ProviderHandle?.Trim() == row.ProviderHandle && r.ResultText == row.ResultText),
                 "batch" => attempt.Route == NoteAsrRoute.CloudMultimodal &&
                         attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
                         state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id,

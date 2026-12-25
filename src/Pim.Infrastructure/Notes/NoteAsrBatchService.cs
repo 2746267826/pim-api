@@ -44,8 +44,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             x => x.Id == attemptId && x.OwnerId == owner, ct)
             ?? throw new DomainException(40401, "Batch attempt 不存在");
         var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
-        var pendingIndexes = Enumerable.Range(0, state.Steps.Count)
-            .Where(index => !state.Steps[index].NoContentMarked).ToArray();
+        if (state.SegmentRetry is not null)
+            throw new DomainException(40901, "单片 Batch 由后台使用已确认的音频范围提交");
+        var pendingIndexes = BatchSubmissionIndexes(state);
         if (pendingIndexes.Length == 0)
             throw new DomainException(40901, "当前 Batch 的固定分片均已人工确认无内容，无需提交供应商任务");
         return await StartCoreAsync(owner, request, jsonl, length, filename,
@@ -144,6 +145,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         ValidateSubmissionConsent(request.Route, request.Target, request.Reason);
         var source = await RequireCanonicalTaskAsync(owner, request.SourceTaskId,
             attemptId: null, expectedRevision: request.ExpectedSourceRevision, ct);
+        if (source.SegmentRetry is not null)
+            throw new DomainException(40901, "单片 Batch 由后台使用已确认的音频范围提交");
         if (request.ClientTaskId == request.SourceTaskId)
         {
             // Initial submission: the caller already started this task in batch mode through the typed
@@ -151,7 +154,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             var prepared = await PreparedExistingBatchTaskAsync(owner, source, request.Route, request.Target, ct);
             return await SubmitGeneratedAsync(owner, prepared, request.Route.ExpectedConsentVersion,
                 request.Target.CompletionWindow, "initial", request.SourceTaskId,
-                Enumerable.Range(0, prepared.State.Steps.Count).ToArray(), request.Reason, ct);
+                BatchSubmissionIndexes(prepared.State), request.Reason, ct);
         }
         if (!await ChildTaskExistsAsync(owner, request.ClientTaskId, ct))
         {
@@ -208,12 +211,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         if (expected.Length is < 1 || expected.Length > sourceAttempt.ExpectedSegments ||
             expected.Distinct(StringComparer.Ordinal).Count() != expected.Length)
             throw new DomainException(40901, "原 Batch 固定分片标识不完整");
-        var succeeded = await db.NoteAsrSegmentEvidence.AsNoTracking()
-            .Where(x => x.OwnerId == owner && x.AttemptId == sourceAttempt.Id &&
-                        x.FencingToken == sourceAttempt.FencingToken && x.ReceiptKind == "batch")
-            .Select(x => x.SegmentIndex).Distinct().ToListAsync(ct);
+        var succeeded = await NoteAsrAcceptedEvidence.LoadAsync(db, owner, sourceAttempt, sourceTask, ct);
         var retryIndexes = Enumerable.Range(0, sourceAttempt.ExpectedSegments)
-            .Where(x => !succeeded.Contains(x) && !sourceTask.Steps[x].NoContentMarked &&
+            .Where(x => !succeeded.ContainsKey(x) && !sourceTask.Steps[x].NoContentMarked &&
                         !sourceTask.Steps[x].AwaitingExplicitRetranscription).ToArray();
         if (retryIndexes.Length == 0)
             throw new DomainException(40901, "原 Batch 没有失败或缺失的分片，禁止重复付费提交");
@@ -233,6 +233,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             x.OwnerId == owner && x.AttemptId == attemptId && x.TaskId == state.Request.TaskId, ct);
         if (job is not null)
         {
+            if (job.OutputImportedAt is not null) return;
             var status = job.Status switch
             {
                 "Unknown" => "Unknown",
@@ -411,26 +412,102 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var existingJob = await db.NoteAsrBatchJobs.AsNoTracking()
             .Where(x => x.OwnerId == owner && x.TaskId == attempt.TaskId && x.AttemptId == attempt.Id)
             .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.Id).FirstOrDefaultAsync(ct);
-        if (existingJob is null)
-            await RequireCurrentRouteConsentAsync(owner, attempt.ConfigRevision,
-                attempt.ConsentVersion, ct);
+        if (existingJob is not null)
+        {
+            var initial = await tasks.TryReadInitialForVersionAsync(owner, current.Request.VersionId, ct);
+            return new(Describe(existingJob), NoteAsrTaskStore.Describe(current, initial?.Request.TaskId),
+                parentTaskId, scope);
+        }
+        var submissionState = await SynchronizeNoContentDispositionsAsync(owner, child.State, ct);
+        var submissionIndexes = retryIndexes.Where(index =>
+            !submissionState.Steps[index].NoContentMarked &&
+            !submissionState.Steps[index].AwaitingExplicitRetranscription).ToArray();
+        if (submissionIndexes.Length == 0)
+            throw new DomainException(40901, "当前 Batch 没有可提交的片段");
+        await RequireCurrentRouteConsentAsync(owner, attempt.ConfigRevision, attempt.ConsentVersion, ct);
         var (profile, _, _) = await AuthorizedProfileAsync(modelId, modelRevision, ct);
-        await ImportInheritedEvidenceAsync(owner, attempt, child.State.Steps.Count, retryIndexes, ct);
+        if (submissionState.Request.ParentTaskId is not null)
+            await ImportInheritedEvidenceAsync(owner, attempt, submissionState.Steps.Count, submissionIndexes, ct);
         await using var generated = await NoteAsrBatchJsonlReader.GenerateFromPlanAsync(owner, attempt.VersionId,
-            child.State.Steps, child.State.SamplesPerCall, child.State.Request.Language, attempt.Model,
+            submissionState.Steps, submissionState.SamplesPerCall, submissionState.Request.Language, attempt.Model,
             ValidateFrozenPrompt(attempt).Text, materials,
             checked((int)Math.Min(options.Value.MaxJsonlBytes, MimoBatchDefaults.MaxJsonlBytes)),
-            ExpectedCustomIds(child.State.Steps.Count), retryIndexes, profile.MaxOutputTokens, ct);
-        var request = new StartNoteAsrBatchRequest(child.State.Request.TaskId, attempt.Id, attempt.ModelId!.Value,
+            ExpectedCustomIds(submissionState.Steps.Count), submissionIndexes, profile.MaxOutputTokens, ct);
+        var request = new StartNoteAsrBatchRequest(submissionState.Request.TaskId, attempt.Id, attempt.ModelId!.Value,
             consentRef, true, completionWindow);
         using var budget = new CancellationTokenSource(PersistenceBudget);
         var job = await StartCoreAsync(owner, request, generated.Content, generated.Length,
             $"pim-{scope}.jsonl", generated.CustomIds, budget.Token);
-        var completed = await tasks.ReadAsync(owner, child.State.Request.TaskId, ct);
+        var completed = await tasks.ReadAsync(owner, submissionState.Request.TaskId, ct);
         var canonical = await tasks.TryReadInitialForVersionAsync(owner,
             completed.Request.VersionId, ct);
         return new(job, NoteAsrTaskStore.Describe(completed, canonical?.Request.TaskId),
             parentTaskId, scope);
+    }
+
+    private async Task<NoteAsrState> SynchronizeNoContentDispositionsAsync(Guid owner, NoteAsrState child,
+        CancellationToken ct)
+    {
+        if (child.Request.ParentTaskId is not { } parentId || child.SegmentRetry is not null) return child;
+        var parent = await tasks.ReadAsync(owner, parentId, ct);
+        if (parent.Request.VersionId != child.Request.VersionId || parent.InputSha256 != child.InputSha256 ||
+            parent.ManifestSha256 != child.ManifestSha256 || parent.Steps.Count != child.Steps.Count)
+            throw new DomainException(40901, "Batch 子任务与父任务材料或固定分片不一致");
+
+        if (parent.Steps.Where((step, index) => !child.Steps[index].SameAudio(step)).Any())
+            throw new DomainException(40901, "Batch 子任务与父任务固定音频不一致");
+        await tasks.UpdateAsync(owner, child.Request.TaskId, current =>
+        {
+            foreach (var source in parent.Steps)
+            {
+                var step = current.Steps[source.Index];
+                step.ExecutionEpoch = source.ExecutionEpoch;
+                if (source.NoContentMarked)
+                {
+                    step.NoContentMarked = true;
+                    step.NoContentPreviousTranscript = source.NoContentPreviousTranscript;
+                    step.NoContentPreviousEvidenceId = source.NoContentPreviousEvidenceId;
+                    step.NoContentPreviousLogId = source.NoContentPreviousLogId;
+                    step.NoContentPreviousStatus = source.NoContentPreviousStatus;
+                    step.NoContentPreviousError = source.NoContentPreviousError;
+                    step.NoContentPreviousTranscriptManuallyModified =
+                        source.NoContentPreviousTranscriptManuallyModified;
+                    step.NoContentOperationId = source.NoContentOperationId;
+                    step.LastDispositionOperationId = source.LastDispositionOperationId;
+                    step.DisplayedTranscript = source.NoContentPreviousTranscript;
+                    step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+                    step.DisplayedLogId = source.NoContentPreviousLogId;
+                    step.DisplayedReceiptKind = source.DisplayedReceiptKind;
+                    step.DisplayedProviderHandle = source.DisplayedProviderHandle;
+                    step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                    step.Current.Status = "NoContent";
+                    step.Current.ErrorMessage = null;
+                }
+                else if (step.NoContentMarked)
+                {
+                    step.NoContentMarked = false;
+                    step.NoContentOperationId = null;
+                    step.NoContentPreviousTranscript = null;
+                    step.NoContentPreviousEvidenceId = null;
+                    step.NoContentPreviousLogId = null;
+                    step.NoContentPreviousStatus = null;
+                    step.NoContentPreviousError = null;
+                    step.NoContentPreviousTranscriptManuallyModified = false;
+                    step.LastDispositionOperationId = source.LastDispositionOperationId;
+                    step.DisplayedTranscript = null;
+                    step.DisplayedEvidenceId = null;
+                    step.DisplayedLogId = null;
+                    step.DisplayedReceiptKind = null;
+                    step.DisplayedProviderHandle = null;
+                    step.DisplayedCoverageJson = null;
+                    step.Current.EvidenceId = null;
+                    step.Current.LogId = null;
+                    step.Current.Status = "Queued";
+                    step.Current.ErrorMessage = null;
+                }
+            }
+        }, ct);
+        return await tasks.ReadAsync(owner, child.Request.TaskId, ct);
     }
 
     private async Task ImportInheritedEvidenceAsync(Guid owner, NoteAsrAttemptEntity child, int totalSegments,
@@ -449,27 +526,33 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             throw new DomainException(40901, "原任务与子任务材料不一致，不能继承证据");
         if (parent.Steps.Count != totalSegments || retryIndexes.Any(x => x < 0 || x >= totalSegments))
             throw new DomainException(40901, "原任务与子任务固定分片计划不一致");
-        var existing = await db.NoteAsrSegmentEvidence.AsNoTracking()
-            .Where(x => x.OwnerId == owner && x.AttemptId == child.Id && x.FencingToken == child.FencingToken)
-            .Select(x => x.SegmentIndex).Distinct().ToListAsync(ct);
+        var existing = (await NoteAsrAcceptedEvidence.LoadAsync(db, owner, child, childState, ct))
+            .Keys.ToHashSet();
         var retry = retryIndexes.ToHashSet();
-        var rows = await db.NoteAsrSegmentEvidence.AsNoTracking()
-            .Where(x => x.OwnerId == owner && x.AttemptId == parentAttempt.Id &&
-                        x.FencingToken == parentAttempt.FencingToken && x.ReceiptKind == "batch")
-            .OrderBy(x => x.SegmentIndex).ToListAsync(ct);
-        foreach (var row in rows)
+        var rows = await NoteAsrAcceptedEvidence.LoadAsync(db, owner, parentAttempt, parent, ct);
+        foreach (var (index, row) in rows.OrderBy(x => x.Key))
         {
-            if (retry.Contains(row.SegmentIndex) || existing.Contains(row.SegmentIndex)) continue;
-            if (childState.Steps[row.SegmentIndex].Sha256 != row.SourceSha256 ||
-                childState.Steps[row.SegmentIndex].Samples != row.Samples)
+            var source = parent.Steps[index];
+            if (retry.Contains(index) || existing.Contains(index) || source.NoContentMarked ||
+                source.AwaitingExplicitRetranscription) continue;
+            if (!childState.Steps[index].SameAudio(source))
                 throw new DomainException(40901, "原成功证据与子任务分片身份不一致");
+            // The evidence writer binds the source spans from this identical child plan.
+            if (source.ProviderAudioSha256 is not null)
+                await tasks.UpdateAsync(owner, child.TaskId, current =>
+                {
+                    var step = current.Steps[index];
+                    step.ProviderAudioFormat = step.Current.ProviderAudioFormat = source.ProviderAudioFormat;
+                    step.ProviderAudioSha256 = step.Current.ProviderAudioSha256 = source.ProviderAudioSha256;
+                    step.DecoderVersion = step.Current.DecoderVersion = source.DecoderVersion;
+                }, ct);
             var provenance = JsonSerializer.Serialize(new
             {
                 schemaVersion = 1, inherited = true, parentTaskId = parentId,
                 parentAttemptId = parentAttempt.Id, parentEvidenceId = row.Id,
-                parentFencingToken = parentAttempt.FencingToken
+                parentFencingToken = row.FencingToken
             });
-            await evidence.WriteForPersistedOwnerAsync(owner, child.Id, row.SegmentIndex, "batch",
+            await evidence.WriteForPersistedOwnerAsync(owner, child.Id, index, "inherited",
                 $"inherit:{row.Id:D}", row.ResultText, provenance, true, ct);
         }
     }
@@ -485,6 +568,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             jobs.Any(x => x.OwnerId != owner || x.AttemptId != attempt.Id))
             throw new DomainException(40901, "Batch 子集任务缺少可信父链");
     }
+
+    private static int[] BatchSubmissionIndexes(NoteAsrState state) => state.Steps
+        .Where(step => !step.NoContentMarked && !step.AwaitingExplicitRetranscription)
+        .Select(step => step.Index).ToArray();
 
     private static string[] ExpectedCustomIds(int count) =>
         Enumerable.Range(0, count).Select(NoteAsrBatchJsonlReader.CustomId).ToArray();
@@ -589,6 +676,28 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }, ct);
     }
 
+    private async Task<bool> IsCurrentSubmissionScopeAsync(Guid owner, NoteAsrState observed,
+        NoteAsrBatchJsonl input, CancellationToken ct)
+    {
+        var current = await tasks.ReadAsync(owner, observed.Request.TaskId, ct);
+        if (current.AttemptId != observed.AttemptId || current.StopRequested ||
+            !input.ProviderAudio.Keys.All(index => !current.Steps[index].NoContentMarked &&
+                !current.Steps[index].AwaitingExplicitRetranscription &&
+                current.Steps[index].ExecutionEpoch == observed.Steps[index].ExecutionEpoch)) return false;
+        if (current.Request.ParentTaskId is { } parentId && current.SegmentRetry is null)
+        {
+            var parent = await tasks.ReadAsync(owner, parentId, ct);
+            if (parent.Request.VersionId != current.Request.VersionId || parent.InputSha256 != current.InputSha256 ||
+                parent.ManifestSha256 != current.ManifestSha256 ||
+                parent.Steps.Where((step, index) => step.NoContentMarked != current.Steps[index].NoContentMarked ||
+                    step.ExecutionEpoch != current.Steps[index].ExecutionEpoch ||
+                    !step.SameAudio(current.Steps[index])).Any() ||
+                input.ProviderAudio.Keys.Any(index => parent.Steps[index].NoContentMarked ||
+                    parent.Steps[index].AwaitingExplicitRetranscription)) return false;
+        }
+        return current.SegmentRetry is null || await tasks.IsCurrentSegmentRetryAsync(current, ct);
+    }
+
     private async Task<NoteAsrBatchJobDto> SubmitFrozenAsync(Guid owner, NoteAsrAttemptEntity attempt,
         NoteAsrState state, NoteMaterialVersionDto material, AiModelProfileEntity profile, Uri baseUri,
         string apiKey, MimoBatchIntent intent, NoteAsrBatchJsonl input, string filename,
@@ -687,7 +796,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }
 
         if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
-        if (state.SegmentRetry is not null && !await tasks.IsCurrentSegmentRetryAsync(state, ct))
+        if (!await IsCurrentSubmissionScopeAsync(owner, state, input, ct))
         {
             await PersistFailedAsync(job, "batch_segment_superseded", "片段处置已变化，Batch 未上传");
             return Describe(job);
@@ -723,7 +832,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }
 
         if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
-        if (state.SegmentRetry is not null && !await tasks.IsCurrentSegmentRetryAsync(state, ct))
+        if (!await IsCurrentSubmissionScopeAsync(owner, state, input, ct))
         {
             await PersistFailedAsync(job, "batch_segment_superseded", "片段处置已变化，Batch 未创建");
             return Describe(job);
