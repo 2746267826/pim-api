@@ -1848,10 +1848,15 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }
     }
 
-    private Task PersistAttemptOutcomeAsync(NoteAsrBatchJobEntity job, string outcome,
-        string code, string message) =>
-        tasks.WithLockAsync(job.OwnerId,
-            _ => PersistAttemptOutcomeLockedAsync(job, outcome, code, message), CancellationToken.None);
+    private async Task PersistAttemptOutcomeAsync(NoteAsrBatchJobEntity job, string outcome,
+        string code, string message)
+    {
+        await tasks.WithLockAsync<bool>(job.OwnerId, async _ =>
+        {
+            await PersistAttemptOutcomeLockedAsync(job, outcome, code, message);
+            return true;
+        }, CancellationToken.None);
+    }
 
     private async Task PersistAttemptOutcomeLockedAsync(NoteAsrBatchJobEntity job, string outcome,
         string code, string message)
