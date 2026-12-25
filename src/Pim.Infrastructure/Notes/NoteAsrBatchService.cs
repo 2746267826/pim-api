@@ -705,8 +705,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             catch (Exception saveError) when (saveError is not OutOfMemoryException)
             {
                 // A verified provider handle must win over a transport/request cancellation.
-                if (outcome is MimoBatchCreateOutcome.Known known)
-                    await PersistKnownAsync(job, known.Batch);
+                if (outcome is MimoBatchCreateOutcome.Known knownOutcome)
+                    await PersistKnownAsync(job, knownOutcome.Batch);
                 else
                 {
                     await PersistUnknownAsync(job, "batch_create_unknown",
@@ -806,6 +806,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 "Batch Provider 调度额度不可用；未上传输入文件，也未创建供应商 Batch");
         }
     }
+
+    private static string BatchDispatchRequestKey(Guid jobId) => $"note-asr-batch:{jobId:N}";
 
     private async Task<bool> FailBatchDispatchAsync(NoteAsrBatchJobEntity job, string code,
         string message)
