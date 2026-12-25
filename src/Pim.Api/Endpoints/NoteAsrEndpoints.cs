@@ -43,6 +43,7 @@ public static class NoteAsrEndpoints
         group.MapPost("/{taskId:guid}/segments/{segmentIndex:int}/retranscribe", async (Guid taskId, int segmentIndex,
             RetryNoteAsrRequest request, [FromServices] NoteAsrService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteAsrTaskDto>.Ok(await service.RetranscribeSegmentAsync(taskId, segmentIndex, request, ct))))
+            .WithMetadata(new RequestSizeLimitAttribute(128 * 1024))
             .Produces<ApiResponse<NoteAsrTaskDto>>().Produces(400).Produces(401).Produces(403).Produces(404).Produces(409).Produces(413);
         group.MapPost("/{taskId:guid}/segments/{segmentIndex:int}/no-content", async (Guid taskId, int segmentIndex,
             NoteAsrSegmentDispositionRequest request, [FromServices] NoteAsrService service, CancellationToken ct) =>

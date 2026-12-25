@@ -1244,7 +1244,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var transcript = child.Route is null
             ? await ReadCurrentTranscriptAsync(owner, child, childStep, ct)
             : proof?.ResultText;
-        if (string.IsNullOrWhiteSpace(transcript)) return;
+        var hasTranscript = !string.IsNullOrWhiteSpace(transcript);
         await tasks.WithLockAsync(owner, async lockedCt =>
         {
             var source = await tasks.ReadAsync(owner, sourceId, lockedCt);
@@ -1254,14 +1254,17 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 step.SegmentRetryTaskId != child.Request.TaskId || step.ExecutionEpoch != child.SourceExecutionEpoch ||
                 step.ProjectedSegmentRetryTaskId == child.Request.TaskId) return false;
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, source.NoteId, lockedCt);
-            step.ReceiveTranscript(transcript);
             step.ProjectedSegmentRetryTaskId = child.Request.TaskId;
-            if (step.PendingTranscript is null)
-                AdoptSegmentRetry(step, child);
-            step.AwaitingExplicitRetranscription = false;
-            step.Current.Status = "Succeeded";
-            step.Current.ErrorMessage = null;
-            source.CompletionAcknowledged = source.Steps.All(IsProcessed);
+            if (hasTranscript)
+            {
+                step.ReceiveTranscript(transcript!);
+                if (step.PendingTranscript is null)
+                    AdoptSegmentRetry(step, child);
+                step.AwaitingExplicitRetranscription = false;
+                step.Current.Status = "Succeeded";
+                step.Current.ErrorMessage = null;
+                source.CompletionAcknowledged = source.Steps.All(IsProcessed);
+            }
             await tasks.SaveCheckpointLockedAsync(source, lockedCt);
             return true;
         }, ct);

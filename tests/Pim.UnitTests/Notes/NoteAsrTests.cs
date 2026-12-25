@@ -44,6 +44,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     private bool _block;
     private bool _truncateFirst;
     private int? _truncateCall;
+    private int? _emptyCall;
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<byte[]> _received = [];
@@ -70,6 +71,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
                 choices = new[] { new { index = 0, finish_reason = truncated ? "length" : "stop",
                     message = new { role = "assistant", content = truncated
                         ? "0-1 | A: 丢弃的截断尾段"
+                        : call == _emptyCall ? "   "
                         : _truncateFirst ? $"0-1 | A: 合成分片转写 {call}" : "合成分片转写 " + call } } },
                 usage = new { prompt_tokens = 10, completion_tokens = 5, total_tokens = 15,
                     prompt_tokens_details = new { audio_tokens = 10 } } });
@@ -158,6 +160,39 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Equal("合成分片转写 4", adopted.Transcript);
         Assert.Null(adopted.PendingTranscript);
         Assert.False(adopted.TranscriptManuallyModified);
+    }
+
+    [Fact]
+    public async Task EmptySegmentRetranscriptionClosesChildWithoutPendingTextAndAllowsAnotherRetry()
+    {
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 121));
+        await Upload(fixture);
+        var source = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(source.TaskId);
+        source = await Get(source.TaskId);
+        var original = (await Segments(source.TaskId)).Items[1].Transcript;
+        Assert.False(string.IsNullOrWhiteSpace(original));
+        var endpoint = $"{Route}/{source.TaskId}/segments/1";
+        var retry = new RetryNoteAsrRequest(Guid.NewGuid(), _owner, source.Revision, [1], _consent, true);
+        var child = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/retranscribe", retry));
+
+        source = await Get(source.TaskId);
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, source.Revision, "人工修订")));
+        _emptyCall = _calls + 1;
+        await Run(child.TaskId);
+
+        var segment = (await Segments(source.TaskId)).Items[1];
+        Assert.Equal("Succeeded", segment.RetranscriptionStatus);
+        Assert.Equal("人工修订", segment.Transcript);
+        Assert.Null(segment.PendingTranscript);
+        Assert.True(segment.TranscriptManuallyModified);
+
+        source = await Get(source.TaskId);
+        var next = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/retranscribe",
+            retry with { RetryId = Guid.NewGuid(), ExpectedRevision = source.Revision }));
+        Assert.NotEqual(child.TaskId, next.TaskId);
+        Assert.Equal(1, next.SourceSegmentIndex);
     }
 
     [Fact]
