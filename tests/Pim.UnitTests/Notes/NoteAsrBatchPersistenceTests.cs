@@ -1909,7 +1909,7 @@ public sealed class NoteAsrBatchPersistenceTests
             })) { CaptureUploads = true };
             var batch = NewService(db, owner, factory, noteAsr: asr);
             var result = await batch.StartFromTaskAsync(new StartNoteAsrBatchFromTaskRequest(
-                source.TaskId, Guid.NewGuid(), finished.Revision, owner,
+                Guid.NewGuid(), source.TaskId, finished.Revision, owner,
                 new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, route.Revision,
                     route.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
                 new NoteAsrBatchTarget(profile.Id, profile.Revision, "consent-full-no-content", true, true),
