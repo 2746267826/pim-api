@@ -178,6 +178,63 @@ public sealed class NotificationDeliveryRealDbTests
     }
 
     [SkippableFact]
+    public async Task MarkAllRead_OnPostgres_SuppressesPendingAndRetryingDeliveries()
+    {
+        var (temp, clock, user, fake) = await NewDatabaseAsync();
+        await using var databaseScope = temp;
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            _ = await NotificationTestSupport.SubscribeAsync(
+                db, user, fake, clock, deviceId: "device-read-all-a");
+            _ = await NotificationTestSupport.SubscribeAsync(
+                db, user, fake, clock, deviceId: "device-read-all-b");
+
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.TaskCompleted(
+                        Guid.NewGuid(), clock.UtcNow, "全部已读投递"),
+                    CancellationToken.None));
+            await NotificationTestSupport.NewWorker(db, fake, clock)
+                .FanoutOnceAsync(CancellationToken.None);
+
+            var deliveryIds = await db.NotificationDeliveries
+                .IgnoreQueryFilters()
+                .OrderBy(d => d.CreatedAt)
+                .Select(d => d.Id)
+                .ToListAsync();
+            Assert.Equal(2, deliveryIds.Count);
+            await db.NotificationDeliveries
+                .Where(d => d.Id == deliveryIds[0])
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(d => d.Status, NotificationDeliveryStatuses.Retrying));
+        }
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            var query = new NotificationQueryService(
+                db, new FixedCurrentUser(user), clock);
+            var result = await query.MarkAllReadAsync(CancellationToken.None);
+            Assert.Equal(1, result.Updated);
+        }
+
+        await using var verify = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var deliveries = await verify.NotificationDeliveries
+            .IgnoreQueryFilters()
+            .OrderBy(d => d.CreatedAt)
+            .ToListAsync();
+        Assert.Equal(2, deliveries.Count);
+        Assert.All(deliveries, delivery =>
+        {
+            Assert.Equal(NotificationDeliveryStatuses.Suppressed, delivery.Status);
+            Assert.Equal("account_read", delivery.LastErrorCode);
+            Assert.Equal("账号已读，其他设备不再弹出", delivery.LastErrorMessage);
+        });
+    }
+
+    [SkippableFact]
     public async Task Revocation_SuppressesPendingDelivery_WithoutSending()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();
@@ -444,6 +501,15 @@ public sealed class NotificationDeliveryRealDbTests
         Assert.False(await verify.NotificationDeliveries
             .IgnoreQueryFilters()
             .AnyAsync(d => d.EventId == notification.Id));
+
+        var query = new NotificationQueryService(
+            verify, new FixedCurrentUser(user), clock);
+        var list = await query.ListAsync(20, null, CancellationToken.None, "device-attention");
+        Assert.Single(list.Items);
+        Assert.Equal(1, list.UnreadCount);
+        var stream = await query.ReadStreamBatchAsync(
+            user, 0, 20, CancellationToken.None, "device-attention");
+        Assert.Single(stream);
     }
 
     [SkippableFact]

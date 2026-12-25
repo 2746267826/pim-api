@@ -20,7 +20,6 @@ public static class NotificationEventTypes
         NoteTranscriptionAttention,
         NoteDerivedCompleted,
         NoteDerivedAttention,
-        UploadAttentionDigest,
         Test
     ];
 }

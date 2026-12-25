@@ -49,7 +49,9 @@ public sealed class NotificationQueryService(
                 .ToDictionaryAsync(x => x.EventId, ct);
         var items = entities
             .Where(entity => !states.TryGetValue(entity.Id, out var state) ||
-                             (state.DismissedAt is null && state.SuppressedAt is null))
+                             (state.DismissedAt is null &&
+                              (state.SuppressedAt is null ||
+                               state.SuppressionReason == "category_disabled")))
             .Select(entity => Map(
                 entity,
                 states.TryGetValue(entity.Id, out var state) && state.DismissedAt is not null))
@@ -82,9 +84,19 @@ public sealed class NotificationQueryService(
         var now = clock.GetUtcNow();
         if (db.Database.IsRelational())
         {
+            var eventIds = await db.NotificationEvents
+                .Where(e => e.UserId == userId && e.InAppVisible && e.ReadAt == null)
+                .Select(e => e.Id)
+                .ToArrayAsync(ct);
             var updated = await db.NotificationEvents
                 .Where(e => e.UserId == userId && e.InAppVisible && e.ReadAt == null)
                 .ExecuteUpdateAsync(setters => setters.SetProperty(e => e.ReadAt, now), ct);
+            await SuppressPendingDeliveriesAsync(
+                userId,
+                eventIds,
+                "account_read",
+                "账号已读，其他设备不再弹出",
+                ct);
             return new NotificationReadAllResponse(updated);
         }
 
@@ -483,7 +495,8 @@ public sealed class NotificationQueryService(
             .AsNoTracking()
             .Where(x => x.UserId == userId && x.DeviceId == normalizedDeviceId &&
                         entities.Select(e => e.Id).Contains(x.EventId) &&
-                        (x.DismissedAt != null || x.SuppressedAt != null))
+                        (x.DismissedAt != null ||
+                         (x.SuppressedAt != null && x.SuppressionReason != "category_disabled")))
             .Select(x => x.EventId)
             .ToListAsync(ct);
         return entities.Where(x => !hidden.Contains(x.Id)).Select(entity => Map(entity)).ToList();

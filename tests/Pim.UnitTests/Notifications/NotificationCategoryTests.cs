@@ -59,12 +59,12 @@ public sealed class NotificationCategoryTests
     }
 
     [Fact]
-    public void UploadAttentionDigest_HasAStableProducerDraft()
+    public void UploadAttentionDigest_RemainsReservedUntilItsProducerIsConnected()
     {
-        Assert.Contains(
+        Assert.DoesNotContain(
             NotificationEventTypes.UploadAttentionDigest,
             NotificationEventTypes.All);
-        Assert.Contains(
+        Assert.DoesNotContain(
             NotificationCategoryKeys.UploadsAttentionDigest,
             NotificationCategories.ProducibleKeys);
         Assert.Contains(
