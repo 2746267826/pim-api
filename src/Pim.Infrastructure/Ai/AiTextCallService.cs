@@ -256,18 +256,338 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         if (configurationError is not null) return Result(row, false);
         var activeProfile = profile!;
 
+        return await ExecuteProviderAsync(row, activeProfile, key!, messages, images, imageRows,
+            audio, consent, recordFormat, vision, audioMode, ct, beforeProviderDispatch,
+            recovery: false, cancelQueuedOnCancellation: true);
+    }
+
+    /// <summary>
+    /// Resumes one durable ordinary text or vision request after a process restart. The request
+    /// must still prove that no provider attempt happened and may only have a queued standard
+    /// lease. A running, terminal, or ambiguous lease is closed as an unknown outcome.
+    /// </summary>
+    internal async Task RecoverQueuedAsync(Guid logId, CancellationToken ct)
+    {
+        var row = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == logId, ct);
+        if (row is null || !AiCallRecovery.IsStandardTextOrVision(row) || row.Status != "queued") return;
+        var connectionId = row.ProviderConnectionId!.Value;
+        var lease = await db.AiProviderDispatchLeases.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.ConnectionId == connectionId && x.RequestLogId == row.Id, ct);
+        var disposition = AiCallRecovery.ClassifyQueuedNormalRequest(row, lease);
+        if (disposition == AiCallRecovery.NormalRequestRecoveryDisposition.Ignore) return;
+        if (disposition == AiCallRecovery.NormalRequestRecoveryDisposition.Cancel)
+        {
+            await CloseQueuedRecoveryAsync(row, "cancelled", "cancelled",
+                "调用在进程恢复前已取消，模型请求尚未发送", false, ct);
+            return;
+        }
+        if (disposition == AiCallRecovery.NormalRequestRecoveryDisposition.Unknown)
+        {
+            await CloseQueuedRecoveryAsync(row, "incomplete", "outcome_unknown",
+                AiCallRecovery.WorkerLostOutcomeUnknownMessage, true, ct);
+            return;
+        }
+        if (row.ContentRedacted == true)
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", "recovery_payload_redacted",
+                "持久化输入已脱敏，无法安全重建原始普通Provider请求；请明确发起新调用", false, ct);
+            return;
+        }
+        if (dispatchScheduler is null)
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", "recovery_not_schedulable",
+                "普通Provider请求缺少持久化调度器，未发送模型", false, ct);
+            return;
+        }
+        if (row.UserId is not { } owner ||
+            !await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", "owner_inactive",
+                "发起账号已停用，普通Provider请求未发送模型", false, ct);
+            return;
+        }
+
+        var profile = row.ModelProfileId is { } profileId
+            ? await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == profileId, ct)
+            : null;
+        var recordFormat = RecordFormat(row.MetadataJson);
+        var vision = recordFormat == "sdk-vision-v1";
+        if (profile is null || !profile.Enabled || profile.ProviderConnectionId != connectionId ||
+            row.ModelRevision != profile.Revision || !string.Equals(row.Model, profile.Model, StringComparison.Ordinal) ||
+            !string.Equals(row.ModelEndpoint, profile.BaseUrl, StringComparison.Ordinal) ||
+            !AiModelCapabilityFlags.Has(profile.Capabilities,
+                vision ? AiModelCapability.Vision : AiModelCapability.Text))
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", "configuration_changed",
+                "模型配置或授权已变化，普通Provider请求未发送模型；请明确发起新调用", false, ct);
+            return;
+        }
+
+        string key;
+        try
+        {
+            key = secrets.Unprotect(profile.ApiKeySecret);
+            if (string.IsNullOrEmpty(key)) throw new InvalidOperationException("empty credential");
+        }
+        catch (Exception error) when (error is CryptographicException or FormatException or InvalidOperationException)
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", "configuration_unavailable",
+                "模型凭据无法恢复，普通Provider请求未发送模型；请重新保存配置后发起新调用", false, ct);
+            return;
+        }
+
+        try
+        {
+            var recovered = await RebuildRecoveryInputAsync(row, vision, owner, ct);
+            await ExecuteProviderAsync(row, profile, key, recovered.Messages, recovered.Images,
+                recovered.ImageRows, null, null, recordFormat, vision, false, ct, null,
+                recovery: true, cancelQueuedOnCancellation: false);
+        }
+        catch (Exception error) when (error is InvalidDataException or DomainException or IOException or
+            JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", vision ? "image_prepare_failed" : "recovery_payload_invalid",
+                vision ? "图片材料未能从持久化来源恢复，普通Provider请求未发送模型" :
+                    "普通Provider请求的持久化输入无法恢复，未发送模型", false, ct);
+        }
+    }
+
+    private async Task<RecoveredProviderInput> RebuildRecoveryInputAsync(
+        AiRequestLogEntity row, bool vision, Guid owner, CancellationToken ct)
+    {
+        if (!vision)
+            return new(ParsePersistedMessages(row.RequestMessagesJson, null), null, []);
+        if (visionMaterials is null)
+            throw new InvalidDataException("vision material service unavailable");
+        var imageRows = await db.AiCallImages.AsNoTracking().Where(x => x.LogId == row.Id)
+            .OrderBy(x => x.Index).ToListAsync(ct);
+        if (imageRows.Count is < 1 or > AiVisionMaterialService.MaxImages ||
+            !imageRows.Select((image, index) => image.Index == index).All(x => x) ||
+            imageRows.Any(x => x.ObjectKey is null || x.ProviderKey is null))
+            throw new InvalidDataException("vision materials are not fully stored");
+        var inputs = new Dictionary<Guid, AiVisionInput>();
+        foreach (var image in imageRows)
+        {
+            var read = await visionMaterials.ReadForOwnerAsync(owner, row.Id, image.Id, ct);
+            inputs.Add(image.Id, new AiVisionInput(image.Name, read.ContentType, read.Bytes, image.Sha256));
+        }
+        return new(ParsePersistedMessages(row.RequestMessagesJson, inputs),
+            imageRows.Select(x => inputs[x.Id]).ToArray(), imageRows);
+    }
+
+    private async Task CloseQueuedRecoveryAsync(AiRequestLogEntity row, string status,
+        string errorCode, string errorMessage, bool providerAttempted, CancellationToken ct)
+    {
+        var now = Now;
+        var finalStatus = providerAttempted ? "incomplete" : status;
+        var finalCode = providerAttempted ? "outcome_unknown" : errorCode;
+        var finalMessage = providerAttempted
+            ? AiCallRecovery.WorkerLostOutcomeUnknownMessage : errorMessage;
+        int updated;
+        if (db.Database.IsRelational())
+        {
+            updated = await db.AiRequestLogs
+                .Where(x => x.Id == row.Id && x.Status == "queued")
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.Status, finalStatus)
+                    .SetProperty(x => x.ErrorCode, finalCode)
+                    .SetProperty(x => x.ErrorMessage, finalMessage)
+                    .SetProperty(x => x.FinishedAt, now)
+                    .SetProperty(x => x.ExecutionExpiresAt, (DateTimeOffset?)null)
+                    .SetProperty(x => x.MetadataJson,
+                        AiCallRecovery.SetProviderAttemptedMetadata(row.MetadataJson, providerAttempted)), ct);
+            if (updated == 1)
+            {
+                row.Status = finalStatus;
+                row.ErrorCode = finalCode;
+                row.ErrorMessage = finalMessage;
+                row.FinishedAt = now;
+                row.ExecutionExpiresAt = null;
+                row.MetadataJson = AiCallRecovery.SetProviderAttemptedMetadata(
+                    row.MetadataJson, providerAttempted);
+            }
+        }
+        else
+        {
+            var current = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == row.Id, ct);
+            if (current is null || current.Status != "queued") return;
+            current.Status = finalStatus;
+            current.ErrorCode = finalCode;
+            current.ErrorMessage = finalMessage;
+            current.FinishedAt = now;
+            current.ExecutionExpiresAt = null;
+            current.MetadataJson = AiCallRecovery.SetProviderAttemptedMetadata(
+                current.MetadataJson, providerAttempted);
+            await db.SaveChangesAsync(ct);
+            updated = 1;
+        }
+        if (updated != 1) return;
+
+        if (row.ProviderConnectionId is not { } connectionId) return;
+        if (db.Database.IsRelational())
+        {
+            await db.AiProviderDispatchLeases
+                .Where(x => x.ConnectionId == connectionId && x.RequestLogId == row.Id &&
+                            x.Kind == AiProviderDispatchKinds.Standard && x.Status == "queued")
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.Status, "cancelled")
+                    .SetProperty(x => x.ReleasedAt, now), ct);
+            return;
+        }
+
+        var lease = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(x =>
+            x.ConnectionId == connectionId && x.RequestLogId == row.Id &&
+            x.Kind == AiProviderDispatchKinds.Standard && x.Status == "queued", ct);
+        if (lease is not null)
+        {
+            lease.Status = "cancelled";
+            lease.ReleasedAt = now;
+            await db.SaveChangesAsync(ct);
+        }
+    }
+
+    private async Task<bool> TryPromoteQueuedAsync(AiRequestLogEntity row,
+        DateTimeOffset executionExpiresAt, CancellationToken ct)
+    {
+        if (db.Database.IsRelational())
+        {
+            var updated = await db.AiRequestLogs
+                .Where(x => x.Id == row.Id && x.Status == "queued")
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.Status, "running")
+                    .SetProperty(x => x.ExecutionExpiresAt, executionExpiresAt)
+                    .SetProperty(x => x.ErrorCode, (string?)null)
+                    .SetProperty(x => x.ErrorMessage, (string?)null)
+                    .SetProperty(x => x.FinishedAt, (DateTimeOffset?)null), ct);
+            if (updated != 1)
+            {
+                await db.Entry(row).ReloadAsync(ct);
+                return false;
+            }
+            row.Status = "running";
+            row.ExecutionExpiresAt = executionExpiresAt;
+            row.ErrorCode = null;
+            row.ErrorMessage = null;
+            row.FinishedAt = null;
+            return true;
+        }
+
+        var current = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == row.Id, ct);
+        if (current is null || current.Status != "queued") return false;
+        current.Status = "running";
+        current.ExecutionExpiresAt = executionExpiresAt;
+        current.ErrorCode = null;
+        current.ErrorMessage = null;
+        current.FinishedAt = null;
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
+
+    private static string? RecordFormat(string? metadata)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(metadata ?? "{}");
+            return document.RootElement.TryGetProperty("recordFormat", out var format) &&
+                format.ValueKind == JsonValueKind.String ? format.GetString() : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static List<ChatMessage> ParsePersistedMessages(string json,
+        IReadOnlyDictionary<Guid, AiVisionInput>? images)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("persisted messages are not an array");
+        var messages = new List<ChatMessage>();
+        var usedImages = new HashSet<Guid>();
+        foreach (var item in document.RootElement.EnumerateArray())
+        {
+            if (!item.TryGetProperty("role", out var roleValue) || roleValue.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("persisted message role is missing");
+            var role = roleValue.GetString() switch
+            {
+                "system" => ChatRole.System,
+                "user" => ChatRole.User,
+                "assistant" => ChatRole.Assistant,
+                _ => throw new InvalidDataException("persisted message role is invalid")
+            };
+            if (!item.TryGetProperty("content", out var content))
+                throw new InvalidDataException("persisted message content is missing");
+            if (content.ValueKind == JsonValueKind.String)
+            {
+                messages.Add(new ChatMessage(role, content.GetString() ?? string.Empty));
+                continue;
+            }
+            if (content.ValueKind != JsonValueKind.Array || images is null)
+                throw new InvalidDataException("persisted multimodal content is invalid");
+            var parts = new List<Microsoft.Extensions.AI.AIContent>();
+            foreach (var part in content.EnumerateArray())
+            {
+                if (!part.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
+                    throw new InvalidDataException("persisted content part type is missing");
+                switch (type.GetString())
+                {
+                    case "text":
+                        parts.Add(new TextContent(part.GetProperty("text").GetString() ?? string.Empty));
+                        break;
+                    case "image_url":
+                        var url = part.GetProperty("image_url").GetProperty("url").GetString();
+                        const string prefix = "pim-ai-image:";
+                        if (url is null || !url.StartsWith(prefix, StringComparison.Ordinal) ||
+                            !Guid.TryParse(url[prefix.Length..], out var imageId) ||
+                            !images.TryGetValue(imageId, out var image) || !usedImages.Add(imageId))
+                            throw new InvalidDataException("persisted image reference is invalid");
+                        parts.Add(new DataContent(image.Bytes, image.ContentType));
+                        break;
+                    default:
+                        throw new InvalidDataException("persisted content part is unsupported");
+                }
+            }
+            messages.Add(new ChatMessage(role, parts));
+        }
+        if (messages.Count == 0 || images is not null && usedImages.Count != images.Count)
+            throw new InvalidDataException("persisted messages do not cover the fixed input");
+        return messages;
+    }
+
+    private sealed record RecoveredProviderInput(
+        List<ChatMessage> Messages, IReadOnlyList<AiVisionInput>? Images,
+        IReadOnlyList<AiCallImageEntity> ImageRows);
+
+    private async Task<AiTextCallResultDto> ExecuteProviderAsync(
+        AiRequestLogEntity row, AiModelProfileEntity activeProfile, string key,
+        List<ChatMessage> messages, IReadOnlyList<AiVisionInput>? images,
+        IReadOnlyList<AiCallImageEntity> imageRows, IReadOnlyList<AiAudioContextInput>? audio,
+        AiVisionDestinationConsent? consent, string recordFormat, bool vision, bool audioMode,
+        CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch,
+        bool recovery, bool cancelQueuedOnCancellation)
+    {
         var gateEntered = false;
+        var ownsDispatchLease = false;
         AiProviderDispatchLease? dispatchLease = null;
         try
         {
             if (activeProfile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
             {
+                // AcquireAsync admits the provider slot. The request row has a separate
+                // conditional claim so a duplicate recovery worker cannot send the same log.
                 dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
                     row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
-                    TimeSpan.FromSeconds(activeProfile.TimeoutSeconds + 60), ct);
-                row.Status = "running";
-                row.ExecutionExpiresAt = Now.AddSeconds(activeProfile.TimeoutSeconds + 60);
-                await db.SaveChangesAsync(ct);
+                    TimeSpan.FromSeconds(activeProfile.TimeoutSeconds + 60), ct,
+                    cancelQueuedOnCancellation);
+                ownsDispatchLease = await TryPromoteQueuedAsync(row,
+                    Now.AddSeconds(activeProfile.TimeoutSeconds + 60), ct);
+                if (!ownsDispatchLease)
+                {
+                    return Result(row, true);
+                }
             }
             else if (!gate.TryEnter(vision))
             {
@@ -294,13 +614,15 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             {
                 if (vision)
                 {
-                    await visionMaterials!.StoreForOwnerAsync(userId, imageRows, images!, linked.Token);
+                    if (!recovery)
+                        await visionMaterials!.StoreForOwnerAsync(row.UserId!.Value, imageRows, images!, linked.Token);
                     materialsReady = true;
                     wire.SetImages(imageRows.Select((x, index) => new AiVisionAuditImage(x.Id,
                         $"data:{images![index].ContentType};base64,{Convert.ToBase64String(images[index].Bytes)}")).ToArray());
-                    foreach (var image in images!) messages[^1].Contents.Add(new DataContent(image.Bytes, image.ContentType));
+                    if (!recovery)
+                        foreach (var image in images!) messages[^1].Contents.Add(new DataContent(image.Bytes, image.ContentType));
                 }
-                using var client = clients.Create(new(activeProfile.BaseUrl, activeProfile.Model, key!,
+                using var client = clients.Create(new(activeProfile.BaseUrl, activeProfile.Model, key,
                     activeProfile.TimeoutSeconds, activeProfile.MaxOutputTokens));
                 var response = await client.Client.GetResponseAsync(messages,
                     new ChatOptions { MaxOutputTokens = activeProfile.MaxOutputTokens }, linked.Token);
@@ -357,8 +679,10 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 row.ErrorMessage = error.Message;
             }
             catch (Exception)
-            { row.Status = "failed"; row.ErrorCode = materialsReady ? "provider_error" : "image_prepare_failed";
-                row.ErrorMessage = materialsReady ? "模型连接、格式或响应大小异常；本次未自动重试，请核对调用记录" : "图片材料未能完整保存，本次未发送模型，请核对文件来源和调用记录"; }
+            {
+                row.Status = "failed"; row.ErrorCode = materialsReady ? "provider_error" : "image_prepare_failed";
+                row.ErrorMessage = materialsReady ? "模型连接、格式或响应大小异常；本次未自动重试，请核对调用记录" : "图片材料未能完整保存，本次未发送模型，请核对文件来源和调用记录";
+            }
             finally
             {
                 if (wire.RequestBody is { } sent)
@@ -403,7 +727,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
         finally
         {
-            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (ownsDispatchLease && dispatchLease is not null)
+                await dispatchScheduler!.ReleaseAsync(dispatchLease);
             if (gateEntered) gate.Exit(vision);
         }
     }

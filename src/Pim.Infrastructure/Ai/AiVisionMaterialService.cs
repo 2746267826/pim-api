@@ -84,6 +84,13 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
     public async Task<(byte[] Bytes, string ContentType)> ReadAsync(Guid logId, Guid imageId, CancellationToken ct)
     {
         var owner = await RequireOwnerAsync(logId, ct);
+        return await ReadForOwnerAsync(owner, logId, imageId, ct);
+    }
+
+    internal async Task<(byte[] Bytes, string ContentType)> ReadForOwnerAsync(
+        Guid owner, Guid logId, Guid imageId, CancellationToken ct)
+    {
+        await RequireLogOwnerAsync(owner, logId, ct);
         var row = await db.AiCallImages.AsNoTracking().SingleOrDefaultAsync(x => x.Id == imageId && x.LogId == logId, ct);
         if (row?.ObjectKey is null) throw Missing();
         await using var content = await files.OpenReadAsync(owner, new(row.ObjectKey, row.ProviderKey!, row.ProviderId), ct);
