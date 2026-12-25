@@ -218,6 +218,23 @@ public class FileAttachmentStoreTests
     }
 
     [Fact]
+    public async Task DeleteAsync_ThrowsWhenTheOriginalProviderIsUnavailable()
+    {
+        await using var db = CreateDb();
+        var provider = SeedProvider(db);
+        var graph = new FakeOneDriveGraphClient();
+        var store = CreateStore(db, graph);
+        var reference = new FileAttachmentRef("remote-item", "onedrive", provider.Id);
+        provider.Status = "disconnected";
+        await db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => store.DeleteAsync(UserId, reference));
+
+        Assert.Equal(40901, error.ErrorCode);
+        Assert.Empty(graph.DeleteCalls);
+    }
+
+    [Fact]
     public async Task GetDirectLinkAsync_RejectsInsecureHttpUrl()
     {
         await using var db = CreateDb();

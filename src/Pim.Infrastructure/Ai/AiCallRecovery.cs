@@ -366,7 +366,8 @@ public static class AiCallRecovery
                 x.InitiatedAt == null &&
                 db.AiCallImages.Any(image => image.LogId == x.Id && image.ObjectKey != null));
         return await ScanPagesAsync(query,
-            row => IsNormalVision(row) && ProviderAttemptDefinitelyFalse(row), maximum, ct);
+            row => (IsNormalVision(row) || IsMalformedGeneric(row)) && ProviderAttemptDefinitelyFalse(row),
+            maximum, ct);
     }
 
     private static async Task<IReadOnlyList<AiRequestLogEntity>> ScanPagesAsync(

@@ -156,8 +156,12 @@ public sealed class FileAttachmentStore(
 
     public async Task DeleteAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default)
     {
+        var candidates = await CandidateProvidersAsync(userId, reference, ct);
+        if (candidates.Count == 0)
+            throw new DomainException(40901, "附件原始存储账号当前不可用，无法确认删除结果");
+
         var deleted = false;
-        foreach (var provider in await CandidateProvidersAsync(userId, reference, ct))
+        foreach (var provider in candidates)
         {
             var session = await sessions.OpenAsync(provider, ct);
             try

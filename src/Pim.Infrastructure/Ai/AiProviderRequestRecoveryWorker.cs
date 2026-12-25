@@ -57,10 +57,43 @@ public sealed class AiProviderRequestRecoveryWorker(
         // advances through ordered pages instead of repeatedly filtering only the first 200
         // rows in memory, so unrelated formats cannot starve ordinary text and vision calls.
         var candidates = await AiCallRecovery.ReadQueuedGenericCandidatesAsync(db, 50, ct, now);
-        var cleanupRows = await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct);
-        if (cleanupRows.Count == 0 && candidates.Count == 0) return;
+        AiTextCallService? calls = null;
+        if (candidates.Count > 0)
+        {
+            calls = scope.ServiceProvider.GetService<AiTextCallService>();
+            if (calls is null)
+            {
+                logger.LogError("普通Provider请求恢复 worker 缺少 AiTextCallService 注册");
+                return;
+            }
+            foreach (var candidate in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (AiCallRecovery.IsNormalTextOrVision(candidate))
+                        await calls.RecoverQueuedAsync(candidate.Id, ct);
+                    else
+                        await calls.CloseMalformedQueuedAsync(candidate.Id, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    logger.LogWarning(error, "普通Provider请求恢复单条记录失败 {RequestLogId}", candidate.Id);
+                }
+            }
+        }
 
-        var calls = scope.ServiceProvider.GetService<AiTextCallService>();
+        // Re-read cleanup candidates after queued rows are closed. A malformed vision
+        // request can become cleanup-eligible during this pass and should not wait for
+        // another worker interval before its saved remote materials are reclaimed.
+        var cleanupRows = await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct);
+        if (cleanupRows.Count == 0) return;
+
+        calls ??= scope.ServiceProvider.GetService<AiTextCallService>();
         if (calls is null)
         {
             logger.LogError("普通Provider请求恢复 worker 缺少 AiTextCallService 注册");
@@ -79,25 +112,6 @@ public sealed class AiProviderRequestRecoveryWorker(
             catch (Exception error)
             {
                 logger.LogWarning(error, "普通Provider请求恢复 worker 清理视觉材料失败 {RequestLogId}", cleanup.Id);
-            }
-        }
-        foreach (var candidate in candidates)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                if (AiCallRecovery.IsNormalTextOrVision(candidate))
-                    await calls.RecoverQueuedAsync(candidate.Id, ct);
-                else
-                    await calls.CloseMalformedQueuedAsync(candidate.Id, ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception error)
-            {
-                logger.LogWarning(error, "普通Provider请求恢复单条记录失败 {RequestLogId}", candidate.Id);
             }
         }
     }

@@ -447,6 +447,32 @@ public sealed class AiCallRecoveryTests
     }
 
     [Fact]
+    public async Task VisionPreparationCleanupScanIncludesMalformedRequestAfterSafeClose()
+    {
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .Options;
+        var row = QueuedRow("sdk-vision-v1", false);
+        row.UserId = Guid.NewGuid();
+        row.Status = "failed";
+        row.MetadataJson = AiCallRecovery.SetProviderAttemptedMetadata("[]", false);
+        var image = new AiCallImageEntity
+        {
+            LogId = row.Id, Index = 0, Name = "photo.png", ContentType = "image/png",
+            SizeBytes = 4, Sha256 = new string('a', 64), ProviderId = row.UserId,
+            ProviderKey = "local", ObjectKey = "ai-calls/malformed.png"
+        };
+        await using var db = new PimDbContext(options);
+        db.AiRequestLogs.Add(row);
+        db.AiCallImages.Add(image);
+        await db.SaveChangesAsync();
+
+        var candidates = await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, default);
+
+        Assert.Contains(candidates, candidate => candidate.Id == row.Id);
+    }
+
+    [Fact]
     public async Task ExpiredRecoveryContinuesAfterOneCandidatePersistenceFailure()
     {
         var databaseName = Guid.NewGuid().ToString("N");
