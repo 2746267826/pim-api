@@ -100,13 +100,18 @@ public sealed class AiProviderDispatchScheduler(
         }
     }
 
+    /// <summary>
+    /// Releases a queued or running lease. Unknown, released, and cancelled rows are
+    /// idempotent no-ops because an uncertain provider outcome must keep its request key
+    /// permanently blocked from replay.
+    /// </summary>
     public Task ReleaseAsync(AiProviderDispatchLease lease, CancellationToken ct = default) =>
         WithDbAsync(async db =>
         {
             await AdvisoryLock.RunAsync(db, LockKey(lease.ConnectionId), async () =>
             {
                 var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(x => x.Id == lease.Id, ct);
-                if (row is null || row.Status != "running") return false;
+                if (row is null || row.Status is not ("queued" or "running")) return false;
                 row.Status = "released";
                 row.ReleasedAt = Now;
                 await db.SaveChangesAsync(ct);
@@ -126,7 +131,7 @@ public sealed class AiProviderDispatchScheduler(
             {
                 var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(
                     x => x.ConnectionId == connectionId && x.RequestKey == requestKey, ct);
-                if (row is null || row.Kind != kind || row.Status != "running") return false;
+                if (row is null || row.Kind != kind || row.Status is not ("queued" or "running")) return false;
                 row.Status = "released";
                 row.ReleasedAt = Now;
                 await db.SaveChangesAsync(ct);

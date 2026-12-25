@@ -440,6 +440,51 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Missing_provider_connection_fails_closed_before_batch_upload()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        await UpdateProfileAsync(seed, profile => profile.ProviderConnectionId = null);
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("provider must not be reached without a connection"));
+
+        NoteAsrBatchJobDto job;
+        await using (var db = NewDb(seed.Owner))
+            job = await StartAsync(NewService(db, seed.Owner, factory), seed);
+
+        Assert.Equal("Failed", job.Status);
+        Assert.Equal("batch_dispatch_unavailable", job.LastErrorCode);
+        Assert.Null(job.InputFileId);
+        Assert.Null(job.BatchId);
+        Assert.Empty(factory.Requests);
+        await using var read = NewDb(seed.Owner);
+        Assert.Empty(await read.AiProviderDispatchLeases.AsNoTracking().ToListAsync());
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Missing_batch_dispatch_scheduler_fails_closed_before_batch_upload()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("provider must not be reached without a scheduler"));
+
+        NoteAsrBatchJobDto job;
+        await using (var db = NewDb(seed.Owner))
+            job = await StartAsync(NewService(db, seed.Owner, factory, disableDispatch: true), seed);
+
+        Assert.Equal("Failed", job.Status);
+        Assert.Equal("batch_dispatch_unavailable", job.LastErrorCode);
+        Assert.Null(job.InputFileId);
+        Assert.Null(job.BatchId);
+        Assert.Empty(factory.Requests);
+        await using var read = NewDb(seed.Owner);
+        Assert.Empty(await read.AiProviderDispatchLeases.AsNoTracking().ToListAsync());
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
     public async Task Profile_permissions_and_credentials_are_checked_before_submission()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -587,7 +632,8 @@ public sealed class NoteAsrBatchPersistenceTests
         await using var read = NewDb(seed.Owner);
         var dispatch = await read.AiProviderDispatchLeases.AsNoTracking()
             .SingleAsync(x => x.RequestKey == $"note-asr-batch:{job.Id:N}");
-        Assert.NotEqual("running", dispatch.Status);
+        Assert.Equal("released", dispatch.Status);
+        Assert.NotEqual("unknown", dispatch.Status);
         await CleanupAsync(seed.Owner);
     }
 
@@ -631,6 +677,12 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Equal("unknown", dispatch.Status);
         Assert.Null(dispatch.LeaseExpiresAt);
         Assert.Equal(connectionId, dispatch.ConnectionId);
+        await scheduler.ReleaseAsync(new AiProviderDispatchLease(dispatch.Id, dispatch.ConnectionId,
+            dispatch.Kind, dispatch.SchedulingRevision));
+        await scheduler.ReleaseAsync(connectionId, dispatch.RequestKey, dispatch.Kind);
+        var unchanged = await read.AiProviderDispatchLeases.AsNoTracking()
+            .SingleAsync(x => x.Id == dispatch.Id);
+        Assert.Equal("unknown", unchanged.Status);
         await CleanupAsync(seed.Owner);
     }
 
@@ -671,6 +723,10 @@ public sealed class NoteAsrBatchPersistenceTests
         await using var read = NewDb(seed.Owner);
         var dispatch = await read.AiProviderDispatchLeases.AsNoTracking().SingleAsync();
         Assert.Equal("released", dispatch.Status);
+        Assert.Equal(AiProviderDispatchKinds.Batch, dispatch.Kind);
+        Assert.Equal($"note-asr-batch:{jobId:N}", dispatch.RequestKey);
+        Assert.Equal(1, await read.AiProviderDispatchLeases.CountAsync(
+            x => x.ConnectionId == dispatch.ConnectionId && x.Kind == AiProviderDispatchKinds.Batch));
         Assert.Equal(1, factory.Requests.Count(x => x.Method == HttpMethod.Delete));
         await CleanupAsync(seed.Owner);
     }
@@ -1373,22 +1429,19 @@ public sealed class NoteAsrBatchPersistenceTests
             job.Status = "InProgress";
             await db.SaveChangesAsync();
         }
-        Guid staleId;
+        var staleTaskId = Guid.NewGuid();
+        var (staleId, _) = await SeedPendingJobAsync(seed, staleTaskId);
+        var scheduler = NewScheduler(seed.Owner);
+        var staleLease = await scheduler.AcquireAsync(seed.ProviderConnectionId, null,
+            $"note-asr-batch:{staleId:N}", "native-note-asr-batch", AiProviderDispatchKinds.Batch,
+            TimeSpan.FromMinutes(2), holdUntilReleased: true);
         await using (var db = NewDb(seed.Owner))
         {
             var old = DateTimeOffset.UtcNow.AddHours(-2);
-            var stale = new NoteAsrBatchJobEntity
-            {
-                OwnerId = seed.Owner, TaskId = Guid.NewGuid(), AttemptId = Guid.NewGuid(),
-                Status = "Creating",
-                Model = "mimo-v2.6-pro", BaseUrl = Origin.AbsoluteUri,
-                ProfileRevision = seed.ProfileRevision, CredentialSecret = "synthetic-key",
-                ConsentRef = "consent-1", TotalItems = seed.ExpectedSegments,
-                CreatedAt = old, UpdatedAt = old
-            };
-            db.NoteAsrBatchJobs.Add(stale);
+            var stale = await db.NoteAsrBatchJobs.SingleAsync(x => x.Id == staleId);
+            stale.CreatedAt = old;
+            stale.UpdatedAt = old;
             await db.SaveChangesAsync();
-            staleId = stale.Id;
         }
         var factory = new SyntheticFactory((request, _) =>
         {
@@ -1399,7 +1452,7 @@ public sealed class NoteAsrBatchPersistenceTests
         var settings = new NoteAsrBatchPollOptions { PageSize = 25, PollBackoff = TimeSpan.Zero };
         await using (var db = NewDb(seed.Owner))
         {
-            var pollJob = NewPollJob(NewService(db, seed.Owner, factory), db, settings);
+            var pollJob = NewPollJob(NewService(db, seed.Owner, factory, dispatchScheduler: scheduler), db, settings);
             await pollJob.MarkStaleCreatingUnknownAsync(DateTimeOffset.UtcNow, settings, CancellationToken.None);
             Assert.Equal(1, await pollJob.RunPageAsync(DateTimeOffset.UtcNow, settings, CancellationToken.None));
         }
@@ -1412,10 +1465,28 @@ public sealed class NoteAsrBatchPersistenceTests
             Assert.Equal("Unknown", stale.Status);
             Assert.Equal("batch_create_unknown", stale.LastErrorCode);
             Assert.Null(stale.BatchId);
+            var intent = JsonSerializer.Deserialize<MimoBatchIntent>(stale.IntentJson);
+            Assert.NotNull(intent);
+            Assert.Equal(seed.ProviderConnectionId, intent!.ProviderConnectionId);
+            Assert.Equal(staleTaskId.ToString("D"), intent.Segment);
+            var lease = await db.AiProviderDispatchLeases.AsNoTracking()
+                .SingleAsync(x => x.RequestKey == $"note-asr-batch:{staleId:N}");
+            Assert.Equal("unknown", lease.Status);
+            Assert.Null(lease.LeaseExpiresAt);
         }
         Assert.Single(factory.Requests);
         Assert.Equal(0, factory.UploadCalls);
         Assert.Equal(0, factory.CreateCalls);
+        await scheduler.ReleaseAsync(staleLease);
+        var replacement = await scheduler.AcquireAsync(seed.ProviderConnectionId, null,
+            "note-asr-batch:stale-recovery-capacity", "native-note-asr-batch",
+            AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2), holdUntilReleased: true);
+        Assert.Equal(seed.ProviderConnectionId, replacement.ConnectionId);
+        await scheduler.ReleaseAsync(replacement);
+        await using (var capacity = NewDb(seed.Owner))
+            Assert.Equal(0, await capacity.AiProviderDispatchLeases.CountAsync(
+                x => x.ConnectionId == seed.ProviderConnectionId && x.Kind == AiProviderDispatchKinds.Batch &&
+                     x.Status == "running"));
         await CleanupAsync(seed.Owner);
     }
 
@@ -2529,8 +2600,8 @@ public sealed class NoteAsrBatchPersistenceTests
             version.Upload.VersionId, consent, "zh", route), CancellationToken.None), routeConfig);
     }
 
-    private sealed record Seeded(Guid Owner, Guid ProfileId, Guid ProfileRevision, Guid TaskId,
-        Guid AttemptId, Guid VersionId, int ExpectedSegments, string PromptRendered,
+    private sealed record Seeded(Guid Owner, Guid ProfileId, Guid ProfileRevision, Guid ProviderConnectionId,
+        Guid TaskId, Guid AttemptId, Guid VersionId, int ExpectedSegments, string PromptRendered,
         IReadOnlyList<byte[]> AudioSlices, int MaxOutputTokens);
 
     private static byte[] JsonlBytes(Seeded seed, params string[] customIds) => Encoding.UTF8.GetBytes(
@@ -2604,7 +2675,15 @@ public sealed class NoteAsrBatchPersistenceTests
             AsrBatchBaseUrl = Origin.AbsoluteUri, ApiKeySecret = "synthetic-key", CreatedAt = now, UpdatedAt = now,
             MaxOutputTokens = maxOutputTokens
         };
+        var providerConnection = new AiProviderConnectionEntity
+        {
+            Id = Guid.NewGuid(), Name = "Batch " + suffix + " dispatch",
+            NormalizedName = "batch-" + suffix + "-dispatch",
+            StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+        };
+        profile.ProviderConnectionId = providerConnection.Id;
         await db.AiModelProfiles.AddAsync(profile);
+        await db.AiProviderConnections.AddAsync(providerConnection);
         var runtime = await db.AiModelRuntime.SingleOrDefaultAsync(x => x.Id == AiModelRuntimeEntity.SingletonId);
         if (runtime is null)
         {
@@ -2686,7 +2765,7 @@ public sealed class NoteAsrBatchPersistenceTests
                 step.Current.DecoderVersion = step.DecoderVersion;
             }
         }, CancellationToken.None);
-        return new Seeded(owner, profile.Id, profile.Revision, taskId, attempt.Id, attempt.VersionId,
+        return new Seeded(owner, profile.Id, profile.Revision, providerConnection.Id, taskId, attempt.Id, attempt.VersionId,
             attempt.ExpectedSegments, prompt.Text, audioSlices, profile.MaxOutputTokens);
     }
 
@@ -2806,22 +2885,27 @@ public sealed class NoteAsrBatchPersistenceTests
         return bytes;
     }
 
-    private static async Task<(Guid JobId, MimoBatchIntent Intent)> SeedPendingJobAsync(Seeded seed)
+    private static async Task<(Guid JobId, MimoBatchIntent Intent)> SeedPendingJobAsync(Seeded seed,
+        Guid? taskIdOverride = null)
     {
         await using var db = NewDb(seed.Owner);
+        var taskId = taskIdOverride ?? seed.TaskId;
         var job = new NoteAsrBatchJobEntity
         {
-            OwnerId = seed.Owner, TaskId = seed.TaskId, AttemptId = seed.AttemptId,
+            OwnerId = seed.Owner, TaskId = taskId, AttemptId = seed.AttemptId,
             Model = "mimo-v2.6-pro", BaseUrl = Origin.AbsoluteUri, ProfileRevision = seed.ProfileRevision,
             CredentialSecret = "synthetic-key", ConsentRef = "consent-1", CompletionWindow = "24h",
             ExpectedCustomIdsJson = JsonSerializer.Serialize(new[] { "seg-0", "seg-1" }),
             TotalItems = seed.ExpectedSegments, InputFileId = "file-in-1", Status = "Creating"
         };
+        var intent = new MimoBatchIntent(seed.Owner, seed.VersionId.ToString("D"),
+            taskId.ToString("D"), 7, job.Id.ToString("D"), seed.ProfileId.ToString("D"),
+            seed.ProfileRevision.ToString("D"), Origin.AbsoluteUri, "mimo-v2.6-pro", "24h", "consent-1",
+            seed.ProviderConnectionId);
+        job.IntentJson = JsonSerializer.Serialize(intent);
         db.NoteAsrBatchJobs.Add(job);
         await db.SaveChangesAsync();
-        return (job.Id, new MimoBatchIntent(seed.Owner, seed.VersionId.ToString("D"),
-            seed.TaskId.ToString("D"), 7, job.Id.ToString("D"), seed.ProfileId.ToString("D"),
-            seed.ProfileRevision.ToString("D"), Origin.AbsoluteUri, "mimo-v2.6-pro", "24h", "consent-1"));
+        return (job.Id, intent);
     }
 
     private static async Task UpdateProfileAsync(Seeded seed, Action<AiModelProfileEntity> mutate)
@@ -2887,15 +2971,20 @@ public sealed class NoteAsrBatchPersistenceTests
     private static async Task<Guid> ConfigureDispatchAsync(Seeded seed)
     {
         await using var db = NewDb(seed.Owner);
-        var connection = new AiProviderConnectionEntity
+        var normalizedName = "batch-" + seed.Owner.ToString("N")[..8] + "-dispatch";
+        var connection = await db.AiProviderConnections.SingleOrDefaultAsync(
+            x => x.NormalizedName == normalizedName);
+        if (connection is null)
         {
-            Id = Guid.NewGuid(), Name = "Batch " + seed.Owner.ToString("N")[..8] + " dispatch",
-            NormalizedName = "batch-" + seed.Owner.ToString("N")[..8] + "-dispatch",
-            StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
-        };
+            connection = new AiProviderConnectionEntity
+            {
+                Id = Guid.NewGuid(), Name = "Batch " + seed.Owner.ToString("N")[..8] + " dispatch",
+                NormalizedName = normalizedName, StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+            };
+            db.AiProviderConnections.Add(connection);
+        }
         var profile = await db.AiModelProfiles.SingleAsync(x => x.Id == seed.ProfileId);
         profile.ProviderConnectionId = connection.Id;
-        db.AiProviderConnections.Add(connection);
         await db.SaveChangesAsync();
         return connection.Id;
     }
@@ -2919,7 +3008,7 @@ public sealed class NoteAsrBatchPersistenceTests
         INoteAsrEvidenceSink? evidence = null, NoteAsrService? noteAsr = null,
         AiAsrPresetRegistry? presets = null, bool allowBatch = true,
         NoteMaterialUploadOptions? materialsOptions = null,
-        AiProviderDispatchScheduler? dispatchScheduler = null) =>
+        AiProviderDispatchScheduler? dispatchScheduler = null, bool disableDispatch = false) =>
         new(db, new FixedUser(owner), Tasks(owner), Materials(owner, materialsOptions),
             evidence ?? new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner)),
             sink ?? new EfMimoBatchHandleSink(db), factory,
@@ -2929,7 +3018,7 @@ public sealed class NoteAsrBatchPersistenceTests
                 AllowUnverifiedAudioBatch = allowBatch,
                 MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
             }), noteAsr, presets ?? new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]),
-            dispatchScheduler: dispatchScheduler);
+            dispatchScheduler: dispatchScheduler ?? (disableDispatch ? null : NewScheduler(owner)));
 
     private static async Task CleanupAsync(Guid owner)
     {

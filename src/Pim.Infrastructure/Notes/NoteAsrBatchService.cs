@@ -782,26 +782,26 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         CancellationToken ct)
     {
         if (dispatchScheduler is null || connectionId is not { } providerConnectionId)
-            return true;
+            return await FailBatchDispatchAsync(job, "batch_dispatch_unavailable",
+                "Batch Provider 调度未配置；未上传输入文件，也未创建供应商 Batch");
         try
         {
             await dispatchScheduler.AcquireAsync(providerConnectionId, null,
                 BatchDispatchRequestKey(job.Id), BatchDispatchGroup, AiProviderDispatchKinds.Batch,
-                BatchDispatchBudget, ct, holdUntilReleased: true);
+                BatchDispatchBudget, ct, cancelQueuedOnCancellation: false, holdUntilReleased: true);
             return await RecheckBatchCreateStateAsync(job, ct);
         }
         catch (OperationCanceledException)
         {
-            // The scheduler cancels a queued row on caller cancellation. Marking the intent
-            // unknown also handles cancellation after a durable queue row was inserted but
-            // before the scheduler could report its state.
+            // No provider call has started. Persist Failed and release a queued or running
+            // admission row so the parent request key remains a terminal local identity.
             return await FailBatchDispatchAsync(job, "batch_dispatch_cancelled",
                 "等待 Batch Provider 额度期间已取消；未上传输入文件，也未创建供应商 Batch");
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
             // A scheduling/configuration failure must fail closed. A durable row may already
-            // exist, so make it ineligible for a later provider send before returning the job.
+            // exist, so release it before returning the failed local job.
             return await FailBatchDispatchAsync(job, "batch_dispatch_unavailable",
                 "Batch Provider 调度额度不可用；未上传输入文件，也未创建供应商 Batch");
         }
@@ -822,8 +822,15 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             // be refreshed. A later reconciliation can replay the same idempotent cleanup.
         }
 
+        if (job.Status == "Deleted")
+        {
+            await ReleaseBatchLeaseAsync(job);
+            return false;
+        }
         if (job.Status == "Unknown")
         {
+            // Another writer already observed an uncertain provider outcome. Preserve that
+            // ownership state and keep the request key blocked from replay.
             await MarkBatchLeaseUnknownAsync(job);
             return false;
         }
@@ -835,7 +842,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             return false;
         }
 
-        await MarkBatchLeaseUnknownAsync(job);
         await PersistFailedAsync(job, code, message);
         return false;
     }
@@ -1154,18 +1160,40 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
     private async Task ReleaseBatchLeaseAsync(NoteAsrBatchJobEntity job)
     {
-        if (dispatchScheduler is null || !TryReadBatchProviderConnectionId(job, out var connectionId))
+        if (dispatchScheduler is null)
             return;
-        await dispatchScheduler.ReleaseAsync(connectionId, BatchDispatchRequestKey(job.Id),
+        var connectionId = await ResolveBatchProviderConnectionIdAsync(job);
+        if (connectionId is not { } providerConnectionId)
+            return;
+        await dispatchScheduler.ReleaseAsync(providerConnectionId, BatchDispatchRequestKey(job.Id),
             AiProviderDispatchKinds.Batch, CancellationToken.None);
     }
 
     internal async Task MarkBatchLeaseUnknownAsync(NoteAsrBatchJobEntity job)
     {
-        if (dispatchScheduler is null || !TryReadBatchProviderConnectionId(job, out var connectionId))
+        if (dispatchScheduler is null)
             return;
-        await dispatchScheduler.MarkUnknownAsync(connectionId, BatchDispatchRequestKey(job.Id),
+        var connectionId = await ResolveBatchProviderConnectionIdAsync(job);
+        if (connectionId is not { } providerConnectionId)
+            return;
+        await dispatchScheduler.MarkUnknownAsync(providerConnectionId, BatchDispatchRequestKey(job.Id),
             AiProviderDispatchKinds.Batch, CancellationToken.None);
+    }
+
+    private async Task<Guid?> ResolveBatchProviderConnectionIdAsync(NoteAsrBatchJobEntity job)
+    {
+        if (TryReadBatchProviderConnectionId(job, out var connectionId))
+            return connectionId;
+
+        // Older durable intents may predate ProviderConnectionId. If their parent lease was
+        // persisted, use that lease's unique connection identity for terminal reconciliation.
+        var connectionIds = await db.AiProviderDispatchLeases.AsNoTracking()
+            .Where(x => x.RequestKey == BatchDispatchRequestKey(job.Id) &&
+                        x.Kind == AiProviderDispatchKinds.Batch)
+            .Select(x => x.ConnectionId).Distinct().Take(2).ToListAsync(CancellationToken.None);
+        if (connectionIds.Count == 1)
+            return connectionIds[0];
+        return null;
     }
 
     private static bool TryReadBatchProviderConnectionId(NoteAsrBatchJobEntity job, out Guid connectionId)
@@ -1175,6 +1203,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         {
             var intent = JsonSerializer.Deserialize<MimoBatchIntent>(job.IntentJson);
             if (intent is null || intent.ProviderConnectionId is not { } providerConnectionId ||
+                providerConnectionId == Guid.Empty ||
                 intent.Owner != job.OwnerId ||
                 !Guid.TryParse(intent.ProviderHandle, out var handle) || handle != job.Id ||
                 !Guid.TryParse(intent.Segment, out var taskId) || taskId != job.TaskId)
