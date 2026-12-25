@@ -122,9 +122,12 @@ public sealed class NoteDerivedSnapshotBuilder(
 
         var recordings = input.GetProperty("recordings").GetArrayLength();
         var audio = new List<NoteDerivedAudioInput>();
+        NoteAsrState? persistedAsr = null;
+        if (allowAudioContext && recordings > 0 && asrTaskId is { } audioTaskId)
+            persistedAsr = await asrTasks.ReadAsync(owner, audioTaskId, ct);
         if (allowAudioContext && recordings > 0)
         {
-            var audioBuild = await BuildAudioContextAsync(owner, version, input, ct);
+            var audioBuild = await BuildAudioContextAsync(owner, version, persistedAsr, ct);
             audio.AddRange(audioBuild.Items);
             issues.AddRange(audioBuild.Issues);
         }
@@ -143,7 +146,7 @@ public sealed class NoteDerivedSnapshotBuilder(
         }
         else
         {
-            var asr = await asrTasks.ReadAsync(owner, asrTaskId.Value, ct);
+            var asr = persistedAsr ?? await asrTasks.ReadAsync(owner, asrTaskId.Value, ct);
             asrRevision = asr.Revision;
             var sourceMatches = asr.Request.VersionId == version.Upload.VersionId &&
                 asr.InputSha256 == inputSha && asr.ManifestSha256 == manifestSha;
@@ -163,8 +166,7 @@ public sealed class NoteDerivedSnapshotBuilder(
                 List<NoteAsrStep> expectedSteps;
                 try
                 {
-                    expectedSteps = NoteAsrPlan.Build(version,
-                        asr.SamplesPerCall > 0 ? asr.SamplesPerCall : NoteAsrPlan.SamplesPerCall);
+                    expectedSteps = NoteAsrPlan.BuildPersistedPlan(version, asr);
                 }
                 catch (DomainException error)
                 {
@@ -188,7 +190,8 @@ public sealed class NoteDerivedSnapshotBuilder(
                         actual.SourceOffset != expected.SourceOffset ||
                         actual.RecordingOffset != expected.RecordingOffset ||
                         actual.TimelineOffset != expected.TimelineOffset ||
-                        actual.Samples != expected.Samples)
+                        actual.Samples != expected.Samples ||
+                        !NoteAsrPlan.SameSources(actual, expected))
                         issues.Add(new("asr_segment_plan_mismatch",
                             "ASR 片段身份、来源文件、偏移或样本范围与固定材料重建计划不一致",
                             actual.Path, StepKey: $"asr:{actual.Index:D5}"));
@@ -241,7 +244,8 @@ public sealed class NoteDerivedSnapshotBuilder(
                         transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId,
                             step.RecordingSegment, step.ChunkIndex, step.FileIndex, step.Path,
                             step.Sha256, step.SourceOffset, step.Samples, proof.ResultText, null,
-                            proof.Id, proof.ReceiptKind, proof.ProviderHandle));
+                            proof.Id, proof.ReceiptKind, proof.ProviderHandle, step.RecordingOffset,
+                            step.TimelineOffset, NoteAsrPlan.ToSourceSpans(step)));
                         continue;
                     }
                     if (attempt.Status != "Succeeded" || attempt.LogId is null)
@@ -273,17 +277,18 @@ public sealed class NoteDerivedSnapshotBuilder(
                     var audio = storedAudio[0];
                     var expectedName = $"segment-{step.Index + 1:D5}.wav";
                     if (audio.Name != expectedName || audio.Format != "wav" ||
-                        audio.SizeBytes != 44 + step.Samples * 2 || audio.ObjectKey is null)
+                        audio.SizeBytes != 44 + step.Samples * 2 ||
+                        step.ProviderAudioSha256 is { } providerSha && providerSha != audio.Sha256)
                     {
                         issues.Add(new("asr_audio_mismatch",
-                            "ASR 原音频名称、格式、样本大小或保存引用不一致",
+                            "ASR 请求音频名称、格式、样本大小或 SHA-256 不一致",
                             step.Path, StepKey: $"asr:{step.Index:D5}"));
                         continue;
                     }
                     try
                     {
-                        var expectedBytes = await materials.ReadAudioSliceAsync(owner,
-                            version.Upload.VersionId, step.FileIndex, step.SourceOffset,
+                        var expectedBytes = await materials.ReadAudioRangeAsync(owner,
+                            version.Upload.VersionId, NoteAsrPlan.SourcesOrLegacy(step), 0,
                             step.Samples, ct, NoteAsrPlan.BudgetOrDefault(asr.SamplesPerCall));
                         var expectedHash = Convert.ToHexString(SHA256.HashData(expectedBytes))
                             .ToLowerInvariant();
@@ -291,7 +296,7 @@ public sealed class NoteDerivedSnapshotBuilder(
                             !string.Equals(expectedHash, audio.Sha256, StringComparison.Ordinal))
                         {
                             issues.Add(new("asr_audio_fingerprint_mismatch",
-                                "ASR 保存的片段摘要与固定材料重新读取的真实片段不一致",
+                                "ASR 请求片段摘要与固定材料重新生成的真实片段不一致",
                                 step.Path, StepKey: $"asr:{step.Index:D5}"));
                             continue;
                         }
@@ -305,7 +310,10 @@ public sealed class NoteDerivedSnapshotBuilder(
                     }
                     transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId,
                         step.RecordingSegment, step.ChunkIndex, step.FileIndex, step.Path,
-                        step.Sha256, step.SourceOffset, step.Samples, receipt.ResponseText, receipt.Id));
+                        step.Sha256, step.SourceOffset, step.Samples, receipt.ResponseText, receipt.Id,
+                        RecordingOffsetSamples: step.RecordingOffset,
+                        TimelineOffsetSamples: step.TimelineOffset,
+                        SourceSpans: NoteAsrPlan.ToSourceSpans(step)));
                 }
             }
 
@@ -321,12 +329,12 @@ public sealed class NoteDerivedSnapshotBuilder(
     }
 
     private async Task<AudioBuild> BuildAudioContextAsync(Guid owner,
-        NoteMaterialVersionDto version, JsonElement input, CancellationToken ct)
+        NoteMaterialVersionDto version, NoteAsrState? persistedAsr, CancellationToken ct)
     {
         var issues = new List<NoteDerivedIssueDto>();
         var items = new List<NoteDerivedAudioInput>();
         var files = version.Upload.Files.ToDictionary(x => x.Path, StringComparer.Ordinal);
-        var identities = new HashSet<(Guid RecordingId, int Segment, int Chunk, long Offset)>();
+        var identities = new HashSet<(Guid RecordingId, long TimelineOffset, long Samples)>();
         var configured = audioOptions.Value;
         var maxBytes = Math.Clamp(configured.MaxTotalBytes, NoteDerivedAudioContext.MaxBytes,
             NoteDerivedAudioContextOptions.HardMaxTotalBytes);
@@ -336,60 +344,59 @@ public sealed class NoteDerivedSnapshotBuilder(
         var ordinal = 0;
         var sliceLimitReached = false;
         var overBudget = false;
-
-        foreach (var recording in input.GetProperty("recordings").EnumerateArray())
+        List<NoteAsrStep> steps;
+        try
         {
-            if (!Guid.TryParseExact(recording.GetProperty("id").GetString(), "D",
-                    out var recordingId) || recordingId == Guid.Empty)
+            steps = persistedAsr is null
+                ? NoteAsrPlan.Build(version)
+                : NoteAsrPlan.BuildPersistedPlan(version, persistedAsr);
+        }
+        catch (DomainException error)
+        {
+            return new([], [new("audio_context_invalid",
+                "无法从固定材料重建录音样本时间轴：" + error.Message)]);
+        }
+
+        foreach (var step in steps)
+        {
+            if (items.Count >= maxSlices)
             {
-                issues.Add(new("audio_recording_invalid", "固定材料包含无效录音标识"));
+                sliceLimitReached = true;
+                break;
+            }
+            var sources = NoteAsrPlan.SourcesOrLegacy(step);
+            var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
+            var filesMatch = sources.All(source => files.TryGetValue(source.Path, out var file) &&
+                file.Index == source.FileIndex && file.Kind == "AudioChunk" &&
+                file.Sha256 == source.Sha256 &&
+                System.IO.Path.GetExtension(file.Path).Equals(NoteAudioFormats.Extension(source.Format),
+                    StringComparison.OrdinalIgnoreCase) &&
+                NoteMaterialManifestValidator.IsDigest(file.Sha256));
+            if (!filesMatch || sourceSpans.Count == 0)
+            {
+                issues.Add(new("audio_context_invalid",
+                    "固定录音逻辑片段的来源文件、样本范围或摘要无效", step.Path));
                 continue;
             }
-            foreach (var chunk in recording.GetProperty("chunks").EnumerateArray())
-            {
-                var segment = chunk.GetProperty("segment").GetInt32();
-                var chunkIndex = chunk.GetProperty("index").GetInt32();
-                var samples = chunk.GetProperty("samples").GetInt64();
-                var format = NoteAudioFormats.Parse(chunk);
-                var path = NoteAudioFormats.Path(recordingId, segment, chunkIndex, format);
-                if (segment <= 0 || chunkIndex <= 0 || samples <= 0 ||
-                    !files.TryGetValue(path, out var file) || file.Kind != "AudioChunk" ||
-                    !NoteAudioFormats.HasValidDeclaredSize(format, file.SizeBytes, samples) ||
-                    !NoteMaterialManifestValidator.IsDigest(file.Sha256))
-                {
-                    issues.Add(new("audio_context_invalid",
-                        "固定录音分片身份、样本数或音频文件大小无效", path));
-                    continue;
-                }
 
-                for (long offset = 0; offset < samples; offset += NoteAsrPlan.SamplesPerCall)
-                {
-                    if (items.Count >= maxSlices)
-                    {
-                        sliceLimitReached = true;
-                        break;
-                    }
-                    var count = Math.Min((long)NoteAsrPlan.SamplesPerCall, samples - offset);
-                    var size = NoteDerivedAudioContext.ByteSize(count);
-                    if (!identities.Add((recordingId, segment, chunkIndex, offset)))
-                    {
-                        issues.Add(new("audio_context_duplicate",
-                            "固定录音上下文包含重复片段", path));
-                        continue;
-                    }
-                    items.Add(new(ordinal++, recordingId, segment, chunkIndex, file.Index, path,
-                        file.Sha256, offset, count, size,
-                        NoteDerivedAudioContext.Name(recordingId, segment, chunkIndex, offset, count)));
-                    totalBytes = checked(totalBytes + size);
-                    if (totalBytes > maxBytes)
-                    {
-                        overBudget = true;
-                        break;
-                    }
-                }
-                if (sliceLimitReached || overBudget) break;
+            var size = NoteDerivedAudioContext.ByteSize(step.Samples);
+            if (!identities.Add((step.RecordingId, step.TimelineOffset, step.Samples)))
+            {
+                issues.Add(new("audio_context_duplicate",
+                    "固定录音上下文包含重复逻辑片段", step.Path));
+                continue;
             }
-            if (sliceLimitReached || overBudget) break;
+            items.Add(new(ordinal++, step.RecordingId, step.RecordingSegment, step.ChunkIndex,
+                step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples, size,
+                NoteDerivedAudioContext.Name(step.RecordingId, step.RecordingSegment,
+                    step.ChunkIndex, step.SourceOffset, step.Samples),
+                step.RecordingOffset, step.TimelineOffset, sourceSpans));
+            totalBytes = checked(totalBytes + size);
+            if (totalBytes > maxBytes)
+            {
+                overBudget = true;
+                break;
+            }
         }
 
         if (sliceLimitReached)
@@ -405,7 +412,8 @@ public sealed class NoteDerivedSnapshotBuilder(
         // Only read the fixed files after the metadata budget is known to be admissible.
         if (issues.Count == 0)
         {
-            foreach (var path in items.Select(x => x.Path).Distinct(StringComparer.Ordinal))
+            foreach (var path in items.SelectMany(x => x.SourceSpans ?? [])
+                         .Select(x => x.SourcePath).Distinct(StringComparer.Ordinal))
             {
                 var file = files[path];
                 try

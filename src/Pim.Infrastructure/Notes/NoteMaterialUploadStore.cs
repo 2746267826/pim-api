@@ -1284,7 +1284,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     internal async Task<byte[]> ReadAudioSliceAsync(Guid owner, Guid versionId, int fileIndex,
-        long offsetSamples, long samples, CancellationToken ct, long? maxSamples = null)
+        long offsetSamples, long samples, CancellationToken ct, long? maxSamples = null,
+        string? expectedPath = null, string? expectedSha256 = null, NoteAudioFormat? expectedFormat = null)
     {
         // Callers pass their persisted task budget (multimodal routes may use up to ten minutes).
         // Omitting it keeps the legacy one-minute bound instead of widening it implicitly.
@@ -1302,6 +1303,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             if (entry.Phase == "Uploading") throw Conflict("材料尚未提交完整");
             var file = FileAt(NoteMaterialManifestValidator.Validate(
                 await RequestAsync(owner, versionId, ct), ReadLimits), fileIndex);
+            if (expectedPath is not null &&
+                (file.Path != expectedPath || file.Sha256 != expectedSha256 ||
+                    (file.AudioFormat ?? NoteAudioFormat.Wav) != expectedFormat))
+                throw new DomainException(40901, "固定录音来源与材料版本不一致");
             if (file.Kind != "AudioChunk" || offsetSamples < 0 ||
                 samples <= 0 || samples > budget ||
                 file.Samples is not { } sourceSamples || offsetSamples > sourceSamples ||
@@ -1334,6 +1339,51 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
         }
     }
+
+    internal async Task<byte[]> ReadAudioRangeAsync(Guid owner, Guid versionId,
+        IReadOnlyList<NoteAsrSourceSlice> sources, long offsetSamples, long samples,
+        CancellationToken ct, long? maxSamples = null)
+    {
+        var budget = maxSamples ?? NoteAsrPlan.SamplesPerCall;
+        if (sources.Count == 0 || offsetSamples < 0 || samples <= 0 || samples > budget ||
+            budget > NoteAsrPlan.MaxSamplesPerSlice)
+            throw Invalid("录音逻辑分片范围无效");
+        var endSamples = checked(offsetSamples + samples);
+        var output = new byte[checked(44 + (int)samples * 2)];
+        NoteAudioFormats.WriteWavHeader(output, checked((int)samples * 2));
+        long coveredUntil = offsetSamples;
+        var outputOffset = 44;
+        foreach (var source in sources)
+        {
+            var sourceStart = source.StepOffset;
+            var sourceEnd = checked(sourceStart + source.Samples);
+            var start = Math.Max(offsetSamples, sourceStart);
+            var end = Math.Min(endSamples, sourceEnd);
+            if (end <= start) continue;
+            if (start != coveredUntil) throw Invalid("录音逻辑分片的源样本范围不连续");
+            var take = end - start;
+            var wav = await ReadAudioSliceAsync(owner, versionId, source.FileIndex,
+                checked(source.SourceOffset + start - sourceStart), take, ct, budget,
+                source.Path, source.Sha256, source.Format);
+            var pcmBytes = checked((int)take * 2);
+            if (wav.Length != 44 + pcmBytes ||
+                !wav.AsSpan(0, 4).SequenceEqual("RIFF"u8) ||
+                !wav.AsSpan(8, 4).SequenceEqual("WAVE"u8))
+                throw Invalid("录音逻辑分片解码长度无效");
+            wav.AsSpan(44, pcmBytes).CopyTo(output.AsSpan(outputOffset, pcmBytes));
+            outputOffset += pcmBytes;
+            coveredUntil = end;
+        }
+        if (coveredUntil != endSamples || outputOffset != output.Length)
+            throw Invalid("录音逻辑分片缺少源样本范围");
+        return output;
+    }
+
+    internal Task<byte[]> ReadAudioRangeAsync(Guid owner, Guid versionId,
+        IReadOnlyList<NoteAsrSourceSpanDto> sourceSpans, long offsetSamples, long samples,
+        CancellationToken ct, long? maxSamples = null) =>
+        ReadAudioRangeAsync(owner, versionId, NoteAsrPlan.SourceSlicesFor(sourceSpans),
+            offsetSamples, samples, ct, maxSamples);
 
     internal async Task VerifyAudioFileAsync(Guid owner, Guid versionId, int fileIndex,
         CancellationToken ct)
@@ -2202,7 +2252,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
             else
             {
-                opus!.Complete(samples);
+                var inspected = opus!.Complete(samples, file.AudioMetadata is not null);
+                if (file.AudioMetadata is { } expected &&
+                    (inspected.PreSkip48kSamples != expected.PreSkip48kSamples ||
+                     inspected.GranulePosition48kSamples != (ulong)expected.GranulePosition48kSamples ||
+                     inspected.TailPadding48kSamples != (ulong)expected.TailPadding48kSamples))
+                    throw Invalid("Ogg Opus 头部、granule 或尾部 padding 与录音清单不一致");
             }
         }
         _verifiedFiles.Set(cacheKey, signature);

@@ -14,6 +14,8 @@ namespace Pim.Infrastructure.Notes;
 /// </summary>
 internal sealed class NoteAudioDecoder(NoteMaterialUploadOptions options)
 {
+    internal const string DecoderVersion = "ffmpeg-pcm-s16le-16000-mono-v1";
+
     private readonly SemaphoreSlim _concurrency = new(
         options.MaxConcurrentAudioDecodes is >= 1 and <= 16 ? options.MaxConcurrentAudioDecodes : 2);
 

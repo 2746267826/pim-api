@@ -69,7 +69,9 @@ public sealed record NoteAsrExecutionDto(Guid AttemptId, Guid OwnerId, Guid Task
     IReadOnlyList<NoteAsrSegmentInputDto> Segments, DateTimeOffset ServerNow);
 
 public sealed record NoteAsrSegmentInputDto(int Index, Guid RecordingId, int RecordingSegment, int ChunkIndex,
-    int SourceFileIndex, string SourceSha256, long SourceOffsetSamples, long Samples, string ContentEndpoint);
+    int SourceFileIndex, string SourceSha256, long SourceOffsetSamples, long Samples, string ContentEndpoint,
+    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null, string? ProviderAudioSha256 = null,
+    string? DecoderVersion = null, string? ProviderAudioFormat = null);
 
 public sealed record NoteAsrLeaseHeartbeatRequest(Guid LeaseId, Guid LeaseToken, long FencingToken);
 

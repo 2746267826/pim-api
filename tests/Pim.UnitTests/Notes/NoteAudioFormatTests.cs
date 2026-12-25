@@ -1,7 +1,10 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
 using Xunit;
 
@@ -147,6 +150,33 @@ public sealed class NoteAudioFormatTests
         Assert.Equal(1, family1[family1Head + 19]);
         Assert.Equal(0, family1[family1Head + 20]);
         Assert.Equal(0, family1[family1Head + 21]);
+    }
+
+    [Fact]
+    public void Ogg_timing_metadata_tracks_pre_skip_granule_and_packet_tail_padding()
+    {
+        var stream = OggOpusTestData.Timed();
+
+        var info = NoteOggOpus.Validate(stream, 1_600, requireTimingMetadata: true);
+
+        Assert.Equal(312, info.PreSkip48kSamples);
+        Assert.Equal(48_000U, info.InputSampleRateHz);
+        Assert.Equal(5_112UL, info.GranulePosition48kSamples);
+        Assert.Equal(648UL, info.TailPadding48kSamples);
+    }
+
+    [Fact]
+    public void Ogg_timing_metadata_rejects_tail_padding_longer_than_one_packet()
+    {
+        const uint serial = 0x12345678;
+        var packets = Enumerable.Repeat(new byte[] { 0x08, 0x00 }, 7);
+        var stream = OggOpusTestData.Concat([
+            OggOpusTestData.Page(0x02, serial, 0, 0, OggOpusTestData.OpusHead()),
+            OggOpusTestData.Page(0, serial, 1, 0, OggOpusTestData.OpusTags()),
+            OggOpusTestData.PageWithPackets(0x04, serial, 2, 840, packets.ToArray())
+        ]);
+
+        AssertRejected(stream, 176, requireTimingMetadata: true);
     }
 
     [Fact]
@@ -465,6 +495,253 @@ public sealed class NoteAudioFormatTests
     }
 
     [Fact]
+    public void Logical_sixty_second_steps_join_physical_files_on_the_recording_sample_axis()
+    {
+        var version = Version((240_000, "opus"), (240_000, "opus"), (240_000, "opus"),
+            (240_000, "opus"), (240_000, "opus"));
+
+        var steps = NoteAsrPlan.Build(version);
+
+        Assert.Equal(2, steps.Count);
+        Assert.Equal(960_000, steps[0].Samples);
+        Assert.Equal(4, steps[0].Sources.Count);
+        Assert.Collection(steps[0].Sources,
+            source => AssertSource(source, 0, 0, 0, 240_000),
+            source => AssertSource(source, 1, 240_000, 240_000, 240_000),
+            source => AssertSource(source, 2, 480_000, 480_000, 240_000),
+            source => AssertSource(source, 3, 720_000, 720_000, 240_000));
+
+        var overlap = NoteAsrPlan.ToSourceSpans(steps[0], 120_000, 480_000);
+        Assert.Collection(overlap,
+            span => Assert.Equal((120_000L, 0L, 120_000L, 120_000L),
+                (span.SourceOffsetSamples, span.StepOffsetSamples,
+                    span.RecordingOffsetSamples, span.TimelineOffsetSamples)),
+            span => Assert.Equal((0L, 120_000L, 240_000L, 240_000L),
+                (span.SourceOffsetSamples, span.StepOffsetSamples,
+                    span.RecordingOffsetSamples, span.TimelineOffsetSamples)),
+            span => Assert.Equal((0L, 360_000L, 480_000L, 480_000L),
+                (span.SourceOffsetSamples, span.StepOffsetSamples,
+                    span.RecordingOffsetSamples, span.TimelineOffsetSamples)));
+
+        Assert.Equal(240_000, steps[1].Samples);
+        Assert.Equal(4, steps[1].FileIndex);
+        Assert.Equal(960_000, steps[1].RecordingOffset);
+        Assert.Equal(960_000, steps[1].TimelineOffset);
+    }
+
+    [Fact]
+    public void Persisted_legacy_tasks_keep_their_original_per_file_plan()
+    {
+        var version = Version((240_000, "wav"), (240_000, "wav"));
+        var legacySteps = NoteAsrPlan.BuildLegacyPerPhysicalFile(version, NoteAsrPlan.SamplesPerCall);
+        var state = new NoteAsrState
+        {
+            Owner = Guid.NewGuid(),
+            Request = new(Guid.NewGuid(), Guid.NewGuid(), version.Upload.VersionId, null, "zh"),
+            Fingerprint = new string('a', 64),
+            NoteId = version.Upload.NoteId,
+            InputSha256 = new string('b', 64),
+            ManifestSha256 = new string('c', 64),
+            Steps = legacySteps,
+            SamplesPerCall = NoteAsrPlan.SamplesPerCall
+        };
+
+        Assert.Single(NoteAsrPlan.Build(version));
+        Assert.Equal(2, NoteAsrPlan.BuildPersistedPlan(version, state).Count);
+        Assert.All(NoteAsrPlan.BuildPersistedPlan(version, state), step =>
+            Assert.Empty(step.Sources));
+    }
+
+    [Fact]
+    public void Adaptive_evidence_audits_each_provider_wav_for_a_logical_multi_file_step()
+    {
+        var step = Assert.Single(NoteAsrPlan.Build(Version(
+            (240_000, "opus"), (240_000, "opus"), (240_000, "opus"), (240_000, "opus"))));
+        Assert.Null(step.ProviderAudioSha256);
+        var rootSpans = NoteAsrPlan.ToSourceSpans(step);
+        var decoderVersion = NoteAsrPlan.DecoderVersionFor(rootSpans);
+        var childAudits = new List<object>();
+        for (var childIndex = 0; childIndex < 2; childIndex++)
+        {
+            var offset = (long)childIndex * 480_000;
+            var samples = 480_000L;
+            var requestId = Guid.NewGuid();
+            var sourceSpans = NoteAsrPlan.ToSourceSpans(step, offset, samples);
+            var providerHash = childIndex == 0 ? new string('b', 64) : new string('c', 64);
+            var child = new NoteAsrAttempt
+            {
+                RequestId = requestId,
+                SourceOffsetSamples = sourceSpans[0].SourceOffsetSamples,
+                Samples = samples,
+                ProviderAudioSha256 = providerHash,
+                ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+                DecoderVersion = decoderVersion,
+                SourceSpans = sourceSpans.ToList()
+            };
+            step.Current.Children.Add(child);
+            childAudits.Add(new
+            {
+                requestId,
+                offsetSamples = offset,
+                samples,
+                textSha256 = Digest($"child transcript {childIndex}"),
+                providerAudioFormat = child.ProviderAudioFormat,
+                providerAudioSha256 = providerHash,
+                decoderVersion,
+                sourceSpans
+            });
+        }
+        var coverageJson = JsonSerializer.Serialize(new
+        {
+            recordFormat = "adaptive-transcription-v1",
+            sourceAuditVersion = 1,
+            sourceSpans = rootSpans,
+            providerAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+            providerAudioSha256 = (string?)null,
+            decoderVersion,
+            rootRequestId = step.Current.RequestId,
+            executionEpoch = step.ExecutionEpoch,
+            children = childAudits
+        });
+        var result = "adaptive transcript";
+        var proof = new NoteAsrSegmentEvidenceEntity
+        {
+            SegmentIndex = step.Index,
+            RecordingId = step.RecordingId,
+            RecordingSegment = step.RecordingSegment,
+            ChunkIndex = step.ChunkIndex,
+            SourceFileIndex = step.FileIndex,
+            SourceSha256 = step.Sha256,
+            SourceOffsetSamples = step.SourceOffset,
+            Samples = step.Samples,
+            ReceiptKind = "adaptive",
+            ProviderHandle = NoteAsrAcceptedEvidence.AdaptiveProviderHandle(step.Current.RequestId),
+            ResultText = result,
+            ResultSha256 = Digest(result),
+            CoverageJson = coverageJson
+        };
+
+        Assert.True(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
+        proof.CoverageJson = coverageJson.Replace("\"providerAudioFormat\":\"wav\",",
+            string.Empty, StringComparison.Ordinal);
+        Assert.False(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
+        proof.CoverageJson = coverageJson;
+
+        step.Current.Children[1].ProviderAudioSha256 = new string('d', 64);
+        Assert.False(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
+    }
+
+    [Fact]
+    public void Adaptive_evidence_accepts_a_single_successful_root_request()
+    {
+        var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
+        var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
+        var providerHash = new string('b', 64);
+        var decoderVersion = NoteAsrPlan.DecoderVersionFor(sourceSpans);
+        step.Current.Status = "Succeeded";
+        step.Current.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+        step.Current.ProviderAudioSha256 = providerHash;
+        step.Current.DecoderVersion = decoderVersion;
+        step.Current.SourceSpans = sourceSpans.ToList();
+        var text = "adaptive transcript";
+        var coverage = JsonSerializer.Serialize(new
+        {
+            recordFormat = "adaptive-transcription-v1",
+            sourceAuditVersion = 1,
+            sourceSpans,
+            providerAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+            providerAudioSha256 = (string?)null,
+            decoderVersion,
+            rootRequestId = step.Current.RequestId,
+            executionEpoch = step.ExecutionEpoch,
+            children = new[]
+            {
+                new
+                {
+                    requestId = step.Current.RequestId,
+                    offsetSamples = 0L,
+                    samples = step.Samples,
+                    textSha256 = Digest(text),
+                    providerAudioFormat = step.Current.ProviderAudioFormat,
+                    providerAudioSha256 = providerHash,
+                    decoderVersion,
+                    sourceSpans
+                }
+            }
+        });
+        var proof = new NoteAsrSegmentEvidenceEntity
+        {
+            SegmentIndex = step.Index,
+            RecordingId = step.RecordingId,
+            RecordingSegment = step.RecordingSegment,
+            ChunkIndex = step.ChunkIndex,
+            SourceFileIndex = step.FileIndex,
+            SourceSha256 = step.Sha256,
+            SourceOffsetSamples = step.SourceOffset,
+            Samples = step.Samples,
+            ReceiptKind = "adaptive",
+            ProviderHandle = NoteAsrAcceptedEvidence.AdaptiveProviderHandle(step.Current.RequestId),
+            ResultText = text,
+            ResultSha256 = Digest(text),
+            CoverageJson = coverage
+        };
+
+        Assert.True(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
+    }
+
+    [Fact]
+    public void Evidence_coverage_binds_the_generated_provider_format_to_the_fixed_step()
+    {
+        var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
+        step.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+        step.ProviderAudioSha256 = new string('b', 64);
+        step.DecoderVersion = NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step));
+
+        var coverage = NoteAsrSourceAudit.BindEvidenceCoverage("{}", step);
+
+        Assert.True(NoteAsrSourceAudit.MatchesStep(coverage, step));
+        Assert.Contains("\"providerAudioFormat\":\"wav\"", coverage);
+        Assert.False(NoteAsrSourceAudit.MatchesStep(
+            coverage.Replace("\"providerAudioFormat\":\"wav\"",
+                "\"providerAudioFormat\":\"ogg\"", StringComparison.Ordinal), step));
+    }
+
+    [Fact]
+    public void Source_audit_requirement_distinguishes_legacy_opus_from_schema_v2_opus()
+    {
+        var legacyStep = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
+        Assert.False(NoteAsrPlan.RequiresSourceAudit(legacyStep));
+        Assert.True(NoteAsrSourceAudit.MatchesStep(null, legacyStep));
+
+        var c12Step = Assert.Single(NoteAsrPlan.Build(VersionWithSchema(2,
+            (960_000, "opus"))));
+        Assert.True(NoteAsrPlan.RequiresSourceAudit(c12Step));
+        Assert.True(NoteAsrPlan.HasCompleteSourceAuditMetadata(c12Step));
+
+        c12Step.Sources[0] = c12Step.Sources[0] with { AudioMetadata = null };
+        Assert.True(NoteAsrPlan.RequiresSourceAudit(c12Step));
+        Assert.False(NoteAsrPlan.HasCompleteSourceAuditMetadata(c12Step));
+        Assert.False(NoteAsrSourceAudit.MatchesStep(null, c12Step));
+        Assert.False(NoteAsrSourceAudit.MatchesStep("{}", c12Step));
+    }
+
+    [Fact]
+    public void Source_audit_rejects_case_variant_duplicate_properties()
+    {
+        var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
+        var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
+        var sourceJson = JsonSerializer.Serialize(sourceSpans,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var path = sourceSpans[0].SourcePath;
+        var ambiguousJson = sourceJson.Replace($"\"sourcePath\":\"{path}\",",
+            $"\"SourcePath\":\"forged\",\"sourcePath\":\"{path}\",",
+            StringComparison.Ordinal);
+        using var document = JsonDocument.Parse(ambiguousJson);
+
+        Assert.False(NoteAsrSourceAudit.MatchesSourceSpans(document.RootElement, sourceSpans));
+    }
+
+    [Fact]
     public void Sample_slicing_rounds_at_exact_boundaries_and_keeps_chunk_offsets_separate()
     {
         var exact = Assert.Single(NoteAsrPlan.Build(Version((960_000, "wav"))));
@@ -503,9 +780,10 @@ public sealed class NoteAudioFormatTests
         NoteOggOpus.Validate(bytes, samples);
     }
 
-    private static void AssertRejected(byte[] bytes, long samples)
+    private static void AssertRejected(byte[] bytes, long samples, bool requireTimingMetadata = false)
     {
-        var error = Assert.Throws<DomainException>(() => Validate(bytes, samples));
+        var error = Assert.Throws<DomainException>(() =>
+            NoteOggOpus.Validate(bytes, samples, requireTimingMetadata));
         Assert.Equal(40001, error.ErrorCode);
     }
 
@@ -516,6 +794,19 @@ public sealed class NoteAudioFormatTests
             validator.Write(bytes.AsSpan(offset, Math.Min(chunkSize, bytes.Length - offset)));
         validator.Complete(samples);
     }
+
+    private static void AssertSource(NoteAsrSourceSlice source, int fileIndex, long stepOffset,
+        long recordingOffset, long samples)
+    {
+        Assert.Equal(fileIndex, source.FileIndex);
+        Assert.Equal(stepOffset, source.StepOffset);
+        Assert.Equal(recordingOffset, source.RecordingOffset);
+        Assert.Equal(recordingOffset, source.TimelineOffset);
+        Assert.Equal(samples, source.Samples);
+    }
+
+    private static string Digest(string value) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
     private static byte[] TagsStream(byte[] tags, params int[] boundaries)
     {
@@ -567,11 +858,19 @@ public sealed class NoteAudioFormatTests
         return document.RootElement.Clone();
     }
 
-    private static NoteMaterialVersionDto Version(params (long Samples, string? Format)[] chunks)
+    private static NoteMaterialVersionDto Version(params (long Samples, string? Format)[] chunks) =>
+        Version(chunks, recordingSchemaVersion: 1);
+
+    private static NoteMaterialVersionDto VersionWithSchema(int recordingSchemaVersion,
+        params (long Samples, string? Format)[] chunks) => Version(chunks, recordingSchemaVersion);
+
+    private static NoteMaterialVersionDto Version((long Samples, string? Format)[] chunks,
+        int recordingSchemaVersion)
     {
         var recordingId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var versionId = Guid.NewGuid();
+        long sampleOffset = 0;
         var chunkJson = chunks.Select((chunk, index) =>
         {
             var value = new Dictionary<string, object?>
@@ -583,6 +882,21 @@ public sealed class NoteAudioFormatTests
                 value["format"] = chunk.Format;
                 value["mimeType"] = chunk.Format == "opus" ? "audio/ogg" : "audio/wav";
             }
+            if (recordingSchemaVersion == 2 && chunk.Format == "opus")
+            {
+                value["codec"] = "opus";
+                value["container"] = "ogg";
+                value["sampleRateHz"] = NoteAudioFormats.RecordingSampleRateHz;
+                value["channels"] = NoteAudioFormats.RecordingChannels;
+                value["bitrateBps"] = NoteAudioFormats.RecordingBitrateBps;
+                value["encoderVersion"] = "test-libopus-v1";
+                value["sampleOffsetSamples"] = sampleOffset;
+                value["preSkip48kSamples"] = 312;
+                value["granulePosition48kSamples"] = 312 + chunk.Samples * 3;
+                value["tailPadding48kSamples"] = 0;
+                value["sha256"] = new string('a', 64);
+            }
+            sampleOffset = checked(sampleOffset + chunk.Samples);
             return value;
         }).ToArray();
         var inputJson = JsonSerializer.Serialize(new
@@ -592,7 +906,7 @@ public sealed class NoteAudioFormatTests
             {
                 new
                 {
-                    id = recordingId, noteId, schemaVersion = 1, currentSegment = 1,
+                    id = recordingId, noteId, schemaVersion = recordingSchemaVersion, currentSegment = 1,
                     phase = "Completed", chunks = chunkJson
                 }
             }

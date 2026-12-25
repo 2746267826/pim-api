@@ -9,6 +9,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
 using static Pim.Infrastructure.Ai.AiCallAudit;
 
@@ -471,7 +472,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
     internal async Task<AiTextCallResultDto> CallForOwnerAsync(Guid owner, AiAsrCallRequest request,
         Guid? taskId, CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
+            beforeProviderDispatch = null,
+        NoteAsrAudioCallProvenance? noteAudioProvenance = null)
     {
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "会话已改变，音频未发送，请重新核对账号");
         if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
@@ -500,9 +502,17 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             prompt.TemplateRevision != expectedPrompt.TemplateRevision)
             throw new DomainException(40901, "ASR提示词修订已变化，音频未发送，请刷新后重新核对");
         var audio = AiAsrMaterialService.Decode(request.Audio, description.Formats, description.MaxAudioBytes);
-        var fingerprint = Hash(JsonSerializer.Serialize(new { kind = "asr", request.ModelId, request.Language, request.Consent,
+        if (noteAudioProvenance is not null &&
+            (taskId is null || noteAudioProvenance.ProviderAudioFormat != audio.Format ||
+             noteAudioProvenance.ProviderAudioSha256 != audio.Sha256))
+            throw new DomainException(40901, "笔记 ASR 输入与固定音频审计格式或摘要不一致");
+        var fingerprintInput = new { kind = "asr", request.ModelId, request.Language, request.Consent,
             prompt.Revision, promptSha256 = prompt.Sha256, audio.Name, audio.Format, audio.Sha256,
-            size = audio.Bytes.Length }, Json));
+            size = audio.Bytes.Length };
+        var fingerprintJson = noteAudioProvenance is null
+            ? JsonSerializer.Serialize(fingerprintInput, Json)
+            : JsonSerializer.Serialize(new { request = fingerprintInput, noteAudioProvenance }, Json);
+        var fingerprint = Hash(fingerprintJson);
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var old = await FindAsync(owner, request.ClientRequestId, ct);
         if (old is not null) return await ReplayAsync(owner, old, fingerprint, ct);
@@ -541,7 +551,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             row.RequestPayloadJson = JsonSerializer.Serialize(new { recordFormat = "sdk-asr-v1", presetId = description.Id, presetVersion = description.Version,
                 model = profile.Model, endpoint = operation, language = request.Language,
                 promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
-                promptTemplateRevision = prompt.TemplateRevision, stream = false }, Json);
+                promptTemplateRevision = prompt.TemplateRevision, stream = false,
+                noteAudioProvenance }, Json);
             row.MetadataJson = Metadata(false, configurationError is null ? null : false, false, false, null, false);
             db.AiRequestLogs.Add(row); db.AiCallAudio.Add(storedAudio);
             try
@@ -574,7 +585,9 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             AiTextCallResultDto? result = null;
             try
             {
-                await materials.StoreForOwnerAsync(owner, storedAudio, audio, linked.Token); prepared = true;
+                if (noteAudioProvenance is null)
+                    await materials.StoreForOwnerAsync(owner, storedAudio, audio, linked.Token);
+                prepared = true;
                 var connection = new AiModelConnection(endpoint, profile.Model, key!, profile.TimeoutSeconds,
                     profile.MaxOutputTokens);
                 wire.SetAsrAudit(bytes => preset.AuditRequest(bytes, connection, audio, storedAudio.Id,

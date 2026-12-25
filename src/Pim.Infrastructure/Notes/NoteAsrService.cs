@@ -228,7 +228,11 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             evidence.TryGetValue(x.Index, out var proof) ? "Succeeded" : x.Current.Status,
             proof?.ResultText ?? (x.Current.LogId is { } log && logs.TryGetValue(log, out var row) ? row.ResponseText : null),
             FlattenAttempts(x.Attempts).Select(a => new NoteAsrAttemptDto(a.RequestId, a.LogId, a.Status, a.ErrorMessage,
-                a.EvidenceId)).ToArray(), proof?.Id, proof?.ReceiptKind, proof?.ProviderHandle, proof?.CoverageJson)).ToArray());
+                a.EvidenceId, ProviderAudioSha256: a.ProviderAudioSha256,
+                DecoderVersion: a.DecoderVersion, ProviderAudioFormat: a.ProviderAudioFormat)).ToArray(),
+            proof?.Id, proof?.ReceiptKind, proof?.ProviderHandle, proof?.CoverageJson,
+            NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,
+            x.ProviderAudioFormat)).ToArray());
     }
     public async Task<NoteAsrTaskDto> StopAsync(Guid id, CancellationToken ct)
     {
@@ -568,21 +572,9 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         if (route == NoteAsrRoute.CloudAsr && descriptor.Id == MimoMultimodalPreset.PresetId)
             throw new DomainException(40901, "专用云端 ASR 路由不能使用多模态预设");
 
-        var samplesPerCall = route == NoteAsrRoute.CloudMultimodal
-            ? MultimodalSamplesPerCall(descriptor)
-            : NoteAsrPlan.SamplesPerCall;
+        var samplesPerCall = NoteAsrPlan.SamplesPerCall;
         return new(new NoteAsrRouteConsent(route, config.Revision, config.ConsentVersion, true,
             executionMode, request.Route?.BatchScopeConfirmed ?? false), executionMode, samplesPerCall);
-    }
-
-    private static int MultimodalSamplesPerCall(AiAsrPresetDto descriptor)
-    {
-        // The provider limit is a byte budget; keep a bounded duration slice too so long audio remains
-        // ordered and resumeable instead of relying on one oversized response.
-        var bytesBounded = (descriptor.MaxAudioBytes - 44L) / 2L;
-        if (bytesBounded <= 0) throw new DomainException(40901, "多模态预设音频预算不足");
-        var durationBounded = (long)NoteAsrPlan.MaxSamplesPerSlice;
-        return checked((int)Math.Min(bytesBounded, durationBounded));
     }
 
     private static IEnumerable<NoteAsrAttempt> FlattenAttempts(IEnumerable<NoteAsrAttempt> attempts)
@@ -766,8 +758,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         List<NoteAsrStep> expected;
         try
         {
-            expected = NoteAsrPlan.Build(version,
-                state.SamplesPerCall > 0 ? state.SamplesPerCall : NoteAsrPlan.SamplesPerCall);
+            expected = NoteAsrPlan.BuildPersistedPlan(version, state);
         }
         catch (DomainException)
         {
@@ -789,7 +780,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         expected.SourceOffset == actual.SourceOffset &&
         expected.RecordingOffset == actual.RecordingOffset &&
         expected.TimelineOffset == actual.TimelineOffset &&
-        expected.Samples == actual.Samples;
+        expected.Samples == actual.Samples &&
+        NoteAsrPlan.SameSources(expected, actual);
 
     private async Task ValidateRecoveryTargetAsync(NoteAsrState state, CancellationToken ct)
     {
