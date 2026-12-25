@@ -2979,6 +2979,8 @@ export interface components {
             separateCachedInput?: boolean;
         };
         AiProviderConnectionDto: {
+            /** Format: int32 */
+            batchConcurrencyLimit: number;
             /** Format: uuid */
             id: string;
             limit: components["schemas"]["AiUsageLimitRuleDto"];
@@ -2987,6 +2989,8 @@ export interface components {
             name: string;
             /** Format: uuid */
             revision: string;
+            /** Format: int32 */
+            standardConcurrencyLimit: number;
             /** Format: date-time */
             updatedAt: string;
         };
@@ -3506,9 +3510,13 @@ export interface components {
             visionModelId?: string | null;
         };
         SaveAiProviderConnectionRequest: {
+            /** Format: int32 */
+            batchConcurrencyLimit?: number | null;
             /** Format: uuid */
             expectedRevision?: string | null;
             name: string;
+            /** Format: int32 */
+            standardConcurrencyLimit?: number | null;
         };
         SaveAiUsageLimitRuleRequest: {
             /** @enum {string|null} */
