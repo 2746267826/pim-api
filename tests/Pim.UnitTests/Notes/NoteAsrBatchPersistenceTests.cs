@@ -1946,7 +1946,15 @@ public sealed class NoteAsrBatchPersistenceTests
             AsrPresetId = MimoMultimodalPreset.PresetId, AsrBatchBaseUrl = Origin.AbsoluteUri,
             ApiKeySecret = "synthetic-key", CreatedAt = now, UpdatedAt = now
         };
+        var providerConnection = new AiProviderConnectionEntity
+        {
+            Id = Guid.NewGuid(), Name = "Batch Real " + suffix + " dispatch",
+            NormalizedName = "batch-real-" + suffix + "-dispatch",
+            StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+        };
+        profile.ProviderConnectionId = providerConnection.Id;
         await db.AiModelProfiles.AddAsync(profile);
+        await db.AiProviderConnections.AddAsync(providerConnection);
         var runtime = await db.AiModelRuntime.SingleOrDefaultAsync(x => x.Id == AiModelRuntimeEntity.SingletonId);
         if (runtime is null)
             await db.AiModelRuntime.AddAsync(new AiModelRuntimeEntity
@@ -2163,7 +2171,15 @@ public sealed class NoteAsrBatchPersistenceTests
             AsrPresetId = MimoMultimodalPreset.PresetId, AsrBatchBaseUrl = Origin.AbsoluteUri,
             ApiKeySecret = "synthetic-key", CreatedAt = now, UpdatedAt = now
         };
+        var providerConnection = new AiProviderConnectionEntity
+        {
+            Id = Guid.NewGuid(), Name = "Batch Initial " + suffix + " dispatch",
+            NormalizedName = "batch-initial-" + suffix + "-dispatch",
+            StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+        };
+        profile.ProviderConnectionId = providerConnection.Id;
         await seedDb.AiModelProfiles.AddAsync(profile);
+        await seedDb.AiProviderConnections.AddAsync(providerConnection);
         var runtime = await seedDb.AiModelRuntime.SingleOrDefaultAsync(x => x.Id == AiModelRuntimeEntity.SingletonId);
         if (runtime is null)
             await seedDb.AiModelRuntime.AddAsync(new AiModelRuntimeEntity
@@ -2552,7 +2568,15 @@ public sealed class NoteAsrBatchPersistenceTests
             AsrPresetId = MimoMultimodalPreset.PresetId, AsrBatchBaseUrl = Origin.AbsoluteUri,
             ApiKeySecret = "synthetic-key", CreatedAt = now, UpdatedAt = now
         };
+        var providerConnection = new AiProviderConnectionEntity
+        {
+            Id = Guid.NewGuid(), Name = "Batch " + tag + " " + suffix + " dispatch",
+            NormalizedName = "batch-" + tag + "-" + suffix + "-dispatch",
+            StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+        };
+        profile.ProviderConnectionId = providerConnection.Id;
         await db.AiModelProfiles.AddAsync(profile);
+        await db.AiProviderConnections.AddAsync(providerConnection);
         var runtime = await db.AiModelRuntime.SingleOrDefaultAsync(x => x.Id == AiModelRuntimeEntity.SingletonId);
         if (runtime is null)
             await db.AiModelRuntime.AddAsync(new AiModelRuntimeEntity
