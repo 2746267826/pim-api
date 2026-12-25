@@ -391,6 +391,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var step = GetStep(current, segmentIndex);
             if (step.NoContentMarked)
                 throw new DomainException(40901, "本片已标记为无内容，请刷新后核对");
+            await RequireNoActiveBatchDispatchAsync(owner, current, step, lockedCt);
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
             step.NoContentPreviousTranscript = step.DisplayedTranscript ??
                 await ReadCurrentTranscriptAsync(owner, current, step, lockedCt);
@@ -427,6 +428,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
             var step = GetStep(current, segmentIndex);
             if (!step.NoContentMarked) return Describe(current);
+            await RequireNoActiveBatchDispatchAsync(owner, current, step, lockedCt);
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
             step.NoContentMarked = false;
             step.NoContentOperationId = null;
@@ -450,6 +452,23 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             current.CompletionAcknowledged = current.Steps.All(IsProcessed);
             return Describe(await tasks.SaveCheckpointLockedAsync(current, lockedCt));
         }, ct);
+    }
+
+    private async Task RequireNoActiveBatchDispatchAsync(Guid owner, NoteAsrState state,
+        NoteAsrStep step, CancellationToken ct)
+    {
+        var taskIds = new HashSet<Guid> { state.Request.TaskId };
+        if (state.Request.ParentTaskId is { } parentId)
+            taskIds.Add(parentId);
+        else if (step.SegmentRetryTaskId is { } childTaskId)
+            taskIds.Add(childTaskId);
+
+        var dispatching = await db.NoteAsrAttempts.AsNoTracking().AnyAsync(attempt =>
+            attempt.OwnerId == owner && taskIds.Contains(attempt.TaskId) &&
+            attempt.ExecutionMode == NoteAsrExecutionMode.Batch && attempt.State == "Running", ct);
+        if (dispatching)
+            throw new DomainException(40901,
+                "本片正在提交 Batch，当前外发操作结束后才能标记或撤销无内容");
     }
 
     public async Task<NoteAsrTaskDto> EditSegmentTranscriptAsync(Guid id, int segmentIndex,

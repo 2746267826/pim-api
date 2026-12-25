@@ -31,6 +31,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private Guid Owner => user.UserId ?? throw new DomainException(40101, "请先登录");
     internal Func<CancellationToken, Task>? BeforeFreezeForTests { get; set; }
     internal Func<CancellationToken, Task>? BeforeUploadForTests { get; set; }
+    internal Func<CancellationToken, Task>? AfterDispatchClaimForTests { get; set; }
     internal Func<CancellationToken, Task>? BeforeCreateForTests { get; set; }
 
     public async Task<NoteAsrBatchJobDto> StartAsync(StartNoteAsrBatchRequest request, Stream jsonl, long length,
@@ -698,12 +699,49 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         return current.SegmentRetry is null || await tasks.IsCurrentSegmentRetryAsync(current, ct);
     }
 
+    private Task<bool> BeginBatchProviderDispatchAsync(Guid owner, NoteAsrAttemptEntity attempt,
+        NoteAsrState observed, NoteAsrBatchJsonl input, CancellationToken ct) =>
+        tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            if (!await IsCurrentSubmissionScopeAsync(owner, observed, input, lockedCt))
+                return false;
+
+            var startedAt = DateTimeOffset.UtcNow;
+            var claimed = await db.NoteAsrAttempts
+                .Where(x => x.Id == attempt.Id && x.OwnerId == owner && x.TaskId == observed.Request.TaskId &&
+                            x.FencingToken == attempt.FencingToken &&
+                            x.ExecutionMode == NoteAsrExecutionMode.Batch &&
+                            x.State == "Creating" && !x.StopRequested)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.State, "Running")
+                    .SetProperty(x => x.LastErrorCode, (string?)null)
+                    .SetProperty(x => x.LastErrorMessage, (string?)null)
+                    .SetProperty(x => x.UpdatedAt, startedAt), lockedCt);
+            if (claimed == 0) return false;
+            await tasks.UpdateLockedAsync(owner, observed.Request.TaskId, current =>
+            {
+                if (current.AttemptId != attempt.Id) return;
+                foreach (var step in current.Steps)
+                {
+                    if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+                        step.Current.Status != "Queued")
+                        continue;
+                    step.Current.Status = "Running";
+                    step.Current.ErrorMessage = null;
+                }
+            }, lockedCt);
+            return true;
+        }, ct);
+
     private async Task<NoteAsrBatchJobDto> SubmitFrozenAsync(Guid owner, NoteAsrAttemptEntity attempt,
         NoteAsrState state, NoteMaterialVersionDto material, AiModelProfileEntity profile, Uri baseUri,
         string apiKey, MimoBatchIntent intent, NoteAsrBatchJsonl input, string filename,
         StartNoteAsrBatchRequest request,
         Action<NoteAsrBatchJobEntity> bind, CancellationToken ct)
     {
+        using var submissionLease = tasks.TryRunLease(owner, attempt.TaskId);
+        if (submissionLease is null)
+            throw new DomainException(40901, "Batch 任务正在被另一执行者处理，请刷新后重试");
         if (db.Database.CurrentTransaction is not null)
             throw new InvalidOperationException("Batch submit must own its durable placeholder transaction");
 
@@ -794,14 +832,37 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 "Batch Provider WAV 来源审计未能持久化；未上传输入文件，也未调用供应商");
             return Describe(job);
         }
-
-        if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
-        if (!await IsCurrentSubmissionScopeAsync(owner, state, input, ct))
+        catch (OperationCanceledException)
         {
-            await PersistFailedAsync(job, "batch_segment_superseded", "片段处置已变化，Batch 未上传");
+            await PersistFailedAsync(job, "batch_pre_upload_cancelled",
+                "Batch 在 Provider 上传前被取消；未上传输入文件，也未创建供应商 Batch");
             return Describe(job);
         }
-        if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+
+        try
+        {
+            if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
+            if (!await IsCurrentSubmissionScopeAsync(owner, state, input, ct))
+            {
+                await PersistFailedAsync(job, "batch_segment_superseded", "片段处置已变化，Batch 未上传");
+                return Describe(job);
+            }
+            if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+            if (!await BeginBatchProviderDispatchAsync(owner, attempt, state, input, ct))
+            {
+                await PersistFailedAsync(job, "batch_segment_superseded",
+                    "片段处置或重试范围已变化，Batch 未上传");
+                return Describe(job);
+            }
+            if (AfterDispatchClaimForTests is { } afterDispatchClaim)
+                await afterDispatchClaim(ct);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            await PersistFailedAsync(job, "batch_pre_upload_cancelled",
+                "Batch 在 Provider 上传前未能继续；未上传输入文件，也未创建供应商 Batch");
+            return Describe(job);
+        }
 
         try
         {
@@ -831,15 +892,36 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             return Describe(job);
         }
 
-        if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
-        if (!await IsCurrentSubmissionScopeAsync(owner, state, input, ct))
+        AiRequestLogEntity[] usageRows;
+        try
         {
-            await PersistFailedAsync(job, "batch_segment_superseded", "片段处置已变化，Batch 未创建");
+            if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
+            if (!await IsCurrentSubmissionScopeAsync(owner, state, input, ct))
+            {
+                await PersistFailedAsync(job, "batch_segment_superseded", "片段处置已变化，Batch 未创建");
+                return Describe(job);
+            }
+            if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+            usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            try
+            {
+                var persistedUsage = await AiBatchUsage.Rows(db, job).ToArrayAsync(CancellationToken.None);
+                AiBatchUsage.FinishUnconfirmed(persistedUsage, rejected: true);
+                await AiBatchUsage.PersistUnconfirmedAsync(db, persistedUsage, rejected: true,
+                    CancellationToken.None);
+            }
+            catch (Exception usageError) when (usageError is not OutOfMemoryException)
+            {
+                // The batch attempt still converges even if usage reconciliation needs a later repair.
+            }
+            await PersistFailedAsync(job, error is OperationCanceledException
+                    ? "batch_create_prepare_cancelled" : "batch_create_prepare_failed",
+                "创建 Batch 前的本地准备未完成；本次没有调用供应商 create");
             return Describe(job);
         }
-        if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
-
-        var usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
         try
         {
             using var createHttp = clients.Create(baseUri, apiKey);
@@ -1333,10 +1415,14 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private async Task PersistUnknownAsync(NoteAsrBatchJobEntity job, string code, string message)
     {
         ApplyUnknown(job, code, message);
-        if (await SaveBoundedAsync() || job.BatchId is not null || TerminalState(job))
-            return;
-        ApplyUnknown(job, code, message);
-        await SaveBoundedAsync();
+        var saved = await SaveBoundedAsync();
+        if (!saved && job.BatchId is null && !TerminalState(job))
+        {
+            ApplyUnknown(job, code, message);
+            await SaveBoundedAsync();
+        }
+        if (job.Status == "Unknown")
+            await PersistAttemptOutcomeAsync(job, "Unknown", code, message);
 
         static void ApplyUnknown(NoteAsrBatchJobEntity job, string code, string message)
         {
@@ -1351,10 +1437,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private async Task PersistFailedAsync(NoteAsrBatchJobEntity job, string code, string message)
     {
         ApplyFailed(job, code, message);
-        if (await SaveBoundedAsync() || job.BatchId is not null || TerminalState(job))
-            return;
-        ApplyFailed(job, code, message);
         await SaveBoundedAsync();
+        if (job.Status == "Failed")
+            await PersistAttemptOutcomeAsync(job, "Failed", code, message);
 
         static void ApplyFailed(NoteAsrBatchJobEntity job, string code, string message)
         {
@@ -1365,6 +1450,53 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             job.UpdatedAt = DateTimeOffset.UtcNow;
         }
     }
+
+    private async Task PersistAttemptOutcomeAsync(NoteAsrBatchJobEntity job, string outcome,
+        string code, string message)
+    {
+        if (job.AttemptId is not { } attemptId) return;
+        var now = DateTimeOffset.UtcNow;
+        await db.NoteAsrAttempts
+            .Where(x => x.Id == attemptId && x.OwnerId == job.OwnerId && x.TaskId == job.TaskId &&
+                        x.ExecutionMode == NoteAsrExecutionMode.Batch &&
+                        (x.State == "Queued" || x.State == "Creating" || x.State == "Running"))
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(x => x.State, outcome)
+                .SetProperty(x => x.LastErrorCode, code)
+                .SetProperty(x => x.LastErrorMessage, message)
+                .SetProperty(x => x.UpdatedAt, now), CancellationToken.None);
+
+        var current = await db.NoteAsrAttempts.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == job.OwnerId, CancellationToken.None);
+        if (current?.TaskId != job.TaskId || current.State != outcome) return;
+        try
+        {
+            await tasks.UpdateAsync(job.OwnerId, job.TaskId, state =>
+            {
+                if (state.AttemptId != attemptId) return;
+                foreach (var step in state.Steps)
+                {
+                    if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+                        step.Current.Status is not ("Queued" or "Running"))
+                        continue;
+                    step.Current.Status = outcome;
+                    step.Current.ErrorMessage = message;
+                }
+            }, CancellationToken.None);
+        }
+        catch (Exception error) when (error is DomainException or IOException or InvalidDataException)
+        {
+            // The attempt remains the durable recovery source if note lifecycle cleanup
+            // prevents the task checkpoint from being updated.
+        }
+    }
+
+    internal FileStream? TryAcquireTaskRunLease(Guid owner, Guid taskId) =>
+        tasks.TryRunLease(owner, taskId);
+
+    internal Task MarkStaleBatchAttemptUnknownAsync(NoteAsrBatchJobEntity job) =>
+        PersistAttemptOutcomeAsync(job, "Unknown", "batch_create_unknown",
+            "后台轮询未发现已核验 batch id；等待人工核对，禁止自动重发");
 
     private async Task PersistKnownAsync(NoteAsrBatchJobEntity job, MimoBatchRef batch)
     {

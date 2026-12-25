@@ -523,6 +523,8 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Equal(1, factory.UploadCalls);
         await using (var check = NewDb(seed.Owner))
         {
+            var attempt = await check.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == seed.AttemptId);
+            Assert.Equal(expectedStatus, attempt.State);
             var logs = await check.AiRequestLogs.AsNoTracking().Where(x => x.UserId == seed.Owner).ToListAsync();
             Assert.Equal(surface == "upload" ? 0 : seed.ExpectedSegments, logs.Count);
             Assert.All(logs, row =>
@@ -533,6 +535,9 @@ public sealed class NoteAsrBatchPersistenceTests
                 Assert.Null(AiRequestBilling.Describe(row).ConfiguredEstimate);
             });
         }
+        var task = await Tasks(seed.Owner).ReadAsync(seed.Owner, seed.TaskId, CancellationToken.None);
+        Assert.All(task.Steps.Where(x => !x.NoContentMarked && !x.AwaitingExplicitRetranscription),
+            step => Assert.Equal(expectedStatus, step.Current.Status));
         await CleanupAsync(seed.Owner);
     }
 
@@ -1240,7 +1245,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var old = DateTimeOffset.UtcNow.AddHours(-2);
             var stale = new NoteAsrBatchJobEntity
             {
-                OwnerId = seed.Owner, TaskId = Guid.NewGuid(), AttemptId = Guid.NewGuid(),
+                OwnerId = seed.Owner, TaskId = seed.TaskId, AttemptId = seed.AttemptId,
                 Status = "Creating",
                 Model = "mimo-v2.6-pro", BaseUrl = Origin.AbsoluteUri,
                 ProfileRevision = seed.ProfileRevision, CredentialSecret = "synthetic-key",
@@ -1260,7 +1265,14 @@ public sealed class NoteAsrBatchPersistenceTests
         var settings = new NoteAsrBatchPollOptions { PageSize = 25, PollBackoff = TimeSpan.Zero };
         await using (var db = NewDb(seed.Owner))
         {
-            var pollJob = NewPollJob(NewService(db, seed.Owner, factory), db, settings);
+            var service = NewService(db, seed.Owner, factory);
+            var pollJob = NewPollJob(service, db, settings);
+            using (service.TryAcquireTaskRunLease(seed.Owner, seed.TaskId))
+            {
+                await pollJob.MarkStaleCreatingUnknownAsync(DateTimeOffset.UtcNow, settings, CancellationToken.None);
+                var active = await db.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.Id == staleId);
+                Assert.Equal("Creating", active.Status);
+            }
             await pollJob.MarkStaleCreatingUnknownAsync(DateTimeOffset.UtcNow, settings, CancellationToken.None);
             Assert.Equal(1, await pollJob.RunPageAsync(DateTimeOffset.UtcNow, settings, CancellationToken.None));
         }
@@ -1273,6 +1285,11 @@ public sealed class NoteAsrBatchPersistenceTests
             Assert.Equal("Unknown", stale.Status);
             Assert.Equal("batch_create_unknown", stale.LastErrorCode);
             Assert.Null(stale.BatchId);
+            var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == seed.AttemptId);
+            Assert.Equal("Unknown", attempt.State);
+            var task = await Tasks(seed.Owner).ReadAsync(seed.Owner, seed.TaskId, CancellationToken.None);
+            Assert.All(task.Steps.Where(x => !x.NoContentMarked && !x.AwaitingExplicitRetranscription),
+                step => Assert.Equal("Unknown", step.Current.Status));
         }
         Assert.Single(factory.Requests);
         Assert.Equal(0, factory.UploadCalls);
@@ -1754,9 +1771,12 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Segment_batch_retranscription_sends_only_the_selected_audio_and_honors_disposition(bool markBeforeUpload)
+    [InlineData("none")]
+    [InlineData("before-upload")]
+    [InlineData("after-claim")]
+    [InlineData("before-create")]
+    public async Task Segment_batch_retranscription_sends_only_the_selected_audio_and_honors_disposition(
+        string dispositionBoundary)
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
         var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate, "segment-batch");
@@ -1794,22 +1814,40 @@ public sealed class NoteAsrBatchPersistenceTests
             Assert.Equal(1, child.SourceSegmentIndex);
             Assert.Equal(1, child.TotalSegments);
             var state = await Tasks(owner).ReadAsync(owner, child.TaskId, CancellationToken.None);
-            if (markBeforeUpload)
+            DomainException? dispositionError = null;
+            async Task TryMarkNoContent(CancellationToken ct)
             {
-                batches.BeforeUploadForTests = async ct =>
+                var current = await Tasks(owner).ReadAsync(owner, source.TaskId, ct);
+                try
                 {
-                    var current = await Tasks(owner).ReadAsync(owner, source.TaskId, ct);
                     await asr.MarkNoContentAsync(source.TaskId, 1,
                         new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision), ct);
-                };
+                }
+                catch (DomainException error)
+                {
+                    dispositionError = error;
+                }
             }
+            if (dispositionBoundary == "before-upload")
+                batches.BeforeUploadForTests = TryMarkNoContent;
+            else if (dispositionBoundary == "after-claim")
+                batches.AfterDispatchClaimForTests = TryMarkNoContent;
+            else if (dispositionBoundary == "before-create")
+                batches.BeforeCreateForTests = TryMarkNoContent;
+
             await batches.DispatchSegmentRetryAsync(owner, state, CancellationToken.None);
             var job = await db.NoteAsrBatchJobs.AsNoTracking().SingleAsync(x => x.TaskId == child.TaskId);
-            if (markBeforeUpload)
+            if (dispositionBoundary == "before-upload")
             {
                 Assert.Equal("batch_segment_superseded", job.LastErrorCode);
                 Assert.Empty(factory.Requests);
                 return;
+            }
+            if (dispositionBoundary is "after-claim" or "before-create")
+            {
+                Assert.Equal(40901, dispositionError?.ErrorCode);
+                var current = await Tasks(owner).ReadAsync(owner, source.TaskId, CancellationToken.None);
+                Assert.False(current.Steps[1].NoContentMarked);
             }
 
             Assert.Equal(1, factory.CreateCalls);

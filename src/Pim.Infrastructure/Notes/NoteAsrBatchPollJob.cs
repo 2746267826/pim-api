@@ -117,15 +117,28 @@ public sealed class NoteAsrBatchPollJob(
         CancellationToken ct)
     {
         var cutoff = now - settings.UnknownCreateGrace;
-        await db.NoteAsrBatchJobs
+        var stale = await db.NoteAsrBatchJobs.AsNoTracking()
             .Where(x => x.BatchId == null && x.Status == "Creating" && x.UpdatedAt < cutoff)
-            .ExecuteUpdateAsync(update => update
-                .SetProperty(x => x.Status, "Unknown")
-                .SetProperty(x => x.StatusRaw, (string?)null)
-                .SetProperty(x => x.LastErrorCode, "batch_create_unknown")
-                .SetProperty(x => x.LastErrorMessage,
-                    "后台轮询未发现已核验 batch id；保持 UNKNOWN 等待人工核对，禁止自动重发")
-                .SetProperty(x => x.UpdatedAt, now)
-                .SetProperty(x => x.Revision, Guid.NewGuid()), ct);
+            .OrderBy(x => x.UpdatedAt).ThenBy(x => x.Id).Take(200).ToListAsync(ct);
+        foreach (var candidate in stale)
+        {
+            using var submissionLease = service.TryAcquireTaskRunLease(candidate.OwnerId, candidate.TaskId);
+            if (submissionLease is null) continue;
+            var updated = await db.NoteAsrBatchJobs
+                .Where(x => x.Id == candidate.Id && x.OwnerId == candidate.OwnerId &&
+                            x.BatchId == null && x.Status == "Creating" && x.UpdatedAt < cutoff)
+                .ExecuteUpdateAsync(update => update
+                    .SetProperty(x => x.Status, "Unknown")
+                    .SetProperty(x => x.StatusRaw, (string?)null)
+                    .SetProperty(x => x.LastErrorCode, "batch_create_unknown")
+                    .SetProperty(x => x.LastErrorMessage,
+                        "后台轮询未发现已核验 batch id；保持 UNKNOWN 等待人工核对，禁止自动重发")
+                    .SetProperty(x => x.UpdatedAt, now)
+                    .SetProperty(x => x.Revision, Guid.NewGuid()), ct);
+            if (updated == 0) continue;
+            var job = await db.NoteAsrBatchJobs.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == candidate.Id && x.OwnerId == candidate.OwnerId, ct);
+            if (job is not null) await service.MarkStaleBatchAttemptUnknownAsync(job);
+        }
     }
 }
