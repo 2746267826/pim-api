@@ -7,7 +7,7 @@
 | 项 | 当前快照 |
 | --- | --- |
 | 盘点时间 | 2026-11-25 初始；2026-11-27 16:20 CST（08:20Z）整合六组只读审计；2026-12-21 17:10 CST（09:10Z）历史复核；2026-12-25 20:03 UTC 复核 2026-12-22 至 2026-12-25 已合并 PR、当前三仓库 master 与 CI。只读 GitHub、PR 和本地文档；不访问 pim_prod，不运行本地 build、test、lint、typecheck、service、database、browser 或 device 命令。 |
-| 交付包 | 原始 PIM功能确认-最终交付-20261122.zip 文件在本轮工作区未找到，使用已解压目录 /tmp/pim-confirmation/PIM功能确认-最终交付-20261122 读取需求与确认记录；既有台账记录的 SHA-256 b488a01e6f317a2735f387a918787204791fb32a38ad9ce064a07166f4b8a864 未在本轮重新验证。 |
+| 交付包 | 原始需求文件 `/home/coder/T3/PIM功能确认-最终交付-20261122.zip` 已按用户提供路径复核；SHA-256 为 `b488a01e6f317a2735f387a918787204791fb32a38ad9ce064a07166f4b8a864`。需求条目及确认记录从 `/tmp/pim-confirmation/PIM功能确认-最终交付-20261122` 的已解压目录读取。 |
 | 台账文件 | 实际文件为 `docs/product/pim-delivery-ledger-20261125.md`；任务文字中的 `docs/product/pim-delivery-ledger-20251125.md` 是 `20261125` 的笔误，仓库不新增、不引用该文件。 |
 | 本轮变更规模 | 本轮只更新本台账文档，依据 2026-12-22 至 2026-12-25 已合并 PR、PR CI 和三仓库 master CI 事实刷新当前状态；不把代码合并或 CI 绿直接记为 PASS。 |
 | pim-api | origin/master@5ad2e2afd2ed31843cef71dc2fdd649da05a6483（包含 #733、#734、#736、#737、#738、#739、#740、#741、#742、#743、#744、#746、#747、#750）；master CI 51831215143 failure，build-api / build 在 Verify client contract is up to date 处失败，六个 API test shard、Web build、Docker build success，build-mcp 与 release skipped。 |
