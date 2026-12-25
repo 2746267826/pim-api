@@ -27,7 +27,7 @@ import {
 import { allowedFolderParents, folderPathLabel } from './folder-model'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
-import { NoteEditorPane, type NoteEditorSeed } from './note-material-editor'
+import { NoteEditorPane, type EndWithoutSaveReason, type NoteEditorSeed } from './note-material-editor'
 import { NoteVersionPanel, type ConflictMaterialState, type PromoteVersionOutcome } from './note-version-panel'
 import {
   LEGACY_QUICK_NOTE_NOTICE,
@@ -1144,15 +1144,30 @@ function Workspace({
     changeInternalNavigation(() => setParams(next))
   }
 
-  async function saved(upload: NoteMaterialUpload) {
+  function endedWithoutSave(reason: EndWithoutSaveReason) {
+    updateEditorDirty(false)
+    setSeed(null)
+    setError('')
+    setMessage(reason === 'empty'
+      ? '本次编辑已结束。当前没有可保存的正文，未在服务器创建笔记。'
+      : '本次编辑已结束。没有检测到需要提交的改动，服务器上的当前内容保持不变。')
+    const next = directoryParams()
+    changeInternalNavigation(() => setParams(next, { replace: true }))
+  }
+
+  async function saved(upload: NoteMaterialUpload, outcome: 'save' | 'end' = 'save') {
     if (!sessionIsActive()) return
     clearSaveFailure(upload.noteId)
     updateEditorDirty(false)
     setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
-    setMessage(canViewVersions
-      ? '固定材料版本已保存。页面正在回读实际服务端版本与当前选用状态。'
-      : '笔记已保存到服务器，正在回读最新内容。')
+    setMessage(outcome === 'end'
+      ? upload.hasConflict
+        ? '本次编辑已结束并保存，但另一端也保存了修改。两份内容均已保留，可重新打开处理。'
+        : '本次编辑已结束，正文和材料已保存到服务器。'
+      : canViewVersions
+        ? '固定材料版本已保存。页面正在回读实际服务端版本与当前选用状态。'
+        : '笔记已保存到服务器，正在回读最新内容。')
     try {
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] }),
@@ -1160,7 +1175,7 @@ function Workspace({
       ])
       assertSessionActive()
       const next = directoryParams()
-      next.set('note', upload.noteId)
+      if (outcome !== 'end') next.set('note', upload.noteId)
       changeInternalNavigation(() => setParams(next))
     } catch (failure) {
       if (!isAbortError(failure) && sessionIsActive()) {
@@ -1856,7 +1871,8 @@ function Workspace({
                 surroundingLayoutReady={editorSurroundingLayoutReady}
                 onSearchTargetStatus={setSearchTargetStatus}
                 onDirtyChange={updateEditorDirty}
-                onSaved={(upload) => void saved(upload)}
+                onSaved={(upload, outcome) => void saved(upload, outcome)}
+                onEnded={endedWithoutSave}
                 onSaveFailed={recordSaveFailure}
                 promoteInFlight={promoteInFlight}
                 promotingVersionId={promotingVersionId}

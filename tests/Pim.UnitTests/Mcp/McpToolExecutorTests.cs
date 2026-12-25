@@ -382,7 +382,12 @@ public sealed class McpToolExecutorTests : IDisposable
     public async Task Pagination_PageBelowOne_Returns400()
     {
         CreateExecutor();
-        var result = await CallTool("get_events", new Dictionary<string, JsonElement> { ["page"] = Json("0") });
+        var result = await CallTool("get_events", new Dictionary<string, JsonElement>
+        {
+            ["start"] = Json("\"2026-09-01T00:00:00Z\""),
+            ["end"] = Json("\"2026-09-02T00:00:00Z\""),
+            ["page"] = Json("0"),
+        });
         Assert.Equal(400, result!["code"]!.GetValue<int>());
         Assert.Equal("page must be >=1", result!["error"]!.GetValue<string>());
     }
@@ -391,7 +396,13 @@ public sealed class McpToolExecutorTests : IDisposable
     public async Task Pagination_PageSizeAbove100_Returns400()
     {
         CreateExecutor();
-        var result = await CallTool("get_events", new Dictionary<string, JsonElement> { ["pageSize"] = Json("101") });
+        var result = await CallTool("get_events", new Dictionary<string, JsonElement>
+        {
+            ["start"] = Json("\"2026-09-01T00:00:00Z\""),
+            ["end"] = Json("\"2026-09-02T00:00:00Z\""),
+            ["pageSize"] = Json("101"),
+        });
+        Assert.Equal(400, result!["code"]!.GetValue<int>());
         Assert.Equal("pageSize must be between 1 and 100", result!["error"]!.GetValue<string>());
     }
 
@@ -512,6 +523,23 @@ public sealed class McpToolExecutorTests : IDisposable
         CreateExecutor(withWritePermission: true);
         var result = await CallTool("create_task", new Dictionary<string, JsonElement>());
         Assert.Equal("title is required", result!["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task UpdateEvent_MissingCanonicalRequired_Returns400BeforeDispatch()
+    {
+        CreateExecutor(withWritePermission: true);
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Renamed\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+        });
+
+        Assert.Equal(400, result!["code"]!.GetValue<int>());
+        Assert.Equal("dtEnd is required", result["error"]!.GetValue<string>());
+        Assert.Empty(_requests);
     }
 
     [Fact]
@@ -883,6 +911,34 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task DeleteEvent_MapsTargetAndConcurrencyArgumentsToQuery()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["DELETE /api/v1/calendar/events/e1"] = new(200,
+            "{\"code\":0,\"data\":{\"status\":\"deleted\",\"clientOperationId\":\"op-1\"}}");
+
+        await CallTool("delete_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["scope"] = Json("\"This\""),
+            ["recurrenceId"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["originalEventId"] = Json("\"11111111-1111-4111-8111-111111111111\""),
+            ["clientOperationId"] = Json("\"22222222-2222-4222-8222-222222222222\""),
+            ["expectedEtag"] = Json("\"W/\\\"etag-1\\\"\"")
+        });
+
+        var request = Assert.Single(_requests);
+        var query = ParseQuery(request.Query);
+        Assert.Equal("e1", request.Path.Split('/').Last());
+        Assert.Equal("This", query["scope"]);
+        Assert.Equal("2026-09-01T09:00:00Z", query["recurrenceId"]);
+        Assert.Equal("11111111-1111-4111-8111-111111111111", query["originalEventId"]);
+        Assert.Equal("22222222-2222-4222-8222-222222222222", query["clientOperationId"]);
+        Assert.Equal("W/\"etag-1\"", query["expectedEtag"]);
+        Assert.Empty(request.Body);
+    }
+
+    [Fact]
     public async Task CreateEvent_Success_PreservesWritebackReceipt()
     {
         CreateExecutor(withWritePermission: true);
@@ -892,6 +948,11 @@ public sealed class McpToolExecutorTests : IDisposable
               "code": 0,
               "data": {
                 "id": "e1",
+                "outlookEventId": "graph-event-1",
+                "outlookCalendarBindingId": "binding-1",
+                "outlookChangeKey": "change-1",
+                "changeKey": "change-1",
+                "@odata.etag": "W/\"raw-etag\"",
                 "outlookEtag": "W/\"etag-1\"",
                 "clientOperationId": "cccccccc-cccc-cccc-cccc-cccccccccccc",
                 "requiresConfirmation": false,
@@ -911,6 +972,11 @@ public sealed class McpToolExecutorTests : IDisposable
         });
 
         Assert.Equal(0, result!["code"]!.GetValue<int>());
+        Assert.Null(result["data"]!["outlookEventId"]);
+        Assert.Null(result["data"]!["outlookCalendarBindingId"]);
+        Assert.Null(result["data"]!["outlookChangeKey"]);
+        Assert.Null(result["data"]!["changeKey"]);
+        Assert.Null(result["data"]!["@odata.etag"]);
         Assert.Equal("W/\"etag-1\"", result["data"]!["outlookEtag"]!.GetValue<string>());
         Assert.True(result["data"]!["undoAvailable"]!.GetValue<bool>());
         Assert.False(result["data"]!["requiresConfirmation"]!.GetValue<bool>());
@@ -927,7 +993,7 @@ public sealed class McpToolExecutorTests : IDisposable
               "message": "success",
               "data": {
                 "status": "conflict",
-                "latestEvent": {"id": "e1", "title": "Latest Remote Subject"},
+                "latestEvent": {"id": "e1", "title": "Latest Remote Subject", "outlookEventId": "graph-event-1", "outlookCalendarBindingId": "binding-1", "changeKey": "change-1", "outlookEtag": "W/\"latest-event\""},
                 "latestEtag": "W/\"latest-etag\"",
                 "noChangesApplied": true,
                 "errorCode": "CONFLICT",
@@ -962,6 +1028,13 @@ public sealed class McpToolExecutorTests : IDisposable
             result["clientOperationId"]!.GetValue<string>());
         Assert.Equal("Latest Remote Subject",
             result["details"]!["data"]!["latestEvent"]!["title"]!.GetValue<string>());
+        Assert.Null(result["latestEvent"]!["outlookEventId"]);
+        Assert.Null(result["latestEvent"]!["outlookCalendarBindingId"]);
+        Assert.Null(result["latestEvent"]!["changeKey"]);
+        Assert.Equal("W/\"latest-event\"", result["latestEvent"]!["outlookEtag"]!.GetValue<string>());
+        Assert.Null(result["details"]!["data"]!["latestEvent"]!["outlookEventId"]);
+        Assert.Null(result["details"]!["data"]!["latestEvent"]!["outlookCalendarBindingId"]);
+        Assert.Null(result["details"]!["data"]!["latestEvent"]!["changeKey"]);
     }
 
     [Fact]

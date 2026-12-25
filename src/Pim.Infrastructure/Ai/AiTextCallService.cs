@@ -21,7 +21,8 @@ namespace Pim.Infrastructure.Ai;
 
 public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets, IAiProfileChatClientFactory clients,
     ICurrentUserService currentUser, AiTextCallGate gate, AiVisionMaterialService? visionMaterials = null,
-    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null) : IAiPurposeTextCallService
+    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null,
+    AiProviderDispatchScheduler? dispatchScheduler = null) : IAiPurposeTextCallService
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal const int MaxAudioContextBytes = 8 * 1024 * 1024;
@@ -182,9 +183,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             Model = profile?.Model ?? "未选择", ModelProfileId = profile?.Id, ModelProfileName = profile?.Name,
             ProviderConnectionId = profile?.ProviderConnectionId,
             ModelRevision = profile?.Revision, ModelEndpoint = profile?.BaseUrl,
-            CorrelationId = Guid.NewGuid().ToString("N"), Status = configurationError is null ? "running" : "blocked",
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = configurationError is null
+                ? profile?.ProviderConnectionId is not null && dispatchScheduler is not null ? "queued" : "running"
+                : "blocked",
             AttemptNumber = 1, MaxAttempts = 1, StartedAt = started,
-            ExecutionExpiresAt = started.AddSeconds((profile?.TimeoutSeconds ?? 60) + 60),
+            ExecutionExpiresAt = configurationError is null &&
+                (profile?.ProviderConnectionId is null || dispatchScheduler is null)
+                ? started.AddSeconds((profile?.TimeoutSeconds ?? 60) + 60) : null,
             RequestMessagesJson = capturedMessages, InputChars = request.Prompt.Length + (request.SystemPrompt?.Length ?? 0),
             RequestPayloadJson = JsonSerializer.Serialize(new { model = profile?.Model,
                 maxOutputTokens = profile?.MaxOutputTokens, stream = false, recordFormat,
@@ -251,9 +257,19 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         var activeProfile = profile!;
 
         var gateEntered = false;
+        AiProviderDispatchLease? dispatchLease = null;
         try
         {
-            if (!gate.TryEnter(vision))
+            if (activeProfile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+            {
+                dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
+                    row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
+                    TimeSpan.FromSeconds(activeProfile.TimeoutSeconds + 60), ct);
+                row.Status = "running";
+                row.ExecutionExpiresAt = Now.AddSeconds(activeProfile.TimeoutSeconds + 60);
+                await db.SaveChangesAsync(ct);
+            }
+            else if (!gate.TryEnter(vision))
             {
                 row.Status = "blocked";
                 row.ErrorCode = "busy";
@@ -261,7 +277,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 MarkProviderNotAttempted(row);
                 return await FinishAsync(row);
             }
-            gateEntered = true;
+            if (dispatchLease is null) gateEntered = true;
 
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));
@@ -387,6 +403,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
         finally
         {
+            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
             if (gateEntered) gate.Exit(vision);
         }
     }
@@ -445,23 +462,49 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     }
 
     internal static object[] AudioFingerprint(IReadOnlyList<AiAudioContextInput> audio) =>
-        audio.Select(x => (object)new
-        {
-            x.Name,
-            x.ContentType,
-            x.SourceSha256,
-            size = x.SizeBytes,
-            x.OwnerId,
-            x.NoteId,
-            x.SourceVersionId,
-            x.RecordingId,
-            x.RecordingSegment,
-            x.ChunkIndex,
-            x.FileIndex,
-            x.SourceOffsetSamples,
-            x.Samples,
-            x.SourcePath
-        }).ToArray();
+        audio.Select(AudioFingerprintItem).ToArray();
+
+    private static object AudioFingerprintItem(AiAudioContextInput item) =>
+        item.SourceSpans is { Count: > 0 }
+            ? new
+            {
+                item.Name,
+                item.ContentType,
+                item.SourceSha256,
+                item.Sha256,
+                size = item.SizeBytes,
+                item.OwnerId,
+                item.NoteId,
+                item.SourceVersionId,
+                item.RecordingId,
+                item.RecordingSegment,
+                item.ChunkIndex,
+                item.FileIndex,
+                item.SourceOffsetSamples,
+                item.Samples,
+                item.SourcePath,
+                item.RecordingOffsetSamples,
+                item.TimelineOffsetSamples,
+                item.SourceSpans
+            }
+            : new
+            {
+                item.Name,
+                item.ContentType,
+                item.SourceSha256,
+                item.Sha256,
+                size = item.SizeBytes,
+                item.OwnerId,
+                item.NoteId,
+                item.SourceVersionId,
+                item.RecordingId,
+                item.RecordingSegment,
+                item.ChunkIndex,
+                item.FileIndex,
+                item.SourceOffsetSamples,
+                item.Samples,
+                item.SourcePath
+            };
 
     private static void ValidateAudioContext(Guid owner, IReadOnlyList<AiAudioContextInput> audio)
     {
@@ -482,15 +525,41 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 item.SourceVersionId == Guid.Empty ||
                 item.RecordingId == Guid.Empty || item.RecordingSegment <= 0 ||
                 item.ChunkIndex <= 0 || item.FileIndex < 0 || item.SourceOffsetSamples < 0 ||
+                item.RecordingOffsetSamples < 0 || item.TimelineOffsetSamples < 0 ||
                 string.IsNullOrWhiteSpace(item.SourcePath) ||
                 !IsDigest(item.SourceSha256) ||
                 !IsDigest(item.Sha256) ||
                 !string.Equals(item.Sha256, Digest(item.Bytes), StringComparison.Ordinal))
                 throw new DomainException(40001, "原始录音上下文身份或摘要无效；未发送模型");
+            if (item.SourceSpans is { } sourceSpans && !ValidSourceSpans(item, sourceSpans))
+                throw new DomainException(40001, "原始录音上下文的跨文件样本来源无效；未发送模型");
             total = checked(total + item.SizeBytes);
             if (total > MaxAudioContextBytes)
                 throw new DomainException(41301, "原始录音上下文超过单次调用字节上限；未发送模型");
         }
+    }
+
+    private static bool ValidSourceSpans(AiAudioContextInput audio,
+        IReadOnlyList<Pim.Core.Notes.NoteAsrSourceSpanDto> sourceSpans)
+    {
+        if (sourceSpans.Count == 0) return false;
+        long coveredUntil = 0;
+        foreach (var span in sourceSpans)
+        {
+            if (span.SourceFileIndex < 0 || span.RecordingSegment <= 0 || span.ChunkIndex <= 0 ||
+                span.SourceOffsetSamples < 0 || span.StepOffsetSamples != coveredUntil ||
+                span.Samples <= 0 || span.Samples > audio.Samples - coveredUntil ||
+                !IsDigest(span.SourceSha256) || span.SourceFormat is not ("wav" or "opus"))
+                return false;
+            coveredUntil = checked(coveredUntil + span.Samples);
+        }
+        var first = sourceSpans[0];
+        return coveredUntil == audio.Samples &&
+            first.SourceFileIndex == audio.FileIndex && first.SourcePath == audio.SourcePath &&
+            first.SourceSha256 == audio.SourceSha256 &&
+            first.SourceOffsetSamples == audio.SourceOffsetSamples &&
+            first.RecordingOffsetSamples == audio.RecordingOffsetSamples &&
+            first.TimelineOffsetSamples == audio.TimelineOffsetSamples;
     }
 
     private async Task RequireActiveOwnerAsync(Guid owner, CancellationToken ct)

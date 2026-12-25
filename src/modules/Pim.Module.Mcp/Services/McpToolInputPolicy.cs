@@ -12,33 +12,91 @@ public static class McpToolInputPolicy
     /// R01 removed snake_case aliases. They have no compatibility window: any call
     /// that still uses one is rejected before path/query/JSON/multipart mapping and
     /// told the canonical camelCase name. The MCP contract no longer advertises them.
+    /// The mapping is scoped to the tool because the same historical name can be
+    /// meaningful for one tool and unrelated to another.
     /// </summary>
-    private static readonly IReadOnlyDictionary<string, string> RemovedLegacyAliases =
-        new Dictionary<string, string>(StringComparer.Ordinal)
+    private static readonly IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> RemovedLegacyAliasesByTool =
+        new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
         {
-            ["report_id"] = "reportId",
-            ["task_id"] = "taskId",
-            ["event_id"] = "eventId",
-            ["habit_id"] = "habitId",
-            ["calendar_id"] = "calendarId",
-            ["note_id"] = "noteId",
-            ["attachment_id"] = "attachmentId",
-            ["file_id"] = "fileId",
-            ["from_time"] = "fromTime",
+            ["get_report"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["report_id"] = "reportId",
+            },
+            ["get_task_segments"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["task_id"] = "taskId",
+            },
+            ["get_event_by_id"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["event_id"] = "eventId",
+            },
+            ["get_task_by_id"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["task_id"] = "taskId",
+            },
+            ["get_habit_occurrences"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["habit_id"] = "habitId",
+            },
+            ["get_calendar_by_id"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["calendar_id"] = "calendarId",
+            },
+            ["get_task_checklist"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["task_id"] = "taskId",
+            },
+            ["create_task"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["calendar_id"] = "calendarId",
+            },
+            ["get_quick_note"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["note_id"] = "noteId",
+            },
+            ["get_quick_note_attachment_meta"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["attachment_id"] = "attachmentId",
+            },
+            ["get_file"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["file_id"] = "fileId",
+            },
+            ["read_file_text"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["file_id"] = "fileId",
+            },
+            ["get_file_open_link"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["file_id"] = "fileId",
+            },
+            ["upload_file"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["file_id"] = "fileId",
+            },
+            ["get_ai_requests"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["from_time"] = "fromTime",
+            },
+            ["get_ai_usage_summary"] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["from_time"] = "fromTime",
+            },
         };
 
     /// <summary>
     /// Rejects removed snake_case aliases instead of normalizing them. This runs on the
     /// raw argument names so a null-valued legacy key cannot slip through as "absent".
     /// </summary>
-    public static JsonObject? RejectLegacyAliases(IEnumerable<string>? argumentNames)
+    public static JsonObject? RejectLegacyAliases(string toolName, IEnumerable<string>? argumentNames)
     {
-        if (argumentNames is null)
+        if (argumentNames is null
+            || !RemovedLegacyAliasesByTool.TryGetValue(toolName, out var aliases))
             return null;
 
         foreach (var name in argumentNames)
         {
-            if (RemovedLegacyAliases.TryGetValue(name, out var canonical))
+            if (aliases.TryGetValue(name, out var canonical))
             {
                 var error = Error($"{name} is no longer supported; use {canonical} instead");
                 error["parameter"] = name;

@@ -987,7 +987,7 @@ internal static class NoteDerivedReceipts
         }
 
         var expectedInput = AsrFingerprint(state, context.Asr, context.Attempt, context.AsrModel,
-            context.AudioByLogId.GetValueOrDefault(log.Id), log);
+            asrStep, context.AudioByLogId.GetValueOrDefault(log.Id), log);
         var expectedOutput = Digest(transcript.Text);
         CheckAsrLog(local, log, state, transcript, asrStep, stepKey);
         var audio = context.AudioByLogId.GetValueOrDefault(log.Id);
@@ -995,10 +995,9 @@ internal static class NoteDerivedReceipts
             AddIssue(local, "asr_audio_missing",
                 "ASR 成功回执没有唯一可核验的原音频记录", stepKey);
         else if (audio.LogId != log.Id || audio.Name != $"segment-{transcript.AsrSegmentIndex + 1:D5}.wav" ||
-                 audio.Format != "wav" || audio.SizeBytes != 44 + transcript.Samples * 2 ||
-                 string.IsNullOrWhiteSpace(audio.ObjectKey))
+                 audio.Format != "wav" || audio.SizeBytes != 44 + transcript.Samples * 2)
             AddIssue(local, "asr_audio_mismatch",
-                "ASR 原音频记录的名称、格式、大小或保存引用与固定片段不一致", stepKey);
+                "ASR 音频记录的名称、格式或样本大小与固定片段不一致", stepKey);
         if (expectedInput is null)
             AddIssue(local, "asr_input_unverifiable",
                 "ASR attempt 或原音频记录不完整，无法重建固定请求指纹", stepKey);
@@ -1081,8 +1080,8 @@ internal static class NoteDerivedReceipts
     }
 
     private static string? AsrFingerprint(NoteDerivedTaskState state, NoteAsrState? asr,
-        NoteAsrAttemptEntity? attempt, AiModelProfileEntity? model, AiCallAudioEntity? audio,
-        AiRequestLogEntity log)
+        NoteAsrAttemptEntity? attempt, AiModelProfileEntity? model, NoteAsrStep? step,
+        AiCallAudioEntity? audio, AiRequestLogEntity log)
     {
         if (asr is null || audio is null || string.IsNullOrWhiteSpace(audio.Name) ||
             string.IsNullOrWhiteSpace(audio.Format) || string.IsNullOrWhiteSpace(audio.Sha256) ||
@@ -1120,7 +1119,7 @@ internal static class NoteDerivedReceipts
         if (string.IsNullOrWhiteSpace(promptRevision) || string.IsNullOrWhiteSpace(promptSha256))
             return null;
 
-        return Hash(JsonSerializer.Serialize(new
+        var request = new
         {
             kind = "asr",
             ModelId = (Guid?)consent.ModelId,
@@ -1132,7 +1131,27 @@ internal static class NoteDerivedReceipts
             audio.Format,
             audio.Sha256,
             size = audio.SizeBytes
-        }, Json));
+        };
+        var hasSourceProvenance = step is not null &&
+            (NoteAsrPlan.RequiresSourceAudit(step) || step.ProviderAudioSha256 is not null ||
+             step.DecoderVersion is not null || step.ProviderAudioFormat is not null);
+        if (!hasSourceProvenance) return Hash(JsonSerializer.Serialize(request, Json));
+        if (step is null || step.ProviderAudioFormat != NoteAsrPlan.ProviderAudioFormat ||
+            string.IsNullOrWhiteSpace(step.ProviderAudioSha256) ||
+            step.ProviderAudioSha256 != audio.Sha256 ||
+            !NoteMaterialManifestValidator.IsDigest(step.ProviderAudioSha256) ||
+            string.IsNullOrWhiteSpace(step.DecoderVersion) ||
+            NoteAsrPlan.RequiresSourceAudit(step) &&
+            !NoteAsrPlan.HasCompleteSourceAuditMetadata(step))
+            return null;
+
+        var providerAudioSha256 = step.ProviderAudioSha256;
+        var decoderVersion = step.DecoderVersion;
+        var provenance = new NoteAsrAudioCallProvenance(asr.Request.VersionId, asr.InputSha256,
+            step.Index, step.RecordingOffset, step.TimelineOffset, step.SourceOffset, step.Samples,
+            NoteAsrPlan.ProviderAudioFormat, providerAudioSha256, decoderVersion,
+            NoteAsrPlan.ToSourceSpans(step));
+        return Hash(JsonSerializer.Serialize(new { request, noteAudioProvenance = provenance }, Json));
     }
 
     private static string? VisionFingerprint(NoteDerivedTaskState state,
@@ -1177,23 +1196,7 @@ internal static class NoteDerivedReceipts
                 SystemPrompt = (string?)null,
                 Prompt = prompt,
                 consent,
-                audio = audio.OrderBy(x => x.Ordinal).Select(x => new
-                {
-                    x.Name,
-                    ContentType = "audio/wav",
-                    x.SourceSha256,
-                    size = x.SizeBytes,
-                    OwnerId = state.Owner,
-                    NoteId = state.NoteId,
-                    SourceVersionId = state.Request.VersionId,
-                    x.RecordingId,
-                    x.RecordingSegment,
-                    x.ChunkIndex,
-                    x.FileIndex,
-                    x.SourceOffsetSamples,
-                    x.Samples,
-                    SourcePath = x.Path
-                })
+                audio = audio.OrderBy(x => x.Ordinal).Select(x => AudioFingerprintItem(state, x))
             }, Json));
         return Hash(JsonSerializer.Serialize(new
         {
@@ -1207,6 +1210,49 @@ internal static class NoteDerivedReceipts
             consent
         }, Json));
     }
+
+    private static object AudioFingerprintItem(NoteDerivedTaskState state,
+        NoteDerivedAudioInput audio) =>
+        audio.SourceSpans is { Count: > 0 }
+            ? new
+            {
+                audio.Name,
+                ContentType = "audio/wav",
+                audio.SourceSha256,
+                audio.Sha256,
+                size = audio.SizeBytes,
+                OwnerId = state.Owner,
+                NoteId = state.NoteId,
+                SourceVersionId = state.Request.VersionId,
+                audio.RecordingId,
+                audio.RecordingSegment,
+                audio.ChunkIndex,
+                audio.FileIndex,
+                audio.SourceOffsetSamples,
+                audio.Samples,
+                SourcePath = audio.Path,
+                audio.RecordingOffsetSamples,
+                audio.TimelineOffsetSamples,
+                audio.SourceSpans
+            }
+            : new
+            {
+                audio.Name,
+                ContentType = "audio/wav",
+                audio.SourceSha256,
+                audio.Sha256,
+                size = audio.SizeBytes,
+                OwnerId = state.Owner,
+                NoteId = state.NoteId,
+                SourceVersionId = state.Request.VersionId,
+                audio.RecordingId,
+                audio.RecordingSegment,
+                audio.ChunkIndex,
+                audio.FileIndex,
+                audio.SourceOffsetSamples,
+                audio.Samples,
+                SourcePath = audio.Path
+            };
 
     private static void CheckAudioWire(ICollection<NoteDerivedIssueDto> issues,
         AiRequestLogEntity log, NoteDerivedTaskState state,
@@ -1464,7 +1510,7 @@ internal static class NoteDerivedReceipts
     private static string ImageSourceId(NoteDerivedImageInput image) => $"image:{image.Ordinal:D4}";
     private static string AudioSourceId(NoteDerivedAudioInput audio) =>
         $"audio:{audio.RecordingId:D}:s{audio.RecordingSegment:D4}:c{audio.ChunkIndex:D6}:" +
-        $"o{audio.SourceOffsetSamples:D012}:n{audio.Samples}";
+        $"o{audio.RecordingOffsetSamples:D012}:t{audio.TimelineOffsetSamples:D012}:n{audio.Samples}";
     private static string Digest(string value) => Hash(value);
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();

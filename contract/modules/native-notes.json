@@ -3349,6 +3349,10 @@
       "NoteAsrAttemptDto": {
         "additionalProperties": false,
         "properties": {
+          "decoderVersion": {
+            "nullable": true,
+            "type": "string"
+          },
           "errorMessage": {
             "nullable": true,
             "type": "string"
@@ -3360,6 +3364,14 @@
           },
           "logId": {
             "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "providerAudioFormat": {
+            "nullable": true,
+            "type": "string"
+          },
+          "providerAudioSha256": {
             "nullable": true,
             "type": "string"
           },
@@ -4558,6 +4570,10 @@
             "nullable": true,
             "type": "string"
           },
+          "decoderVersion": {
+            "nullable": true,
+            "type": "string"
+          },
           "evidenceId": {
             "format": "uuid",
             "nullable": true,
@@ -4566,6 +4582,14 @@
           "index": {
             "format": "int32",
             "type": "integer"
+          },
+          "providerAudioFormat": {
+            "nullable": true,
+            "type": "string"
+          },
+          "providerAudioSha256": {
+            "nullable": true,
+            "type": "string"
           },
           "providerHandle": {
             "nullable": true,
@@ -4604,6 +4628,13 @@
           },
           "sourceSha256": {
             "type": "string"
+          },
+          "sourceSpans": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrSourceSpanDto"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "status": {
             "type": "string"
@@ -4644,9 +4675,21 @@
           "contentEndpoint": {
             "type": "string"
           },
+          "decoderVersion": {
+            "nullable": true,
+            "type": "string"
+          },
           "index": {
             "format": "int32",
             "type": "integer"
+          },
+          "providerAudioFormat": {
+            "nullable": true,
+            "type": "string"
+          },
+          "providerAudioSha256": {
+            "nullable": true,
+            "type": "string"
           },
           "recordingId": {
             "format": "uuid",
@@ -4670,6 +4713,13 @@
           },
           "sourceSha256": {
             "type": "string"
+          },
+          "sourceSpans": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrSourceSpanDto"
+            },
+            "nullable": true,
+            "type": "array"
           }
         },
         "required": [
@@ -4795,6 +4845,108 @@
           "title",
           "totalSamples",
           "versionId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSourceSpanDto": {
+        "additionalProperties": false,
+        "properties": {
+          "bitrateBps": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "channels": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "chunkIndex": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "codec": {
+            "nullable": true,
+            "type": "string"
+          },
+          "container": {
+            "nullable": true,
+            "type": "string"
+          },
+          "encoderVersion": {
+            "nullable": true,
+            "type": "string"
+          },
+          "granulePosition48kSamples": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "preSkip48kSamples": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "recordingOffsetSamples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recordingSegment": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sampleRateHz": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "samples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sourceFileIndex": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sourceFormat": {
+            "type": "string"
+          },
+          "sourceOffsetSamples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sourcePath": {
+            "type": "string"
+          },
+          "sourceSha256": {
+            "type": "string"
+          },
+          "stepOffsetSamples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tailPadding48kSamples": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "timelineOffsetSamples": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "chunkIndex",
+          "recordingOffsetSamples",
+          "recordingSegment",
+          "samples",
+          "sourceFileIndex",
+          "sourceFormat",
+          "sourceOffsetSamples",
+          "sourcePath",
+          "sourceSha256",
+          "stepOffsetSamples",
+          "timelineOffsetSamples"
         ],
         "type": "object"
       },

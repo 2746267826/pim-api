@@ -1600,6 +1600,71 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public void New_recording_manifest_requires_the_fixed_opus_parameters_and_contiguous_sample_offset()
+    {
+        var fixture = OpusFixture();
+        fixture = RewriteInput(fixture, input =>
+        {
+            var recording = input["recordings"]!.AsArray()[0]!.AsObject();
+            recording["schemaVersion"] = 2;
+            var chunk = AudioChunk(input);
+            chunk["codec"] = "opus";
+            chunk["container"] = "ogg";
+            chunk["sampleRateHz"] = 16_000;
+            chunk["channels"] = 1;
+            chunk["bitrateBps"] = 24_000;
+            chunk["encoderVersion"] = "test-libopus-v1";
+            chunk["sampleOffsetSamples"] = 0;
+            chunk["preSkip48kSamples"] = 312;
+            chunk["granulePosition48kSamples"] = 5_112;
+            chunk["tailPadding48kSamples"] = 648;
+            chunk["sha256"] = Hash(fixture.Content[^1]);
+        });
+
+        var materials = NoteMaterialManifestValidator.Validate(fixture.Request, _options);
+        var audio = Assert.Single(materials.Where(x => x.Kind == "AudioChunk"));
+        Assert.Equal(NoteAudioFormat.Opus, audio.AudioFormat);
+        Assert.Equal(16_000, audio.AudioMetadata?.SampleRateHz);
+        Assert.Equal(312, audio.AudioMetadata?.PreSkip48kSamples);
+        Assert.Equal(5_112, audio.AudioMetadata?.GranulePosition48kSamples);
+        Assert.Equal(648, audio.AudioMetadata?.TailPadding48kSamples);
+
+        var skippedSamples = RewriteInput(fixture, input =>
+            AudioChunk(input)["sampleOffsetSamples"] = 1);
+        var error = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(skippedSamples.Request, _options));
+        Assert.Equal(40001, error.ErrorCode);
+
+        var oversizedChunk = RewriteInput(fixture, input =>
+            AudioChunk(input)["samples"] = NoteAudioFormats.MaxOpusSamplesPerChunk + 1);
+        var oversizedError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(oversizedChunk.Request, _options));
+        Assert.Equal(40001, oversizedError.ErrorCode);
+    }
+
+    [Fact]
+    public async Task New_recording_completion_matches_ogg_timing_fields_to_the_container()
+    {
+        var fixture = OpusV2Fixture();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        Assert.Equal("Uploaded", (await store.GetAsync(_user, fixture.Request.VersionId)).Upload.Phase);
+
+        var wrongPadding = RewriteInput(fixture, input =>
+            AudioChunk(input)["tailPadding48kSamples"] = 647, Guid.NewGuid());
+        var rejectedStore = Store();
+        await rejectedStore.BeginAsync(_user, wrongPadding.Request);
+        await UploadAll(rejectedStore, wrongPadding);
+        await Error(40001, () => rejectedStore.CompleteAsync(_user, wrongPadding.Request.VersionId));
+        Assert.Equal("Uploading", (await rejectedStore.GetAsync(_user,
+            wrongPadding.Request.VersionId)).Upload.Phase);
+    }
+
+    [Fact]
     public async Task Opus_manifest_rejects_files_over_the_64_mib_declared_boundary_at_begin()
     {
         var fixture = OpusFixture();
@@ -1674,8 +1739,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     public async Task Opus_slice_is_decoded_to_exact_16k_wav_and_recovers_after_the_decoder_is_fixed()
     {
         Skip.IfNot(FfmpegAvailable(),
-            "CI waiver: GitHub-hosted ubuntu-latest in this workflow does not install FFmpeg; " +
-            "the deterministic fake-decoder tests below still exercise cache, offsets and concurrency");
+            "A real Ogg Opus decode requires FFmpeg on the test runner");
         var fixture = OpusFixture();
         var store = Store();
         await store.BeginAsync(_user, fixture.Request);
@@ -2042,21 +2106,70 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     private static Fixture OpusFixture() => Fixture.Create(audioSamples: 1600, audio: TinyOpus(),
         audioFormat: "opus");
 
+    private static Fixture OpusV2Fixture()
+    {
+        var fixture = Fixture.Create(audioSamples: 1_600, audio: OggOpusTestData.Timed(),
+            audioFormat: "opus");
+        return RewriteInput(fixture, input =>
+        {
+            var recording = input["recordings"]!.AsArray()[0]!.AsObject();
+            recording["schemaVersion"] = 2;
+            var chunk = AudioChunk(input);
+            chunk["codec"] = "opus";
+            chunk["container"] = "ogg";
+            chunk["sampleRateHz"] = 16_000;
+            chunk["channels"] = 1;
+            chunk["bitrateBps"] = 24_000;
+            chunk["encoderVersion"] = "test-libopus-v1";
+            chunk["sampleOffsetSamples"] = 0;
+            chunk["preSkip48kSamples"] = 312;
+            chunk["granulePosition48kSamples"] = 5_112;
+            chunk["tailPadding48kSamples"] = 648;
+            chunk["sha256"] = Hash(fixture.Content[^1]);
+        });
+    }
+
     private static byte[] TinyOpus() => OggOpusTestData.TinyOpus();
 
-    private static Fixture RewriteInput(Fixture fixture, Action<JsonObject> edit)
+    private static Fixture RewriteInput(Fixture fixture, Action<JsonObject> edit,
+        Guid? newVersionId = null)
     {
         var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        if (newVersionId.HasValue)
+            input["id"] = newVersionId.Value.ToString("D");
         edit(input);
         var inputJson = input.ToJsonString(Json);
         var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        if (newVersionId.HasValue)
+            manifest["versionId"] = newVersionId.Value.ToString("D");
+        var files = manifest["files"]!.AsArray();
+        var content = fixture.Content.ToList();
+        foreach (var recording in input["recordings"]!.AsArray())
+        {
+            var recordingId = recording!["id"]!.GetValue<string>();
+            var path = $"recordings/{recordingId}/manifest.json";
+            var fileIndex = -1;
+            for (var index = 0; index < files.Count; index++)
+            {
+                if (files[index]?["path"]?.GetValue<string>() != path) continue;
+                fileIndex = index;
+                break;
+            }
+            Assert.True(fileIndex >= 0, $"Recording manifest not found for {recordingId}");
+            var recordingBytes = Encoding.UTF8.GetBytes(recording.ToJsonString(Json));
+            content[fileIndex] = recordingBytes;
+            files[fileIndex]!["sha256"] = Hash(recordingBytes);
+            files[fileIndex]!["sizeBytes"] = recordingBytes.Length;
+        }
         manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
         return fixture with
         {
             Request = fixture.Request with
             {
+                VersionId = newVersionId ?? fixture.Request.VersionId,
                 InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
-            }
+            },
+            Content = content
         };
     }
 

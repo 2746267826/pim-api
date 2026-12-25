@@ -124,6 +124,15 @@ def test_removed_parameter_cannot_be_combined_with_canonical_argument():
     assert wire["structuredContent"]["parameter"] == "from_time"
 
 
+def test_removed_parameter_mapping_is_scoped_to_the_published_tool():
+    assert s._REMOVED_PARAMETERS_BY_TOOL["get_task_by_id"] == {"task_id": "taskId"}
+    assert s._REMOVED_PARAMETERS_BY_TOOL["get_report"] == {"report_id": "reportId"}
+    assert s._REMOVED_PARAMETERS_BY_TOOL["get_ai_requests"] == {"from_time": "fromTime"}
+    assert "report_id" not in s._REMOVED_PARAMETERS_BY_TOOL["get_task_by_id"]
+    assert "task_id" not in s._REMOVED_PARAMETERS_BY_TOOL["get_report"]
+    assert "file_id" not in s._REMOVED_PARAMETERS_BY_TOOL["get_ai_requests"]
+
+
 def test_http_app_filters_sdk_logs_that_include_session_headers(caplog):
     s._build_http_app()
     manager = logging.getLogger("mcp.server.streamable_http_manager")

@@ -366,6 +366,83 @@ public sealed class McpBugBoundaryTests
     }
 
     [Theory]
+    [InlineData("create_event")]
+    [InlineData("update_event")]
+    [InlineData("delete_event")]
+    public void OutlookWritebackProjection_HidesProviderIdentifiersAndKeepsReceiptFields(string toolName)
+    {
+        var response = JsonNode.Parse("""
+        {
+          "code": 0,
+          "data": {
+            "id": "local-event",
+            "outlookEventId": "graph-event",
+            "outlookCalendarBindingId": "binding-id",
+            "outlookChangeKey": "change-key",
+            "graphEventId": "graph-event-alias",
+            "changeKey": "change-key-alias",
+            "@odata.etag": "W/\"raw-etag\"",
+            "outlookEtag": "W/\"etag\"",
+            "clientOperationId": "operation-id",
+            "requiresConfirmation": false,
+            "undoAvailable": true,
+            "latestEvent": { "outlookEventId": "nested-graph-event" }
+          }
+        }
+        """)!;
+
+        var projected = McpToolResponseProjection.Apply(toolName, response)!;
+        var data = projected["data"]!.AsObject();
+
+        foreach (var name in new[]
+        {
+            "outlookEventId", "outlookCalendarBindingId", "outlookChangeKey",
+            "graphEventId", "changeKey", "@odata.etag"
+        })
+            Assert.Null(data[name]);
+
+        Assert.Null(data["latestEvent"]!["outlookEventId"]);
+        Assert.Equal("local-event", data["id"]!.GetValue<string>());
+        Assert.Equal("W/\"etag\"", data["outlookEtag"]!.GetValue<string>());
+        Assert.Equal("operation-id", data["clientOperationId"]!.GetValue<string>());
+        Assert.True(data["undoAvailable"]!.GetValue<bool>());
+        Assert.False(data["requiresConfirmation"]!.GetValue<bool>());
+
+        Assert.Equal("graph-event", response["data"]!["outlookEventId"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("create_event")]
+    [InlineData("update_event")]
+    [InlineData("delete_event")]
+    public void OutlookWritebackProjection_HidesProviderIdentifiersFromConflictDetails(string toolName)
+    {
+        var response = JsonNode.Parse("""
+        {
+          "code": 409,
+          "error": "HTTP 409",
+          "latestEvent": { "outlookEventId": "graph-event", "outlookEtag": "W/\"latest\"" },
+          "details": {
+            "data": {
+              "latestEvent": { "outlookCalendarBindingId": "binding-id", "changeKey": "change-key" },
+              "outlookEventId": "graph-event"
+            }
+          },
+          "latestEtag": "W/\"latest\""
+        }
+        """)!;
+
+        var projected = McpToolResponseProjection.Apply(toolName, response)!;
+
+        Assert.Null(projected["latestEvent"]!["outlookEventId"]);
+        Assert.Equal("W/\"latest\"", projected["latestEvent"]!["outlookEtag"]!.GetValue<string>());
+        Assert.Null(projected["details"]!["data"]!["outlookEventId"]);
+        Assert.Null(projected["details"]!["data"]!["latestEvent"]!["outlookCalendarBindingId"]);
+        Assert.Null(projected["details"]!["data"]!["latestEvent"]!["changeKey"]);
+        Assert.Equal("W/\"latest\"", projected["latestEtag"]!.GetValue<string>());
+    }
+
+    [Theory]
     [InlineData("get_mobile_timeline")]
     [InlineData("get_pc_summary")]
     public void Projection_NeverTransformsErrors(string name)

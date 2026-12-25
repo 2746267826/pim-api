@@ -490,8 +490,7 @@ public sealed class NoteDerivedService(
             List<NoteAsrStep> expectedSteps;
             try
             {
-                expectedSteps = NoteAsrPlan.Build(version,
-                    asr.SamplesPerCall > 0 ? asr.SamplesPerCall : NoteAsrPlan.SamplesPerCall);
+                expectedSteps = NoteAsrPlan.BuildPersistedPlan(version, asr);
             }
             catch (DomainException error)
             {
@@ -516,7 +515,8 @@ public sealed class NoteDerivedService(
                     actual.SourceOffset != expected.SourceOffset ||
                     actual.RecordingOffset != expected.RecordingOffset ||
                     actual.TimelineOffset != expected.TimelineOffset ||
-                    actual.Samples != expected.Samples)
+                    actual.Samples != expected.Samples ||
+                    !NoteAsrPlan.SameSources(actual, expected))
                     issues.Add(new("asr_segment_plan_mismatch",
                         "ASR 片段身份、来源文件、偏移或样本范围与固定材料重建计划不一致",
                         actual.Path, StepKey: $"asr:{actual.Index:D5}"));
@@ -556,7 +556,8 @@ public sealed class NoteDerivedService(
                     }
                     transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId, step.RecordingSegment,
                         step.ChunkIndex, step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples,
-                        proof.ResultText, null, proof.Id, proof.ReceiptKind, proof.ProviderHandle));
+                        proof.ResultText, null, proof.Id, proof.ReceiptKind, proof.ProviderHandle,
+                        step.RecordingOffset, step.TimelineOffset, NoteAsrPlan.ToSourceSpans(step)));
                     continue;
                 }
                 if (attempt.Status != "Succeeded" || attempt.LogId is null)
@@ -586,23 +587,24 @@ public sealed class NoteDerivedService(
                 var audio = storedAudio[0];
                 var expectedName = $"segment-{step.Index + 1:D5}.wav";
                 if (audio.Name != expectedName || audio.Format != "wav" ||
-                    audio.SizeBytes != 44 + step.Samples * 2 || audio.ObjectKey is null)
+                    audio.SizeBytes != 44 + step.Samples * 2 ||
+                    step.ProviderAudioSha256 is { } providerSha && providerSha != audio.Sha256)
                 {
-                    issues.Add(new("asr_audio_mismatch", "ASR 原音频名称、格式、样本大小或保存引用不一致",
+                    issues.Add(new("asr_audio_mismatch", "ASR 请求音频名称、格式、样本大小或 SHA-256 不一致",
                         step.Path, StepKey: $"asr:{step.Index:D5}"));
                     continue;
                 }
                 try
                 {
-                    var expectedBytes = await materials.ReadAudioSliceAsync(owner, version.Upload.VersionId,
-                        step.FileIndex, step.SourceOffset, step.Samples, ct,
+                    var expectedBytes = await materials.ReadAudioRangeAsync(owner, version.Upload.VersionId,
+                        NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, ct,
                         NoteAsrPlan.BudgetOrDefault(asr.SamplesPerCall));
                     var expectedHash = Convert.ToHexString(SHA256.HashData(expectedBytes)).ToLowerInvariant();
                     if (expectedBytes.Length != audio.SizeBytes ||
                         !string.Equals(expectedHash, audio.Sha256, StringComparison.Ordinal))
                     {
                         issues.Add(new("asr_audio_fingerprint_mismatch",
-                            "ASR 保存的片段摘要与固定材料重新读取的真实片段不一致",
+                            "ASR 请求片段摘要与固定材料重新生成的真实片段不一致",
                             step.Path, StepKey: $"asr:{step.Index:D5}"));
                         continue;
                     }
@@ -616,7 +618,9 @@ public sealed class NoteDerivedService(
                 }
                 transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId, step.RecordingSegment,
                     step.ChunkIndex, step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples,
-                    receipt.ResponseText, receipt.Id));
+                    receipt.ResponseText, receipt.Id, RecordingOffsetSamples: step.RecordingOffset,
+                    TimelineOffsetSamples: step.TimelineOffset,
+                    SourceSpans: NoteAsrPlan.ToSourceSpans(step)));
             }
             if (asr.Steps.Count == 0)
                 issues.Add(new("asr_segment_missing", "ASR 任务没有可核对片段"));

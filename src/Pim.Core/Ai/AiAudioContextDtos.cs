@@ -20,7 +20,10 @@ public sealed record AiAudioContextInput(
     long SourceOffsetSamples,
     long Samples,
     string SourcePath,
-    byte[] Bytes)
+    byte[] Bytes,
+    long RecordingOffsetSamples = 0,
+    long TimelineOffsetSamples = 0,
+    IReadOnlyList<Pim.Core.Notes.NoteAsrSourceSpanDto>? SourceSpans = null)
 {
     public override string ToString() =>
         $"AiAudioContextInput {{ Name = {Name}, OwnerId = {OwnerId}, NoteId = {NoteId}, " +

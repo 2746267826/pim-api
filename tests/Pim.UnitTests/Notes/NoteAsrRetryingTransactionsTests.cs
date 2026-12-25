@@ -207,6 +207,32 @@ public sealed class NoteAsrRetryingTransactionsTests
         }
     }
 
+    [Fact]
+    public async Task Evidence_write_rejects_duplicate_coverage_properties_as_bad_request()
+    {
+        var owner = Guid.NewGuid();
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase("asr-evidence-duplicate-coverage-" + owner.ToString("N"))
+            .Options;
+        try
+        {
+            await using var db = new PimDbContext(options, new FixedUser(owner));
+            var seed = await SeedInMemoryAsync(db, owner);
+            var service = new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner));
+
+            var error = await Assert.ThrowsAsync<DomainException>(() =>
+                service.WriteAsync(owner, seed.AttemptId, 0, "batch", "duplicate-coverage",
+                    "synthetic transcript", "{\"segment\":0,\"segment\":1}", true, default));
+
+            Assert.Equal(40001, error.ErrorCode);
+            Assert.Empty(await db.NoteAsrSegmentEvidence.ToListAsync());
+        }
+        finally
+        {
+            CleanupStorage(owner);
+        }
+    }
+
     private static NoteAsrBatchService Service(PimDbContext db, Guid owner, SyntheticBatchFactory factory) =>
         new(db, new FixedUser(owner), Tasks(owner), Materials(owner),
             new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner)),
@@ -301,6 +327,7 @@ public sealed class NoteAsrRetryingTransactionsTests
         var state = await tasks.CreateAsync(owner, request, material.Version,
             NoteAsrPlan.Build(material.Version, NoteAsrPlan.SamplesPerCall), route, "batch",
             NoteAsrPlan.SamplesPerCall, CancellationToken.None);
+        state = await PersistProviderAudioAsync(owner, state);
         await tasks.UpdateAsync(owner, taskId, current =>
         {
             current.AttemptId = attemptId;
@@ -352,6 +379,7 @@ public sealed class NoteAsrRetryingTransactionsTests
         var state = await tasks.CreateAsync(owner, request, material.Version,
             NoteAsrPlan.Build(material.Version, NoteAsrPlan.SamplesPerCall), route, "batch",
             NoteAsrPlan.SamplesPerCall, CancellationToken.None);
+        state = await PersistProviderAudioAsync(owner, state);
         await tasks.UpdateAsync(owner, taskId, current =>
         {
             current.AttemptId = attemptId;
@@ -361,11 +389,39 @@ public sealed class NoteAsrRetryingTransactionsTests
             "mimo-v2.6-pro", prompt.Text, state.Steps);
     }
 
+    private static async Task<NoteAsrState> PersistProviderAudioAsync(Guid owner, NoteAsrState state)
+    {
+        var materials = Materials(owner);
+        var hashes = new Dictionary<int, string>();
+        foreach (var step in state.Steps)
+        {
+            var bytes = await materials.ReadAudioRangeAsync(owner, state.Request.VersionId,
+                NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, CancellationToken.None,
+                NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall));
+            hashes.Add(step.Index, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+        }
+        var tasks = Tasks(owner);
+        await tasks.UpdateAsync(owner, state.Request.TaskId, current =>
+        {
+            foreach (var step in current.Steps)
+            {
+                step.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                step.ProviderAudioSha256 = hashes[step.Index];
+                step.DecoderVersion = NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step));
+                step.Current.ProviderAudioFormat = step.ProviderAudioFormat;
+                step.Current.ProviderAudioSha256 = step.ProviderAudioSha256;
+                step.Current.DecoderVersion = step.DecoderVersion;
+            }
+        }, CancellationToken.None);
+        return await tasks.ReadAsync(owner, state.Request.TaskId, CancellationToken.None);
+    }
+
     private static async Task<(NoteMaterialVersionDto Version, List<byte[]> Content)> SeedMaterialAsync(Guid owner)
     {
         var versionId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var recordingId = Guid.NewGuid();
+        var secondRecordingId = Guid.NewGuid();
         const string text = "synthetic retry transaction fixture";
         var noteJson = JsonSerializer.Serialize(new
         {
@@ -377,38 +433,46 @@ public sealed class NoteAsrRetryingTransactionsTests
         {
             id = recordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1,
             noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1, problem = (string?)null,
-            chunks = new[]
-            {
-                new { segment = 1, index = 1, samples = 160 },
-                new { segment = 1, index = 2, samples = 160 }
-            }
+            chunks = new[] { new { segment = 1, index = 1, samples = 160 } }
+        }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var secondRecordingJson = JsonSerializer.Serialize(new
+        {
+            id = secondRecordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1,
+            noteId = noteId.ToString("D"), phase = "Completed", currentSegment = 1, problem = (string?)null,
+            chunks = new[] { new { segment = 1, index = 1, samples = 160 } }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         using var noteDoc = JsonDocument.Parse(noteJson);
         using var recordingDoc = JsonDocument.Parse(recordingJson);
+        using var secondRecordingDoc = JsonDocument.Parse(secondRecordingJson);
         var inputJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1, id = versionId.ToString("D"), createdAtMillis = 1,
-            note = noteDoc.RootElement.Clone(), recordings = new[] { recordingDoc.RootElement.Clone() }
+            note = noteDoc.RootElement.Clone(), recordings = new[]
+            { recordingDoc.RootElement.Clone(), secondRecordingDoc.RootElement.Clone() }
         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var chunks = new[] { SyntheticWav(160, 2_000), SyntheticWav(160, 8_000) };
         var content = new List<byte[]>
         {
             Encoding.UTF8.GetBytes(noteJson), Encoding.UTF8.GetBytes(text),
-            Encoding.UTF8.GetBytes(recordingJson), chunks[0], chunks[1]
+            Encoding.UTF8.GetBytes(recordingJson), chunks[0],
+            Encoding.UTF8.GetBytes(secondRecordingJson), chunks[1]
         };
         var paths = new[]
         {
             "note.json", "document.md", $"recordings/{recordingId:D}/manifest.json",
             $"recordings/{recordingId:D}/s0001-c000001.wav",
-            $"recordings/{recordingId:D}/s0001-c000002.wav"
+            $"recordings/{secondRecordingId:D}/manifest.json",
+            $"recordings/{secondRecordingId:D}/s0001-c000001.wav"
         };
-        var kinds = new[] { "Document", "Markdown", "RecordingManifest", "AudioChunk", "AudioChunk" };
+        var kinds = new[] { "Document", "Markdown", "RecordingManifest", "AudioChunk", "RecordingManifest", "AudioChunk" };
         var files = paths.Select((path, index) => new
         {
             path, kind = kinds[index], sha256 = Hash(content[index]), sizeBytes = content[index].Length,
-            blockId = (string?)null, recordingId = index >= 2 ? recordingId.ToString("D") : null,
-            segment = index >= 3 ? (int?)1 : null, chunkIndex = index >= 3 ? (int?)(index - 2) : null,
-            samples = index >= 3 ? (long?)160 : null
+            blockId = (string?)null, recordingId = index is >= 2 and <= 3
+                ? recordingId.ToString("D") : index >= 4 ? secondRecordingId.ToString("D") : null,
+            segment = index is 3 or 5 ? (int?)1 : null,
+            chunkIndex = index is 3 or 5 ? (int?)1 : null,
+            samples = index is 3 or 5 ? (long?)160 : null
         }).ToArray();
         var manifestJson = JsonSerializer.Serialize(new
         {

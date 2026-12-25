@@ -319,12 +319,24 @@ public sealed class NoteDerivedJob(
 
         // The durable attempt is marked Running before the only possible external send.
         var claimedSend = false;
+        var providerAudioDigests = prepared.Audio.ToDictionary(
+            audio => audio.Name, audio => audio.Sha256, StringComparer.Ordinal);
         await tasks.UpdateTaskAsync(owner, taskId, current =>
         {
             var stored = current.Steps.Single(x => x.Key == step.Key);
             if (stored.Current.RequestId != requestId)
                 throw new InvalidDataException("Derived attempt changed during execution");
             if (current.StopRequested || stored.Current.Status != "Queued") return;
+            if (providerAudioDigests.Count > 0)
+            {
+                var input = current.Plan.Input with
+                {
+                    Audio = BindProviderAudioDigests(current.Plan.Input.Audio, providerAudioDigests)
+                };
+                current.Plan = current.Plan with { Input = input };
+                foreach (var plannedStep in current.Steps)
+                    plannedStep.Audio = BindProviderAudioDigests(plannedStep.Audio, providerAudioDigests);
+            }
             stored.InputCharacters = prepared.InputCharacters;
             stored.Current.Status = "Running";
             claimedSend = true;
@@ -894,9 +906,12 @@ public sealed class NoteDerivedJob(
             byte[] bytes;
             try
             {
-                bytes = await materials.ReadAudioSliceAsync(state.Owner, state.Request.VersionId,
-                    audio.FileIndex, audio.SourceOffsetSamples, audio.Samples, ct,
-                    NoteDerivedAudioContext.MaxSamplesPerSlice);
+                bytes = audio.SourceSpans is { Count: > 0 } sourceSpans
+                    ? await materials.ReadAudioRangeAsync(state.Owner, state.Request.VersionId,
+                        sourceSpans, 0, audio.Samples, ct, NoteDerivedAudioContext.MaxSamplesPerSlice)
+                    : await materials.ReadAudioSliceAsync(state.Owner, state.Request.VersionId,
+                        audio.FileIndex, audio.SourceOffsetSamples, audio.Samples, ct,
+                        NoteDerivedAudioContext.MaxSamplesPerSlice);
             }
             catch (DomainException error)
             {
@@ -915,6 +930,11 @@ public sealed class NoteDerivedJob(
                     "固定原始录音片段实际大小与计划不一致，未发送音频上下文",
                     stepKey, audio.Path));
             var digest = Digest(bytes);
+            if (audio.Sha256 is { } expectedSha256 &&
+                !string.Equals(expectedSha256, digest, StringComparison.Ordinal))
+                return new([], Issue("audio_context_fingerprint_mismatch",
+                    "固定录音片段摘要与实际 Provider WAV 不一致，未发送音频上下文",
+                    stepKey, audio.Path));
             total = checked(total + bytes.Length);
             if (total > NoteDerivedAudioContext.MaxBytes)
                 return new([], Issue("audio_context_too_large",
@@ -923,9 +943,32 @@ public sealed class NoteDerivedJob(
             items.Add(new AiAudioContextInput(audio.Name, "audio/wav", audio.SourceSha256,
                 digest, bytes.Length, state.Owner, state.NoteId, state.Request.VersionId,
                 audio.RecordingId, audio.RecordingSegment, audio.ChunkIndex, audio.FileIndex,
-                audio.SourceOffsetSamples, audio.Samples, audio.Path, bytes));
+                audio.SourceOffsetSamples, audio.Samples, audio.Path, bytes,
+                audio.RecordingOffsetSamples, audio.TimelineOffsetSamples, audio.SourceSpans));
         }
         return new(items, null);
+    }
+
+    private static IReadOnlyList<NoteDerivedAudioInput> BindProviderAudioDigests(
+        IReadOnlyList<NoteDerivedAudioInput> planned,
+        IReadOnlyDictionary<string, string> providerAudioDigests)
+    {
+        if (planned.Count == 0) return planned;
+        var result = new NoteDerivedAudioInput[planned.Count];
+        for (var index = 0; index < planned.Count; index++)
+        {
+            var audio = planned[index];
+            if (!providerAudioDigests.TryGetValue(audio.Name, out var digest))
+            {
+                result[index] = audio;
+                continue;
+            }
+            if (audio.Sha256 is { } expected && expected != digest)
+                throw new InvalidDataException(
+                    "Derived provider audio digest changed after its fixed source was verified");
+            result[index] = audio with { Sha256 = digest };
+        }
+        return result;
     }
 
     private async Task<NoteDerivedIssueDto?> AudioContextDeniedAsync(NoteDerivedTaskState state,
@@ -1500,7 +1543,7 @@ public sealed class NoteDerivedJob(
             state.InputSha256,
             state.ManifestSha256,
             state.Plan.PlanVersion,
-            NoteDerivedPrompts.PromptVersion,
+            NoteDerivedPrompts.PromptVersionForPlan(state.Plan.PlanVersion),
             receipt.Id,
             state.Request.Consent.ModelId,
             state.Request.Consent.ModelRevision,

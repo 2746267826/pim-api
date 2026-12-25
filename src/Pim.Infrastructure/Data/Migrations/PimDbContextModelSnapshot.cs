@@ -723,6 +723,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
 
+                    b.Property<int>("BatchConcurrencyLimit")
+                        .HasColumnType("integer")
+                        .HasColumnName("batch_concurrency_limit");
+
+                    b.Property<string>("LastDispatchGroup")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("last_dispatch_group");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasMaxLength(120)
@@ -740,6 +749,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("revision");
 
+                    b.Property<Guid>("SchedulingRevision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid")
+                        .HasColumnName("scheduling_revision");
+
+                    b.Property<int>("StandardConcurrencyLimit")
+                        .HasColumnType("integer")
+                        .HasColumnName("standard_concurrency_limit");
+
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("updated_at");
@@ -749,7 +767,82 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.HasIndex("NormalizedName")
                         .IsUnique();
 
-                    b.ToTable("ai_provider_connections");
+                    b.ToTable("ai_provider_connections", t =>
+                    {
+                        t.HasCheckConstraint("CK_ai_provider_connections_batch_concurrency_limit_positive", "batch_concurrency_limit > 0");
+                        t.HasCheckConstraint("CK_ai_provider_connections_standard_concurrency_limit_positive", "standard_concurrency_limit > 0");
+                    });
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiProviderDispatchLeaseEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("ConnectionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("connection_id");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("DispatchGroup")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("dispatch_group");
+
+                    b.Property<int>("LeaseDurationSeconds")
+                        .HasColumnType("integer")
+                        .HasColumnName("lease_duration_seconds");
+
+                    b.Property<DateTimeOffset?>("LeaseExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("lease_expires_at");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("kind");
+
+                    b.Property<Guid?>("RequestLogId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("request_log_id");
+
+                    b.Property<string>("RequestKey")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("request_key");
+
+                    b.Property<Guid>("SchedulingRevision")
+                        .HasColumnType("uuid")
+                        .HasColumnName("scheduling_revision");
+
+                    b.Property<DateTimeOffset?>("ReleasedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("released_at");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("status");
+
+                    b.HasKey("Id");
+                    b.HasIndex("ConnectionId", "Kind", "Status", "CreatedAt", "Id");
+                    b.HasIndex("ConnectionId", "RequestKey").IsUnique();
+                    b.HasIndex("RequestLogId");
+                    b.HasIndex("Status", "LeaseExpiresAt");
+                    b.ToTable("ai_provider_dispatch_leases");
                 });
 
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiProviderSettingEntity", b =>
@@ -10536,6 +10629,20 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.HasOne("Pim.Infrastructure.Data.Entities.AiProviderConnectionEntity", null)
                         .WithMany()
                         .HasForeignKey("ProviderConnectionId")
+                        .OnDelete(DeleteBehavior.SetNull);
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.AiProviderDispatchLeaseEntity", b =>
+                {
+                    b.HasOne("Pim.Infrastructure.Data.Entities.AiProviderConnectionEntity", null)
+                        .WithMany()
+                        .HasForeignKey("ConnectionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Pim.Infrastructure.Data.Entities.AiRequestLogEntity", null)
+                        .WithMany()
+                        .HasForeignKey("RequestLogId")
                         .OnDelete(DeleteBehavior.SetNull);
                 });
 

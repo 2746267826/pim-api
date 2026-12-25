@@ -99,6 +99,24 @@ describe('原生笔记本机草稿存储', () => {
     })
   })
 
+  it('保存失败后重开仍保留录音块的顺序和身份', () => {
+    const audio: MaterialDraftBlock = {
+      kind: 'audio',
+      id: 'audio-block-1',
+      recordingId: 'recording-1',
+    }
+    const saved = saveNoteDraft(scope, snapshot('录音草稿', [markdown, audio, newInk]), undefined, now)
+    expect(saved.ok).toBe(true)
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+
+    const restored = restoreStoredBlocks(loaded.draft, [])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks.map((block) => block.id)).toEqual(['text-1', 'audio-block-1', 'ink-new'])
+    expect(restored.blocks[1]).toEqual(audio)
+  })
+
   it('不同 owner 或不同 server 的草稿互不可见', () => {
     saveNoteDraft(scope, snapshot('owner-a 的草稿'), undefined, now)
     const otherOwner = { ...scope, ownerId: 'owner-b' }

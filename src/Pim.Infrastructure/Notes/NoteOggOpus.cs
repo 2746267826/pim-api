@@ -14,22 +14,28 @@ internal static class NoteOggOpus
     // Ogg's maximum page is 27 header bytes + 255 lacing values + 255 * 255 body bytes.
     internal const int MaxPageBytes = 27 + 255 + 255 * 255;
 
-    internal static void Validate(ReadOnlySpan<byte> bytes, long expectedSamples)
+    internal static NoteOggOpusInfo Validate(ReadOnlySpan<byte> bytes, long expectedSamples,
+        bool requireTimingMetadata = false)
     {
         var validator = new Validator();
         validator.Write(bytes);
-        validator.Complete(expectedSamples);
+        return validator.Complete(expectedSamples, requireTimingMetadata);
     }
+
+    internal sealed record NoteOggOpusInfo(ushort PreSkip48kSamples, uint InputSampleRateHz,
+        ulong GranulePosition48kSamples, ulong? TailPadding48kSamples);
 
     internal sealed class Validator
     {
         private const int HeaderBytes = 27;
         private readonly byte[] _pending = new byte[MaxPageBytes];
+        private readonly byte[] _audioPacketHeader = new byte[2];
         private int _pendingLength;
         private int _pageIndex;
         private uint _serial;
         private uint _sequence;
         private ushort _preSkip;
+        private uint _inputSampleRateHz;
         private ulong _lastGranule;
         private bool _sawHead;
         private bool _sawTags;
@@ -39,6 +45,8 @@ internal static class NoteOggOpus
         private bool _tagsOpen;
         private OpusTagsReader? _tags;
         private long _audioPacketBytes;
+        private int _audioPacketHeaderLength;
+        private ulong _codedSamples48k;
         private bool _complete;
 
         internal void Write(ReadOnlySpan<byte> bytes)
@@ -57,7 +65,7 @@ internal static class NoteOggOpus
             }
         }
 
-        internal void Complete(long expectedSamples)
+        internal NoteOggOpusInfo Complete(long expectedSamples, bool requireTimingMetadata = false)
         {
             if (_complete) throw Invalid("Ogg Opus 录音已结束");
             ProcessPages();
@@ -72,6 +80,19 @@ internal static class NoteOggOpus
             var sourceSamples = _lastGranule - _preSkip;
             if (sourceSamples % 3 != 0 || sourceSamples / 3 != (ulong)expectedSamples)
                 throw Invalid($"Ogg Opus 录音包含 {sourceSamples / 3} 个样本，与材料清单声明的 {expectedSamples} 个不一致");
+            ulong? tailPadding = null;
+            if (requireTimingMetadata)
+            {
+                // OpusHead's original-input-rate field is informational and may describe
+                // the encoder's internal 48 kHz input. The manifest records the authoritative
+                // 16 kHz capture rate independently.
+                if (_codedSamples48k < _lastGranule)
+                    throw Invalid("新录音 Opus granule 位置超出编码样本范围");
+                var padding = _codedSamples48k - _lastGranule;
+                if (padding > 5_760) throw Invalid("新录音 Opus 末尾 padding 超出 120 毫秒");
+                tailPadding = padding;
+            }
+            return new(_preSkip, _inputSampleRateHz, _lastGranule, tailPadding);
         }
 
         private void ProcessPages()
@@ -206,13 +227,21 @@ internal static class NoteOggOpus
                     }
                     else
                     {
+                        var headerTake = Math.Min(_audioPacketHeader.Length - _audioPacketHeaderLength,
+                            length);
+                        segment[..headerTake].CopyTo(
+                            _audioPacketHeader.AsSpan(_audioPacketHeaderLength, headerTake));
+                        _audioPacketHeaderLength += headerTake;
                         _audioPacketBytes = checked(_audioPacketBytes + length);
                         if (length < 255)
                         {
                             if (_audioPacketBytes <= 0)
                                 throw Invalid("Ogg Opus 录音包含空音频数据包");
+                            if (TryPacketSamples48k(out var packetSamples))
+                                _codedSamples48k = checked(_codedSamples48k + packetSamples);
                             _sawAudio = true;
                             _audioPacketBytes = 0;
+                            _audioPacketHeaderLength = 0;
                             completedAudioPackets++;
                         }
                     }
@@ -240,6 +269,7 @@ internal static class NoteOggOpus
                 void StartAudioPacket()
                 {
                     _audioPacketBytes = 0;
+                    _audioPacketHeaderLength = 0;
                     packetIsTags = false;
                 }
             }
@@ -264,6 +294,7 @@ internal static class NoteOggOpus
                 head[9] != 1)
                 throw Invalid("Ogg 容器必须包含单声道 Opus 录音");
             _preSkip = BinaryPrimitives.ReadUInt16LittleEndian(head.Slice(10, 2));
+            _inputSampleRateHz = BinaryPrimitives.ReadUInt32LittleEndian(head.Slice(12, 4));
             var family = head[18];
             if (family == 0)
             {
@@ -281,6 +312,38 @@ internal static class NoteOggOpus
                 return;
             }
             throw Invalid("Ogg Opus 录音的 Mapping Family 不受支持");
+        }
+
+        private bool TryPacketSamples48k(out ulong samples)
+        {
+            samples = 0;
+            if (_audioPacketHeaderLength == 0) return false;
+            var toc = _audioPacketHeader[0];
+            var configuration = toc >> 3;
+            var frameSamples = configuration switch
+            {
+                < 12 => (configuration & 3) switch
+                {
+                    0 => 480,
+                    1 => 960,
+                    2 => 1_920,
+                    _ => 2_880
+                },
+                < 16 => (configuration & 1) == 0 ? 480 : 960,
+                _ => 120 << (configuration & 3)
+            };
+            var frameCountCode = toc & 3;
+            var frameCount = frameCountCode switch
+            {
+                0 => 1,
+                1 or 2 => 2,
+                3 when _audioPacketHeaderLength > 1 => _audioPacketHeader[1] & 0x3f,
+                _ => 0
+            };
+            var packetSamples = frameSamples * frameCount;
+            if (frameCount is < 1 or > 48 || packetSamples > 5_760) return false;
+            samples = (ulong)packetSamples;
+            return true;
         }
 
         private sealed class OpusTagsReader

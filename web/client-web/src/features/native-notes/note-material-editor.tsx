@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { Camera, Download, ImagePlus, PenLine, Plus, RotateCcw, Save, Trash2 } from 'lucide-react'
-import { Button, Card, InlineAlert, Input, Label, PageHeader, Skeleton, StatusBadge, Textarea } from '@/components/ui'
+import { Download, ImagePlus, RotateCcw, Save } from 'lucide-react'
+import { Button, Card, InlineAlert, Input, Label, PageHeader, Skeleton, StatusBadge } from '@/components/ui'
 import { formatTime } from '@/lib/datetime'
 import { ApiError } from '@/api/client'
 import { revealInScrollContainer } from '@/lib/scroll-container'
@@ -15,14 +15,13 @@ import {
   type NoteMaterialVersion,
   type NoteMaterialUpload,
   type ParsedNoteMaterial,
-  type SupportedPhotoMime,
 } from './material-model'
 import type { NativeNotesClient } from './api'
 import { loadTranscriptSource } from './transcript-source'
 import { cacheNoteContent, cacheNoteTranscript } from '@/features/search/local-note-search'
 import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
-import { InkCanvasEditor } from './ink-canvas-editor'
+import { ContinuousMaterialEditor, type ContinuousMaterialEditorHandle } from './continuous-material-editor'
 import { exportAndroidNotePackage } from './material-package'
 import {
   firstNoteSearchTermPosition,
@@ -73,6 +72,8 @@ export interface NoteEditorSeed {
   legacyNotice?: string
 }
 
+export type EndWithoutSaveReason = 'unchanged' | 'empty'
+
 const EMPTY_TAGS: string[] = []
 
 export interface NoteEditorPaneProps {
@@ -93,7 +94,8 @@ export interface NoteEditorPaneProps {
   surroundingLayoutReady?: boolean
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   onDirtyChange?: (dirty: boolean) => void
-  onSaved: (upload: NoteMaterialUpload) => void
+  onSaved: (upload: NoteMaterialUpload, outcome?: 'save' | 'end') => void
+  onEnded?: (reason: EndWithoutSaveReason) => void
   onSaveFailed?: (noteId: string, reason: string) => void
   promoteInFlight: boolean
   promotingVersionId: string
@@ -123,7 +125,8 @@ interface LoadedEditorProps {
   api: NativeNotesClient
   showVersionDetails: boolean
   onDirtyChange?: (dirty: boolean) => void
-  onSaved: (upload: NoteMaterialUpload) => void
+  onSaved: (upload: NoteMaterialUpload, outcome?: 'save' | 'end') => void
+  onEnded?: (reason: EndWithoutSaveReason) => void
   onSaveFailed?: (noteId: string, reason: string) => void
   promoteInFlight: boolean
   promotingVersionId: string
@@ -171,6 +174,7 @@ export function NoteEditorPane({
   onSearchTargetStatus,
   onDirtyChange,
   onSaved,
+  onEnded,
   onSaveFailed,
   promoteInFlight,
   promotingVersionId,
@@ -324,6 +328,7 @@ export function NoteEditorPane({
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
+      onEnded={onEnded}
       onSaveFailed={onSaveFailed}
       promoteInFlight={promoteInFlight}
       promotingVersionId={promotingVersionId}
@@ -412,6 +417,7 @@ export function NoteEditorPane({
       showVersionDetails={showVersionDetails}
       onDirtyChange={updateDirty}
       onSaved={onSaved}
+      onEnded={onEnded}
       onSaveFailed={onSaveFailed}
       promoteInFlight={promoteInFlight}
       promotingVersionId={promotingVersionId}
@@ -541,6 +547,7 @@ function LoadedEditor({
   showVersionDetails,
   onDirtyChange,
   onSaved,
+  onEnded,
   onSaveFailed,
   promoteInFlight,
   promotingVersionId,
@@ -570,14 +577,14 @@ function LoadedEditor({
   const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
   const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
   const [inkPending, setInkPending] = useState(false)
+  const [continuousInkOpen, setContinuousInkOpen] = useState(false)
+  const [hasEditorContent, setHasEditorContent] = useState(initialBlocks.some((block) =>
+    block.kind !== 'markdown' || block.text.trim().length > 0))
   const [draftGate, setDraftGate] = useState<DraftGate>(initialDraftGate)
   const [draftStorageError, setDraftStorageError] = useState<NoteDraftStorageError | null>(null)
   const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
   const [draftOmittedCount, setDraftOmittedCount] = useState(initialRestoredDraft?.omittedAttachmentCount ?? 0)
   const [draftWritesPaused, setDraftWritesPaused] = useState(false)
-  const [inkEditor, setInkEditor] = useState<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
-  const inkEditorRef = useRef<{ id: string; ink: Record<string, unknown>; sessionId: string } | null>(null)
-  const inkSessionIdRef = useRef<string | null>(null)
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
   const draftSnapshotRef = useRef<NoteDraftSnapshot>({
@@ -591,17 +598,12 @@ function LoadedEditor({
   const draftWritesBlockedRef = useRef(false)
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
   const editGenerationRef = useRef(0)
+  const continuousEditorRef = useRef<ContinuousMaterialEditorHandle>(null)
   const recordEdit = useCallback(() => {
     editGenerationRef.current += 1
   }, [])
   const editable = !exporting && isCurrent && (!frozen || busy)
-  const editableRef = useRef(editable)
-  useEffect(() => {
-    editableRef.current = editable
-  }, [editable])
   const titleRef = useRef<HTMLInputElement>(null)
-  const blockRefs = useRef(new Map<string, HTMLTextAreaElement>())
-  const materialRefs = useRef(new Map<string, HTMLDivElement>())
   const editorSurfaceRef = useRef<HTMLDivElement>(null)
   const mobileActionDockRef = useRef<HTMLDivElement>(null)
   const [keyboardInset, setKeyboardInset] = useState(0)
@@ -799,21 +801,30 @@ function LoadedEditor({
         }
         const rawBlock = rememberedBlock ?? initialBlocks[targetIndex - 1]
         const block = rawBlock?.kind === 'markdown' ? rawBlock : null
-        const element = block ? blockRefs.current.get(block.id) : null
+        const element = block
+          ? editorSurfaceRef.current?.querySelector<HTMLElement>(
+            'textarea[data-pim-markdown-block-id="' + block.id + '"], [data-pim-markdown-block-id="' + block.id + '"]',
+          ) ?? null
+          : null
         if (!element) return false
+        const elementText = element instanceof HTMLTextAreaElement
+          ? element.value
+          : element.textContent ?? ''
         const found = noteSearchTextMatches(
-          element.value,
+          elementText,
           targetQuery,
         )
         finish(found ? 'found' : 'missing',
           found || !rememberedTargetBlockId ? null : '该处已更新')
         if (found && element) {
           setTargetBlockId(block!.id)
-          setTargetExcerpt(noteSearchExcerpt(element.value, targetQuery))
+          setTargetExcerpt(noteSearchExcerpt(elementText, targetQuery))
           focusElement(element)
+          const term = firstNoteSearchTermPosition(elementText, targetQuery)
+          if (term && (element instanceof HTMLTextAreaElement || element instanceof HTMLInputElement)) {
+            element.setSelectionRange(term.at, term.at + term.term.length)
+          }
           onTargetBlockResolved?.(block!.id)
-          const term = firstNoteSearchTermPosition(element.value, targetQuery)
-          if (term) element.setSelectionRange(term.at, term.at + term.term.length)
         } else if (!rememberedTargetBlockId) {
           revealAfterCommit(targetNoticeRef.current)
         }
@@ -923,7 +934,9 @@ function LoadedEditor({
     }
     const locate = (): boolean => {
       if (cancelled) return true
-      const element = materialRefs.current.get(materialBlockId)
+      const element = editorSurfaceRef.current?.querySelector<HTMLElement>(
+        '[data-material-block-id="' + materialBlockId + '"]',
+      ) ?? null
       if (!element) {
         attempts += 1
         if (attempts > 40) {
@@ -1181,7 +1194,7 @@ function LoadedEditor({
     }
   }, [persistOnUnmount])
   const canSubmit = !busy && !exporting && isCurrent &&
-    blocks.length > 0 && storageConsent && !inkEditor && !inkPending
+    (blocks.length > 0 || hasEditorContent) && storageConsent && !continuousInkOpen && !inkPending
   useEffect(() => {
     if (typeof window === 'undefined') return
     const viewport = window.visualViewport
@@ -1233,7 +1246,7 @@ function LoadedEditor({
     dirty,
     blocks,
     inkPending,
-    inkEditorOpen: Boolean(inkEditor),
+    inkEditorOpen: continuousInkOpen,
   })
   useUnsavedDraft(noteDrafts.text.active, noteDrafts.text.descriptor)
   useUnsavedDraft(noteDrafts.photos.active, noteDrafts.photos.descriptor)
@@ -1333,35 +1346,10 @@ function LoadedEditor({
   const isUploadSessionActive = (session: EditorUploadSession) =>
     uploadSessionRef.current === session && !session.controller.signal.aborted
 
-  function isInkSessionActive(sessionId: string) {
-    const session = uploadSessionRef.current
-    return inkSessionIdRef.current === sessionId && inkEditorRef.current?.sessionId === sessionId &&
-      editableRef.current && session !== null && !session.controller.signal.aborted &&
-      session.noteId === noteId && session.baseVersionId === baseVersionId
-  }
-
-  function openInkEditor(id: string, ink: Record<string, unknown>) {
-    const sessionId = createMaterialId()
-    inkSessionIdRef.current = sessionId
-    const next = { id, ink, sessionId }
-    inkEditorRef.current = next
-    setInkEditor(next)
-    setInkPending(false)
-  }
-
-  function closeInkEditor(sessionId: string) {
-    if (inkSessionIdRef.current !== sessionId) return
-    inkSessionIdRef.current = null
-    inkEditorRef.current = null
-    setInkEditor(null)
-    setInkPending(false)
-  }
-
   useEffect(() => {
     const controller = new AbortController()
     uploadSessionRef.current = { noteId, baseVersionId, controller }
     return () => {
-      inkSessionIdRef.current = null
       if (uploadSessionRef.current?.controller === controller) uploadSessionRef.current = null
       controller.abort()
     }
@@ -1377,19 +1365,35 @@ function LoadedEditor({
       ? '保存尚未确认完成。重试会继续核对同一次保存，不会另建一份。'
       : ''
 
-  async function save() {
-    if (busy || inkEditor || inkPending || !isCurrent || !blocks.length || !storageConsent) return
+  async function save(outcome: 'save' | 'end' = 'save'): Promise<boolean> {
+    if (busy || continuousInkOpen || inkPending || !isCurrent || !storageConsent) return false
+    let saveBlocks: MaterialDraftBlock[]
+    try {
+      saveBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
+    } catch (failure) {
+      setError(errorText(failure) + '。当前草稿仍保留在本页，未提交任何内容。')
+      return false
+    }
+    if (!saveBlocks.length) return false
+    setBlocks(saveBlocks)
     const submittedGeneration = editGenerationRef.current
     let session: EditorUploadSession
     try {
       session = requireUploadSession()
     } catch {
-      return
+      return false
     }
     setBusy(true)
     setError('')
     setMessage('')
-    persistDraftRef.current({ title, blocks, baseVersionId, folderId: folderId ?? null }, true)
+    const submittedSnapshot: NoteDraftSnapshot = {
+      title,
+      blocks: saveBlocks,
+      baseVersionId,
+      folderId: folderId ?? null,
+    }
+    draftSnapshotRef.current = submittedSnapshot
+    persistDraftRef.current(submittedSnapshot, true)
     draftWritesBlockedRef.current = true
     const savedAt = Date.now()
     try {
@@ -1404,14 +1408,14 @@ function LoadedEditor({
           noteCreatedAtMillis,
           noteUpdatedAtMillis: savedAt,
           createdAtMillis: savedAt,
-          blocks,
+          blocks: saveBlocks,
           recordings: preservedRecordings,
           preservedRecordings,
           preservedFiles,
           preserveSourceFiles: Boolean(baseVersionId),
           sourceInputJson,
         })
-        if (!isUploadSessionActive(session)) return
+        if (!isUploadSessionActive(session)) return false
         setFrozen(batch)
         setDirty(true)
       }
@@ -1433,7 +1437,7 @@ function LoadedEditor({
       const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
       if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
         const cleared = clearNoteDraftForSnapshot(draftScope,
-          { title, blocks, baseVersionId, folderId: folderId ?? null })
+          { title, blocks: saveBlocks, baseVersionId, folderId: folderId ?? null })
         if (cleared.ok) {
           markNoteDraftDiscarded(draftScope)
           draftRevisionRef.current = 0
@@ -1464,7 +1468,7 @@ function LoadedEditor({
           createdAt: new Date(noteCreatedAtMillis).toISOString(),
           updatedAt: normalizeServerInstant(upload.lastModifiedAt),
           uploadedAt: upload.createdAt,
-          blocks,
+          blocks: saveBlocks,
           summary: derivedSummary,
           overview: derivedOverview,
           tags: derivedTags,
@@ -1488,22 +1492,23 @@ function LoadedEditor({
           : '本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')
         setDirty(true)
         setBusy(false)
-        return
+        return false
       }
       setMessage(upload.hasConflict
         ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
         : '正文已同步。')
       setDirty(false)
       setTextDirty(false)
-      onSaved(upload)
+      onSaved(upload, outcome)
+      return true
     } catch (failure) {
-      if (!isUploadSessionActive(session)) return
+      if (!isUploadSessionActive(session)) return false
       draftWritesBlockedRef.current = false
       const reason = errorText(failure)
       const changedDuringUpload = editGenerationRef.current !== submittedGeneration
       const failureSnapshot = changedDuringUpload
         ? draftSnapshotRef.current
-        : { title, blocks, baseVersionId, folderId: folderId ?? null }
+        : submittedSnapshot
       persistDraftRef.current(failureSnapshot, true)
       setError(`${reason}。本次提交状态已保留，可在本页重试。`)
       onSaveFailed?.(noteId, reason)
@@ -1513,13 +1518,43 @@ function LoadedEditor({
         setVersionId(createMaterialId())
         setMessage('保存失败，但上传期间的新修改仍保留在页面中；请重新保存当前内容。')
       }
+      return false
     } finally {
       if (isUploadSessionActive(session)) setBusy(false)
     }
   }
 
+  async function finishSession() {
+    if (busy || continuousInkOpen || inkPending || !isCurrent) return
+    let currentBlocks: MaterialDraftBlock[]
+    try {
+      currentBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
+    } catch (failure) {
+      setError(errorText(failure) + '。当前正文仍保留在本页。')
+      return
+    }
+    const hasContent = currentBlocks.some((block) => block.kind !== 'markdown' || block.text.trim().length > 0)
+    if (!baseVersionId && !hasContent && !frozen) {
+      onEnded?.('empty')
+      return
+    }
+    if (!dirty && baseVersionId && !frozen) {
+      onEnded?.('unchanged')
+      return
+    }
+    if (!title.trim()) {
+      setError('请先填写笔记标题，再结束；当前正文仍保留在本页。')
+      return
+    }
+    if (!storageConsent) {
+      setError('结束前需要先确认保存到当前服务器；当前正文仍保留在本页。')
+      return
+    }
+    await save('end')
+  }
+
   async function exportPackage() {
-    if (busy || exporting || inkEditor || inkPending) return
+    if (busy || exporting || continuousInkOpen || inkPending) return
     let session: EditorUploadSession
     try {
       session = requireUploadSession()
@@ -1610,51 +1645,6 @@ function LoadedEditor({
     }
   }
 
-  async function addPhotos(files: FileList | null) {
-    if (!files?.length || !editable) return
-    let session: EditorUploadSession
-    try {
-      session = requireUploadSession()
-    } catch {
-      return
-    }
-    setError('')
-    const accepted: MaterialDraftBlock[] = []
-    for (const file of [...files]) {
-      if (file.type !== 'image/jpeg' && file.type !== 'image/png' && file.type !== 'image/webp') {
-        setError('Web 材料当前只接受 JPEG/PNG/WebP 照片。')
-        continue
-      }
-      if (file.size > 32 * 1024 * 1024) {
-        setError(`照片 ${file.name} 超过 32 MiB，未加入材料。`)
-        continue
-      }
-      accepted.push({
-        kind: 'photo',
-        id: createMaterialId(),
-        assetId: createMaterialId(),
-        mimeType: file.type as SupportedPhotoMime,
-        bytes: new Uint8Array(await file.arrayBuffer()),
-      })
-    }
-    if (!isUploadSessionActive(session)) return
-    if (accepted.length) {
-      recordEdit()
-      setBlocks((current) => [...current, ...accepted])
-      setDirty(true)
-    }
-  }
-
-  function editMarkdown(id: string, text: string) {
-    if (!editable) return
-    recordEdit()
-    setBlocks((current) => current.map((block) => block.id === id && block.kind === 'markdown'
-      ? { ...block, text }
-      : block))
-    setTextDirty(true)
-    setDirty(true)
-  }
-
   function createBlankVersion() {
     if (busy) return
     setFrozen(null)
@@ -1678,6 +1668,9 @@ function LoadedEditor({
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
           </Button>
+          {onEnded && <Button size="sm" variant="secondary" disabled={busy || !isCurrent} onClick={() => void finishSession()}>
+            结束本次编辑
+          </Button>}
         </div>
       } />
     </div>
@@ -1821,107 +1814,46 @@ function LoadedEditor({
       </div>
 
       <div className="space-y-3">
-        {baseVersionId && <InlineAlert tone="info">已有录音、照片和手写材料会完整保留。当前支持续写正文及追加照片/手写；已有照片或手写原件不能替换或删除。</InlineAlert>}
-        {inkEditor && <InkCanvasEditor
-          key={inkEditor.sessionId}
-          initialInk={inkEditor.ink}
-          disabled={!editable}
-          isSessionActive={() => isInkSessionActive(inkEditor.sessionId)}
-          onPendingChange={(pending) => {
-            if (inkSessionIdRef.current === inkEditor.sessionId) setInkPending(pending)
-          }}
+        {baseVersionId && <InlineAlert tone="info">已有录音、照片和手写材料会完整保留。当前支持在光标处续写正文并插入录音、照片或手写；已有照片或手写原件不能替换或删除。</InlineAlert>}
+        <ContinuousMaterialEditor
+          ref={continuousEditorRef}
+          initialBlocks={blocks}
+          editable={editable}
+          showVersionDetails={showVersionDetails}
+          isSessionActive={() => Boolean(uploadSessionRef.current && !uploadSessionRef.current.controller.signal.aborted)}
           onDirty={() => {
-            if (isInkSessionActive(inkEditor.sessionId)) {
-              recordEdit()
-              setDirty(true)
+            recordEdit()
+            setDirty(true)
+            setTextDirty(true)
+          }}
+          onContentStateChange={setHasEditorContent}
+          onInkEditorChange={setContinuousInkOpen}
+          onInkPendingChange={setInkPending}
+          recordings={preservedRecordings}
+          searchHitBlockId={targetField === 'body' && targetStatus === 'found' ? targetBlockId : null}
+          searchMaterial={targetMaterialBlockId &&
+            (targetField === 'image' || targetField === 'handwriting') && searchTarget?.sourceMaterialId
+            ? {
+              field: targetField,
+              sourceId: searchTarget.sourceMaterialId,
+              versionId: searchTarget.sourceVersionId ?? null,
+              evidenceId: searchTarget.sourceEvidenceId ?? null,
+              status: targetStatus === 'found' ? 'found' : 'unavailable',
+              excerpt: targetExcerpt,
+              indexLabel: noteSearchIndexLabel(targetField, targetIndex),
+            }
+            : null}
+          onBlocksChange={(nextBlocks) => {
+            setBlocks(nextBlocks)
+            draftSnapshotRef.current = {
+              title,
+              blocks: nextBlocks,
+              baseVersionId,
+              folderId: folderId ?? null,
             }
           }}
-          onCancel={() => closeInkEditor(inkEditor.sessionId)}
-          onSave={(ink, bytes) => {
-            if (!isInkSessionActive(inkEditor.sessionId)) return
-            recordEdit()
-            const inkBlockId = inkEditor.id
-            const next = { id: inkBlockId, kind: 'ink' as const, ink, bytes }
-            setBlocks((current) => current.some((block) => block.kind === 'ink' && block.id === inkBlockId)
-              ? current.map((block) => block.kind === 'ink' && block.id === inkBlockId ? next : block)
-              : [...current, next])
-            closeInkEditor(inkEditor.sessionId)
-            setDirty(true)
-          }}
-        />}
-        {blocks.map((block, index) => block.kind === 'markdown'
-          ? <div
-            key={block.id}
-            data-search-hit={targetBlockId === block.id && targetStatus === 'found' ? 'body' : undefined}
-            className={targetBlockId === block.id && targetStatus === 'found'
-              ? 'rounded-ctl border border-primary bg-primary/5 p-3 ring-2 ring-primary/30'
-              : 'rounded-ctl border border-border bg-bg p-3'}
-          >
-            <div className="mb-2 flex items-center justify-between gap-2">
-              <Label htmlFor={`native-note-block-${block.id}`}>正文块 {index + 1}</Label>
-              <span className="flex items-center gap-2">
-                {targetBlockId === block.id && targetStatus === 'found' && (
-                  <StatusBadge tone="info" dot={false} size="xs">搜索命中</StatusBadge>
-                )}
-                <span className="text-[11px] text-text-4">Markdown · {block.text.length.toLocaleString()} 字符</span>
-              </span>
-            </div>
-            <Textarea ref={(element) => {
-              if (element) blockRefs.current.set(block.id, element)
-              else blockRefs.current.delete(block.id)
-            }} id={`native-note-block-${block.id}`} aria-label={`正文块 ${index + 1}`} className="min-h-64 font-sans text-sm leading-6"
-              value={block.text} disabled={!editable} onChange={(event) => editMarkdown(block.id, event.target.value)} />
-          </div>
-          : <MaterialImageBlock key={block.id} block={block} index={index} showTechnicalDetails={showVersionDetails} editable={editable && !('sha256' in block)}
-            registerRef={(element) => {
-              if (element) materialRefs.current.set(block.id, element)
-              else materialRefs.current.delete(block.id)
-            }}
-            searchHit={targetMaterialBlockId === block.id &&
-              (targetStatus === 'found' || targetStatus === 'unavailable')
-              ? {
-                field: targetField as 'image' | 'handwriting',
-                sourceId: searchTarget?.sourceMaterialId ?? `${targetField}:${block.id}`,
-                versionId: searchTarget?.sourceVersionId ?? null,
-                evidenceId: searchTarget?.sourceEvidenceId ?? null,
-                status: targetStatus,
-                excerpt: targetExcerpt,
-                indexLabel: noteSearchIndexLabel(targetField, targetIndex),
-              }
-              : null}
-            onEdit={block.kind === 'ink' && !('sha256' in block) ? () => openInkEditor(block.id, block.ink) : undefined}
-            onRemove={block.kind === 'photo' && !('sha256' in block)
-              ? () => {
-                recordEdit()
-                setBlocks((current) => current.filter((item) => item.id !== block.id))
-                setDirty(true)
-              }
-              : undefined} />)}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2 rounded-ctl bg-surface p-3">
-        <Button size="sm" disabled={!editable} onClick={() => {
-          recordEdit()
-          setBlocks((current) => [
-            ...current,
-            { id: createMaterialId(), kind: 'markdown', text: '' },
-          ])
-          setDirty(true)
-        }}><Plus className="size-4" aria-hidden />添加正文段</Button>
-        <Button size="sm" disabled={!editable || Boolean(inkEditor)} onClick={() => openInkEditor(
-          createMaterialId(),
-          { width: 320, height: 240, strokes: [] },
-        )}><PenLine className="size-4" aria-hidden />添加手写卡片</Button>
-        <label className={fileLabelClass(editable)}>
-          <ImagePlus className="size-4" aria-hidden />添加照片
-          <input className="hidden" type="file" aria-label="添加照片" accept="image/jpeg,image/png,image/webp" multiple disabled={!editable}
-            onChange={(event) => { void addPhotos(event.target.files); event.currentTarget.value = '' }} />
-        </label>
-        <label className={fileLabelClass(editable)}>
-          <Camera className="size-4" aria-hidden />拍照加入
-          <input className="hidden" type="file" aria-label="拍照加入笔记" accept="image/jpeg,image/png,image/webp" capture="environment" disabled={!editable}
-            onChange={(event) => { void addPhotos(event.target.files); event.currentTarget.value = '' }} />
-        </label>
+          onError={setError}
+        />
       </div>
 
       <section className="space-y-3 rounded-card border border-border bg-surface p-4" aria-labelledby="note-save-heading">
@@ -2003,7 +1935,7 @@ function LoadedEditor({
           {showVersionDetails && baseVersionId && <Button size="sm" variant="secondary" disabled={downloading} loading={downloading} onClick={() => void downloadOriginalBundle()}>
             <Download className="size-4" aria-hidden />下载完整原始材料包
           </Button>}
-          <Button size="sm" variant="ghost" disabled={busy || exporting || Boolean(inkEditor) || inkPending} loading={exporting} onClick={() => void exportPackage()}>
+          <Button size="sm" variant="ghost" disabled={busy || exporting || continuousInkOpen || inkPending} loading={exporting} onClick={() => void exportPackage()}>
             <Download className="size-4" aria-hidden />导出 Android 笔记包
           </Button>
           {frozen && <Button size="sm" variant="ghost" disabled={busy} onClick={createBlankVersion}><RotateCcw className="size-4" aria-hidden />重新开始保存</Button>}
@@ -2030,115 +1962,9 @@ function LoadedEditor({
   </div>
 }
 
-function MaterialImageBlock({
-  block,
-  index,
-  showTechnicalDetails,
-  editable,
-  registerRef,
-  searchHit,
-  onEdit,
-  onRemove,
-}: {
-  block: Extract<MaterialDraftBlock, { kind: 'photo' | 'ink' }>
-  index: number
-  showTechnicalDetails: boolean
-  editable: boolean
-  registerRef?: (element: HTMLDivElement | null) => void
-  searchHit?: {
-    field: 'image' | 'handwriting'
-    sourceId: string
-    versionId: string | null
-    evidenceId: string | null
-    status: 'found' | 'unavailable'
-    excerpt: NoteSearchExcerptSegment[] | null
-    indexLabel: string
-  } | null
-  onEdit?: () => void
-  onRemove?: () => void
-}) {
-  return <div
-    ref={registerRef}
-    tabIndex={searchHit ? -1 : undefined}
-    data-photo-placement={block.kind === 'photo' ? block.placement ?? 'inline' : undefined}
-    data-photo-block-id={block.kind === 'photo' ? block.id : undefined}
-    data-photo-asset-id={block.kind === 'photo' ? block.assetId : undefined}
-    data-search-source-id={searchHit?.sourceId}
-    data-search-source-version={searchHit?.versionId ?? undefined}
-    data-search-source-evidence={searchHit?.evidenceId ?? undefined}
-    data-search-hit={searchHit?.status === 'found' ? searchHit.field : undefined}
-    data-search-highlight={searchHit?.status === 'found' ? 'material' : undefined}
-    data-search-material-status={searchHit?.status}
-    className={`overflow-hidden rounded-ctl border bg-bg outline-none ${searchHit?.status === 'found'
-      ? 'border-primary ring-2 ring-primary/30'
-      : 'border-border'}`}
-  >
-    <PreviewImage bytes={block.bytes} mimeType={block.kind === 'photo' ? block.mimeType : 'image/png'}
-      alt={block.kind === 'photo' ? `正文照片 ${index + 1}` : `手写卡片 ${index + 1}`} />
-    <div className="flex flex-wrap items-center gap-2 border-t border-divider px-3 py-2">
-      <div>
-        <p className="text-xs font-medium text-text-1">{block.kind === 'photo' ? `照片 ${index + 1}` : `手写卡片 ${index + 1}`}</p>
-        {showTechnicalDetails && (
-          <p className="break-all text-[11px] text-text-4">{block.kind === 'photo' ? block.assetId : '原始向量、尺寸与身份随 note.json 保留'}</p>
-        )}
-      </div>
-      <StatusBadge className="ml-auto" tone={block.kind === 'photo' ? 'info' : 'neutral'} dot={false}>
-        {block.kind === 'photo' ? '照片原字节' : '可编辑向量'}
-      </StatusBadge>
-      {searchHit?.status === 'found' && (
-        <StatusBadge tone="info" dot={false} size="xs">搜索命中</StatusBadge>
-      )}
-      {onEdit && <Button size="sm" variant="ghost" disabled={!editable} onClick={onEdit} aria-label={`编辑手写卡片 ${index + 1}`}>
-        <PenLine className="size-3.5" aria-hidden />编辑
-      </Button>}
-      {onRemove && <Button size="sm" variant="danger-soft" disabled={!editable} onClick={onRemove} aria-label={`移除照片 ${index + 1}`}>
-        <Trash2 className="size-3.5" aria-hidden />
-      </Button>}
-    </div>
-    {searchHit?.status === 'found' && searchHit.excerpt && (
-      <div data-search-material-excerpt className="border-t border-divider bg-primary/5 px-3 py-2">
-        <p className="text-[11px] font-medium text-text-2">
-          搜索命中的{searchHit.field === 'image' ? '图片文字' : '手写文字'}
-          {searchHit.indexLabel ? ` · ${searchHit.indexLabel}` : ''}
-        </p>
-        <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-text-2">
-          {searchHit.excerpt.map((segment, segmentIndex) => segment.hit
-            ? <mark
-              key={segmentIndex}
-              data-search-highlight-term={segment.text}
-              className="rounded-[3px] bg-warn-soft px-0.5 font-semibold text-text-1"
-            >{segment.text}</mark>
-            : <span key={segmentIndex}>{segment.text}</span>)}
-        </p>
-      </div>
-    )}
-    {searchHit?.status === 'unavailable' && (
-      <p data-search-material-unavailable className="border-t border-divider px-3 py-2 text-[11px] leading-5 text-text-3">
-        已定位到这张材料卡，但搜索响应没有可核对的识别摘录，未显示高亮；这不是“没有匹配”。
-      </p>
-    )}
-  </div>
-}
-
-function PreviewImage({ bytes, mimeType, alt }: { bytes: Uint8Array; mimeType: string; alt: string }) {
-  const [url, setUrl] = useState('')
-  useEffect(() => {
-    const next = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }))
-    setUrl(next)
-    return () => URL.revokeObjectURL(next)
-  }, [bytes, mimeType])
-  return url
-    ? <img src={url} alt={alt} className="max-h-72 w-full object-contain bg-surface" />
-    : <div className="h-40 bg-surface" aria-hidden />
-}
-
 function safePackageName(value: string) {
   const normalized = value.trim().replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '').slice(0, 80)
   return normalized || 'PIM-note'
-}
-
-function fileLabelClass(enabled: boolean) {
-  return `inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-ctl border border-border bg-bg px-3 text-[13px] font-medium text-text-1 hover:border-border-strong hover:bg-surface ${enabled ? '' : 'pointer-events-none opacity-50'}`
 }
 
 function errorText(error: unknown) {

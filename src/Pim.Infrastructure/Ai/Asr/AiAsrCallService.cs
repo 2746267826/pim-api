@@ -9,6 +9,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
 using static Pim.Infrastructure.Ai.AiCallAudit;
 
@@ -16,7 +17,8 @@ namespace Pim.Infrastructure.Ai.Asr;
 
 public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, ICurrentUserService currentUser,
     AiTextCallGate gate, AiAsrPresetRegistry presets, AiAsrMaterialService materials,
-    IRemoteAudioFetcher? remoteAudio = null, AiUsageLimitService? usageLimits = null)
+    IRemoteAudioFetcher? remoteAudio = null, AiUsageLimitService? usageLimits = null,
+    AiProviderDispatchScheduler? dispatchScheduler = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public async Task<AiTextCallResultDto> CallAsync(AiAsrCallRequest request, CancellationToken ct)
@@ -153,10 +155,13 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             ModelRevision = profile.Revision,
             ModelEndpoint = operation,
             CorrelationId = Guid.NewGuid().ToString("N"),
-            Status = configurationError is null ? "running" : "blocked",
+            Status = configurationError is null
+                ? profile.ProviderConnectionId is not null && dispatchScheduler is not null ? "queued" : "running"
+                : "blocked",
             StartedAt = now,
             FinishedAt = configurationError is null ? null : now,
-            ExecutionExpiresAt = now + leaseBudget,
+            ExecutionExpiresAt = configurationError is null &&
+                (profile.ProviderConnectionId is null || dispatchScheduler is null) ? now + leaseBudget : null,
             AttemptNumber = 1,
             MaxAttempts = 1,
             ErrorCode = configurationError is null ? null : "configuration_unavailable",
@@ -202,14 +207,24 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
 
         if (configurationError is not null) return UrlResult(row, false);
         var gateEntered = false;
-        if (!gate.TryEnter(asr: true))
+        AiProviderDispatchLease? dispatchLease = null;
+        if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+        {
+            dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
+                row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
+                TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
+            row.Status = "running";
+            row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(profile.TimeoutSeconds + 60);
+            await db.SaveChangesAsync(ct);
+        }
+        else if (!gate.TryEnter(asr: true))
         {
             row.Status = "blocked";
             row.ErrorCode = "busy";
             row.ErrorMessage = "ASR并发已达上限，请稍后明确新建URL调用";
             return await FinishUrlAsync(row);
         }
-        gateEntered = true;
+        if (dispatchLease is null) gateEntered = true;
 
         AiAsrInput? audio = null;
         AiCallAudioEntity? storedAudio = null;
@@ -412,6 +427,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             }
             finally
             {
+                if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
                 if (gateEntered) gate.Exit(asr: true);
             }
         }
@@ -471,7 +487,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
     internal async Task<AiTextCallResultDto> CallForOwnerAsync(Guid owner, AiAsrCallRequest request,
         Guid? taskId, CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
+            beforeProviderDispatch = null,
+        NoteAsrAudioCallProvenance? noteAudioProvenance = null)
     {
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "会话已改变，音频未发送，请重新核对账号");
         if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
@@ -500,9 +517,17 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             prompt.TemplateRevision != expectedPrompt.TemplateRevision)
             throw new DomainException(40901, "ASR提示词修订已变化，音频未发送，请刷新后重新核对");
         var audio = AiAsrMaterialService.Decode(request.Audio, description.Formats, description.MaxAudioBytes);
-        var fingerprint = Hash(JsonSerializer.Serialize(new { kind = "asr", request.ModelId, request.Language, request.Consent,
+        if (noteAudioProvenance is not null &&
+            (taskId is null || noteAudioProvenance.ProviderAudioFormat != audio.Format ||
+             noteAudioProvenance.ProviderAudioSha256 != audio.Sha256))
+            throw new DomainException(40901, "笔记 ASR 输入与固定音频审计格式或摘要不一致");
+        var fingerprintInput = new { kind = "asr", request.ModelId, request.Language, request.Consent,
             prompt.Revision, promptSha256 = prompt.Sha256, audio.Name, audio.Format, audio.Sha256,
-            size = audio.Bytes.Length }, Json));
+            size = audio.Bytes.Length };
+        var fingerprintJson = noteAudioProvenance is null
+            ? JsonSerializer.Serialize(fingerprintInput, Json)
+            : JsonSerializer.Serialize(new { request = fingerprintInput, noteAudioProvenance }, Json);
+        var fingerprint = Hash(fingerprintJson);
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var old = await FindAsync(owner, request.ClientRequestId, ct);
         if (old is not null) return await ReplayAsync(owner, old, fingerprint, ct);
@@ -516,14 +541,9 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             catch (Exception error) when (error is CryptographicException or FormatException) { configurationError = "ASR凭据无法读取，请重新保存"; }
         }
         var gateEntered = false;
+        AiProviderDispatchLease? dispatchLease = null;
         try
         {
-            if (taskId is not null && configurationError is null)
-            {
-                if (!gate.TryEnter(asr: true))
-                    throw new DomainException(50302, "ASR并发已达上限，当前分片保持排队，稍后自动继续");
-                gateEntered = true;
-            }
             var now = DateTimeOffset.UtcNow;
             var row = new AiRequestLogEntity { UserId = owner, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
                 Module = taskId is null ? "system" : "notes", Purpose = "ai.asr-call",
@@ -531,9 +551,14 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 Provider = description.Id, Model = profile.Model, ModelProfileId = profile.Id, ModelProfileName = profile.Name,
                 ProviderConnectionId = profile.ProviderConnectionId,
                 ModelRevision = profile.Revision, ModelEndpoint = operation, CorrelationId = Guid.NewGuid().ToString("N"),
-                Status = configurationError is null ? "running" : "blocked", StartedAt = now,
+                Status = configurationError is null
+                    ? profile.ProviderConnectionId is not null && dispatchScheduler is not null ? "queued" : "running"
+                    : "blocked", StartedAt = now,
                 FinishedAt = configurationError is null ? null : now,
-                ExecutionExpiresAt = now.AddSeconds(profile.TimeoutSeconds + 60), AttemptNumber = 1, MaxAttempts = 1,
+                ExecutionExpiresAt = configurationError is null &&
+                    (profile.ProviderConnectionId is null || dispatchScheduler is null)
+                    ? now.AddSeconds(profile.TimeoutSeconds + 60) : null,
+                AttemptNumber = 1, MaxAttempts = 1,
                 ErrorCode = configurationError is null ? null : "configuration_unavailable", ErrorMessage = configurationError };
             var storedAudio = AiAsrMaterialService.Describe(row.Id, audio);
             row.RequestMessagesJson = JsonSerializer.Serialize(new[] { new { kind = "audio-input", reference = $"pim-ai-audio:{storedAudio.Id:D}",
@@ -541,7 +566,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             row.RequestPayloadJson = JsonSerializer.Serialize(new { recordFormat = "sdk-asr-v1", presetId = description.Id, presetVersion = description.Version,
                 model = profile.Model, endpoint = operation, language = request.Language,
                 promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
-                promptTemplateRevision = prompt.TemplateRevision, stream = false }, Json);
+                promptTemplateRevision = prompt.TemplateRevision, stream = false,
+                noteAudioProvenance }, Json);
             row.MetadataJson = Metadata(false, configurationError is null ? null : false, false, false, null, false);
             db.AiRequestLogs.Add(row); db.AiCallAudio.Add(storedAudio);
             try
@@ -555,9 +581,23 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 return await ReplayAsync(owner, winner, fingerprint, ct);
             }
             if (configurationError is not null) return Result(row, false);
-            if (!gateEntered && !gate.TryEnter(asr: true))
-            { row.Status = "blocked"; row.ErrorCode = "busy"; row.ErrorMessage = "ASR并发已达上限，请稍后明确新建调用"; row.MetadataJson = Metadata(false, false, false, false, null, false); return await FinishAsync(row); }
-            gateEntered = true;
+            if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+            {
+                dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
+                    row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
+                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
+                row.Status = "running";
+                row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(profile.TimeoutSeconds + 60);
+                await db.SaveChangesAsync(ct);
+            }
+            else if (!gate.TryEnter(asr: true))
+            {
+                row.Status = "blocked"; row.ErrorCode = "busy";
+                row.ErrorMessage = "ASR并发已达上限，请稍后明确新建调用";
+                row.MetadataJson = Metadata(false, false, false, false, null, false);
+                return await FinishAsync(row);
+            }
+            if (dispatchLease is null) gateEntered = true;
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
@@ -574,7 +614,9 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             AiTextCallResultDto? result = null;
             try
             {
-                await materials.StoreForOwnerAsync(owner, storedAudio, audio, linked.Token); prepared = true;
+                if (noteAudioProvenance is null)
+                    await materials.StoreForOwnerAsync(owner, storedAudio, audio, linked.Token);
+                prepared = true;
                 var connection = new AiModelConnection(endpoint, profile.Model, key!, profile.TimeoutSeconds,
                     profile.MaxOutputTokens);
                 wire.SetAsrAudit(bytes => preset.AuditRequest(bytes, connection, audio, storedAudio.Id,
@@ -749,7 +791,11 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             }
             return result!;
         }
-        finally { if (gateEntered) gate.Exit(asr: true); }
+        finally
+        {
+            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (gateEntered) gate.Exit(asr: true);
+        }
 
         string Metadata(bool audioStored, bool? attempted, bool requestCaptured, bool responseComplete, double? seconds,
             bool tooLarge, string currentAbortSource = "none", bool currentOutcomeKnown = false,

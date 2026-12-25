@@ -32,7 +32,8 @@ public sealed class AiAsrJobService(
     IAsrJobDispatcher dispatcher,
     IServiceScopeFactory scopeFactory,
     ILogger<AiAsrJobService> logger,
-    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null)
+    AiUsageLimitService? usageLimits = null, TimeProvider? clock = null,
+    AiProviderDispatchScheduler? dispatchScheduler = null)
 {
     // Measured from the #552 reproduction: 2,318 completion tokens for 507.924 seconds of audio.
     private const double EstimatedCompletionTokensPerAudioSecond = 2318d / 507.924d;
@@ -386,7 +387,18 @@ public sealed class AiAsrJobService(
             return;
         }
 
-        if (!gate.TryEnter(asr: true)) return;
+        var gateEntered = false;
+        AiProviderDispatchLease? dispatchLease = null;
+        if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+        {
+            if (gate.IsAsrAtCapacity) return;
+            dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, job.LogId,
+                job.ClientRequestId.ToString("N"), "task:" + job.Id.ToString("N"),
+                AiProviderDispatchKinds.Standard, TimeSpan.FromSeconds(job.TimeoutSeconds + 120), ct,
+                cancelQueuedOnCancellation: false);
+        }
+        else if (!gate.TryEnter(asr: true)) return;
+        else gateEntered = true;
         var claimed = false;
         try
         {
@@ -607,7 +619,8 @@ public sealed class AiAsrJobService(
         }
         finally
         {
-            gate.Exit(asr: true);
+            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (gateEntered) gate.Exit(asr: true);
         }
 
     }
