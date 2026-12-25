@@ -35,9 +35,16 @@ public sealed class AiSdkTextCallTests : IDisposable
         _owner, _gate, dispatchScheduler: new AiProviderDispatchScheduler(_options, _owner));
 
     public AiSdkTextCallTests() => _db = new(_options);
-    private async Task<AiModelDto> Model(int timeout = 60, AiModelCapability[]? capabilities = null) =>
-        await Settings.SaveAsync(null, new("模型" + Guid.NewGuid().ToString("N"), "https://fixture.invalid/v1", "fixture-model", true,
+    private async Task<AiModelDto> Model(int timeout = 60, AiModelCapability[]? capabilities = null,
+        bool withProviderConnection = false)
+    {
+        var settings = withProviderConnection
+            ? new AiModelSettingsService(_db, _secrets, usageLimits: UsageLimits)
+            : Settings;
+        return await settings.SaveAsync(null, new("模型" + Guid.NewGuid().ToString("N"),
+            "https://fixture.invalid/v1", "fixture-model", true,
             capabilities ?? [AiModelCapability.Text], timeout, 123, Key), default);
+    }
     private async Task Enable(AiModelDto model)
     {
         var current = await Settings.GetSettingsAsync(default);
@@ -387,7 +394,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task RestartRecoveryResumesDurableQueuedTextAndReleasesItsLease()
     {
-        var model = await Model();
+        var model = await Model(withProviderConnection: true);
         await EnsureOwnerAsync();
         var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
         var logId = Guid.NewGuid();
@@ -422,7 +429,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task RestartRecoveryClosesAmbiguousQueuedTextWithoutCallingProvider()
     {
-        var model = await Model();
+        var model = await Model(withProviderConnection: true);
         await EnsureOwnerAsync();
         var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
         var logId = Guid.NewGuid();
@@ -457,7 +464,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     public async Task RestartRecoveryNeverResendsWithACompletedOrActiveLease(
         string leaseStatus, string expectedStatus, string expectedCode)
     {
-        var model = await Model();
+        var model = await Model(withProviderConnection: true);
         await EnsureOwnerAsync();
         var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
         var logId = Guid.NewGuid();

@@ -90,7 +90,7 @@ public sealed class AiVisionCallTests : IDisposable
     [Fact]
     public async Task RestartRecoveryReadsPersistedVisionMaterialWithoutUploadingItAgain()
     {
-        var request = await Request();
+        var request = await Request(useUsageLimits: true);
         await EnsureOwnerAsync();
         var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == request.Consent.ModelId);
         var logId = Guid.NewGuid();
