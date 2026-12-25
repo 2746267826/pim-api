@@ -11,6 +11,7 @@ using Pim.Core.Storage;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
 using Xunit;
 
