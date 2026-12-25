@@ -501,7 +501,9 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Null(job.BatchId);
         Assert.Empty(factory.Requests);
         await using var read = NewDb(seed.Owner);
-        Assert.Empty(await read.AiProviderDispatchLeases.AsNoTracking().ToListAsync());
+        Assert.Empty(await read.AiProviderDispatchLeases.AsNoTracking()
+            .Where(x => x.RequestKey == $"note-asr-batch:{job.Id:N}")
+            .ToListAsync());
         await CleanupAsync(seed.Owner);
     }
 
@@ -523,7 +525,9 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Null(job.BatchId);
         Assert.Empty(factory.Requests);
         await using var read = NewDb(seed.Owner);
-        Assert.Empty(await read.AiProviderDispatchLeases.AsNoTracking().ToListAsync());
+        Assert.Empty(await read.AiProviderDispatchLeases.AsNoTracking()
+            .Where(x => x.RequestKey == $"note-asr-batch:{job.Id:N}")
+            .ToListAsync());
         await CleanupAsync(seed.Owner);
     }
 
@@ -3092,11 +3096,12 @@ public sealed class NoteAsrBatchPersistenceTests
         if (string.IsNullOrWhiteSpace(ConnectionString)) return;
         var root = StorageRoot(owner);
         if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
-        var prefix = "Batch " + owner.ToString("N")[..8];
+        var suffix = owner.ToString("N")[..8];
+        var nameSuffix = " " + suffix;
         await using var db = NewDb(owner);
         try
         {
-            var profileIds = await db.AiModelProfiles.Where(x => x.Name.StartsWith(prefix))
+            var profileIds = await db.AiModelProfiles.Where(x => x.Name.EndsWith(nameSuffix))
                 .Select(x => x.Id).ToListAsync();
             var runtime = await db.AiModelRuntime.SingleOrDefaultAsync(x => x.Id == AiModelRuntimeEntity.SingletonId);
             if (runtime is not null && (runtime.TextModelId is { } text && profileIds.Contains(text) ||
@@ -3116,11 +3121,11 @@ public sealed class NoteAsrBatchPersistenceTests
             await db.AiRequestLogs.Where(x => x.UserId == owner && x.SourceObjectType == AiBatchUsage.SourceType)
                 .ExecuteDeleteAsync();
             var connectionIds = await db.AiProviderConnections
-                .Where(x => x.Name == prefix + " dispatch")
+                .Where(x => x.Name.EndsWith(nameSuffix + " dispatch"))
                 .Select(x => x.Id).ToListAsync();
             await db.AiProviderDispatchLeases.Where(x => connectionIds.Contains(x.ConnectionId)).ExecuteDeleteAsync();
             await db.AiProviderConnections.Where(x => connectionIds.Contains(x.Id)).ExecuteDeleteAsync();
-            await db.AiModelProfiles.Where(x => x.Name.StartsWith(prefix)).ExecuteDeleteAsync();
+            await db.AiModelProfiles.Where(x => x.Name.EndsWith(nameSuffix)).ExecuteDeleteAsync();
             await db.Users.Where(x => x.Id == owner).ExecuteDeleteAsync();
         }
         catch (Exception error) when (error is Npgsql.PostgresException { SqlState: "42P01" }) { }
