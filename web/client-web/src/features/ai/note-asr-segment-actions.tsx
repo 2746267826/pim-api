@@ -121,7 +121,7 @@ function SegmentDialog({ action, close, task, segment, userId, serverBinding, re
           route: config.data ? {
             route: selectedRoute, configRevision: config.data.revision, consentVersion: config.data.consentVersion,
             confirmed: true, executionMode, batchScopeConfirmed: executionMode === 'batch',
-          } : null,
+          } : undefined,
         }
         setRetryBody(body)
         await aiApi.noteAsrRetranscribe(task.taskId, segment.index, body)
