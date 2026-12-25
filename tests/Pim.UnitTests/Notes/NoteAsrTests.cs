@@ -1557,6 +1557,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
 
         var running = Run(task.TaskId);
         Assert.True(await WaitForRunningChild(task.TaskId, TimeSpan.FromSeconds(10)));
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync(
             $"{Route}/{task.TaskId}/stop", null));
         Assert.True(stopped.StopRequested);
