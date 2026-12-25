@@ -82,6 +82,36 @@ public sealed class NotificationQueryService(
     {
         var userId = UserId;
         var now = clock.GetUtcNow();
+        if (db.Database.IsNpgsql())
+        {
+            var updated = await db.Database.SqlQuery<int>($"""
+                WITH marked AS (
+                    UPDATE notification_events
+                    SET read_at = {now}
+                    WHERE user_id = {userId}
+                      AND in_app_visible
+                      AND read_at IS NULL
+                    RETURNING id
+                ), suppressed AS (
+                    UPDATE notification_deliveries AS delivery
+                    SET status = {NotificationDeliveryStatuses.Suppressed},
+                        last_error_code = {"account_read"},
+                        last_error_message = {"账号已读，其他设备不再弹出"},
+                        updated_at = {now}
+                    FROM marked
+                    WHERE delivery.user_id = {userId}
+                      AND delivery.event_id = marked.id
+                      AND delivery.status IN (
+                          {NotificationDeliveryStatuses.Pending},
+                          {NotificationDeliveryStatuses.Retrying})
+                    RETURNING delivery.id
+                )
+                SELECT COUNT(*)::integer AS "Value"
+                FROM marked
+                """).SingleAsync(ct);
+            return new NotificationReadAllResponse(updated);
+        }
+
         if (db.Database.IsRelational())
         {
             var eventIds = await db.NotificationEvents
