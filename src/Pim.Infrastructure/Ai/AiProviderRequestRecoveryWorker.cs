@@ -47,13 +47,20 @@ public sealed class AiProviderRequestRecoveryWorker(
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         await AiCallRecovery.RecoverExpiredNormalProviderRequestsAsync(db, Now, ct);
-        var ids = await db.AiRequestLogs.AsNoTracking()
-            .Where(x => x.Status == "queued" && x.ProviderConnectionId != null &&
-                        (x.MetadataJson.Contains("sdk-text-v1") || x.MetadataJson.Contains("sdk-vision-v1")))
+        // MetadataJson is jsonb in PostgreSQL. Do not use string Contains here because
+        // EF translates it to LIKE against jsonb, which PostgreSQL rejects. Fetch a
+        // bounded queue window using relational columns, then apply the strict record
+        // format parser in memory.
+        var queued = await db.AiRequestLogs.AsNoTracking()
+            .Where(x => x.Status == "queued" && x.ProviderConnectionId != null)
             .OrderBy(x => x.StartedAt).ThenBy(x => x.Id)
+            .Take(200)
+            .ToListAsync(ct);
+        var ids = queued
+            .Where(AiCallRecovery.IsStandardTextOrVision)
             .Take(50)
             .Select(x => x.Id)
-            .ToListAsync(ct);
+            .ToList();
         if (ids.Count == 0) return;
 
         var calls = scope.ServiceProvider.GetRequiredService<AiTextCallService>();
