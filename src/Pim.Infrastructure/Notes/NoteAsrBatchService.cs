@@ -1180,7 +1180,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             connectionId = providerConnectionId;
             return true;
         }
-        catch (JsonException or NotSupportedException)
+        catch (Exception error) when (error is JsonException or NotSupportedException)
         {
             return false;
         }
