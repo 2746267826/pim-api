@@ -21,8 +21,32 @@ public sealed class AiProviderConnectionEntity
     [Column("revision")] public Guid Revision { get; set; } = Guid.NewGuid();
     [Column("name"), MaxLength(120)] public string Name { get; set; } = "";
     [Column("normalized_name"), MaxLength(120)] public string NormalizedName { get; set; } = "";
+    // G06 scheduling settings are deliberately independent from model revisions. A model
+    // authorization may remain pinned while an administrator changes these limits.
+    [Column("standard_concurrency_limit")] public int StandardConcurrencyLimit { get; set; } = 4;
+    [Column("batch_concurrency_limit")] public int BatchConcurrencyLimit { get; set; } = 1;
+    [Column("scheduling_revision")] public Guid SchedulingRevision { get; set; } = Guid.NewGuid();
+    [Column("last_dispatch_group"), MaxLength(200)] public string? LastDispatchGroup { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
+[Table("ai_provider_dispatch_leases")]
+public sealed class AiProviderDispatchLeaseEntity
+{
+    [Key, Column("id")] public Guid Id { get; set; } = Guid.NewGuid();
+    [Column("connection_id")] public Guid ConnectionId { get; set; }
+    [Column("request_log_id")] public Guid? RequestLogId { get; set; }
+    [Column("request_key"), MaxLength(200)] public string RequestKey { get; set; } = "";
+    [Column("dispatch_group"), MaxLength(200)] public string DispatchGroup { get; set; } = "";
+    [Column("kind"), MaxLength(16)] public string Kind { get; set; } = "standard";
+    [Column("status"), MaxLength(16)] public string Status { get; set; } = "queued";
+    [Column("scheduling_revision")] public Guid SchedulingRevision { get; set; }
+    [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    [Column("started_at")] public DateTimeOffset? StartedAt { get; set; }
+    [Column("lease_duration_seconds")] public int LeaseDurationSeconds { get; set; }
+    [Column("lease_expires_at")] public DateTimeOffset? LeaseExpiresAt { get; set; }
+    [Column("released_at")] public DateTimeOffset? ReleasedAt { get; set; }
 }
 
 [Table("ai_usage_limit_rules")]

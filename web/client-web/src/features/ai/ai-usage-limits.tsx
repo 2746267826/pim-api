@@ -81,6 +81,8 @@ export function AiUsageLimits({ userId }: { userId: string }) {
   })
   const [newName, setNewName] = useState('')
   const [connectionName, setConnectionName] = useState('')
+  const [standardConcurrencyLimit, setStandardConcurrencyLimit] = useState('4')
+  const [batchConcurrencyLimit, setBatchConcurrencyLimit] = useState('1')
   const [enabled, setEnabled] = useState(false)
   const [period, setPeriod] = useState<'day' | 'month'>('month')
   const [warningPercent, setWarningPercent] = useState('80')
@@ -97,6 +99,8 @@ export function AiUsageLimits({ userId }: { userId: string }) {
       setSaveError('')
       setSelectedId(selected.id)
       setConnectionName(selected.name)
+      setStandardConcurrencyLimit(String(selected.standardConcurrencyLimit))
+      setBatchConcurrencyLimit(String(selected.batchConcurrencyLimit))
       setEnabled(selected.limit.enabled)
       setPeriod(selected.limit.period)
       setWarningPercent(String(selected.limit.warningPercent))
@@ -138,6 +142,33 @@ export function AiUsageLimits({ userId }: { userId: string }) {
       notifySuccess('连接名称已保存')
     } catch (error) {
       notifyError(errorText(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function saveConcurrency() {
+    if (!selected) return
+    const standard = Number(standardConcurrencyLimit)
+    const batch = Number(batchConcurrencyLimit)
+    if (!Number.isInteger(standard) || standard < 1 || standard > 2147483647 ||
+        !Number.isInteger(batch) || batch < 1 || batch > 2147483647) {
+      setSaveError('并发上限须为 1 至 2147483647 的整数')
+      return
+    }
+    setBusy(true)
+    setSaveError('')
+    try {
+      await aiApi.updateConnection(selected.id, {
+        name: connectionName.trim(),
+        expectedRevision: selected.revision,
+        standardConcurrencyLimit: standard,
+        batchConcurrencyLimit: batch,
+      })
+      await refresh()
+      notifySuccess('Provider 并发上限已保存')
+    } catch (error) {
+      setSaveError(errorText(error))
     } finally {
       setBusy(false)
     }
@@ -223,6 +254,17 @@ export function AiUsageLimits({ userId }: { userId: string }) {
         <div className="rounded-ctl border border-border p-4">
           <div className="flex items-end gap-2"><div className="min-w-0 flex-1"><Label htmlFor="ai-connection-name">连接名称</Label><Input id="ai-connection-name" value={connectionName} disabled={busy} onChange={(event) => setConnectionName(event.target.value)} /></div><Button size="sm" variant="secondary" disabled={busy || !connectionName.trim()} onClick={() => void saveName()}>保存名称</Button></div>
           <p className="mt-2 text-xs text-text-3">绑定模型数 {selected.modelCount} · 版本 {selected.revision.slice(0, 8)}</p>
+        </div>
+        <div className="space-y-3 rounded-ctl border border-border p-4">
+          <div>
+            <h3 className="text-sm font-medium text-text-1">Provider 并发上限</h3>
+            <p className="mt-1 text-xs text-text-3">按服务连接分别限制标准请求和远端 Batch。修改后，已运行请求会完成，新请求按新上限调度。</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div><Label htmlFor="ai-standard-concurrency">标准请求并发</Label><Input id="ai-standard-concurrency" inputMode="numeric" value={standardConcurrencyLimit} disabled={busy} onChange={(event) => setStandardConcurrencyLimit(event.target.value)} /></div>
+            <div><Label htmlFor="ai-batch-concurrency">Batch 并发</Label><Input id="ai-batch-concurrency" inputMode="numeric" value={batchConcurrencyLimit} disabled={busy} onChange={(event) => setBatchConcurrencyLimit(event.target.value)} /></div>
+          </div>
+          <div className="flex justify-end"><Button variant="secondary" disabled={busy || !connectionName.trim()} loading={busy} onClick={() => void saveConcurrency()}>保存并发上限</Button></div>
         </div>
         <div className="space-y-3 rounded-ctl border border-border p-4">
           <div className="flex items-center justify-between gap-3"><div><Label htmlFor="ai-usage-limit-enabled">启用用量提醒</Label><p className="mt-1 text-xs text-text-3">达到提前比例或 100% 提醒值时生成提醒；任务继续执行，可在原任务页停止或调整设置。</p></div><Switch id="ai-usage-limit-enabled" checked={enabled} disabled={busy} onCheckedChange={setEnabled} /></div>
