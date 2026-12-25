@@ -36,6 +36,10 @@ public interface IFileAttachmentStore
 
     /// <summary>删除附件（进网盘回收站）；远端已删除时不报错。</summary>
     Task DeleteAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default);
+
+    /// <summary>验证附件句柄仍属于指定用户的原始存储账号。</summary>
+    Task ValidateReferenceAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
 /// <summary>

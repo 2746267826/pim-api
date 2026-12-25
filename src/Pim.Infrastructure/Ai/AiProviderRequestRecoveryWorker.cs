@@ -45,29 +45,60 @@ public sealed class AiProviderRequestRecoveryWorker(
     internal async Task RecoverOnceAsync(CancellationToken ct)
     {
         using var scope = scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await AiCallRecovery.RecoverExpiredNormalProviderRequestsAsync(db, Now, ct);
-        // MetadataJson is jsonb in PostgreSQL. Do not use string Contains here because
-        // EF translates it to LIKE against jsonb, which PostgreSQL rejects. Fetch a
-        // bounded queue window using relational columns, then apply the strict record
-        // format parser in memory.
-        var queued = await db.AiRequestLogs.AsNoTracking()
-            .Where(x => x.Status == "queued" && x.ProviderConnectionId != null)
-            .OrderBy(x => x.StartedAt).ThenBy(x => x.Id)
-            .Take(200)
-            .ToListAsync(ct);
-        var ids = queued
-            .Where(AiCallRecovery.IsStandardTextOrVision)
-            .Take(50)
-            .Select(x => x.Id)
-            .ToList();
-        if (ids.Count == 0) return;
+        var db = scope.ServiceProvider.GetService<PimDbContext>();
+        if (db is null)
+        {
+            logger.LogError("普通Provider请求恢复 worker 缺少 PimDbContext 注册");
+            return;
+        }
+        var now = Now;
+        await AiCallRecovery.RecoverExpiredNormalProviderRequestsWithIdsAsync(db, now, ct, logger);
+        // Source and purpose exclusions are pushed into SQL by the helper. The helper then
+        // advances through ordered pages instead of repeatedly filtering only the first 200
+        // rows in memory, so unrelated formats cannot starve ordinary text and vision calls.
+        var candidates = await AiCallRecovery.ReadQueuedGenericCandidatesAsync(db, 50, ct, now);
+        var cleanupRows = await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct);
+        if (cleanupRows.Count == 0 && candidates.Count == 0) return;
 
-        var calls = scope.ServiceProvider.GetRequiredService<AiTextCallService>();
-        foreach (var id in ids)
+        var calls = scope.ServiceProvider.GetService<AiTextCallService>();
+        if (calls is null)
+        {
+            logger.LogError("普通Provider请求恢复 worker 缺少 AiTextCallService 注册");
+            return;
+        }
+        foreach (var cleanup in cleanupRows)
+        {
+            try
+            {
+                await calls.CleanupUnsentForOwnerAsync(cleanup.UserId!.Value, cleanup.Id, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "普通Provider请求恢复 worker 清理视觉材料失败 {RequestLogId}", cleanup.Id);
+            }
+        }
+        foreach (var candidate in candidates)
         {
             ct.ThrowIfCancellationRequested();
-            await calls.RecoverQueuedAsync(id, ct);
+            try
+            {
+                if (AiCallRecovery.IsNormalTextOrVision(candidate))
+                    await calls.RecoverQueuedAsync(candidate.Id, ct);
+                else
+                    await calls.CloseMalformedQueuedAsync(candidate.Id, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning(error, "普通Provider请求恢复单条记录失败 {RequestLogId}", candidate.Id);
+            }
         }
     }
 }

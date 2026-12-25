@@ -126,7 +126,11 @@ public sealed class AiVisionCallTests : IDisposable
             Provider = "openai-compatible", CorrelationId = Guid.NewGuid().ToString("N"),
             Status = "queued", StartedAt = DateTimeOffset.UtcNow, AttemptNumber = 1, MaxAttempts = 1,
             InputHash = "vision-recovery", RequestMessagesJson = messages, RequestPayloadJson = "{}",
-            MetadataJson = "{\"recordFormat\":\"sdk-vision-v1\",\"providerAttempted\":false}"
+            MetadataJson = JsonSerializer.Serialize(new
+            {
+                recordFormat = "sdk-vision-v1", providerAttempted = false,
+                visionMaterialManifestHash = AiVisionMaterialService.MaterialBindingHash("vision-recovery", [image])
+            })
         });
         _db.AiCallImages.Add(image);
         await _db.SaveChangesAsync();
@@ -201,13 +205,13 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task FailedFilePreparationRetainsPartialReferences_AndNeverSendsAnIncompleteImageSet()
+    public async Task FailedFilePreparationCleansPartialReferences_AndNeverSendsAnIncompleteImageSet()
     {
         var request = await Request(); _files.FailOnWrite = 2;
         var result = await Caller().CallVisionAsync(request, default);
         Assert.Equal(AiRequestStatus.Failed, result.Status); Assert.Equal(0, _wire.Calls);
         var row = await _db.AiRequestLogs.AsNoTracking().SingleAsync(); Assert.Equal("image_prepare_failed", row.ErrorCode);
-        var images = await Materials.ListAsync(row.Id, default); Assert.True(images[0].Stored); Assert.False(images[1].Stored);
+        var images = await Materials.ListAsync(row.Id, default); Assert.False(images[0].Stored); Assert.False(images[1].Stored);
         Assert.True((await Caller().CallVisionAsync(request, default)).Replayed); Assert.Equal(2, _files.Writes);
         _files.FailOnWrite = 0;
         Assert.Equal(AiRequestStatus.Succeeded, (await Caller().CallVisionAsync(request with { ClientRequestId = Guid.NewGuid() }, default)).Status);

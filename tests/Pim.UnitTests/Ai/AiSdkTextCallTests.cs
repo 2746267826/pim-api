@@ -505,6 +505,51 @@ public sealed class AiSdkTextCallTests : IDisposable
             .Where(x => x.RequestLogId == logId).Select(x => x.Status).SingleAsync());
     }
 
+    [Fact]
+    public async Task PromotionRejectsAStaleRowWhenItsConnectionDiffersFromTheCurrentRequest()
+    {
+        var requestConnection = Guid.NewGuid();
+        var staleConnection = Guid.NewGuid();
+        var logId = Guid.NewGuid();
+        var leaseId = Guid.NewGuid();
+        var revision = Guid.NewGuid();
+        var ownerToken = "recovery-owner";
+        var now = DateTimeOffset.UtcNow;
+        var metadata = AiCallRecovery.SetDispatchClaimMetadata(
+            "{\"recordFormat\":\"sdk-text-v1\",\"providerAttempted\":false}",
+            ownerToken, "recovery", now.AddMinutes(1));
+        _db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId, ProviderConnectionId = requestConnection, Status = "queued",
+            StartedAt = now.AddMinutes(-1), SourceObjectType = "ai-model",
+            Purpose = "ai.text-call", MetadataJson = metadata, InputHash = "promotion-mismatch"
+        });
+        _db.AiProviderDispatchLeases.Add(new AiProviderDispatchLeaseEntity
+        {
+            Id = leaseId, ConnectionId = staleConnection, RequestLogId = logId,
+            RequestKey = logId.ToString("N"), DispatchGroup = "ordinary",
+            Kind = AiProviderDispatchKinds.Standard, Status = "running",
+            SchedulingRevision = revision, LeaseDurationSeconds = 60,
+            LeaseExpiresAt = now.AddMinutes(1)
+        });
+        await _db.SaveChangesAsync();
+
+        var staleRow = new AiRequestLogEntity
+        {
+            Id = logId, ProviderConnectionId = staleConnection, Status = "queued",
+            SourceObjectType = "ai-model", Purpose = "ai.text-call", MetadataJson = metadata
+        };
+        var lease = new AiProviderDispatchLease(leaseId, staleConnection,
+            AiProviderDispatchKinds.Standard, revision);
+
+        var promoted = await RecoveryCaller.TryPromoteQueuedAsync(staleRow, lease, ownerToken,
+            "recovery", now.AddMinutes(1), default);
+
+        Assert.False(promoted);
+        Assert.Equal("queued", await _db.AiRequestLogs.Where(x => x.Id == logId)
+            .Select(x => x.Status).SingleAsync());
+    }
+
     public void Dispose() { _db.Dispose(); _wire.Dispose(); }
     private sealed class Owner : ICurrentUserService { public Guid? UserId { get; } = Guid.NewGuid(); public string Role => "admin"; }
 

@@ -178,6 +178,17 @@ public sealed class FileAttachmentStore(
         }
     }
 
+    public async Task ValidateReferenceAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default)
+    {
+        if (userId == Guid.Empty || reference.ProviderId is not { } providerId ||
+            string.IsNullOrWhiteSpace(reference.ProviderKey) || string.IsNullOrWhiteSpace(reference.ObjectKey))
+            throw new DomainException(40901, "附件缺少原始存储账号或对象标识，无法核实来源");
+        var provider = await db.Set<FileProviderEntity>().AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == providerId && x.UserId == userId && x.Status == "connected", ct);
+        if (provider is null || !string.Equals(provider.Provider, reference.ProviderKey, StringComparison.OrdinalIgnoreCase))
+            throw new DomainException(40901, "附件的原始存储账号与当前用户或来源不匹配");
+    }
+
     public Task ValidatePurgeAsync(Guid userId, FileAttachmentRef reference,
         IReadOnlyCollection<Guid> purgingLogIds, CancellationToken ct = default) =>
         ProcessPurgeAsync(userId, reference, purgingLogIds, validateOnly: true, ct);
@@ -296,8 +307,12 @@ public sealed class FileAttachmentStore(
     internal static IReadOnlyList<FileProviderEntity> ReadCandidates(
         IReadOnlyList<FileProviderEntity> connected, Guid? accountId, string? providerKey)
     {
-        if (accountId is { } id && connected.FirstOrDefault(row => row.Id == id) is { } exact)
-            return [exact];
+        if (accountId is { } id)
+        {
+            // An explicit account binding is authoritative. Only legacy references with a
+            // null ProviderId may use the provider-key fallback below.
+            return connected.FirstOrDefault(row => row.Id == id) is { } exact ? [exact] : [];
+        }
 
         // Missing bindings and pre-account handles both fall back to the connected
         // accounts of this provider. An empty provider name can match any account.
