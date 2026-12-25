@@ -54,6 +54,7 @@ beforeEach(() => {
     createdAt: '2026-10-27T00:00:00Z', updatedAt: '2026-10-27T00:00:00Z' }]
   settings = { revision, enabled: true, textModelId: id, visionModelId: null, transcriptionModelId: null }
   connections = [{ id: '88888888-8888-4888-8888-888888888888', revision, name: '共享模型连接', modelCount: 1,
+    standardConcurrencyLimit: 4, batchConcurrencyLimit: 1,
     limit: { connectionId: '88888888-8888-4888-8888-888888888888', revision, enabled: false, period: 'month', warningPercent: 80,
       tokenLimit: null, costLimit: null, currency: null, costBasis: 'configured_estimate', timeZoneId: 'Asia/Shanghai' },
     updatedAt: '2026-10-27T00:00:00Z' }]
@@ -485,6 +486,26 @@ describe('AI文字调用完整页面', () => {
     expect(fixture.api.usageReminders).toHaveBeenCalledWith(
       { connectionId: connections[0].id, limit: 50 }, expect.any(AbortSignal),
     )
+  })
+
+  it('管理员可以保存服务连接的标准请求和 Batch 并发上限', async () => {
+    open('/settings/ai?tab=usage')
+    await screen.findByText('Provider 并发上限')
+    await userEvent.clear(screen.getByLabelText('标准请求并发'))
+    await userEvent.type(screen.getByLabelText('标准请求并发'), '9')
+    await userEvent.clear(screen.getByLabelText('Batch 并发'))
+    await userEvent.type(screen.getByLabelText('Batch 并发'), '2')
+    await userEvent.click(screen.getByRole('button', { name: '保存并发上限' }))
+
+    await waitFor(() => expect(fixture.api.updateConnection).toHaveBeenCalledWith(
+      connections[0].id,
+      expect.objectContaining({
+        name: '共享模型连接',
+        expectedRevision: revision,
+        standardConcurrencyLimit: 9,
+        batchConcurrencyLimit: 2,
+      }),
+    ))
   })
 
   it('reminder link opens its persisted original period and keeps each billing basis distinct', async () => {
