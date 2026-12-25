@@ -537,6 +537,145 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Batch_dispatch_waits_for_batch_capacity_without_uploading_provider_input()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var connectionId = await ConfigureDispatchAsync(seed);
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("provider must not be reached while Batch capacity is full"));
+        var scheduler = NewScheduler(seed.Owner);
+        var occupied = await scheduler.AcquireAsync(connectionId, null, "occupied-parent", "other-batch",
+            AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2), holdUntilReleased: true);
+        using var caller = new CancellationTokenSource();
+        var uploadBoundary = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        NoteAsrBatchJobDto job;
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, dispatchScheduler: scheduler);
+            service.BeforeUploadForTests = _ =>
+            {
+                uploadBoundary.TrySetResult();
+                return Task.CompletedTask;
+            };
+            var start = StartAsync(service, seed, ct: caller.Token);
+            await uploadBoundary.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                await using var observe = NewDb(seed.Owner);
+                var candidate = await observe.NoteAsrBatchJobs.AsNoTracking()
+                    .Where(x => x.OwnerId == seed.Owner).Select(x => x.Id).SingleAsync();
+                if (await observe.AiProviderDispatchLeases.AsNoTracking().AnyAsync(
+                        x => x.RequestKey == $"note-asr-batch:{candidate:N}"))
+                    break;
+                await Task.Delay(20);
+            }
+            caller.Cancel();
+            job = await start;
+        }
+
+        Assert.Equal("Failed", job.Status);
+        Assert.Equal("batch_dispatch_cancelled", job.LastErrorCode);
+        Assert.Null(job.InputFileId);
+        Assert.Null(job.BatchId);
+        Assert.Equal(0, factory.UploadCalls);
+        Assert.Equal(0, factory.CreateCalls);
+
+        await scheduler.ReleaseAsync(occupied);
+        await using var read = NewDb(seed.Owner);
+        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking()
+            .SingleAsync(x => x.RequestKey == $"note-asr-batch:{job.Id:N}");
+        Assert.NotEqual("running", dispatch.Status);
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Batch_create_unknown_frees_capacity_without_allowing_the_parent_key_to_retry()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var connectionId = await ConfigureDispatchAsync(seed);
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(JsonResponse(HttpStatusCode.InternalServerError, new { error = "synthetic" }));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        var scheduler = NewScheduler(seed.Owner);
+
+        NoteAsrBatchJobDto first;
+        await using (var db = NewDb(seed.Owner))
+            first = await StartAsync(NewService(db, seed.Owner, factory, dispatchScheduler: scheduler), seed);
+
+        Assert.Equal("Unknown", first.Status);
+        Assert.Equal("batch_create_unknown", first.LastErrorCode);
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(1, factory.CreateCalls);
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var replay = await StartAsync(NewService(db, seed.Owner, factory, dispatchScheduler: scheduler), seed);
+            Assert.Equal(first.Id, replay.Id);
+            Assert.Equal("Unknown", replay.Status);
+        }
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(1, factory.CreateCalls);
+
+        await using var read = NewDb(seed.Owner);
+        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking()
+            .SingleAsync(x => x.RequestKey == $"note-asr-batch:{first.Id:N}");
+        Assert.Equal("unknown", dispatch.Status);
+        Assert.Null(dispatch.LeaseExpiresAt);
+        Assert.Equal(connectionId, dispatch.ConnectionId);
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
+    public async Task Terminal_batch_poll_releases_dispatch_and_deleted_cleanup_is_idempotent()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        await ConfigureDispatchAsync(seed);
+        var factory = new SyntheticFactory((request, _) =>
+        {
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/files", StringComparison.Ordinal))
+                return Task.FromResult(UploadOk());
+            if (request.Method == HttpMethod.Post && request.Path.EndsWith("/v1/batches", StringComparison.Ordinal))
+                return Task.FromResult(BatchOk("batch-terminal", "validating"));
+            if (request.Method == HttpMethod.Get && request.Path == "/v1/batches/batch-terminal")
+                return Task.FromResult(BatchOk("batch-terminal", "completed", total: 2, completed: 2));
+            if (request.Method == HttpMethod.Delete && request.Path == "/v1/batches/batch-terminal")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            throw new InvalidOperationException("unexpected synthetic request " + request.Path);
+        });
+        var scheduler = NewScheduler(seed.Owner);
+
+        Guid jobId;
+        await using (var db = NewDb(seed.Owner))
+            jobId = (await StartAsync(NewService(db, seed.Owner, factory, dispatchScheduler: scheduler), seed)).Id;
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, dispatchScheduler: scheduler);
+            var terminal = await service.PollAsync(jobId, CancellationToken.None);
+            Assert.Equal("Completed", terminal.Status);
+            Assert.False(terminal.OutputImported);
+            await service.DeleteTerminalAsync(jobId, CancellationToken.None);
+            await service.DeleteTerminalAsync(jobId, CancellationToken.None);
+        }
+
+        await using var read = NewDb(seed.Owner);
+        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking().SingleAsync();
+        Assert.Equal("released", dispatch.Status);
+        Assert.Equal(1, factory.Requests.Count(x => x.Method == HttpMethod.Delete));
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
     public async Task Caller_cancellation_during_create_persists_unknown_and_poll_never_recreates()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -2741,6 +2880,26 @@ public sealed class NoteAsrBatchPersistenceTests
     private static PimDbContext NewDb(Guid owner) => new(
         new DbContextOptionsBuilder<PimDbContext>().UseNpgsql(ConnectionString!).Options, new FixedUser(owner));
 
+    private static AiProviderDispatchScheduler NewScheduler(Guid owner) => new(
+        new DbContextOptionsBuilder<PimDbContext>().UseNpgsql(ConnectionString!).Options,
+        new FixedUser(owner));
+
+    private static async Task<Guid> ConfigureDispatchAsync(Seeded seed)
+    {
+        await using var db = NewDb(seed.Owner);
+        var connection = new AiProviderConnectionEntity
+        {
+            Id = Guid.NewGuid(), Name = "Batch " + seed.Owner.ToString("N")[..8] + " dispatch",
+            NormalizedName = "batch-" + seed.Owner.ToString("N")[..8] + "-dispatch",
+            StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+        };
+        var profile = await db.AiModelProfiles.SingleAsync(x => x.Id == seed.ProfileId);
+        profile.ProviderConnectionId = connection.Id;
+        db.AiProviderConnections.Add(connection);
+        await db.SaveChangesAsync();
+        return connection.Id;
+    }
+
     private static string StorageRoot(Guid owner) =>
         Path.Combine(Path.GetTempPath(), "pim-asr516-batch-tests", owner.ToString("D"));
 
@@ -2759,7 +2918,8 @@ public sealed class NoteAsrBatchPersistenceTests
         IMimoBatchClientFactory factory, IMimoBatchHandleSink? sink = null,
         INoteAsrEvidenceSink? evidence = null, NoteAsrService? noteAsr = null,
         AiAsrPresetRegistry? presets = null, bool allowBatch = true,
-        NoteMaterialUploadOptions? materialsOptions = null) =>
+        NoteMaterialUploadOptions? materialsOptions = null,
+        AiProviderDispatchScheduler? dispatchScheduler = null) =>
         new(db, new FixedUser(owner), Tasks(owner), Materials(owner, materialsOptions),
             evidence ?? new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner)),
             sink ?? new EfMimoBatchHandleSink(db), factory,
@@ -2768,7 +2928,8 @@ public sealed class NoteAsrBatchPersistenceTests
             {
                 AllowUnverifiedAudioBatch = allowBatch,
                 MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
-            }), noteAsr, presets ?? new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]));
+            }), noteAsr, presets ?? new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]),
+            dispatchScheduler: dispatchScheduler);
 
     private static async Task CleanupAsync(Guid owner)
     {
@@ -2798,6 +2959,11 @@ public sealed class NoteAsrBatchPersistenceTests
             await db.NoteAsrAttempts.Where(x => x.OwnerId == owner).ExecuteDeleteAsync();
             await db.AiRequestLogs.Where(x => x.UserId == owner && x.SourceObjectType == AiBatchUsage.SourceType)
                 .ExecuteDeleteAsync();
+            var connectionIds = await db.AiProviderConnections
+                .Where(x => x.Name == prefix + " dispatch")
+                .Select(x => x.Id).ToListAsync();
+            await db.AiProviderDispatchLeases.Where(x => connectionIds.Contains(x.ConnectionId)).ExecuteDeleteAsync();
+            await db.AiProviderConnections.Where(x => connectionIds.Contains(x.Id)).ExecuteDeleteAsync();
             await db.AiModelProfiles.Where(x => x.Name.StartsWith(prefix)).ExecuteDeleteAsync();
             await db.Users.Where(x => x.Id == owner).ExecuteDeleteAsync();
         }

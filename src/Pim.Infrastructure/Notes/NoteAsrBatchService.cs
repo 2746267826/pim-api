@@ -22,11 +22,14 @@ namespace Pim.Infrastructure.Notes;
 public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService user, NoteAsrTaskStore tasks,
     NoteMaterialUploadStore materials, INoteAsrEvidenceSink evidence, IMimoBatchHandleSink sink,
     IMimoBatchClientFactory clients, ISecretProtector secrets, IOptions<NoteAsrBatchOptions> options,
-    NoteAsrService? noteAsr = null, AiAsrPresetRegistry? presets = null, AiUsageLimitService? usageLimits = null)
+    NoteAsrService? noteAsr = null, AiAsrPresetRegistry? presets = null, AiUsageLimitService? usageLimits = null,
+    AiProviderDispatchScheduler? dispatchScheduler = null)
 {
     private static readonly string[] SupportedModels = ["mimo-v2.6-pro", "mimo-v2.6-flash"];
     private static readonly TimeSpan PersistenceBudget = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ResultImportLease = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan BatchDispatchBudget = TimeSpan.FromMinutes(2);
+    private const string BatchDispatchGroup = "native-note-asr-batch";
 
     private Guid Owner => user.UserId ?? throw new DomainException(40101, "请先登录");
     internal Func<CancellationToken, Task>? BeforeFreezeForTests { get; set; }
@@ -116,7 +119,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var intent = new MimoBatchIntent(owner, attempt.VersionId.ToString("D"), attempt.TaskId.ToString("D"),
             checked((int)attempt.FencingToken), "", profile.Id.ToString("D"),
             profile.Revision.ToString("D"),
-            baseUri.AbsoluteUri, profile.Model, request.CompletionWindow, request.ConsentRef);
+            baseUri.AbsoluteUri, profile.Model, request.CompletionWindow, request.ConsentRef,
+            profile.ProviderConnectionId);
         return await SubmitFrozenAsync(owner, attempt, state, material, profile, baseUri, apiKey, intent,
             input, filename, request, job =>
             {
@@ -625,6 +629,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
         if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
         if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+        if (!await AcquireBatchLeaseAsync(job, profile.ProviderConnectionId, ct)) return Describe(job);
 
         try
         {
@@ -654,13 +659,38 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             return Describe(job);
         }
 
-        if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
-        if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+        AiRequestLogEntity[] usageRows;
+        try
+        {
+            if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
+            if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+            if (!await RecheckBatchCreateStateAsync(job, ct)) return Describe(job);
+            usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
+            if (!await RecheckBatchCreateStateAsync(job, ct))
+            {
+                await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
+                    CancellationToken.None);
+                return Describe(job);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            await PersistFailedAsync(job, "batch_create_prepare_cancelled",
+                "创建 Batch 前的本地准备已取消；未调用供应商，请新建 attempt");
+            return Describe(job);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            await PersistFailedAsync(job, "batch_create_prepare_failed",
+                "创建 Batch 前的本地准备失败；未调用供应商，请核对记录后新建 attempt");
+            return Describe(job);
+        }
 
-        var usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
+        var providerCreateInvoked = false;
         try
         {
             using var createHttp = clients.Create(baseUri, apiKey);
+            providerCreateInvoked = true;
             var outcome = await createHttp.Client.CreateBatchAsync(job.InputFileId!,
                 MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-{job.Id:N}", request.CompletionWindow,
                 containsAudio: true, ct);
@@ -685,14 +715,29 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                         CancellationToken.None);
                 }
             }
+            if (outcome is MimoBatchCreateOutcome.Known known)
+            {
+                if (known.Batch.IsTerminal)
+                    await ReleaseBatchLeaseAsync(job);
+                else if (known.Batch.Status == MimoBatchStatusKind.Unknown)
+                    await MarkBatchLeaseUnknownAsync(job);
+            }
+            else
+            {
+                await MarkBatchLeaseUnknownAsync(job);
+            }
             using var readBudget = new CancellationTokenSource(PersistenceBudget);
             return await GetAsync(job.Id, readBudget.Token);
         }
         catch (OperationCanceledException)
         {
             AiBatchUsage.FinishUnconfirmed(usageRows);
-            await PersistUnknownAsync(job, "batch_create_unknown",
-                "Batch 创建期间请求取消，结果未确认；不得自动重发");
+            if (providerCreateInvoked)
+                await PersistUnknownAsync(job, "batch_create_unknown",
+                    "Batch 创建期间请求取消，结果未确认；不得自动重发");
+            else
+                await PersistFailedAsync(job, "batch_create_cancelled",
+                    "Batch 创建尚未调用供应商就被取消；请新建 attempt");
             return Describe(job);
         }
         catch (Exception error) when (IsDefiniteRejection(error))
@@ -730,6 +775,80 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             NoteAsrRouteConsentGuard.RouteDriftMessage, ct);
         await PersistFailedAsync(job, "batch_route_consent_drift",
             "Batch 提交期间路由配置或同意版本已变化；未继续上传或创建付费任务，请刷新后重新确认");
+        return false;
+    }
+
+    private async Task<bool> AcquireBatchLeaseAsync(NoteAsrBatchJobEntity job, Guid? connectionId,
+        CancellationToken ct)
+    {
+        if (dispatchScheduler is null || connectionId is not { } providerConnectionId)
+            return true;
+        try
+        {
+            await dispatchScheduler.AcquireAsync(providerConnectionId, null,
+                BatchDispatchRequestKey(job.Id), BatchDispatchGroup, AiProviderDispatchKinds.Batch,
+                BatchDispatchBudget, ct, holdUntilReleased: true);
+            return await RecheckBatchCreateStateAsync(job, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // The scheduler cancels a queued row on caller cancellation. Marking the intent
+            // unknown also handles cancellation after a durable queue row was inserted but
+            // before the scheduler could report its state.
+            return await FailBatchDispatchAsync(job, "batch_dispatch_cancelled",
+                "等待 Batch Provider 额度期间已取消；未上传输入文件，也未创建供应商 Batch");
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            // A scheduling/configuration failure must fail closed. A durable row may already
+            // exist, so make it ineligible for a later provider send before returning the job.
+            return await FailBatchDispatchAsync(job, "batch_dispatch_unavailable",
+                "Batch Provider 调度额度不可用；未上传输入文件，也未创建供应商 Batch");
+        }
+    }
+
+    private async Task<bool> FailBatchDispatchAsync(NoteAsrBatchJobEntity job, string code,
+        string message)
+    {
+        try
+        {
+            await db.Entry(job).ReloadAsync(CancellationToken.None);
+        }
+        catch
+        {
+            // The durable scheduler row is still terminalized below when the local row cannot
+            // be refreshed. A later reconciliation can replay the same idempotent cleanup.
+        }
+
+        if (job.Status == "Unknown")
+        {
+            await MarkBatchLeaseUnknownAsync(job);
+            return false;
+        }
+        if (job.BatchId is not null && !TerminalState(job))
+            return false;
+        if (TerminalState(job))
+        {
+            await ReleaseBatchLeaseAsync(job);
+            return false;
+        }
+
+        await MarkBatchLeaseUnknownAsync(job);
+        await PersistFailedAsync(job, code, message);
+        return false;
+    }
+
+    private async Task<bool> RecheckBatchCreateStateAsync(NoteAsrBatchJobEntity job,
+        CancellationToken ct)
+    {
+        await db.Entry(job).ReloadAsync(ct);
+        if (job.Status == "Creating" && job.BatchId is null)
+            return true;
+
+        if (job.Status == "Unknown")
+            await MarkBatchLeaseUnknownAsync(job);
+        else if (job.BatchId is null || TerminalState(job))
+            await ReleaseBatchLeaseAsync(job);
         return false;
     }
 
@@ -799,7 +918,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         // Pick up terminal/delete transitions committed by another request before applying a stale GET.
         await db.Entry(job).ReloadAsync(ct);
         if (job.Status == "Deleted")
+        {
+            await ReleaseBatchLeaseAsync(job);
             return Describe(job);
+        }
         if (string.IsNullOrWhiteSpace(job.BatchId))
         {
             if (job.Status == "Creating")
@@ -811,6 +933,14 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 job.LastErrorMessage = "持久化任务没有已核验的 batch id；禁止自动重新提交";
                 job.UpdatedAt = DateTimeOffset.UtcNow;
                 await SaveBoundedAsync();
+                await MarkBatchLeaseUnknownAsync(job);
+            }
+            else if (job.Status == "Unknown" || TerminalState(job))
+            {
+                if (job.Status == "Unknown")
+                    await MarkBatchLeaseUnknownAsync(job);
+                else
+                    await ReleaseBatchLeaseAsync(job);
             }
             return Describe(job);
         }
@@ -832,6 +962,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             job.UpdatedAt = job.LastPolledAt.Value;
             await SaveBoundedAsync();
         }
+        if (batch.Status == MimoBatchStatusKind.Unknown)
+            await MarkBatchLeaseUnknownAsync(job);
+        else if (batch.IsTerminal)
+            await ReleaseBatchLeaseAsync(job);
         try
         {
             await ImportTerminalIfReadyAsync(job, apiKey, ct);
@@ -870,6 +1004,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             job.UpdatedAt = DateTimeOffset.UtcNow;
             await SaveBoundedAsync();
         }
+        if (batch.Status == MimoBatchStatusKind.Unknown)
+            await MarkBatchLeaseUnknownAsync(job);
+        else if (batch.IsTerminal)
+            await ReleaseBatchLeaseAsync(job);
         try
         {
             await ImportTerminalIfReadyAsync(job, apiKey, ct);
@@ -889,7 +1027,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var job = await OwnedAsync(owner, id, ct);
         await db.Entry(job).ReloadAsync(ct);
         if (job.Status == "Deleted")
+        {
+            await ReleaseBatchLeaseAsync(job);
             return;
+        }
         if (string.IsNullOrWhiteSpace(job.BatchId) ||
             !TerminalState(job))
             throw new DomainException(40901, "仅终态 Batch 资源可删除；取消不是 DELETE，也不证明音频已删除");
@@ -909,6 +1050,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             job.UpdatedAt = DateTimeOffset.UtcNow;
             await SaveBoundedAsync();
         }
+        await ReleaseBatchLeaseAsync(job);
     }
 
     private async Task ImportAsync(NoteAsrBatchJobEntity job, string apiKey, CancellationToken ct)
@@ -1005,6 +1147,42 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         {
             job.LastErrorCode = "result_import_failed";
             job.LastErrorMessage = "Batch 已终态但结果文件尚未安全入库；轮询会重试下载，不得重复创建 Batch";
+        }
+    }
+
+    private async Task ReleaseBatchLeaseAsync(NoteAsrBatchJobEntity job)
+    {
+        if (dispatchScheduler is null || !TryReadBatchProviderConnectionId(job, out var connectionId))
+            return;
+        await dispatchScheduler.ReleaseAsync(connectionId, BatchDispatchRequestKey(job.Id),
+            AiProviderDispatchKinds.Batch, CancellationToken.None);
+    }
+
+    internal async Task MarkBatchLeaseUnknownAsync(NoteAsrBatchJobEntity job)
+    {
+        if (dispatchScheduler is null || !TryReadBatchProviderConnectionId(job, out var connectionId))
+            return;
+        await dispatchScheduler.MarkUnknownAsync(connectionId, BatchDispatchRequestKey(job.Id),
+            AiProviderDispatchKinds.Batch, CancellationToken.None);
+    }
+
+    private static bool TryReadBatchProviderConnectionId(NoteAsrBatchJobEntity job, out Guid connectionId)
+    {
+        connectionId = Guid.Empty;
+        try
+        {
+            var intent = JsonSerializer.Deserialize<MimoBatchIntent>(job.IntentJson);
+            if (intent is null || intent.ProviderConnectionId is not { } providerConnectionId ||
+                intent.Owner != job.OwnerId ||
+                !Guid.TryParse(intent.ProviderHandle, out var handle) || handle != job.Id ||
+                !Guid.TryParse(intent.Segment, out var taskId) || taskId != job.TaskId)
+                return false;
+            connectionId = providerConnectionId;
+            return true;
+        }
+        catch (JsonException or NotSupportedException)
+        {
+            return false;
         }
     }
 
@@ -1150,10 +1328,13 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private async Task PersistUnknownAsync(NoteAsrBatchJobEntity job, string code, string message)
     {
         ApplyUnknown(job, code, message);
-        if (await SaveBoundedAsync() || job.BatchId is not null || TerminalState(job))
-            return;
-        ApplyUnknown(job, code, message);
-        await SaveBoundedAsync();
+        if (!await SaveBoundedAsync() && job.BatchId is null && !TerminalState(job))
+        {
+            ApplyUnknown(job, code, message);
+            await SaveBoundedAsync();
+        }
+        if (job.BatchId is null)
+            await MarkBatchLeaseUnknownAsync(job);
 
         static void ApplyUnknown(NoteAsrBatchJobEntity job, string code, string message)
         {
@@ -1168,10 +1349,13 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private async Task PersistFailedAsync(NoteAsrBatchJobEntity job, string code, string message)
     {
         ApplyFailed(job, code, message);
-        if (await SaveBoundedAsync() || job.BatchId is not null || TerminalState(job))
-            return;
-        ApplyFailed(job, code, message);
-        await SaveBoundedAsync();
+        if (!await SaveBoundedAsync() && job.BatchId is null && !TerminalState(job))
+        {
+            ApplyFailed(job, code, message);
+            await SaveBoundedAsync();
+        }
+        if (job.BatchId is null)
+            await ReleaseBatchLeaseAsync(job);
 
         static void ApplyFailed(NoteAsrBatchJobEntity job, string code, string message)
         {
