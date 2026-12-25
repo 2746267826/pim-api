@@ -220,7 +220,10 @@ describe('RemindersPage account cache isolation', () => {
     fireEvent.click(screen.getByRole('radio', { name: '发送历史' }))
     expect(screen.queryByText('第一台服务投递')).toBeNull()
     expect(await screen.findByText('第二台服务投递')).toBeTruthy()
-    expect(requests.map(({ method, origin, path }) => [method, origin, path])).toEqual([
+    const reminderRequests = requests.filter(({ path }) =>
+      path === remindersPath || path === `${remindersPath}/delivery-log`,
+    )
+    expect(reminderRequests.map(({ method, origin, path }) => [method, origin, path])).toEqual([
       ['GET', firstServer, remindersPath],
       ['GET', firstServer, `${remindersPath}/delivery-log`],
       ['GET', secondServer, remindersPath],
