@@ -436,7 +436,7 @@ public sealed class NotificationDeliveryRealDbTests
             .ToListAsync());
         Assert.Equal(NotificationEventTypes.NoteDerivedAttention, notification.EventType);
         Assert.True(notification.InAppVisible);
-        Assert.True(notification.PushEligible);
+        Assert.False(notification.PushEligible);
         Assert.Equal("Completed", notification.FanoutStatus);
         Assert.Equal(
             NotificationCategoryKeys.NotesOrganizingReview,
@@ -712,7 +712,7 @@ public sealed class NotificationDeliveryRealDbTests
         Assert.Equal("任务已完成：写周报", notification.Title);
         Assert.Equal("/tasks", notification.DetailUrl);
         Assert.True(notification.InAppVisible);
-        Assert.True(notification.PushEligible);
+        Assert.False(notification.PushEligible);
         Assert.Equal(0, fake.Calls);
     }
 
