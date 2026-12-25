@@ -141,6 +141,49 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
+    public async Task Cancellation_after_freeze_before_provider_upload_persists_failed_and_releases_parent_lease()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
+        var seed = await SeedAsync();
+        var connectionId = await ConfigureDispatchAsync(seed);
+        var scheduler = NewScheduler(seed.Owner);
+        var factory = new SyntheticFactory((_, _) =>
+            throw new InvalidOperationException("provider must not be reached after pre-upload cancellation"));
+        using var caller = new CancellationTokenSource();
+        NoteAsrBatchJobDto job;
+
+        await using (var db = NewDb(seed.Owner))
+        {
+            var service = NewService(db, seed.Owner, factory, dispatchScheduler: scheduler);
+            service.BeforeProviderAudioForTests = async _ =>
+            {
+                var jobId = await db.NoteAsrBatchJobs.AsNoTracking()
+                    .Where(x => x.OwnerId == seed.Owner).Select(x => x.Id).SingleAsync();
+                await scheduler.AcquireAsync(connectionId, null, $"note-asr-batch:{jobId:N}",
+                    "native-note-asr-batch", AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2),
+                    holdUntilReleased: true);
+                caller.Cancel();
+                throw new OperationCanceledException(caller.Token);
+            };
+            job = await StartAsync(service, seed, ct: caller.Token);
+        }
+
+        Assert.Equal("Failed", job.Status);
+        Assert.Equal("batch_pre_upload_cancelled", job.LastErrorCode);
+        Assert.Null(job.InputFileId);
+        Assert.Null(job.BatchId);
+        Assert.Empty(factory.Requests);
+
+        await using var read = NewDb(seed.Owner);
+        var dispatch = await read.AiProviderDispatchLeases.AsNoTracking()
+            .SingleAsync(x => x.RequestKey == $"note-asr-batch:{job.Id:N}");
+        Assert.Equal(connectionId, dispatch.ConnectionId);
+        Assert.Equal("released", dispatch.Status);
+        Assert.NotEqual("unknown", dispatch.Status);
+        await CleanupAsync(seed.Owner);
+    }
+
+    [SkippableFact]
     public async Task Route_consent_drift_before_batch_create_never_creates_paid_batch()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -1311,7 +1354,7 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
-    public async Task Crash_after_job_intent_becomes_durable_unknown_without_recreate()
+    public async Task Fresh_creating_job_stays_creating_until_stale_recovery()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
         var seed = await SeedAsync();
@@ -1322,8 +1365,8 @@ public sealed class NoteAsrBatchPersistenceTests
         {
             var service = NewService(db, seed.Owner, factory);
             var recovered = await service.PollAsync(jobId, CancellationToken.None);
-            Assert.Equal("Unknown", recovered.Status);
-            Assert.Equal("batch_create_unknown", recovered.LastErrorCode);
+            Assert.Equal("Creating", recovered.Status);
+            Assert.Null(recovered.LastErrorCode);
             Assert.Null(recovered.BatchId);
             var cancel = await Assert.ThrowsAsync<DomainException>(() =>
                 service.CancelAsync(jobId, CancellationToken.None));

@@ -33,6 +33,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
     private Guid Owner => user.UserId ?? throw new DomainException(40101, "请先登录");
     internal Func<CancellationToken, Task>? BeforeFreezeForTests { get; set; }
+    internal Func<CancellationToken, Task>? BeforeProviderAudioForTests { get; set; }
     internal Func<CancellationToken, Task>? BeforeUploadForTests { get; set; }
     internal Func<CancellationToken, Task>? BeforeCreateForTests { get; set; }
 
@@ -618,6 +619,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
         try
         {
+            if (BeforeProviderAudioForTests is { } beforeProviderAudio)
+                await beforeProviderAudio(ct);
             await PersistProviderAudioAsync(owner, attempt.Id, state, input.ProviderAudio, ct);
         }
         catch (Exception error) when (error is DomainException or IOException or InvalidDataException)
@@ -626,10 +629,25 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 "Batch Provider WAV 来源审计未能持久化；未上传输入文件，也未调用供应商");
             return Describe(job);
         }
+        catch (OperationCanceledException)
+        {
+            await FailBatchDispatchAsync(job, "batch_pre_upload_cancelled",
+                "Batch 在 Provider 上传前被取消；未上传输入文件，也未创建供应商 Batch");
+            return Describe(job);
+        }
 
-        if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
-        if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
-        if (!await AcquireBatchLeaseAsync(job, profile.ProviderConnectionId, ct)) return Describe(job);
+        try
+        {
+            if (BeforeUploadForTests is { } beforeUpload) await beforeUpload(ct);
+            if (!await RecheckBatchRouteConsentAsync(owner, attempt, job, ct)) return Describe(job);
+            if (!await AcquireBatchLeaseAsync(job, profile.ProviderConnectionId, ct)) return Describe(job);
+        }
+        catch (OperationCanceledException)
+        {
+            await FailBatchDispatchAsync(job, "batch_pre_upload_cancelled",
+                "Batch 在 Provider 上传前被取消；未上传输入文件，也未创建供应商 Batch");
+            return Describe(job);
+        }
 
         try
         {
@@ -932,18 +950,12 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }
         if (string.IsNullOrWhiteSpace(job.BatchId))
         {
+            // A fresh Creating row may still be waiting for durable admission or for the
+            // submitting process to finish. Only the grace-period recovery job may infer an
+            // unknown provider outcome from an abandoned Creating row.
             if (job.Status == "Creating")
-            {
-                AiBatchUsage.FinishUnconfirmed(await AiBatchUsage.Rows(db, job).ToListAsync(ct));
-                job.Status = "Unknown";
-                job.StatusRaw = null;
-                job.LastErrorCode = "batch_create_unknown";
-                job.LastErrorMessage = "持久化任务没有已核验的 batch id；禁止自动重新提交";
-                job.UpdatedAt = DateTimeOffset.UtcNow;
-                await SaveBoundedAsync();
-                await MarkBatchLeaseUnknownAsync(job);
-            }
-            else if (job.Status == "Unknown" || TerminalState(job))
+                return Describe(job);
+            if (job.Status == "Unknown" || TerminalState(job))
             {
                 if (job.Status == "Unknown")
                     await MarkBatchLeaseUnknownAsync(job);
