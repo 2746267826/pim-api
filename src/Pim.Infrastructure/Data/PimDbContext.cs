@@ -78,6 +78,7 @@ public class PimDbContext : DbContext
     public DbSet<AiModelPricingEntity> AiModelPricing => Set<AiModelPricingEntity>();
     public DbSet<AiUsageLimitRuleEntity> AiUsageLimitRules => Set<AiUsageLimitRuleEntity>();
     public DbSet<AiUsageLimitLeaseEntity> AiUsageLimitLeases => Set<AiUsageLimitLeaseEntity>();
+    public DbSet<AiProviderDispatchLeaseEntity> AiProviderDispatchLeases => Set<AiProviderDispatchLeaseEntity>();
     public DbSet<AiUsageReminderEventEntity> AiUsageReminderEvents => Set<AiUsageReminderEventEntity>();
     public DbSet<AiUsageReminderEventReadEntity> AiUsageReminderEventReads => Set<AiUsageReminderEventReadEntity>();
     public DbSet<NoteAsrRouteConfigEntity> NoteAsrRouteConfigs => Set<NoteAsrRouteConfigEntity>();
@@ -290,6 +291,21 @@ public class PimDbContext : DbContext
         {
             e.HasIndex(x => x.NormalizedName).IsUnique();
             e.Property(x => x.Revision).IsConcurrencyToken();
+            e.Property(x => x.SchedulingRevision).IsConcurrencyToken();
+            e.HasCheckConstraint("CK_ai_provider_connections_standard_concurrency_limit_positive",
+                "standard_concurrency_limit > 0");
+            e.HasCheckConstraint("CK_ai_provider_connections_batch_concurrency_limit_positive",
+                "batch_concurrency_limit > 0");
+        });
+        modelBuilder.Entity<AiProviderDispatchLeaseEntity>(e =>
+        {
+            e.HasIndex(x => new { x.ConnectionId, x.RequestKey }).IsUnique();
+            e.HasIndex(x => new { x.ConnectionId, x.Kind, x.Status, x.CreatedAt, x.Id });
+            e.HasIndex(x => new { x.Status, x.LeaseExpiresAt });
+            e.HasOne<AiProviderConnectionEntity>().WithMany()
+                .HasForeignKey(x => x.ConnectionId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne<AiRequestLogEntity>().WithMany()
+                .HasForeignKey(x => x.RequestLogId).OnDelete(DeleteBehavior.SetNull);
         });
         modelBuilder.Entity<AiUsageLimitRuleEntity>(e =>
         {

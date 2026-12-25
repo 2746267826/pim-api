@@ -29,6 +29,9 @@ public sealed class AiTextCallGate
     private readonly SemaphoreSlim _gate = new(4, 4);
     private readonly SemaphoreSlim _visionGate = new(2, 2);
     private readonly SemaphoreSlim _asrGate = new(2, 2);
+    // Keep the legacy in-process busy signal observable while provider scheduling is enabled.
+    // The durable provider pool remains the normal capacity control.
+    public bool IsAsrAtCapacity => _asrGate.CurrentCount == 0;
     public bool TryEnter(bool vision = false, bool asr = false)
     {
         if (vision && asr) throw new ArgumentException("A call has one media kind");

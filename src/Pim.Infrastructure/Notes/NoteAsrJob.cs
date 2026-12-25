@@ -63,7 +63,7 @@ public sealed class NoteAsrDispatchJob(NoteAsrTaskStore tasks, NoteAsrService as
 }
 
 public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore materials,
-    PimDbContext db, AiAsrCallService calls)
+    PimDbContext db, AiAsrCallService calls, AiTextCallGate? gate = null)
 {
     private const int AdaptiveCallAllowance = 128;
     internal Func<CancellationToken, Task>? BeforeProviderCallForTests { get; set; }
@@ -161,6 +161,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 await MarkAsync("Cancelled", "任务已停止，此片没有发送记录", false);
                 continue;
             }
+            // Preserve the legacy in-process ASR busy signal for callers that still occupy it.
+            // Provider-scheduled calls do not enter this gate, so the durable provider pool can
+            // still use its configured capacity when no legacy call is holding the gate.
+            if (gate?.IsAsrAtCapacity == true) return;
             if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
             {
                 await MarkAsync("Blocked", "发起账号已停用，任务已停止", true);
