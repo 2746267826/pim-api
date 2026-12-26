@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using Pim.Core.Notes;
 
 namespace Pim.Infrastructure.Notes;

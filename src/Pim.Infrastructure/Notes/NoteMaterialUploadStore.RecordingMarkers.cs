@@ -110,7 +110,7 @@ public sealed partial class NoteMaterialUploadStore
                     NormalizeMarkerText(marker.GetProperty("text").GetString()), createdAt, updatedAt));
             }
 
-            if ((wasKnown || existing.Length > 0) && (existing.Length != materialMarkers.Count ||
+            if ((wasKnown || existing.Count > 0) && (existing.Count != materialMarkers.Count ||
                 existing.Any(marker => !materialMarkers.TryGetValue(MarkerKey(marker.Id), out var materialMarker) ||
                     marker.OffsetSamples != materialMarker.OffsetSamples ||
                     !string.Equals(marker.Text, materialMarker.Text, StringComparison.Ordinal) ||
@@ -119,7 +119,7 @@ public sealed partial class NoteMaterialUploadStore
                 throw Conflict("材料中的录音标记与服务器记录不一致，请刷新录音标记后重试");
 
             if (state.KnownRecordings.Add(recordingKey)) changed = true;
-            if (wasKnown || existing.Length > 0) continue;
+            if (wasKnown || existing.Count > 0) continue;
 
             foreach (var materialMarker in materialMarkers)
             {
