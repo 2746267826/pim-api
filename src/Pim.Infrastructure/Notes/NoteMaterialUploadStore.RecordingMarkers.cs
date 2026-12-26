@@ -80,8 +80,8 @@ public sealed partial class NoteMaterialUploadStore
                     NormalizeMarkerText(marker.GetProperty("text").GetString()), createdAt, updatedAt));
             }
 
-            var recordingIsKnown = state.KnownRecordings.Contains(recordingKey) || existing.Length > 0;
-            if (recordingIsKnown && (existing.Length != materialMarkers.Count ||
+            var recordingIsKnown = state.KnownRecordings.Contains(recordingKey) || existing.Count > 0;
+            if (recordingIsKnown && (existing.Count != materialMarkers.Count ||
                 existing.Any(marker => !materialMarkers.TryGetValue(MarkerKey(marker.Id), out var materialMarker) ||
                     marker.OffsetSamples != materialMarker.OffsetSamples ||
                     !string.Equals(marker.Text, materialMarker.Text, StringComparison.Ordinal) ||
