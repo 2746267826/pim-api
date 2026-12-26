@@ -592,10 +592,11 @@ function conflictValue(
     const recordingId = memberId.slice('recording:'.length)
     const recording = parsed.recordingEntries.find((entry): entry is Record<string, unknown> =>
       isObjectRecord(entry) && entry.id === recordingId)
-    if (!recording) return '录音记录不可用'
+    if (!recording) return `此版本未包含录音材料 ${recordingId}`
     const chunks = Array.isArray(recording.chunks)
       ? recording.chunks.filter(isObjectRecord).map((chunk) =>
-        `第 ${String(chunk.segment ?? '?')} 段 · 录音块 ${String(chunk.index ?? '?')}`)
+        `第 ${String(chunk.segment ?? '?')} 段 · 录音块 ${String(chunk.index ?? '?')}` +
+        (chunk.samples === undefined ? '' : ` · ${String(chunk.samples)} 样本`))
       : []
     return `录音状态：${String(recording.phase ?? '未知')}\n${chunks.length ? chunks.join('\n') : '尚无封口录音块'}`
   }
@@ -621,7 +622,7 @@ function conflictMemberLabel(
   }
   if (fieldLabels[memberId]) return fieldLabels[memberId]!
   if (memberId.startsWith('recording:'))
-    return `录音 ${memberId.slice('recording:'.length, 'recording:'.length + 8)}`
+    return `录音 ${memberId.slice('recording:'.length)}`
   const block = parsed.blocks.find((item) => item.id === memberId)
   if (!block) return '正文或材料成员'
   if (block.kind === 'markdown') return `正文段落 ${block.text.trim().slice(0, 24) || '（空白）'}`

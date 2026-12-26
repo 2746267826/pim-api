@@ -1244,16 +1244,31 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(submitted.HasConflict);
         Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "$note");
         Assert.Equal(cloud.Request.VersionId, (await store.GetCurrentAsync(_user, noteId)).Upload.VersionId);
-        Assert.Equal(offline.Request.InputJson,
-            (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
+        await AssertMaterialsReadable(cloud);
+        await AssertMaterialsReadable(offline);
 
         var confirmed = await store.ResolveConflictAsync(_user, offline.Request.VersionId,
             cloud.Request.VersionId);
         Assert.Equal(cloud.Request.VersionId, confirmed.MergedVersionId);
         Assert.Equal("Uploaded",
             (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).Upload.Phase);
-        Assert.Equal(offline.Request.InputJson,
-            (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
+        Assert.Equal(cloud.Request.VersionId, (await store.GetCurrentAsync(_user, noteId)).Upload.VersionId);
+        await AssertMaterialsReadable(cloud);
+        await AssertMaterialsReadable(offline);
+
+        async Task AssertMaterialsReadable(Fixture fixture)
+        {
+            var read = await store.GetForReadOnlyAsync(_user, fixture.Request.VersionId);
+            Assert.Equal(fixture.Request.InputJson, read.InputJson);
+            Assert.Equal(fixture.Request.ManifestJson, read.ManifestJson);
+            Assert.Equal(fixture.Content.Count, read.Upload.Files.Count);
+            for (var index = 0; index < fixture.Content.Count; index++)
+            {
+                using var output = new MemoryStream();
+                await store.ReadFileAsync(_user, fixture.Request.VersionId, index, output);
+                Assert.Equal(fixture.Content[index], output.ToArray());
+            }
+        }
     }
 
     [Fact]

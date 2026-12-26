@@ -177,9 +177,14 @@ describe('NoteVersionPanel candidate copy', () => {
     expect(within(conflictDetails).getByText('服务器与离线内容都修改了同一稳定内容块')).toBeTruthy()
   })
 
-  it('shows sealed recording metadata on both sides of a recording conflict', async () => {
+  it('shows the recording identity and chunk metadata on both sides of a recording conflict', async () => {
     const recordingId = '66666666-6666-4666-8666-666666666666'
-    const makeVersion = async (versionId: string, phase: string, baseVersionId: string | null) =>
+    const makeVersion = async (
+      versionId: string,
+      phase: string,
+      baseVersionId: string | null,
+      chunkSamples: readonly [number, number],
+    ) =>
       asMaterialVersion(await buildMaterialBundle({
         versionId,
         noteId,
@@ -193,7 +198,10 @@ describe('NoteVersionPanel candidate copy', () => {
           id: recordingId,
           phase,
           currentSegment: 1,
-          chunks: [{ segment: 1, index: 1 }, { segment: 1, index: 2 }],
+          chunks: [
+            { segment: 1, index: 1, samples: chunkSamples[0] },
+            { segment: 1, index: 2, samples: chunkSamples[1] },
+          ],
         }],
       }), baseVersionId
         ? {
@@ -206,8 +214,8 @@ describe('NoteVersionPanel candidate copy', () => {
           }],
         }
         : { isCurrent: true })
-    const current = await makeVersion(currentVersionId, 'Recording', null)
-    const candidate = await makeVersion(candidateVersionId, 'Completed', currentVersionId)
+    const current = await makeVersion(currentVersionId, 'Recording', null, [1600, 3200])
+    const candidate = await makeVersion(candidateVersionId, 'Completed', currentVersionId, [2400, 4800])
 
     render(
       <NoteVersionPanel
@@ -234,9 +242,16 @@ describe('NoteVersionPanel candidate copy', () => {
       />,
     )
 
-    expect(screen.getByText('录音 66666666')).toBeTruthy()
-    expect(screen.getByText(/录音状态：Recording/)).toBeTruthy()
-    expect(screen.getByText(/录音状态：Completed/)).toBeTruthy()
-    expect(screen.getByText('服务器与离线录音在同一录音成员上存在无法自动合并的修改')).toBeTruthy()
+    const conflictDetails = screen.getByRole('region', { name: '需要确认的内容差异' })
+    expect(within(conflictDetails).getByText(`录音 ${recordingId}`)).toBeTruthy()
+    expect(within(conflictDetails).getByText(/录音状态：Recording/)).toBeTruthy()
+    expect(within(conflictDetails).getByText(/录音状态：Completed/)).toBeTruthy()
+    expect(within(conflictDetails).getByText(/第 1 段 · 录音块 1 · 1600 样本/)).toBeTruthy()
+    expect(within(conflictDetails).getByText(/第 1 段 · 录音块 2 · 3200 样本/)).toBeTruthy()
+    expect(within(conflictDetails).getByText(/第 1 段 · 录音块 1 · 2400 样本/)).toBeTruthy()
+    expect(within(conflictDetails).getByText(/第 1 段 · 录音块 2 · 4800 样本/)).toBeTruthy()
+    expect(within(conflictDetails).getByText(
+      '服务器与离线录音在同一录音成员上存在无法自动合并的修改',
+    )).toBeTruthy()
   })
 })
