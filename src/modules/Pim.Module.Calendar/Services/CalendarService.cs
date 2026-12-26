@@ -708,7 +708,7 @@ public class CalendarService
                     "The event series changed after it was read. Refresh and retry the update.");
             }
             if ((!exceptionMaster.IsSeriesMaster && string.IsNullOrWhiteSpace(exceptionMaster.RRule))
-                || ResolveSeriesOccurrence(exceptionMaster, entity.RecurrenceId) is null)
+                || (isScopeThis && ResolveSeriesOccurrence(exceptionMaster, entity.RecurrenceId) is null))
             {
                 throw new DomainException(02009, "例外不属于当前有效的重复系列");
             }
