@@ -923,6 +923,7 @@ export async function hydrateInkMaterialBlock(
     }
   } else {
     previewError = '固定材料缺少手写预览图'
+    recordFailure('preview-read', previewError)
   }
 
   if (!validInk) {
