@@ -94,7 +94,7 @@ public sealed class ManagedBinaryUsageTests : IDisposable
     {
         _options.MaxUserBytes = 10;
         var uploadId = Guid.NewGuid();
-        var statePath = Path.Combine(_store.AccountDirectory(_user), ManagedBinaryStore.Uploads,
+        var statePath = Path.Combine(_store.AccountDirectory(_user), "uploads",
             uploadId.ToString("D"), "state.json");
         var state = new LocalUploadState("root", "/", "upload.bin", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(), 8);
 

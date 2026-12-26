@@ -136,7 +136,7 @@ public sealed class FilesModule : IModule
         .Produces<ApiResponse<string>>(404)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapGet("/providers/{id:guid}/storage", async (Guid id, FileProviderStorageService storage, CancellationToken ct) =>
+        group.MapGet("/providers/{id:guid}/storage", async (Guid id, [FromServices] FileProviderStorageService storage, CancellationToken ct) =>
             Results.Ok(ApiResponse<StorageSnapshotDto>.Ok(await storage.GetAsync(id, ct))))
         .WithDescription("当前登录用户指定文件来源的已用量、来源额度、尚未接收预留、计量范围和最后成功刷新时间。")
         .Produces<ApiResponse<StorageSnapshotDto>>(200)
