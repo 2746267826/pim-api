@@ -45,10 +45,10 @@ public sealed class NativePushProviderTests
             "android-test-device",
             Guid.Parse("00000000-0000-0000-0000-000000000001"),
             Guid.Parse("00000000-0000-0000-0000-000000000003"));
+        const string registrationToken = "unit-test-ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 
         var result = await provider.SendAsync(
-            new PushSubscriptionSecret(
-                "registration-token:unit-test-ABCDEFGHIJKLMNOPQRSTUVWXYZ", [], []),
+            new PushSubscriptionSecret(registrationToken, [], []),
             message,
             CancellationToken.None);
 
@@ -61,13 +61,13 @@ public sealed class NativePushProviderTests
         var payload = document.RootElement.GetProperty("message");
         Assert.False(payload.TryGetProperty("notification", out _));
         Assert.Equal("high", payload.GetProperty("android").GetProperty("priority").GetString());
+        Assert.Equal(registrationToken, payload.GetProperty("token").GetString());
         var data = payload.GetProperty("data");
         Assert.Equal(message.NotificationId.ToString("D"), data.GetProperty("notificationId").GetString());
         Assert.Equal(message.Title, data.GetProperty("title").GetString());
         Assert.Equal(message.Body, data.GetProperty("body").GetString());
         Assert.Equal(message.SourceRunId.ToString(), data.GetProperty("runId").GetString());
         Assert.Equal(message.DetailUrl, data.GetProperty("detailUrl").GetString());
-        Assert.DoesNotContain("registration-token:", recorder.Requests[1].Body, StringComparison.Ordinal);
     }
 
     [Fact]

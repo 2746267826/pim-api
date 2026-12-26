@@ -36,6 +36,7 @@ public enum NotificationEnqueueOutcome
 
 public static class NotificationEventDrafts
 {
+    internal const string NoteCompletedTitle = "笔记处理完成";
     internal const string NoteCompletedBody = "整理结果和语音转写均已完成，可打开笔记查看。";
 
     public static NotificationEventDraft TaskCompleted(
@@ -102,7 +103,7 @@ public static class NotificationEventDrafts
                     "总结已可阅读，语音转写有片段需要处理。",
                 _ => "笔记整理结果已生成，可打开笔记查看。"
             },
-            NoteSummaryUrl(noteId, taskId),
+            NoteSummaryUrl(noteId),
             SourceNoteId: noteId,
             SourceRunId: taskId,
             SourceVersionId: versionId);
@@ -148,8 +149,8 @@ public static class NotificationEventDrafts
         return url;
     }
 
-    private static string NoteSummaryUrl(Guid noteId, Guid taskId) =>
-        $"/native-notes/processing?noteId={noteId:D}&runId={taskId:D}";
+    private static string NoteSummaryUrl(Guid noteId) =>
+        $"/native-notes?note={noteId:D}";
 
     private static string NormalizeNoteTitle(string? value)
     {
@@ -199,6 +200,9 @@ public sealed class NotificationEventWriter(
                         (x.ExpiresAt == null || x.ExpiresAt > now) &&
                         x.Body != NotificationEventDrafts.NoteCompletedBody)
             .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Title, x => x.Title == "笔记"
+                    ? NotificationEventDrafts.NoteCompletedTitle
+                    : x.Title)
                 .SetProperty(x => x.Body, NotificationEventDrafts.NoteCompletedBody)
                 .SetProperty(x => x.UpdatedAt, now), ct);
         if (updated > 0)

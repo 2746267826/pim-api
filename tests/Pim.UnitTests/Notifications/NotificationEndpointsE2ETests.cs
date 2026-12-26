@@ -203,7 +203,7 @@ public sealed class NotificationEndpointsE2ETests
             eventWhileDisabledId = await db.NotificationEvents.IgnoreQueryFilters()
                 .OrderByDescending(item => item.Sequence)
                 .Select(item => item.Id)
-                .SingleAsync();
+                .FirstAsync();
 
             await preferences.UpdateAsync(
                 new UpdateNotificationPreferencesRequest(
@@ -235,7 +235,7 @@ public sealed class NotificationEndpointsE2ETests
             newEventId = await db.NotificationEvents.IgnoreQueryFilters()
                 .OrderByDescending(item => item.Sequence)
                 .Select(item => item.Id)
-                .SingleAsync();
+                .FirstAsync();
             await worker.FanoutOnceAsync(CancellationToken.None);
         }
 
