@@ -28,6 +28,7 @@ import {
   type InkStroke,
   type InkStrokeStyle,
 } from './ink-document'
+import { renderInkPreview } from './ink-preview'
 
 export type { InkDocument, InkPoint, InkStroke } from './ink-document'
 
@@ -56,12 +57,26 @@ type ActiveGesture =
   | {
     kind: 'draw'
     pointerId: number
+    pointerType: string
     points: InkPoint[]
     style: InkStrokeStyle
   }
   | {
+    kind: 'resize'
+    pointerId: number
+    baseInk: InkDocument
+    startViewBox: ViewBox
+    startClientX: number
+    startClientY: number
+    startWidth: number
+    startHeight: number
+    scaleX: number
+    scaleY: number
+  }
+  | {
     kind: 'erase'
     pointerId: number
+    pointerType: string
     mode: InkEraserMode
     baseInk: InkDocument
     points: InkPoint[]
@@ -70,11 +85,19 @@ type ActiveGesture =
   | {
     kind: 'pan'
     pointerId: number
+    pointerType: string
     startClientX: number
     startClientY: number
     startViewBox: ViewBox
     scaleX: number
     scaleY: number
+  }
+  | {
+    kind: 'touchNavigation'
+    pointerIds: number[]
+    startPoints: Array<{ pointerId: number; clientX: number; clientY: number }>
+    startViewBox: ViewBox
+    startDistance: number
   }
 
 const DEFAULT_INK: InkDocument = {
@@ -84,7 +107,6 @@ const DEFAULT_INK: InkDocument = {
   strokeIds: [],
   strokeStyles: [],
 }
-const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
 const MIN_ZOOM_WIDTH = 48
 const MAX_ZOOM_MULTIPLE = 4
 
@@ -101,7 +123,7 @@ const BRUSH_WIDTHS = [
   { label: '粗', width: THICK_WIDTH },
 ] as const
 
-const DEFAULT_BRUSH: BrushPreference = { color: INK_COLOR, width: MEDIUM_WIDTH }
+const DEFAULT_BRUSH: BrushPreference = { color: INK_COLOR, width: MEDIUM_WIDTH, pressureEnabled: true }
 
 export function InkCanvasEditor({
   initialInk,
@@ -131,7 +153,9 @@ export function InkCanvasEditor({
     width: parsed.ink.width,
     height: parsed.ink.height,
   }))
+  const viewBoxRef = useRef(viewBox)
   const [activePoints, setActivePoints] = useState<InkPoint[]>([])
+  const [activeStyle, setActiveStyle] = useState<InkStrokeStyle>(DEFAULT_BRUSH)
   const [eraserPoint, setEraserPoint] = useState<InkPoint | null>(null)
   const [gestureActive, setGestureActive] = useState(false)
   const gestureRef = useRef<ActiveGesture | null>(null)
@@ -141,6 +165,9 @@ export function InkCanvasEditor({
   const brushRef = useRef(brush)
   const [brushPanelOpen, setBrushPanelOpen] = useState(false)
   const [eraserPanelOpen, setEraserPanelOpen] = useState(false)
+  const [fingerWriting, setFingerWriting] = useState(readFingerWriting)
+  const fingerWritingRef = useRef(fingerWriting)
+  const touchPointsRef = useRef(new Map<number, { clientX: number; clientY: number }>())
   const [error, setError] = useState(parsed.error)
   const [saving, setSaving] = useState(false)
   const svgRef = useRef<SVGSVGElement | null>(null)
@@ -154,8 +181,16 @@ export function InkCanvasEditor({
   }, [ink])
 
   useLayoutEffect(() => {
+    viewBoxRef.current = viewBox
+  }, [viewBox])
+
+  useLayoutEffect(() => {
     brushRef.current = brush
   }, [brush])
+
+  useLayoutEffect(() => {
+    fingerWritingRef.current = fingerWriting
+  }, [fingerWriting])
 
   useLayoutEffect(() => {
     disabledRef.current = disabled
@@ -176,26 +211,27 @@ export function InkCanvasEditor({
     if (!node) return
     const handler = (event: WheelEvent) => {
       if (!mountedRef.current || disabledRef.current || !sessionActiveRef.current() || saving) return
+      if (gestureRef.current?.kind === 'draw' || gestureRef.current?.kind === 'erase' ||
+        gestureRef.current?.kind === 'resize' || gestureRef.current?.kind === 'touchNavigation') return
       event.preventDefault()
       const factor = Math.exp(event.deltaY * 0.0015)
       const bounds = node.getBoundingClientRect()
-      setViewBox((current) => {
-        const nextWidth = clamp(
-          current.width * factor,
-          Math.min(MIN_ZOOM_WIDTH, ink.width),
-          ink.width * MAX_ZOOM_MULTIPLE,
-        )
-        const nextHeight = nextWidth * current.height / current.width
-        const renderWidth = bounds.width || current.width
-        const renderHeight = bounds.height || current.height
-        const centerX = current.x + (event.clientX - bounds.left) * current.width / renderWidth
-        const centerY = current.y + (event.clientY - bounds.top) * current.height / renderHeight
-        return {
-          x: centerX - (centerX - current.x) * nextWidth / current.width,
-          y: centerY - (centerY - current.y) * nextHeight / current.height,
-          width: nextWidth,
-          height: nextHeight,
-        }
+      const current = viewBoxRef.current
+      const nextWidth = clamp(
+        current.width * factor,
+        Math.min(MIN_ZOOM_WIDTH, ink.width),
+        ink.width * MAX_ZOOM_MULTIPLE,
+      )
+      const nextHeight = nextWidth * current.height / current.width
+      const renderWidth = bounds.width || current.width
+      const renderHeight = bounds.height || current.height
+      const centerX = current.x + (event.clientX - bounds.left) * current.width / renderWidth
+      const centerY = current.y + (event.clientY - bounds.top) * current.height / renderHeight
+      applyViewBox({
+        x: centerX - (centerX - current.x) * nextWidth / current.width,
+        y: centerY - (centerY - current.y) * nextHeight / current.height,
+        width: nextWidth,
+        height: nextHeight,
       })
     }
     node.addEventListener('wheel', handler, { passive: false })
@@ -226,6 +262,11 @@ export function InkCanvasEditor({
     setInkState(next)
   }
 
+  function applyViewBox(next: ViewBox) {
+    viewBoxRef.current = next
+    setViewBox(next)
+  }
+
   function recordUndo(previous: InkDocument) {
     if (!editedRef.current) {
       editedRef.current = true
@@ -238,13 +279,13 @@ export function InkCanvasEditor({
 
   function pointerPoint(
     event: ReactPointerEvent<SVGSVGElement>,
-    currentViewBox: ViewBox = viewBox,
+    currentViewBox: ViewBox = viewBoxRef.current,
   ): InkPoint {
     const bounds = event.currentTarget.getBoundingClientRect()
     const renderWidth = bounds.width || currentViewBox.width
     const renderHeight = bounds.height || currentViewBox.height
-    const pressure = Number.isFinite(event.pressure) && event.pressure > 0
-      ? Math.min(1, event.pressure)
+    const pressure = event.pointerType === 'pen' && Number.isFinite(event.pressure)
+      ? clamp(event.pressure, 0, 1)
       : 1
     return {
       x: clamp(
@@ -267,10 +308,17 @@ export function InkCanvasEditor({
       kind: 'draw',
       pointerId: event.pointerId,
       points,
-      style: { ...brushRef.current },
+      style: {
+        ...brushRef.current,
+        pressureEnabled: brushRef.current.pressureEnabled && event.pointerType === 'pen',
+      },
     }
     setGestureActive(true)
     setActivePoints(points)
+    setActiveStyle({
+      ...brushRef.current,
+      pressureEnabled: brushRef.current.pressureEnabled && event.pointerType === 'pen',
+    })
     pendingChangeRef.current?.(true)
   }
 
@@ -281,6 +329,7 @@ export function InkCanvasEditor({
     gestureRef.current = {
       kind: 'erase',
       pointerId: event.pointerId,
+      pointerType: event.pointerType,
       mode: eraserMode,
       baseInk,
       points: [point],
@@ -297,17 +346,76 @@ export function InkCanvasEditor({
     gestureRef.current = {
       kind: 'pan',
       pointerId: event.pointerId,
+      pointerType: event.pointerType,
       startClientX: event.clientX,
       startClientY: event.clientY,
-      startViewBox: viewBox,
-      scaleX: bounds.width ? viewBox.width / bounds.width : 1,
-      scaleY: bounds.height ? viewBox.height / bounds.height : 1,
+      startViewBox: viewBoxRef.current,
+      scaleX: bounds.width ? viewBoxRef.current.width / bounds.width : 1,
+      scaleY: bounds.height ? viewBoxRef.current.height / bounds.height : 1,
     }
     setGestureActive(true)
   }
 
-  function beginGesture(event: ReactPointerEvent<SVGSVGElement>) {
+  function beginResize(event: ReactPointerEvent<HTMLButtonElement>) {
     if (!canEdit() || gestureRef.current) return
+    const canvas = svgRef.current
+    if (!canvas) return
+    const bounds = canvas.getBoundingClientRect()
+    gestureRef.current = {
+      kind: 'resize', pointerId: event.pointerId, baseInk: inkRef.current,
+      startViewBox: viewBoxRef.current,
+      startClientX: event.clientX, startClientY: event.clientY,
+      startWidth: inkRef.current.width, startHeight: inkRef.current.height,
+      scaleX: bounds.width ? inkRef.current.width / bounds.width : 1,
+      scaleY: bounds.height ? inkRef.current.height / bounds.height : 1,
+    }
+    event.stopPropagation()
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+    setGestureActive(true)
+    event.preventDefault()
+  }
+
+  function beginGesture(event: ReactPointerEvent<SVGSVGElement>) {
+    if (!canEdit()) return
+    if (event.pointerType === 'touch') {
+      event.preventDefault()
+      event.currentTarget.setPointerCapture?.(event.pointerId)
+      touchPointsRef.current.set(event.pointerId, { clientX: event.clientX, clientY: event.clientY })
+      const active = gestureRef.current
+      if ((active?.kind === 'draw' && active.pointerType === 'pen') ||
+        (active?.kind === 'erase' && active.pointerType === 'pen')) return
+      if (active?.kind === 'touchNavigation') {
+        startTouchNavigation()
+        return
+      }
+      if ((active?.kind === 'draw' && active.pointerType === 'touch') ||
+        (active?.kind === 'erase' && active.pointerType === 'touch')) {
+        finishGesture()
+        startTouchNavigation()
+        return
+      }
+      if (active) return
+      if (fingerWritingRef.current) {
+        setBrushPanelOpen(false)
+        setEraserPanelOpen(false)
+        if (tool === 'eraser') beginErase(event)
+        else beginDraw(event)
+      } else {
+        startTouchNavigation()
+      }
+      return
+    }
+    const active = gestureRef.current
+    if (active?.kind === 'touchNavigation') {
+      if (event.pointerType !== 'pen') return
+    } else if (active) {
+      if ((active.kind === 'draw' && active.pointerType === 'touch') ||
+        (active.kind === 'erase' && active.pointerType === 'touch')) {
+        finishGesture()
+      } else {
+        return
+      }
+    }
     setBrushPanelOpen(false)
     setEraserPanelOpen(false)
     if (event.button === 1) {
@@ -316,7 +424,7 @@ export function InkCanvasEditor({
       beginPan(event)
       return
     }
-    if (event.button !== 0 || !event.isPrimary) return
+    if (event.button !== 0 || (event.pointerType !== 'pen' && !event.isPrimary)) return
     event.preventDefault()
     event.currentTarget.setPointerCapture?.(event.pointerId)
     if (tool === 'eraser') beginErase(event)
@@ -324,8 +432,21 @@ export function InkCanvasEditor({
   }
 
   function continueGesture(event: ReactPointerEvent<SVGSVGElement>) {
+    if (event.pointerType === 'touch') {
+      touchPointsRef.current.set(event.pointerId, { clientX: event.clientX, clientY: event.clientY })
+    }
     const gesture = gestureRef.current
+    if (gesture?.kind === 'touchNavigation') {
+      if (event.pointerType === 'touch' && gesture.pointerIds.includes(event.pointerId)) {
+        event.preventDefault()
+        updateTouchNavigation(gesture)
+      }
+      return
+    }
     if (!gesture || gesture.pointerId !== event.pointerId) return
+    if (event.pointerType === 'touch' && gesture.kind !== 'draw' && gesture.kind !== 'erase') return
+    if (event.pointerType === 'touch' && gesture.kind === 'draw' && gesture.pointerType !== 'touch') return
+    if (event.pointerType === 'touch' && gesture.kind === 'erase' && gesture.pointerType !== 'touch') return
     if (gesture.kind === 'pan') {
       event.preventDefault()
       const next: ViewBox = {
@@ -333,7 +454,12 @@ export function InkCanvasEditor({
         x: gesture.startViewBox.x - (event.clientX - gesture.startClientX) * gesture.scaleX,
         y: gesture.startViewBox.y - (event.clientY - gesture.startClientY) * gesture.scaleY,
       }
-      setViewBox(next)
+      applyViewBox(next)
+      return
+    }
+    if (gesture.kind === 'resize') {
+      event.preventDefault()
+      updateResize(event.clientX, event.clientY)
       return
     }
     if (!canEdit()) return
@@ -354,9 +480,33 @@ export function InkCanvasEditor({
     }
   }
 
-  function finishGesture(event?: ReactPointerEvent<SVGSVGElement>) {
+  function updateResize(clientX: number, clientY: number) {
     const gesture = gestureRef.current
-    if (!gesture || (event && event.pointerId !== gesture.pointerId)) return
+    if (gesture?.kind !== 'resize') return
+    const maxX = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
+      stroke.points.map((point) => point.x + maximumStrokeRadius(stroke) + 12)))
+    const maxY = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
+      stroke.points.map((point) => point.y + maximumStrokeRadius(stroke) + 12)))
+    const width = clamp(
+      gesture.startWidth + (clientX - gesture.startClientX) * gesture.scaleX,
+      Math.min(2048, maxX),
+      2048,
+    )
+    const height = clamp(
+      gesture.startHeight + (clientY - gesture.startClientY) * gesture.scaleY,
+      Math.min(4096, maxY),
+      4096,
+    )
+    commitInk({ ...gesture.baseInk, width, height })
+    if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
+      gesture.startViewBox.x === 0 && gesture.startViewBox.y === 0) {
+      applyViewBox({ x: 0, y: 0, width, height })
+    }
+  }
+
+  function finishGesture(pointerId?: number) {
+    const gesture = gestureRef.current
+    if (!gesture || gesture.kind === 'touchNavigation' || (pointerId !== undefined && pointerId !== gesture.pointerId)) return
     gestureRef.current = null
     setGestureActive(false)
     setActivePoints([])
@@ -366,42 +516,192 @@ export function InkCanvasEditor({
     }
 
     if (gesture.kind === 'draw') {
-      if (!gesture.points.length || !sessionIsActive()) return
-      const previous = inkRef.current
-      const next = replaceInkStrokes(
-        previous,
-        [...previous.strokes, { points: gesture.points, color: gesture.style.color, width: gesture.style.width }],
-        [...previous.strokeIds, createStrokeId()],
-      )
-      recordUndo(previous)
-      commitInk(next)
-      onDirty?.()
-      return
-    }
-
-    if (gesture.kind === 'erase') {
-      if (!gesture.changed) return
+      if (gesture.points.length && mountedRef.current) {
+        const previous = inkRef.current
+        const next = replaceInkStrokes(
+          previous,
+          [...previous.strokes, {
+            points: gesture.points,
+            color: gesture.style.color,
+            width: gesture.style.width,
+            pressureEnabled: gesture.style.pressureEnabled,
+          }],
+          [...previous.strokeIds, createStrokeId()],
+        )
+        recordUndo(previous)
+        commitInk(next)
+        if (sessionIsActive()) onDirty?.()
+      }
+    } else if (gesture.kind === 'erase') {
+      if (gesture.changed) {
+        if (!sessionIsActive()) {
+          commitInk(gesture.baseInk)
+        } else {
+          recordUndo(gesture.baseInk)
+          onDirty?.()
+        }
+      }
+    } else if (gesture.kind === 'resize') {
       if (!sessionIsActive()) {
         commitInk(gesture.baseInk)
-        return
+        if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
+          gesture.startViewBox.x === 0 && gesture.startViewBox.y === 0) {
+          applyViewBox({ x: 0, y: 0, width: gesture.startWidth, height: gesture.startHeight })
+        }
+      } else if (gesture.baseInk.width !== inkRef.current.width || gesture.baseInk.height !== inkRef.current.height) {
+        recordUndo(gesture.baseInk)
+        onDirty?.()
       }
-      recordUndo(gesture.baseInk)
-      onDirty?.()
+    }
+    if ((gesture.kind === 'draw' || gesture.kind === 'erase') && gesture.pointerType === 'pen' &&
+      touchPointsRef.current.size > 0 && !gestureRef.current) {
+      startTouchNavigation()
     }
   }
 
-  function cancelGesture(event: ReactPointerEvent<SVGSVGElement>) {
-    const gesture = gestureRef.current
-    if (!gesture || gesture.pointerId !== event.pointerId) return
-    if (gesture.kind === 'erase') {
-      finishGesture(event)
+  function cancelGesture(pointerId: number, pointerType: string) {
+    const currentGesture = gestureRef.current
+    if (currentGesture?.kind === 'resize' && currentGesture.pointerId === pointerId) {
+      gestureRef.current = null
+      setGestureActive(false)
+      commitInk(currentGesture.baseInk)
+      if (currentGesture.startViewBox.width === currentGesture.startWidth &&
+        currentGesture.startViewBox.height === currentGesture.startHeight &&
+        currentGesture.startViewBox.x === 0 && currentGesture.startViewBox.y === 0) {
+        applyViewBox({ x: 0, y: 0, width: currentGesture.startWidth, height: currentGesture.startHeight })
+      }
       return
     }
-    gestureRef.current = null
-    setGestureActive(false)
-    setActivePoints([])
-    setEraserPoint(null)
-    if (gesture.kind === 'draw') pendingChangeRef.current?.(false)
+    if (pointerType === 'touch') {
+      touchPointsRef.current.delete(pointerId)
+      const gesture = gestureRef.current
+      if (gesture?.kind === 'touchNavigation') {
+        rebaseTouchNavigation()
+        return
+      }
+      if ((gesture?.kind === 'draw' && gesture.pointerType === 'touch' && gesture.pointerId === pointerId) ||
+        (gesture?.kind === 'erase' && gesture.pointerType === 'touch' && gesture.pointerId === pointerId)) {
+        finishGesture(pointerId)
+        if (touchPointsRef.current.size) startTouchNavigation()
+      }
+      return
+    }
+    if (!currentGesture || currentGesture.kind === 'touchNavigation' || currentGesture.pointerId !== pointerId) return
+    finishGesture(pointerId)
+  }
+
+  function handlePointerUp(pointerId: number, pointerType: string) {
+    if (pointerType === 'touch') {
+      touchPointsRef.current.delete(pointerId)
+      if (gestureRef.current?.kind === 'touchNavigation') {
+        rebaseTouchNavigation()
+        return
+      }
+    }
+    finishGesture(pointerId)
+  }
+
+  function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
+    handlePointerUp(event.pointerId, event.pointerType)
+  }
+
+  function handleResizePointerUp(event: ReactPointerEvent<HTMLButtonElement>) {
+    handlePointerUp(event.pointerId, event.pointerType)
+  }
+
+  function handleResizePointerMove(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (gestureRef.current?.kind !== 'resize' || gestureRef.current.pointerId !== event.pointerId) return
+    event.preventDefault()
+    updateResize(event.clientX, event.clientY)
+  }
+
+  function handleSvgPointerCancel(event: ReactPointerEvent<SVGSVGElement>) {
+    cancelGesture(event.pointerId, event.pointerType)
+  }
+
+  function handleResizePointerCancel(event: ReactPointerEvent<HTMLButtonElement>) {
+    cancelGesture(event.pointerId, event.pointerType)
+  }
+
+  function startTouchNavigation() {
+    const startPoints = [...touchPointsRef.current.entries()].slice(0, 2).map(([pointerId, point]) => ({
+      pointerId, clientX: point.clientX, clientY: point.clientY,
+    }))
+    if (!startPoints.length) {
+      gestureRef.current = null
+      setGestureActive(false)
+      return
+    }
+    const first = startPoints[0]!
+    const second = startPoints[1]
+    gestureRef.current = {
+      kind: 'touchNavigation',
+      pointerIds: startPoints.map((point) => point.pointerId),
+      startPoints,
+      startViewBox: viewBoxRef.current,
+      startDistance: second ? Math.max(1, Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY)) : 0,
+    }
+    setGestureActive(true)
+  }
+
+  function rebaseTouchNavigation() {
+    if (!touchPointsRef.current.size) {
+      gestureRef.current = null
+      setGestureActive(false)
+      return
+    }
+    startTouchNavigation()
+  }
+
+  function updateTouchNavigation(gesture: Extract<ActiveGesture, { kind: 'touchNavigation' }>) {
+    const points: Array<{
+      current: { clientX: number; clientY: number }
+      start: { pointerId: number; clientX: number; clientY: number }
+    }> = []
+    gesture.pointerIds.forEach((pointerId) => {
+      const current = touchPointsRef.current.get(pointerId)
+      const start = gesture.startPoints.find((point) => point.pointerId === pointerId)
+      if (current && start) points.push({ current, start })
+    })
+    if (!points.length) return
+    const bounds = svgRef.current?.getBoundingClientRect()
+    if (!bounds) return
+    const renderWidth = bounds.width || gesture.startViewBox.width
+    const renderHeight = bounds.height || gesture.startViewBox.height
+    if (points.length === 1) {
+      const { current, start } = points[0]!
+      applyViewBox({
+        ...gesture.startViewBox,
+        x: gesture.startViewBox.x - (current.clientX - start.clientX) * gesture.startViewBox.width / renderWidth,
+        y: gesture.startViewBox.y - (current.clientY - start.clientY) * gesture.startViewBox.height / renderHeight,
+      })
+      return
+    }
+    const firstPair = points[0]!
+    const secondPair = points[1]!
+    const first = firstPair.current
+    const second = secondPair.current
+    const startFirst = firstPair.start
+    const startSecond = secondPair.start
+    const startCenterX = (startFirst.clientX + startSecond.clientX) / 2
+    const startCenterY = (startFirst.clientY + startSecond.clientY) / 2
+    const centerX = (first.clientX + second.clientX) / 2
+    const centerY = (first.clientY + second.clientY) / 2
+    const distance = Math.max(1, Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY))
+    const nextWidth = clamp(
+      gesture.startViewBox.width * gesture.startDistance / distance,
+      Math.min(MIN_ZOOM_WIDTH, inkRef.current.width),
+      inkRef.current.width * MAX_ZOOM_MULTIPLE,
+    )
+    const nextHeight = nextWidth * gesture.startViewBox.height / gesture.startViewBox.width
+    const anchorX = gesture.startViewBox.x + (startCenterX - bounds.left) * gesture.startViewBox.width / renderWidth
+    const anchorY = gesture.startViewBox.y + (startCenterY - bounds.top) * gesture.startViewBox.height / renderHeight
+    applyViewBox({
+      x: anchorX - (centerX - bounds.left) * nextWidth / renderWidth,
+      y: anchorY - (centerY - bounds.top) * nextHeight / renderHeight,
+      width: nextWidth,
+      height: nextHeight,
+    })
   }
 
   function undo() {
@@ -423,9 +723,24 @@ export function InkCanvasEditor({
   }
 
   function updateBrush(next: BrushPreference) {
-    const preference = { color: next.color, width: next.width }
+    const preference = { color: next.color, width: next.width, pressureEnabled: next.pressureEnabled }
+    brushRef.current = preference
     setBrush(preference)
     setJSON(STORAGE_KEYS.inkBrushPreference, preference)
+  }
+
+  function updateFingerWriting(enabled: boolean) {
+    fingerWritingRef.current = enabled
+    setFingerWriting(enabled)
+    setJSON(STORAGE_KEYS.inkFingerWritingPreference, enabled)
+  }
+
+  function handleSvgPointerLostCapture(event: ReactPointerEvent<SVGSVGElement>) {
+    handlePointerUp(event.pointerId, event.pointerType)
+  }
+
+  function handleResizePointerLostCapture(event: ReactPointerEvent<HTMLButtonElement>) {
+    cancelGesture(event.pointerId, event.pointerType)
   }
 
   async function save() {
@@ -513,6 +828,15 @@ export function InkCanvasEditor({
             </span>
             <Button size="sm" variant="primary" onClick={() => setBrushPanelOpen(false)}>完成设置</Button>
           </div>
+          <Button size="sm" variant={brush.pressureEnabled ? 'secondary' : 'ghost'} className="w-full justify-start"
+            aria-pressed={brush.pressureEnabled}
+            onClick={() => updateBrush({ ...brushRef.current, pressureEnabled: !brushRef.current.pressureEnabled })}
+          >笔压 {brush.pressureEnabled ? '开启' : '关闭'}</Button>
+          <Button size="sm" variant={fingerWriting ? 'secondary' : 'ghost'} className="w-full justify-start"
+            aria-pressed={fingerWriting}
+            disabled={gestureActive}
+            onClick={() => updateFingerWriting(!fingerWriting)}
+          >手指书写 {fingerWriting ? '开启' : '关闭'}</Button>
         </div>}
       </div>
 
@@ -586,6 +910,7 @@ export function InkCanvasEditor({
       </Button>
     </div>
 
+    <div className="relative" data-testid="ink-card-paper">
     <svg
       ref={svgRef}
       className="block w-full touch-none rounded-ctl border border-border bg-white"
@@ -597,9 +922,9 @@ export function InkCanvasEditor({
       style={{ pointerEvents: disabled ? 'none' : undefined, cursor: 'crosshair' }}
       onPointerDown={beginGesture}
       onPointerMove={continueGesture}
-      onPointerUp={finishGesture}
-      onPointerCancel={cancelGesture}
-      onLostPointerCapture={finishGesture}
+      onPointerUp={handleSvgPointerUp}
+      onPointerCancel={handleSvgPointerCancel}
+      onLostPointerCapture={handleSvgPointerLostCapture}
     >
       <rect width={ink.width} height={ink.height} fill="#fff" />
       {ink.strokes.map((stroke, index) => <InkStrokeView
@@ -608,7 +933,8 @@ export function InkCanvasEditor({
         strokeId={ink.strokeIds[index]}
       />)}
       {activePoints.length > 0 && <InkStrokeView
-        stroke={{ points: activePoints, color: brush.color, width: brush.width }}
+        stroke={{ points: activePoints, color: activeStyle.color, width: activeStyle.width,
+          pressureEnabled: activeStyle.pressureEnabled }}
       />}
       {eraserPoint && <circle
         cx={eraserPoint.x}
@@ -621,6 +947,13 @@ export function InkCanvasEditor({
         pointerEvents="none"
       />}
     </svg>
+    <button type="button" aria-label="调整手写卡片尺寸"
+      disabled={!activeSession || saving || gestureActive || Boolean(parsed.error)}
+      className="absolute bottom-0 right-0 z-10 size-11 cursor-se-resize touch-none rounded-tl-ctl border-l border-t border-border bg-bg/90 text-text-2 shadow-card disabled:cursor-not-allowed"
+      onPointerDown={beginResize} onPointerMove={handleResizePointerMove}
+      onPointerUp={handleResizePointerUp} onPointerCancel={handleResizePointerCancel}
+      onLostPointerCapture={handleResizePointerLostCapture}>⤡</button>
+    </div>
 
     <div className="flex flex-wrap items-center gap-2 text-[11px] text-text-3">
       <span>{ink.strokes.length} 笔</span>
@@ -631,7 +964,7 @@ export function InkCanvasEditor({
         variant="ghost"
         className="ml-auto"
         disabled={viewBox.x === 0 && viewBox.y === 0 && viewBox.width === ink.width && viewBox.height === ink.height}
-        onClick={() => setViewBox({ x: 0, y: 0, width: ink.width, height: ink.height })}
+        onClick={() => applyViewBox({ x: 0, y: 0, width: ink.width, height: ink.height })}
       >
         复位视图
       </Button>
@@ -656,10 +989,14 @@ export function InkCanvasEditor({
   </Card>
 }
 
-function InkStrokeView({ stroke, strokeId }: { stroke: InkStroke; strokeId?: string }) {
+export function InkStrokeView({ stroke, strokeId }: { stroke: InkStroke; strokeId?: string }) {
   const first = stroke.points[0]
   if (!first) return null
   if (stroke.points.length === 1) {
+    if (stroke.pressureEnabled) return <circle
+      data-stroke-id={strokeId} cx={first.x} cy={first.y}
+      r={strokeRadius(stroke, first.pressure)} fill={stroke.color}
+    />
     return <circle
       data-stroke-id={strokeId}
       cx={first.x}
@@ -669,7 +1006,7 @@ function InkStrokeView({ stroke, strokeId }: { stroke: InkStroke; strokeId?: str
     />
   }
   const path = stroke.points.map((point, index) => `${index ? 'L' : 'M'} ${point.x} ${point.y}`).join(' ')
-  return <path
+  if (!stroke.pressureEnabled) return <path
     data-stroke-id={strokeId}
     d={path}
     fill="none"
@@ -678,6 +1015,31 @@ function InkStrokeView({ stroke, strokeId }: { stroke: InkStroke; strokeId?: str
     strokeLinecap="round"
     strokeLinejoin="round"
   />
+  return <g data-stroke-id={strokeId} fill={stroke.color}>
+    <path d={path} fill="none" stroke={stroke.color} strokeWidth={stroke.width}
+      strokeLinecap="round" strokeLinejoin="round" opacity="0" />
+    {stroke.points.slice(1).map((point, index) => {
+      const previous = stroke.points[index]!
+      const dx = point.x - previous.x
+      const dy = point.y - previous.y
+      const distance = Math.hypot(dx, dy)
+      if (!distance) return <circle key={index} cx={point.x} cy={point.y} r={strokeRadius(stroke, point.pressure)} />
+      const nx = -dy / distance
+      const ny = dx / distance
+      const firstRadius = strokeRadius(stroke, previous.pressure)
+      const secondRadius = strokeRadius(stroke, point.pressure)
+      const outline = 'M ' + (previous.x + nx * firstRadius) + ' ' + (previous.y + ny * firstRadius) +
+        ' L ' + (point.x + nx * secondRadius) + ' ' + (point.y + ny * secondRadius) +
+        ' L ' + (point.x - nx * secondRadius) + ' ' + (point.y - ny * secondRadius) +
+        ' L ' + (previous.x - nx * firstRadius) + ' ' + (previous.y - ny * firstRadius) + ' Z'
+      return <path key={index} d={outline} />
+    })}
+    {stroke.points.map((point, index) => <circle key={'cap-' + index} cx={point.x} cy={point.y} r={strokeRadius(stroke, point.pressure)} />)}
+  </g>
+}
+
+function strokeRadius(stroke: InkStroke, pressure: number) {
+  return stroke.width * (0.4 + 1.2 * clamp(pressure, 0, 1)) / 2
 }
 
 function parseInk(value?: Record<string, unknown>): { ink: InkDocument; error: string } {
@@ -692,45 +1054,23 @@ function parseInk(value?: Record<string, unknown>): { ink: InkDocument; error: s
   }
 }
 
-async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.ceil(ink.width)
-  canvas.height = Math.ceil(ink.height)
-  const context = canvas.getContext('2d')
-  if (!context) throw new Error('浏览器无法创建手写预览画布')
-  context.fillStyle = '#fff'
-  context.fillRect(0, 0, canvas.width, canvas.height)
-  context.lineCap = 'round'
-  context.lineJoin = 'round'
-  for (const stroke of ink.strokes) {
-    const first = stroke.points[0]!
-    context.beginPath()
-    context.lineWidth = stroke.width
-    if (stroke.points.length === 1) {
-      context.fillStyle = stroke.color
-      context.arc(first.x, first.y, stroke.width / 2, 0, Math.PI * 2)
-      context.fill()
-    } else {
-      context.strokeStyle = stroke.color
-      context.moveTo(first.x, first.y)
-      for (const point of stroke.points.slice(1)) context.lineTo(point.x, point.y)
-      context.stroke()
-    }
-  }
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((result) => result ? resolve(result) : reject(new Error('PNG 手写预览生成失败')), 'image/png')
-  })
-  if (!blob.size || blob.size > MAX_PREVIEW_BYTES) throw new Error('手写预览为空或超过 40 MiB')
-  return new Uint8Array(await blob.arrayBuffer())
-}
-
 function readBrushPreference(): BrushPreference {
   const saved = getJSON<unknown>(STORAGE_KEYS.inkBrushPreference, null)
-  if (!isRecord(saved)) return { ...DEFAULT_BRUSH }
+  if (!isRecord(saved) || (saved.pressureEnabled !== undefined && typeof saved.pressureEnabled !== 'boolean')) {
+    return { ...DEFAULT_BRUSH }
+  }
   const color = BRUSH_COLORS.find((option) => option.color === saved.color)?.color
   const width = BRUSH_WIDTHS.find((option) => option.width === saved.width)?.width
   if (!color || width === undefined) return { ...DEFAULT_BRUSH }
-  return { color, width }
+  return { color, width, pressureEnabled: saved.pressureEnabled ?? true }
+}
+
+function readFingerWriting(): boolean {
+  return getJSON<unknown>(STORAGE_KEYS.inkFingerWritingPreference, false) === true
+}
+
+function maximumStrokeRadius(stroke: InkStroke) {
+  return stroke.pressureEnabled ? stroke.width * 0.8 : stroke.width / 2
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

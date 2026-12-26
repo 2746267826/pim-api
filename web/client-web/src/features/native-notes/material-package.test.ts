@@ -14,6 +14,7 @@ const versionId = '22222222-2222-4222-8222-222222222222'
 const markdownId = '33333333-3333-4333-8333-333333333333'
 const photoBlockId = '44444444-4444-4444-8444-444444444444'
 const assetId = '55555555-5555-4555-8555-555555555555'
+const originalAssetId = '88888888-8888-4888-8888-888888888888'
 const inkId = '66666666-6666-4666-8666-666666666666'
 const inkStrokeId = '77777777-7777-4777-8777-777777777777'
 
@@ -192,6 +193,48 @@ describe('Android schema-v1 note package', () => {
       placement: 'materialOnly',
     })
     expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].bytes).toEqual(photoBytes)
+  })
+
+  it('round-trips a derived photo together with its original image bytes', async () => {
+    const displayBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7])
+    const originalBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 9])
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 4,
+      title: '保留照片原图',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: markdownId, kind: 'markdown', text: '裁剪后的正文照片' },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId,
+          mimeType: 'image/png',
+          bytes: displayBytes,
+          originalAssetId,
+          originalMimeType: 'image/webp',
+          originalBytes,
+        },
+      ],
+    })
+    const archive = await exportAndroidNotePackage(bundle)
+    const entries = unzipSync(archive)
+    const originalPath = `originals/${originalAssetId}.webp`
+    expect(entries[originalPath]).toEqual(originalBytes)
+
+    const imported = await importAndroidNotePackage(archive)
+    expect(imported.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: photoBlockId,
+      assetId,
+      originalAssetId,
+      originalMimeType: 'image/webp',
+    })
+    expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].bytes).toEqual(displayBytes)
+    expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].originalBytes).toEqual(originalBytes)
   })
 
   it('round-trips an exported package through unzip, note.json decode, rezip, and import', async () => {
