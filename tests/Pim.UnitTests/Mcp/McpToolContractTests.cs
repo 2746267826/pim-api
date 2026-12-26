@@ -399,5 +399,16 @@ public sealed class McpToolContractTests
         Assert.Contains("priority", McpToolTable.TryGet("update_note_suggestion")!.Required);
         Assert.True(McpWriteEndpointMap.IsAllowedForTool("update_note_suggestion", "PATCH",
             "/api/v1/native-notes/mcp/notes/note-1/suggestions/suggestion-1"));
+
+        Assert.Equal("boolean", update.InputSchema.GetProperty("properties")
+            .GetProperty("allDay").GetProperty("type").GetString());
+        Assert.Equal("boolean", update.InputSchema.GetProperty("properties")
+            .GetProperty("isReminderOn").GetProperty("type").GetString());
+        Assert.True(update.InputSchema.GetProperty("properties")
+            .TryGetProperty("reminderMinutesBeforeStart", out _));
+        var required = update.InputSchema.GetProperty("required").EnumerateArray()
+            .Select(value => value.GetString()).ToArray();
+        Assert.Contains("allDay", required);
+        Assert.Contains("isReminderOn", required);
     }
 }
