@@ -732,7 +732,7 @@ describe('NativeNotesPage', () => {
       action: 'move',
       items: [{ kind: 'folder', id: folderId }],
       targetFolderId: null,
-    })
+    }))
     await screen.findByText('已选 0 项')
   })
 

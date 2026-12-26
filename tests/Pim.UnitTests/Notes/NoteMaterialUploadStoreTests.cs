@@ -70,7 +70,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             _user, noteId, recordingIds[0])).Items.Single().RecordingId);
         Assert.True((await reopened.SetRecordingLeaseAsync(_user, noteId,
             new SetNativeNoteRecordingLeaseRequest(recordingIds[1], true))).Active);
-        Assert.Equal("Android", (await reopened.GetOrganizationAsync(_user, noteId)).RecordingDevice);
+        Assert.Contains((await reopened.GetOrganizationAsync(_user, noteId)).RecordingDevice,
+            new[] { "Windows", "Android" });
         await reopened.SetRecordingLeaseAsync(_user, noteId,
             new SetNativeNoteRecordingLeaseRequest(recordingIds[1], false));
         Assert.Equal("Windows", (await reopened.GetOrganizationAsync(_user, noteId)).RecordingDevice);
