@@ -1955,6 +1955,41 @@ public sealed class NativeNoteMcpRealDbTests
                 null),
             default);
 
+        var firstContentPage = await host.CallAsync(host.McpARead,
+            "get_native_note_results", new
+            {
+                noteId,
+                artifactId = artifact.ArtifactId.ToString("D"),
+                versionId = derivedVersionId.ToString("D"),
+                contentOffset = 0,
+                contentLimit = 2,
+            });
+        Assert.False(firstContentPage.IsError, firstContentPage.Payload.GetRawText());
+        var firstContent = firstContentPage.Payload.GetProperty("data")
+            .GetProperty("contents")[0];
+        Assert.Equal("# ", firstContent.GetProperty("contentMarkdown").GetString());
+        Assert.Equal(0, firstContent.GetProperty("contentOffset").GetInt32());
+        Assert.True(firstContent.GetProperty("hasMoreContent").GetBoolean());
+        var nextContentOffset = firstContent.GetProperty("nextContentOffset").GetInt32();
+        Assert.Equal(2, nextContentOffset);
+
+        var nextContentPage = await host.CallAsync(host.McpARead,
+            "get_native_note_results", new
+            {
+                noteId,
+                artifactId = artifact.ArtifactId.ToString("D"),
+                versionId = derivedVersionId.ToString("D"),
+                contentOffset = nextContentOffset,
+                contentLimit = 100,
+            });
+        Assert.False(nextContentPage.IsError, nextContentPage.Payload.GetRawText());
+        var nextContent = nextContentPage.Payload.GetProperty("data")
+            .GetProperty("contents")[0];
+        Assert.Equal(derivedContent[2..],
+            nextContent.GetProperty("contentMarkdown").GetString());
+        Assert.Equal(2, nextContent.GetProperty("contentOffset").GetInt32());
+        Assert.False(nextContent.GetProperty("hasMoreContent").GetBoolean());
+
         var adoptRequestId = Guid.NewGuid();
         var adoptArgs = new
         {
