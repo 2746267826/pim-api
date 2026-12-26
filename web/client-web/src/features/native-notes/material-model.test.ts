@@ -282,6 +282,68 @@ describe('native note material model', () => {
     })
   })
 
+  it('shares one Photo and PhotoOriginal manifest entry when a photo block is copied', async () => {
+    const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7])
+    const originalBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const originalAssetId = '77777777-7777-4777-8777-777777777777'
+    const firstId = '55555555-5555-4555-8555-555555555555'
+    const secondId = '66666666-6666-4666-8666-666666666666'
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '复制照片',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [firstId, secondId].map((id) => ({
+        id,
+        kind: 'photo' as const,
+        assetId,
+        mimeType: 'image/png' as const,
+        bytes: photoBytes.slice(),
+        originalAssetId,
+        originalMimeType: 'image/png' as const,
+        originalBytes: originalBytes.slice(),
+      })),
+    })
+
+    const manifest = JSON.parse(bundle.manifestJson) as {
+      files: Array<{ path: string; kind: string; blockId?: string }>
+    }
+    const photoFiles = bundle.files.filter((file) => file.kind === 'Photo')
+    const originalFiles = bundle.files.filter((file) => file.kind === 'PhotoOriginal')
+
+    expect(photoFiles).toHaveLength(1)
+    expect(originalFiles).toHaveLength(1)
+    expect(manifest.files.find((file) => file.kind === 'Photo')?.blockId).toBeUndefined()
+    expect(manifest.files.find((file) => file.kind === 'PhotoOriginal')?.blockId).toBeUndefined()
+  })
+
+  it('rejects a photo original larger than the server file limit before hashing it', async () => {
+    const oversizedOriginal = new Uint8Array(32 * 1024 * 1024 + 1)
+
+    await expect(buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '超大原图',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [{
+        id: '55555555-5555-4555-8555-555555555555',
+        kind: 'photo',
+        assetId,
+        mimeType: 'image/png',
+        bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]),
+        originalAssetId: '77777777-7777-4777-8777-777777777777',
+        originalMimeType: 'image/png',
+        originalBytes: oversizedOriginal,
+      }],
+    })).rejects.toThrow('照片原图不能超过 32 MiB')
+  })
+
   it('treats a legacy photo without placement as inline when reading and rewriting it', async () => {
     const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 6, 5, 4])
     const bundle = await buildMaterialBundle({
@@ -745,7 +807,13 @@ describe('native note material model', () => {
     const parsed = parseMaterialVersion(material)
     const hydrated = await hydrateParsedPhotos(parsed, material, async () => new Uint8Array([0]), async () => rebuiltPreview)
     const ink = hydrated.find((block) => block.kind === 'ink')
-    expect(ink).toMatchObject({ id: assetId, kind: 'ink', bytes: rebuiltPreview, recoveryError: undefined })
+    expect(ink).toMatchObject({
+      id: assetId,
+      kind: 'ink',
+      bytes: rebuiltPreview,
+      recoveryError: undefined,
+      previewNeedsSync: true,
+    })
     expect(hydrated.map((block) => block.kind)).toEqual(['markdown', 'ink', 'markdown'])
 
     const saved = await buildMaterialBundle({
