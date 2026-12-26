@@ -2127,7 +2127,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                                (job.Status == "Completed" || job.Status == "Failed" ||
                                 job.Status == "Expired" || job.Status == "Cancelled") &&
                                (attempt.State == "Queued" || attempt.State == "Creating" ||
-                                attempt.State == "Running")))
+                                attempt.State == "Running"))))
             .OrderBy(job => job.UpdatedAt).ThenBy(job => job.Id).Take(200).ToListAsync(ct);
         foreach (var job in jobs)
         {

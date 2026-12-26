@@ -171,7 +171,7 @@ public sealed class AiProviderDispatchScheduler(
                 ?? throw new DomainException(40401, "AI服务连接不存在");
             var now = Now;
             var expired = await db.AiProviderDispatchLeases
-                .Where(x => x.ConnectionId == connectionId && x.Status == "running" &&
+                .Where(x => x.ConnectionId == connectionId && x.Kind == kind && x.Status == "running" &&
                             x.LeaseExpiresAt != null && x.LeaseExpiresAt < now)
                 .ToListAsync(ct);
             foreach (var row in expired)

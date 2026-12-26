@@ -86,6 +86,40 @@ public sealed class AiProviderDispatchSchedulerTests
             (await read.AiProviderDispatchLeases.OrderBy(x => x.RequestKey).Select(x => x.Status).ToListAsync()).ToArray());
     }
 
+    [Theory]
+    [InlineData(AiProviderDispatchKinds.Standard, AiProviderDispatchKinds.Batch)]
+    [InlineData(AiProviderDispatchKinds.Batch, AiProviderDispatchKinds.Standard)]
+    public async Task ClaimingOneKindDoesNotExpireTheOtherKind(string expiredKind, string requestedKind)
+    {
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .Options;
+        var connectionId = Guid.NewGuid();
+        await using (var seed = new PimDbContext(options))
+        {
+            seed.AiProviderConnections.Add(new AiProviderConnectionEntity
+            {
+                Id = connectionId, Name = "主连接", NormalizedName = "主连接",
+                StandardConcurrencyLimit = 1, BatchConcurrencyLimit = 1
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        var clock = new MutableTimeProvider(DateTimeOffset.UtcNow);
+        var scheduler = new AiProviderDispatchScheduler(options, new SystemUser(), clock);
+        await scheduler.AcquireAsync(connectionId, null, "expired-kind-request", "group-a",
+            expiredKind, TimeSpan.FromSeconds(1));
+        clock.Advance(TimeSpan.FromSeconds(2));
+
+        var otherKindLease = await scheduler.AcquireAsync(connectionId, null, "other-kind-request", "group-b",
+            requestedKind, TimeSpan.FromSeconds(1), holdUntilReleased: requestedKind == AiProviderDispatchKinds.Batch);
+        Assert.Equal(requestedKind, otherKindLease.Kind);
+
+        await using var read = new PimDbContext(options);
+        var original = await read.AiProviderDispatchLeases.SingleAsync(x => x.RequestKey == "expired-kind-request");
+        Assert.Equal("running", original.Status);
+    }
+
     [Fact]
     public async Task UnknownBatchLeaseRetainsCapacityUntilExplicitReleaseAndCannotBeReused()
     {
@@ -175,5 +209,14 @@ public sealed class AiProviderDispatchSchedulerTests
     {
         public Guid? UserId => null;
         public string? Role => null;
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset initialTime) : TimeProvider
+    {
+        private DateTimeOffset currentTime = initialTime;
+
+        public override DateTimeOffset GetUtcNow() => currentTime;
+
+        public void Advance(TimeSpan duration) => currentTime += duration;
     }
 }
