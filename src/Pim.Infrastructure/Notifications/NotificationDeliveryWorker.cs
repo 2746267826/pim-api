@@ -95,13 +95,14 @@ public sealed class NotificationDeliveryWorker(
                         subscriptions = await query.ToListAsync(ct);
                     }
                 }
-                var suppressedDeviceIds = await db.NotificationEventDeviceStates
+                var suppressedDeviceIds = (await db.NotificationEventDeviceStates
                     .IgnoreQueryFilters()
                     .AsNoTracking()
                     .Where(state => state.EventId == eventId && state.SuppressedAt != null &&
                                     state.SuppressionReason != "in_app_disabled")
                     .Select(state => state.DeviceId)
-                    .ToHashSetAsync(ct);
+                    .ToListAsync(ct))
+                    .ToHashSet(StringComparer.Ordinal);
 
                 foreach (var subscription in subscriptions)
                 {
