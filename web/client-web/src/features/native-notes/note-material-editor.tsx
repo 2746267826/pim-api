@@ -1520,6 +1520,7 @@ function LoadedEditor({
       return false
     }
     saveInProgressRef.current = true
+    autoSyncRestoredDraftRef.current = false
     setBusy(true)
     autoSaveBlockedGenerationRef.current = null
     setError('')
@@ -1722,7 +1723,7 @@ function LoadedEditor({
   useEffect(() => {
     if (typeof window === 'undefined' || !dirty || !isCurrent || busy || exporting ||
         continuousInkOpen || inkPending || !title.trim() || !canSubmit ||
-        pendingUploadRef.current?.manualRetryRequired ||
+        pendingUploadRef.current?.manualRetryRequired || autoSyncRestoredDraftRef.current ||
         draftGate.kind === 'stale' || draftGate.kind === 'corrupt' ||
         autoSaveBlockedGenerationRef.current === editGenerationRef.current) return
     const generation = editGenerationRef.current
@@ -1751,7 +1752,6 @@ function LoadedEditor({
     window.addEventListener('offline', markOffline)
     window.addEventListener('online', resumeUpload)
     if (autoSyncRestoredDraftRef.current && typeof navigator !== 'undefined' && navigator.onLine) {
-      autoSyncRestoredDraftRef.current = false
       restoreTimer = window.setTimeout(() => void saveRef.current?.(), 0)
     }
     return () => {
