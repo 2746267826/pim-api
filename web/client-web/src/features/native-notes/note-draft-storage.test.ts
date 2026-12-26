@@ -415,7 +415,7 @@ describe('原生笔记本机草稿存储', () => {
     saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
     let replaced = false
     const nativeGetItem = Storage.prototype.getItem
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (storageKey) {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, storageKey: string) {
       const raw = nativeGetItem.call(this, storageKey)
       if (storageKey === key && !replaced) {
         replaced = true
@@ -436,7 +436,7 @@ describe('原生笔记本机草稿存储', () => {
     saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
     let replaced = false
     const nativeGetItem = Storage.prototype.getItem
-    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (storageKey) {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, storageKey: string) {
       const raw = nativeGetItem.call(this, storageKey)
       if (storageKey === key && !replaced) {
         replaced = true

@@ -144,6 +144,7 @@ const material: NoteMaterialVersion = {
     expiresAt: '2026-11-01T11:00:00Z',
     isCurrent: true,
     hasConflict: false,
+    conflicts: [],
     limits: {
       partSizeBytes: 1024 * 1024,
       maxMetadataCharacters: 8_388_608,
@@ -407,18 +408,20 @@ beforeEach(() => {
       if (!workspaceSignal || !signal) {
         return nativeApi.downloadBundle(id, signal ?? workspaceSignal)
       }
+      const activeWorkspaceSignal = workspaceSignal
+      const activeSignal = signal
       const controller = new AbortController()
       function dispose() {
-        workspaceSignal.removeEventListener('abort', abort)
-        signal.removeEventListener('abort', abort)
+        activeWorkspaceSignal.removeEventListener('abort', abort)
+        activeSignal.removeEventListener('abort', abort)
       }
       function abort() {
         dispose()
         controller.abort()
       }
-      workspaceSignal.addEventListener('abort', abort, { once: true })
-      signal.addEventListener('abort', abort, { once: true })
-      if (workspaceSignal.aborted || signal.aborted) abort()
+      activeWorkspaceSignal.addEventListener('abort', abort, { once: true })
+      activeSignal.addEventListener('abort', abort, { once: true })
+      if (activeWorkspaceSignal.aborted || activeSignal.aborted) abort()
       return Promise.resolve(nativeApi.downloadBundle(id, controller.signal)).finally(dispose)
     },
   }))

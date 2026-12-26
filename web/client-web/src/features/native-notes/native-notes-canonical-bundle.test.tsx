@@ -102,7 +102,7 @@ async function readAndroidGolden(): Promise<GoldenFixture> {
   const upload: NoteMaterialUpload = {
     versionId: manifest.versionId, noteId: manifest.noteId, baseVersionId: null,
     currentVersionId: manifest.versionId, phase: 'Uploaded', createdAt: '2026-11-01T10:00:00Z',
-    expiresAt: '2026-11-01T11:00:00Z', isCurrent: true, hasConflict: false, limits,
+    expiresAt: '2026-11-01T11:00:00Z', isCurrent: true, hasConflict: false, conflicts: [], limits,
     files: manifest.files.map((file, index) => ({
       index, path: file.path, kind: file.kind, sha256: file.sha256, sizeBytes: file.sizeBytes,
       partCount: Math.ceil(file.sizeBytes / limits.partSizeBytes),

@@ -46,6 +46,7 @@ function asMaterialVersion(
         uploadedParts: [0],
       })),
       ...upload,
+      conflicts: upload.conflicts ?? [],
     },
   }
 }
