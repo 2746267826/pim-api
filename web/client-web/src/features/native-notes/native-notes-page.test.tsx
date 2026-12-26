@@ -732,7 +732,7 @@ describe('NativeNotesPage', () => {
       action: 'move',
       items: [{ kind: 'folder', id: folderId }],
       targetFolderId: null,
-    }), expect.anything())
+    })
     await screen.findByText('已选 0 项')
   })
 
@@ -4555,6 +4555,7 @@ describe('NativeNotesPage', () => {
       '',
       true,
       '',
+      false,
       'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记')
 

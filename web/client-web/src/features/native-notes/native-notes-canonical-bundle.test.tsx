@@ -261,7 +261,10 @@ describe('Android golden consumer canonical native-note reading', () => {
     expect(request.expectedCurrentVersionId).toBe(versionId)
     expect(request.material.baseVersionId).toBe(versionId)
     const nextInput = JSON.parse(request.material.inputJson) as GoldenInput
-    expect(nextInput.recordings).toEqual(fixture.input.recordings)
+    expect(nextInput.recordings).toEqual(fixture.input.recordings.map((recording) => ({
+      ...(recording as Record<string, unknown>),
+      markers: [],
+    })))
     expect(nextInput.note.blocks.map((block) => block.id)).toEqual(fixture.input.note.blocks.map((block) => block.id))
     const expectedPhoto = fixture.input.note.blocks.find((block) => block.kind === 'photo')!
     expect(nextInput.note.blocks.find((block) => block.kind === 'photo')).toMatchObject({
