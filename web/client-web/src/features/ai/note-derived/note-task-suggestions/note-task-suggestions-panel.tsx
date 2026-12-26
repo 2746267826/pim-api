@@ -567,7 +567,8 @@ function LinkedObjectDetails({
     <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-text-3">
       {schedule && <span>{isTask ? '排期' : '时间'}：{schedule}</span>}
       {isTask && object.due && <span>截止：{toLocalInputValue(object.due).replace('T', ' ')}</span>}
-      {isTask && object.priority !== null && <span>优先级：{priorityLabel(object.priority)}</span>}
+      {isTask && object.priority !== null && object.priority !== undefined &&
+        <span>优先级：{priorityLabel(object.priority)}</span>}
       {!isTask && object.isAllDay && <span>全天</span>}
       {!isTask && object.location && <span>地点：{object.location}</span>}
       <span>{isTask ? '任务归属' : '日历'}：{bookName}</span>

@@ -124,13 +124,15 @@ export function loadConfirmIntent(
     const value: unknown = JSON.parse(raw)
     const action = isRecord(value) && value.action === undefined ? 'Create' :
       isRecord(value) && isResolutionAction(value.action) ? value.action : null
-    const targetId = isRecord(value) ? value.targetId : undefined
-    const previousTargetId = isRecord(value) ? value.previousTargetId : undefined
+    const rawTargetId = isRecord(value) ? value.targetId : undefined
+    const rawPreviousTargetId = isRecord(value) ? value.previousTargetId : undefined
+    const targetId = isUuid(rawTargetId) ? rawTargetId : undefined
+    const previousTargetId = isUuid(rawPreviousTargetId) ? rawPreviousTargetId : undefined
     const targetMatchesAction = action === 'LinkExisting'
-      ? isUuid(targetId) && previousTargetId === undefined
+      ? targetId !== undefined && rawPreviousTargetId === undefined
       : action === 'Recreate'
-        ? targetId === undefined && isUuid(previousTargetId)
-        : targetId === undefined && previousTargetId === undefined
+        ? rawTargetId === undefined && previousTargetId !== undefined
+        : rawTargetId === undefined && rawPreviousTargetId === undefined
     if (isRecord(value) && value.expectedUserId === userId && value.suggestionId === suggestionId &&
         isUuid(value.revision) && isUuid(value.requestId) && action !== null && targetMatchesAction) {
       if (value.revision === expectedRevision) {
@@ -140,8 +142,8 @@ export function loadConfirmIntent(
             requestId: value.requestId,
             revision: value.revision,
             action,
-            ...(action === 'LinkExisting' ? { targetId } : {}),
-            ...(action === 'Recreate' ? { previousTargetId } : {}),
+            ...(action === 'LinkExisting' && targetId !== undefined ? { targetId } : {}),
+            ...(action === 'Recreate' && previousTargetId !== undefined ? { previousTargetId } : {}),
           },
         }
       }
