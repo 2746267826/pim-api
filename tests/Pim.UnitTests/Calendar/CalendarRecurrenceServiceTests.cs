@@ -20,11 +20,11 @@ public class CalendarRecurrenceServiceTests
         public string? Role => "user";
     }
 
-    private static PimDbContext CreateDb()
+    private static PimDbContext CreateDb(string? databaseName = null)
     {
         PimDbContext.RegisterModuleAssembly(typeof(EventEntity).Assembly);
         var opts = new DbContextOptionsBuilder<PimDbContext>()
-            .UseInMemoryDatabase($"cal-rec-{Guid.NewGuid()}")
+            .UseInMemoryDatabase(databaseName ?? $"cal-rec-{Guid.NewGuid()}")
             .Options;
         return new PimDbContext(opts);
     }
@@ -284,10 +284,39 @@ public class CalendarRecurrenceServiceTests
         var ex = await svc.CreateEventAsync(new CreateEventRequest(
             cal.Id, "Ex", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
             IsException: true, SeriesMasterId: master.Id, RecurrenceId: recId), default);
+        var masterVersionBeforeCancel = master.UpdatedAt;
 
         await svc.DeleteEventAsync(master.Id, "this", recId, default);
         var updatedEx = await db.Set<EventEntity>().FirstAsync(e => e.Id == ex.Id);
         Assert.Equal("CANCELLED", updatedEx.Status);
+        var masterVersionAfterCancel = await db.Set<EventEntity>()
+            .Where(e => e.Id == master.Id).Select(e => e.UpdatedAt).SingleAsync();
+        Assert.True(masterVersionAfterCancel > masterVersionBeforeCancel);
+    }
+
+    [Fact]
+    public async Task DeleteStoredException_AdvancesMasterVersion()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var recId = D(2026, 1, 12).ToString("O");
+        var exception = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Ex", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recId), default);
+        var masterVersionBeforeDelete = master.UpdatedAt;
+
+        await svc.DeleteEventAsync(exception.Id, default);
+
+        var masterVersionAfterDelete = await db.Set<EventEntity>()
+            .Where(e => e.Id == master.Id).Select(e => e.UpdatedAt).SingleAsync();
+        Assert.True(masterVersionAfterDelete > masterVersionBeforeDelete);
+        Assert.NotNull(await db.Set<EventEntity>().IgnoreQueryFilters()
+            .Where(e => e.Id == exception.Id).Select(e => e.DeletedAt).SingleAsync());
     }
 
     [Fact]
@@ -497,6 +526,7 @@ public class CalendarRecurrenceServiceTests
         masterEntity.UpdatedAt = D(2026, 1, 1, 8);
         exceptionEntity.UpdatedAt = D(2026, 1, 1, 9);
         await db.SaveChangesAsync();
+        var masterVersionBeforeUpdate = masterEntity.UpdatedAt;
 
         var request = new UpdateEventRequest(
             cal.Id, "Edited occurrence", "Occurrence description", null,
@@ -513,6 +543,7 @@ public class CalendarRecurrenceServiceTests
         Assert.Equal(exception.Id, updated.Id);
         Assert.Equal("Edited occurrence", updated.Title);
         Assert.Equal("Weekly", masterEntity.Title);
+        Assert.True(masterEntity.UpdatedAt > masterVersionBeforeUpdate);
     }
 
     [Fact]
@@ -648,6 +679,69 @@ public class CalendarRecurrenceServiceTests
         exceptionEntity = await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id);
         Assert.Equal("Occurrence", exceptionEntity.Title);
         Assert.Equal("keep occurrence description", exceptionEntity.Description);
+    }
+
+    [Fact]
+    public async Task ConcurrentExceptionUpdatesUseMasterVersionAcrossContexts()
+    {
+        var databaseName = $"cal-rec-{Guid.NewGuid()}";
+        Guid masterId;
+        Guid firstExceptionId;
+        Guid secondExceptionId;
+        DateTimeOffset firstExceptionVersion;
+        DateTimeOffset secondExceptionVersion;
+
+        await using (var setupDb = CreateDb(databaseName))
+        {
+            var cal = SeedCal(setupDb);
+            await setupDb.SaveChangesAsync();
+            var setupService = Svc(setupDb);
+            var master = await setupService.CreateEventAsync(new CreateEventRequest(
+                cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+            masterId = master.Id;
+            var firstOccurrence = D(2026, 1, 12);
+            var secondOccurrence = D(2026, 1, 19);
+            var firstException = await setupService.CreateEventAsync(new CreateEventRequest(
+                cal.Id, "First occurrence", "first description", null,
+                firstOccurrence.AddHours(1), firstOccurrence.AddHours(2), null,
+                IsException: true, SeriesMasterId: master.Id, RecurrenceId: firstOccurrence.ToString("O")), default);
+            var secondException = await setupService.CreateEventAsync(new CreateEventRequest(
+                cal.Id, "Second occurrence", "second description", null,
+                secondOccurrence.AddHours(1), secondOccurrence.AddHours(2), null,
+                IsException: true, SeriesMasterId: master.Id, RecurrenceId: secondOccurrence.ToString("O")), default);
+            firstExceptionId = firstException.Id;
+            secondExceptionId = secondException.Id;
+            firstExceptionVersion = firstException.UpdatedAt;
+            secondExceptionVersion = secondException.UpdatedAt;
+        }
+
+        await using var firstDb = CreateDb(databaseName);
+        await using var secondDb = CreateDb(databaseName);
+        var firstMasterSnapshot = await firstDb.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
+        var secondMasterSnapshot = await secondDb.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
+        var firstSnapshot = await firstDb.Set<EventEntity>().SingleAsync(item => item.Id == firstExceptionId);
+        var secondSnapshot = await secondDb.Set<EventEntity>().SingleAsync(item => item.Id == secondExceptionId);
+        Assert.Equal(firstMasterSnapshot.UpdatedAt, secondMasterSnapshot.UpdatedAt);
+        var firstService = Svc(firstDb);
+        var secondService = Svc(secondDb);
+
+        await firstService.UpdateEventAsync(
+            firstExceptionId,
+            new UpdateEventRequest(
+                firstSnapshot.CalendarId, "First updated", firstSnapshot.Description, firstSnapshot.Location,
+                firstSnapshot.DtStart, firstSnapshot.DtEnd, null, RecurrenceId: firstSnapshot.RecurrenceId),
+            "this", masterId, firstExceptionVersion, default);
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => secondService.UpdateEventAsync(
+            secondExceptionId,
+            new UpdateEventRequest(
+                secondSnapshot.CalendarId, "Second updated", secondSnapshot.Description, secondSnapshot.Location,
+                secondSnapshot.DtStart, secondSnapshot.DtEnd, null, RecurrenceId: secondSnapshot.RecurrenceId),
+            "this", masterId, secondExceptionVersion, default));
+
+        await using var verifyDb = CreateDb(databaseName);
+        Assert.Equal("First updated", (await verifyDb.Set<EventEntity>().SingleAsync(item => item.Id == firstExceptionId)).Title);
+        Assert.Equal("Second occurrence", (await verifyDb.Set<EventEntity>().SingleAsync(item => item.Id == secondExceptionId)).Title);
     }
 
     [Fact]
