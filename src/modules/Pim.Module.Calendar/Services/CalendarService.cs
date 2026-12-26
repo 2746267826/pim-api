@@ -2147,11 +2147,11 @@ public class CalendarService
             throw;
         }
         var response = EventResponseMapper.Map(target);
-        if (target.IsException && target.SeriesMasterId is { } seriesMasterId)
+        if (target.IsException && target.SeriesMasterId is { } responseMasterId)
         {
             var seriesMaster = _db.ChangeTracker.Entries<EventEntity>()
                 .Select(entry => entry.Entity)
-                .FirstOrDefault(master => master.Id == seriesMasterId);
+                .FirstOrDefault(master => master.Id == responseMasterId);
             if (seriesMaster is not null)
                 response = response with { UpdatedAt = seriesMaster.UpdatedAt };
         }
