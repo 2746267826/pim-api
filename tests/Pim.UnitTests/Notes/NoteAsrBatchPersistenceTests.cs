@@ -1035,7 +1035,7 @@ public sealed class NoteAsrBatchPersistenceTests
             "note-asr-batch:unknown-capacity-replacement", "native-note-asr-batch",
             AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2), CancellationToken.None,
             holdUntilReleased: true);
-        await scheduler.ReleaseAsync(replacement.ConnectionId, replacement.RequestKey, replacement.Kind);
+        await scheduler.ReleaseAsync(replacement);
         await CleanupAsync(seed.Owner);
     }
 
@@ -2991,7 +2991,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var marked = await dispositionService.MarkNoContentAsync(source.TaskId, 0,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision),
                 CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3));
-            Assert.True(marked.Steps[0].NoContentMarked);
+            Assert.True((await Tasks(owner).ReadAsync(owner, marked.TaskId, CancellationToken.None)).Steps[0].NoContentMarked);
 
             releaseUpload.TrySetResult();
             var result = await submit;
@@ -3060,7 +3060,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var marked = await dispositionService.MarkNoContentAsync(source.TaskId, 0,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision),
                 CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3));
-            Assert.True(marked.Steps[0].NoContentMarked);
+            Assert.True((await Tasks(owner).ReadAsync(owner, marked.TaskId, CancellationToken.None)).Steps[0].NoContentMarked);
 
             releaseCreate.TrySetResult();
             var result = await submit;
@@ -3093,7 +3093,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var marked = await asr.MarkNoContentAsync(source.TaskId, 0,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, current.Revision),
                 CancellationToken.None);
-            Assert.True(marked.Steps[0].NoContentMarked);
+            Assert.True((await store.ReadAsync(owner, marked.TaskId, CancellationToken.None)).Steps[0].NoContentMarked);
             var ready = await store.UpdateAsync(owner, source.TaskId, state =>
             {
                 state.Steps[1].Current.Status = "Succeeded";
@@ -3218,7 +3218,8 @@ public sealed class NoteAsrBatchPersistenceTests
             var marked = await asr.MarkNoContentAsync(source.TaskId, 1,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, currentParent.Revision),
                 CancellationToken.None);
-            Assert.True(marked.Steps.Single(x => x.Index == 1).NoContentMarked);
+            var markedState = await Tasks(owner).ReadAsync(owner, marked.TaskId, CancellationToken.None);
+            Assert.True(markedState.Steps.Single(x => x.Index == 1).NoContentMarked);
 
             await batch.PollAsync(result.Job.Id, CancellationToken.None);
             Assert.Equal("Completed", (await batch.GetAsync(result.Job.Id, CancellationToken.None)).Status);
@@ -3292,7 +3293,7 @@ public sealed class NoteAsrBatchPersistenceTests
 
             await using var db = NewDb(owner);
             var current = await store.ReadAsync(owner, source.TaskId, CancellationToken.None);
-            var asr = RealNoteAsr(db, owner);
+            var asr = RealNoteAsr(db, owner, store);
             var operationId = Guid.NewGuid();
             var injected = 0;
             store.CheckpointWriteFailureForTests = state => state.Request.TaskId == childTaskId &&
@@ -3306,7 +3307,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var marked = await asr.MarkNoContentAsync(source.TaskId, 0,
                 new NoteAsrSegmentDispositionRequest(operationId, owner, current.Revision),
                 CancellationToken.None);
-            Assert.True(marked.Steps[0].NoContentMarked);
+            Assert.True((await store.ReadAsync(owner, marked.TaskId, CancellationToken.None)).Steps[0].NoContentMarked);
             var markedChild = await store.ReadAsync(owner, childTaskId, CancellationToken.None);
             var markedGrandchild = await store.ReadAsync(owner, grandchildTaskId, CancellationToken.None);
             Assert.True(markedChild.Steps[0].NoContentMarked);
@@ -3315,7 +3316,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var restored = await asr.RestoreNoContentAsync(source.TaskId, 0,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, marked.Revision),
                 CancellationToken.None);
-            Assert.False(restored.Steps[0].NoContentMarked);
+            Assert.False((await store.ReadAsync(owner, restored.TaskId, CancellationToken.None)).Steps[0].NoContentMarked);
             markedChild = await store.ReadAsync(owner, childTaskId, CancellationToken.None);
             markedGrandchild = await store.ReadAsync(owner, grandchildTaskId, CancellationToken.None);
             Assert.False(markedChild.Steps[0].NoContentMarked);
@@ -3354,7 +3355,7 @@ public sealed class NoteAsrBatchPersistenceTests
                 throw new InvalidOperationException("Ancestor NoContent must prevent provider upload"));
 
             await using var db = NewDb(owner);
-            var asr = RealNoteAsr(db, owner);
+            var asr = RealNoteAsr(db, owner, store);
             var childTaskId = Guid.NewGuid();
             var childRequest = new StartNoteAsrRequest(childTaskId, owner,
                 completedSource.Request.VersionId, completedSource.Request.Consent,
@@ -3463,9 +3464,10 @@ public sealed class NoteAsrBatchPersistenceTests
             var restoredChild = await asr.RestoreNoContentAsync(childTaskId, 0,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, inheritedChild.Revision),
                 CancellationToken.None);
-            var markedChild = await asr.MarkNoContentAsync(childTaskId, 0,
+            await asr.MarkNoContentAsync(childTaskId, 0,
                 new NoteAsrSegmentDispositionRequest(sharedOperationId, owner, restoredChild.Revision),
                 CancellationToken.None);
+            var markedChild = await store.ReadAsync(owner, childTaskId, CancellationToken.None);
             Assert.True(markedChild.Steps[0].NoContentMarked);
             Assert.Equal(childTaskId, markedChild.Steps[0].NoContentOriginTaskId);
             await store.UpdateAsync(owner, childTaskId, state =>
@@ -4014,11 +4016,11 @@ public sealed class NoteAsrBatchPersistenceTests
             NoteAsrRoute.CloudMultimodal, null, null, profileId, consentVersion), CancellationToken.None);
     }
 
-    private static NoteAsrService RealNoteAsr(PimDbContext db, Guid owner)
+    private static NoteAsrService RealNoteAsr(PimDbContext db, Guid owner, NoteAsrTaskStore? taskStore = null)
     {
         var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = StorageRoot(owner) });
         var materials = new NoteMaterialUploadStore(options);
-        var tasks = new NoteAsrTaskStore(options);
+        var tasks = taskStore ?? new NoteAsrTaskStore(options);
         var user = new FixedUser(owner);
         var presets = new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]);
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
