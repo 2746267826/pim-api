@@ -132,9 +132,18 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(markerId, Assert.Single((await store.GetRecordingMarkersAsync(
             _user, fixture.Request.NoteId, recordingId)).Items).Id);
 
+        var nullMarkers = WithRecordingMarker(requestWithMarker, recordingId, markerId, 80,
+            "旧材料重点", createdAt, createdAt, nullMarkers: true,
+            baseVersionId: missingMarkers.Request.VersionId);
+        await store.BeginAsync(_user, nullMarkers.Request);
+        await UploadAll(store, nullMarkers);
+        await store.CompleteAsync(_user, nullMarkers.Request.VersionId);
+        Assert.Equal(markerId, Assert.Single((await store.GetRecordingMarkersAsync(
+            _user, fixture.Request.NoteId, recordingId)).Items).Id);
+
         var emptyMarkers = WithRecordingMarker(requestWithMarker, recordingId, markerId, 80,
             "旧材料重点", createdAt, createdAt, emptyMarkers: true,
-            baseVersionId: missingMarkers.Request.VersionId);
+            baseVersionId: nullMarkers.Request.VersionId);
         await store.BeginAsync(_user, emptyMarkers.Request);
         await UploadAll(store, emptyMarkers);
         var emptyMarkersError = await Assert.ThrowsAsync<DomainException>(() =>
@@ -146,7 +155,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await store.DeleteRecordingMarkerAsync(_user, fixture.Request.NoteId, recordingId, markerId);
         var missingMarkersAfterDelete = WithRecordingMarker(requestWithMarker, recordingId, markerId, 80,
             "旧材料重点", createdAt, createdAt, includeMarkers: false,
-            baseVersionId: missingMarkers.Request.VersionId);
+            baseVersionId: nullMarkers.Request.VersionId);
         await store.BeginAsync(_user, missingMarkersAfterDelete.Request);
         await UploadAll(store, missingMarkersAfterDelete);
         await store.CompleteAsync(_user, missingMarkersAfterDelete.Request.VersionId);
@@ -166,7 +175,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
 
     private static Fixture WithRecordingMarker(Fixture fixture, Guid recordingId, Guid markerId,
         long offsetSamples, string text, DateTimeOffset createdAt, DateTimeOffset updatedAt,
-        bool includeMarkers = true, bool emptyMarkers = false, Guid? baseVersionId = null)
+        bool includeMarkers = true, bool emptyMarkers = false, bool nullMarkers = false, Guid? baseVersionId = null)
     {
         var versionId = Guid.NewGuid();
         var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
@@ -175,14 +184,21 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         recording["id"] = recordingId.ToString("D");
         if (includeMarkers)
         {
-            recording["markers"] = emptyMarkers ? new JsonArray() : new JsonArray(new JsonObject
+            if (nullMarkers)
+                recording["markers"] = null;
+            else if (emptyMarkers)
+                recording["markers"] = new JsonArray();
+            else
             {
-                ["id"] = markerId.ToString("D"),
-                ["offsetSamples"] = offsetSamples,
-                ["text"] = text,
-                ["createdAtMillis"] = createdAt.ToUnixTimeMilliseconds(),
-                ["updatedAtMillis"] = updatedAt.ToUnixTimeMilliseconds(),
-            });
+                recording["markers"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = markerId.ToString("D"),
+                    ["offsetSamples"] = offsetSamples,
+                    ["text"] = text,
+                    ["createdAtMillis"] = createdAt.ToUnixTimeMilliseconds(),
+                    ["updatedAtMillis"] = updatedAt.ToUnixTimeMilliseconds(),
+                });
+            }
         }
         else
         {

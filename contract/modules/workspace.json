@@ -424,11 +424,26 @@
             "nullable": true,
             "type": "array"
           },
+          "folderPath": {
+            "items": {
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "hasConflict": {
             "type": "boolean"
           },
           "id": {
             "type": "string"
+          },
+          "isFavorite": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "isPinned": {
+            "nullable": true,
+            "type": "boolean"
           },
           "matchedFields": {
             "items": {

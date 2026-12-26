@@ -2170,6 +2170,310 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-notes/bulk/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["NativeNoteBulkExecuteRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteBulkReceiptDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/bulk/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["NativeNoteBulkPreviewRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteBulkPreviewDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/bulk/scope": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["NativeNoteBulkScopeRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteBulkScopeDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Service Unavailable */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/bulk/{operationId}/{attemptId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    operationId: string;
+                    attemptId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteBulkReceiptDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/bulk/{operationId}/{attemptId}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    operationId: string;
+                    attemptId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteBulkReceiptDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/native-notes/derived-artifacts": {
         parameters: {
             query?: never;
@@ -3180,6 +3484,70 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["StringApiResponse"];
                     };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/favorites": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    offset?: number;
+                    limit?: number;
+                    sort?: string;
+                    cursor?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteDirectoryPageDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
                 };
                 /** @description Conflict */
                 409: {
@@ -7369,6 +7737,438 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-notes/{noteId}/markers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SetNativeNoteMarkersRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteOrganizationDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/{noteId}/organization": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteOrganizationDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/{noteId}/recording-lease": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SetNativeNoteRecordingLeaseRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteRecordingLeaseDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/{noteId}/recordings/{recordingId}/markers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                    recordingId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteRecordingMarkersDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                    recordingId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CreateNativeNoteRecordingMarkerRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteRecordingMarkerDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/{noteId}/recordings/{recordingId}/markers/{markerId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                    recordingId: string;
+                    markerId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["UpdateNativeNoteRecordingMarkerRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NativeNoteRecordingMarkerDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        post?: never;
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                    recordingId: string;
+                    markerId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/native-notes/{noteId}/tags": {
         parameters: {
             query?: never;
@@ -7573,6 +8373,13 @@ export interface components {
             /** Format: uuid */
             parentFolderId?: string | null;
         };
+        CreateNativeNoteRecordingMarkerRequest: {
+            /** Format: int64 */
+            offsetSamples: number;
+            /** Format: uuid */
+            sessionId: string;
+            text: string;
+        };
         CreateNoteAsrAttemptRequest: {
             /** Format: int32 */
             expectedSegments: number;
@@ -7597,6 +8404,124 @@ export interface components {
         MoveNativeNoteToFolderRequest: {
             /** Format: uuid */
             folderId?: string | null;
+        };
+        NativeNoteBulkExecuteRequest: {
+            action: string;
+            /** Format: uuid */
+            attemptId: string;
+            items: components["schemas"]["NativeNoteBulkItem"][];
+            /** Format: uuid */
+            operationId: string;
+            previewToken: string;
+            /** Format: uuid */
+            targetFolderId?: string | null;
+        };
+        NativeNoteBulkItem: {
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            newName?: string | null;
+        };
+        NativeNoteBulkMemberDto: {
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            name: string;
+            path: components["schemas"]["NativeNoteFolderPathSegmentDto"][];
+        };
+        NativeNoteBulkPreviewDto: {
+            canSubmit: boolean;
+            /** Format: int32 */
+            folderCount: number;
+            items: components["schemas"]["NativeNoteBulkPreviewItemDto"][];
+            message?: string | null;
+            /** Format: int32 */
+            noteCount: number;
+            previewToken: string;
+            targetPath: components["schemas"]["NativeNoteFolderPathSegmentDto"][];
+        };
+        NativeNoteBulkPreviewDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteBulkPreviewDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NativeNoteBulkPreviewItemDto: {
+            /** Format: int32 */
+            folderCount: number;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            members: components["schemas"]["NativeNoteBulkMemberDto"][];
+            message?: string | null;
+            name: string;
+            newName?: string | null;
+            /** Format: int32 */
+            noteCount: number;
+            path: components["schemas"]["NativeNoteFolderPathSegmentDto"][];
+            status: components["schemas"]["NativeNoteBulkPreviewStatus"];
+        };
+        NativeNoteBulkPreviewRequest: {
+            action: string;
+            items: components["schemas"]["NativeNoteBulkItem"][];
+            /** Format: uuid */
+            targetFolderId?: string | null;
+        };
+        /** @enum {string} */
+        NativeNoteBulkPreviewStatus: "ready" | "unchanged" | "rename" | "unavailable" | "recording";
+        NativeNoteBulkReceiptDto: {
+            /** Format: uuid */
+            attemptId: string;
+            items: components["schemas"]["NativeNoteBulkResultDto"][];
+            /** Format: uuid */
+            operationId: string;
+            /** Format: date-time */
+            recordedAt: string;
+            status: components["schemas"]["NativeNoteBulkReceiptStatus"];
+        };
+        NativeNoteBulkReceiptDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteBulkReceiptDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        /** @enum {string} */
+        NativeNoteBulkReceiptStatus: "completed" | "processing" | "stale" | "closed";
+        NativeNoteBulkResultDto: {
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            message?: string | null;
+            status: components["schemas"]["NativeNoteBulkResultStatus"];
+        };
+        /** @enum {string} */
+        NativeNoteBulkResultStatus: "succeeded" | "unchanged" | "failed" | "processing";
+        NativeNoteBulkScopeDto: {
+            folderIds: string[];
+            noteIds: string[];
+        };
+        NativeNoteBulkScopeDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteBulkScopeDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NativeNoteBulkScopeRequest: {
+            /** Format: uuid */
+            folderId?: string | null;
+            includeDescendants?: boolean;
+            match?: string | null;
+            noteFields?: string | null;
+            q?: string | null;
+            scope: string;
+            /** Format: uuid */
+            tagId?: string | null;
         };
         NativeNoteDeletedItem: {
             /** Format: uuid */
@@ -7625,6 +8550,8 @@ export interface components {
             folderId?: string | null;
             folderPath: components["schemas"]["NativeNoteFolderPathSegmentDto"][];
             hasConflict: boolean;
+            isFavorite?: boolean;
+            isPinned?: boolean;
             /** Format: date-time */
             lastModifiedAt?: string | null;
             /** Format: uuid */
@@ -7713,11 +8640,7 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
-        NativeNoteFolderPathSegmentDto: {
-            /** Format: uuid */
-            folderId: string;
-            name: string;
-        };
+        NativeNoteFolderPathSegmentDto: SharedComponents["schemas"]["NativeNoteFolderPathSegmentDto"];
         NativeNoteFolderRecycleDto: {
             changed: boolean;
             /** Format: date-time */
@@ -8279,6 +9202,24 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        NativeNoteOrganizationDto: {
+            /** Format: uuid */
+            folderId?: string | null;
+            folderPath: components["schemas"]["NativeNoteFolderPathSegmentDto"][];
+            isFavorite: boolean;
+            isPinned: boolean;
+            /** Format: uuid */
+            noteId: string;
+            recordingDevice?: string | null;
+        };
+        NativeNoteOrganizationDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteOrganizationDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         NativeNotePageDto: {
             items: components["schemas"]["NativeNoteSummaryDto"][];
             nextCursor?: string | null;
@@ -8307,6 +9248,61 @@ export interface components {
             uploadCreatedAt: string;
             uploadPhase: string;
         };
+        NativeNoteRecordingLeaseDto: {
+            active: boolean;
+            /** Format: uuid */
+            noteId: string;
+            /** Format: uuid */
+            sessionId: string;
+        };
+        NativeNoteRecordingLeaseDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteRecordingLeaseDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NativeNoteRecordingMarkerDto: {
+            /** Format: int64 */
+            createdAtMillis: number;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            noteId: string;
+            /** Format: int64 */
+            offsetSamples: number;
+            /** Format: uuid */
+            recordingId: string;
+            text: string;
+            /** Format: int64 */
+            updatedAtMillis: number;
+        };
+        NativeNoteRecordingMarkerDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteRecordingMarkerDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NativeNoteRecordingMarkersDto: {
+            items: components["schemas"]["NativeNoteRecordingMarkerDto"][];
+            /** Format: uuid */
+            noteId: string;
+            /** Format: uuid */
+            recordingId: string;
+            /** Format: int32 */
+            sampleRateHz: number;
+        };
+        NativeNoteRecordingMarkersDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NativeNoteRecordingMarkersDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         NativeNoteRecordingSummaryDto: {
             /** Format: int32 */
             recordingCount: number;
@@ -8324,6 +9320,8 @@ export interface components {
             /** Format: uuid */
             currentVersionId: string;
             hasConflict: boolean;
+            isFavorite?: boolean;
+            isPinned?: boolean;
             /** Format: date-time */
             lastModifiedAt?: string | null;
             /** Format: uuid */
@@ -10029,6 +11027,16 @@ export interface components {
             /** Format: uuid */
             versionId: string;
         };
+        SetNativeNoteMarkersRequest: {
+            isFavorite?: boolean | null;
+            isPinned?: boolean | null;
+        };
+        SetNativeNoteRecordingLeaseRequest: {
+            active: boolean;
+            deviceName?: string | null;
+            /** Format: uuid */
+            sessionId: string;
+        };
         SetNativeNoteTagsRequest: {
             names: string[];
         };
@@ -10106,6 +11114,9 @@ export interface components {
             versionId: string;
         };
         StringApiResponse: SharedComponents["schemas"]["StringApiResponse"];
+        UpdateNativeNoteRecordingMarkerRequest: {
+            text: string;
+        };
         UpdateNoteAsrRouteConfigRequest: {
             /** Format: uuid */
             cloudModelId?: string | null;

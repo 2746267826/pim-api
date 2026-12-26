@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useBlocker, useNavigate, useSearchParams } from 'react-router'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
-import { ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizontal, RefreshCw, Search, Sparkles, Tag, Upload } from 'lucide-react'
+import { Bookmark, ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizontal, RefreshCw, Search, Sparkles, Tag, Upload } from 'lucide-react'
 import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
@@ -21,10 +21,16 @@ import { groupNoteLibrary, type NoteLibraryEntry, type NoteLibraryOrder } from '
 import {
   bindNativeNotesApi,
   type NativeNoteFolder,
+  type NativeNoteBulkItem,
+  type NativeNoteBulkScopeRequest,
+  type NativeNoteBulkReceipt,
   type NativeNoteTag,
   type NativeNoteTagRenamePreview,
 } from './api'
-import { allowedFolderParents, folderPathLabel } from './folder-model'
+import { allowedFolderParents, descendantFolderIds, folderPathLabel, folderPathSegments } from './folder-model'
+import { bulkSelectionKey, bulkSelectionRoots, mergeBulkSelection, normalizeBulkSelection, toggleBulkSelection } from './bulk-selection-model'
+import type { BulkSelectionItem } from './bulk-selection-model'
+import { BulkOperationDialog, type StoredBulkOperation } from './bulk-operation-dialog'
 import { createMaterialId, type NoteMaterialUpload } from './material-model'
 import { assertAndroidNotePackageSize, importAndroidNotePackage } from './material-package'
 import { NoteEditorPane, type EndWithoutSaveReason, type NoteEditorSeed } from './note-material-editor'
@@ -44,6 +50,7 @@ import {
   type StoredNoteDraft,
 } from './note-draft-storage'
 import { FolderRow, ObjectMenu, NoteLibraryCard, type ObjectMenuSelection, type ObjectMenuState } from './note-library-rows'
+import { RecordingMarkersPanel } from './recording-markers-panel'
 import { UploadRecordsDialog, type UploadRecordsTarget } from './upload-records-panel'
 
 function currentBinding() {
@@ -175,6 +182,7 @@ function Workspace({
   const [search, setSearch] = useState('')
   const [directoryOrder, setDirectoryOrder] = useState<NoteLibraryOrder>('modified')
   const [tagOrder, setTagOrder] = useState<NoteLibraryOrder>('modified')
+  const [favoritesOrder, setFavoritesOrder] = useState<NoteLibraryOrder>('modified')
   const [expandedStatus, setExpandedStatus] = useState<string[]>([])
   const [newFolderName, setNewFolderName] = useState('')
   const [newFolderId, setNewFolderId] = useState('')
@@ -191,12 +199,19 @@ function Workspace({
   const [mergeTagConfirmed, setMergeTagConfirmed] = useState(false)
   const [mergeTagPreview, setMergeTagPreview] = useState<NativeNoteTagRenamePreview | null>(null)
   const [uploadRecordsTarget, setUploadRecordsTarget] = useState<UploadRecordsTarget | null>(null)
+  const [layoutPreference, setLayoutPreference] = useState(() =>
+    readWorkspaceLayoutPreference(ownerId, serverBinding))
+  const workspaceLayoutRef = useRef<HTMLDivElement>(null)
+  const layoutDragRef = useRef<{ pointerId: number; startX: number; startRatio: number; startWidth: number } | null>(null)
+  const [layoutWidth, setLayoutWidth] = useState(() =>
+    typeof window === 'undefined' ? 0 : window.innerWidth)
   const objectMenuRef = useRef<HTMLDivElement>(null)
   const directoryDialogSequenceRef = useRef(0)
   const activeDirectoryDialogRef = useRef(0)
   const directoryDialogTriggerRef = useRef<{ instanceId: number; trigger: HTMLElement | null } | null>(null)
   const pendingDirectoryDialogFocusRef = useRef<{ trigger: HTMLElement | null } | null>(null)
   const directoryToolbarFallbackRef = useRef<HTMLButtonElement | null>(null)
+  const pendingListScrollRestoreRef = useRef<number | null>(null)
   const [seed, setSeed] = useState<NoteEditorSeed | null>(null)
   const [legacyBusy, setLegacyBusy] = useState('')
   const [packageBusy, setPackageBusy] = useState(false)
@@ -208,6 +223,15 @@ function Workspace({
   const [localDraftLibraryVersion, setLocalDraftLibraryVersion] = useState(0)
   const [offline, setOffline] = useState(() =>
     typeof navigator !== 'undefined' && navigator.onLine === false)
+  const bulkStorageKey = bulkWorkspaceStorageKey(ownerId, serverBinding)
+  const [bulkSelection, setBulkSelection] = useState<BulkSelectionItem[]>(() =>
+    readBulkWorkspaceState(bulkStorageKey).selection)
+  const [bulkMode, setBulkMode] = useState(() => readBulkWorkspaceState(bulkStorageKey).mode)
+  const [bulkOperation, setBulkOperation] = useState<StoredBulkOperation | null>(() =>
+    readBulkWorkspaceState(bulkStorageKey).operation)
+  const [bulkDialogOpen, setBulkDialogOpen] = useState(false)
+  const [bulkAction, setBulkAction] = useState<'move' | 'recycle' | null>(null)
+  const [bulkSelectionBusy, setBulkSelectionBusy] = useState(false)
   const [saveFailures, setSaveFailures] = useState<Record<string, string>>({})
   const [refreshIssueState, setRefreshIssueState] = useState<{ noteId: string; failed: string[] }>({ noteId: '', failed: [] })
   const [reloadingList, setReloadingList] = useState(false)
@@ -236,7 +260,14 @@ function Workspace({
   const selectedVersionId = canViewVersions ? params.get('version') ?? '' : ''
   const currentFolderId = params.get('folder') ?? ''
   const currentTagId = params.get('tag') ?? ''
-  const order = currentTagId ? tagOrder : directoryOrder
+  const showingFavorites = params.get('favorites') === '1'
+  const singleColumn = layoutWidth > 0 && layoutWidth < 720
+  const sidebarWidth = workspaceSidebarWidth(layoutWidth, layoutPreference.ratio)
+  const sidebarMaxWidth = workspaceSidebarMaxWidth(layoutWidth)
+  const listPaneVisible = singleColumn
+    ? !selectedNoteId && seed === null
+    : !layoutPreference.collapsed
+  const order = showingFavorites ? favoritesOrder : currentTagId ? tagOrder : directoryOrder
   const includeDescendants = !params.has('subtree') || params.get('subtree') !== '0'
   const noteSearchTarget = useMemo(() => parseNoteSearchTarget(params), [params])
   const [searchTargetStatus, setSearchTargetStatus] = useState<NoteSearchTargetStatus>('idle')
@@ -257,6 +288,7 @@ function Workspace({
 
   function directoryParams(folderId = currentFolderId, descendants = includeDescendants) {
     const next = new URLSearchParams()
+    if (showingFavorites) next.set('favorites', '1')
     if (folderId) {
       next.set('folder', folderId)
       if (!descendants) next.set('subtree', '0')
@@ -329,6 +361,31 @@ function Workspace({
     requireBrowserSession: requireConfirmedSession,
   }), [assertSessionActive, getBrowserSession, getSessionSignal, requireConfirmedSession])
 
+  useEffect(() => {
+    const element = workspaceLayoutRef.current
+    if (!element) return
+    const updateWidth = () => {
+      const width = element.getBoundingClientRect().width
+      if (width > 0) setLayoutWidth(width)
+    }
+    updateWidth()
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateWidth)
+      return () => window.removeEventListener('resize', updateWidth)
+    }
+    const observer = new ResizeObserver(updateWidth)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(workspaceLayoutStorageKey(ownerId, serverBinding), JSON.stringify(layoutPreference))
+    } catch {
+      // Layout preference is local convenience state. Storage denial leaves the current layout usable.
+    }
+  }, [layoutPreference, ownerId, serverBinding])
+
   const blocker = useBlocker(({ currentLocation, nextLocation }) =>
     editorDirty &&
     !allowInternalNavigationRef.current &&
@@ -363,12 +420,30 @@ function Workspace({
     }
   }, [])
 
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(bulkStorageKey, JSON.stringify({
+        selection: bulkSelection,
+        mode: bulkMode,
+        operation: bulkOperation,
+      }))
+    } catch {
+      // The live selection remains usable when this browser denies session storage.
+    }
+  }, [bulkMode, bulkOperation, bulkSelection, bulkStorageKey])
+
   const sources = useInfiniteQuery({
     // 目录接口同样按所选顺序在整组可见笔记上排好后分页；切换排序必须重新取页，
     // 不能只重排已加载集合。
-    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants, currentTagId, order],
+    queryKey: ['native-notes', ownerId, serverBinding, 'directory', currentFolderId, includeDescendants, currentTagId, showingFavorites, order],
     // 首屏无游标；后页沿服务端 nextCursor 续读（旧服务端无游标时才退回 offset）。
-    queryFn: ({ pageParam, signal }) => currentTagId
+    queryFn: ({ pageParam, signal }) => showingFavorites
+      ? requestApi.favorites(
+        pageParam.offset, 50,
+        order === 'created' ? 'recent_created' : 'recent_edited',
+        pageParam.cursor, signal,
+      )
+      : currentTagId
       ? requestApi.taggedNotes(
         currentTagId,
         pageParam.offset,
@@ -410,6 +485,14 @@ function Workspace({
     },
     refetchOnWindowFocus: true,
   })
+  useEffect(() => {
+    if (pendingListScrollRestoreRef.current === null || sources.data === undefined) return
+    const list = document.querySelector<HTMLElement>('[data-note-list-scroller]')
+    if (!list) return
+    const scrollTop = pendingListScrollRestoreRef.current
+    pendingListScrollRestoreRef.current = null
+    requestAnimationFrame(() => { list.scrollTop = scrollTop })
+  }, [params, sources.data])
   const folderIndex = useQuery({
     queryKey: ['native-notes', ownerId, serverBinding, 'folders'],
     queryFn: ({ signal }) => requestApi.folders(signal),
@@ -462,15 +545,18 @@ function Workspace({
     : null
   const allFolders = useMemo(() => folderIndex.data ?? [], [folderIndex.data])
   const allTags = useMemo(() => tagIndex.data ?? [], [tagIndex.data])
+  const bulkSelectedKeys = useMemo(() => new Set(bulkSelection.map(bulkSelectionKey)), [bulkSelection])
+  const selectedBulkFolders = useMemo(() => new Set(bulkSelection
+    .filter((item) => item.kind === 'folder').map((item) => item.id)), [bulkSelection])
   const currentTag = allTags.find((tag) => tag.tagId === currentTagId) ?? null
   const directoryFolder = sources.data?.pages[0]?.folder ?? null
   const directoryFolders = useMemo(
-    () => currentTagId ? [] : sources.data?.pages[0]?.folders ?? [],
-    [currentTagId, sources.data],
+    () => currentTagId || showingFavorites ? [] : sources.data?.pages[0]?.folders ?? [],
+    [currentTagId, showingFavorites, sources.data],
   )
   const directoryPath = useMemo(
-    () => currentTagId ? [] : sources.data?.pages[0]?.path ?? [],
-    [currentTagId, sources.data],
+    () => currentTagId || showingFavorites ? [] : sources.data?.pages[0]?.path ?? [],
+    [currentTagId, showingFavorites, sources.data],
   )
   const currentFolder = directoryFolder ??
     allFolders.find((folder) => folder.folderId === currentFolderId) ?? null
@@ -481,6 +567,10 @@ function Workspace({
     return query ? library.filter((item) => item.title.toLocaleLowerCase().includes(query)) : library
   }, [library, search])
   const selectedSource = selectedCurrent.data?.upload
+  const currentRecordings = useMemo(
+    () => recordingEntries(selectedCurrent.data?.inputJson),
+    [selectedCurrent.data?.inputJson],
+  )
   const selectedLibraryNote = selectedNoteId
     ? library.find((item) => item.noteId === selectedNoteId) ?? null
     : null
@@ -683,6 +773,7 @@ function Workspace({
     setMessage('')
     setError('')
     const next = directoryParams()
+    next.delete('favorites')
     next.delete('note')
     next.delete('version')
     next.set('tag', tagId)
@@ -691,10 +782,219 @@ function Workspace({
 
   function returnToDirectory() {
     const next = directoryParams()
+    next.delete('favorites')
     next.delete('tag')
     next.delete('note')
     next.delete('version')
     changeInternalNavigation(() => setParams(next))
+  }
+
+  function favoriteSource() {
+    try {
+      const stored = sessionStorage.getItem(favoriteSourceStorageKey(ownerId, serverBinding))
+      if (!stored) return null
+      const value = JSON.parse(stored) as { params?: unknown; scrollTop?: unknown; favoritesScrollTop?: unknown }
+      return typeof value.params === 'string' && typeof value.scrollTop === 'number'
+        ? {
+          params: value.params,
+          scrollTop: value.scrollTop,
+          favoritesScrollTop: typeof value.favoritesScrollTop === 'number' ? value.favoritesScrollTop : 0,
+        }
+        : null
+    } catch {
+      return null
+    }
+  }
+
+  function favoriteReturnLabel() {
+    const source = favoriteSource()
+    return source && new URLSearchParams(source.params).has('tag') ? '返回标签' : '返回目录'
+  }
+
+  function openFavorites() {
+    if (showingFavorites) {
+      returnFromFavorites()
+      return
+    }
+    const scrollTop = document.querySelector<HTMLElement>('[data-note-list-scroller]')?.scrollTop ?? 0
+    const source = favoriteSource()
+    const favoritesScrollTop = source?.favoritesScrollTop ?? 0
+    try {
+      sessionStorage.setItem(favoriteSourceStorageKey(ownerId, serverBinding), JSON.stringify({
+        params: params.toString(), scrollTop, favoritesScrollTop,
+      }))
+    } catch {
+      setMessage('无法在本机暂存收藏返回位置。')
+    }
+    const next = new URLSearchParams({ favorites: '1' })
+    if (selectedNoteId) next.set('note', selectedNoteId)
+    pendingListScrollRestoreRef.current = favoritesScrollTop
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  function returnFromFavorites() {
+    const source = favoriteSource()
+    const next = source ? new URLSearchParams(source.params) : new URLSearchParams()
+    const list = document.querySelector<HTMLElement>('[data-note-list-scroller]')
+    if (source && list) {
+      try {
+        sessionStorage.setItem(favoriteSourceStorageKey(ownerId, serverBinding), JSON.stringify({
+          ...source, favoritesScrollTop: list.scrollTop,
+        }))
+      } catch {
+        setMessage('无法在本机暂存收藏查看位置。')
+      }
+    }
+    if (source) pendingListScrollRestoreRef.current = source.scrollTop
+    changeInternalNavigation(() => setParams(next))
+  }
+
+  async function toggleNoteMarker(note: NoteLibraryEntry, selection: 'toggle-pin' | 'toggle-favorite') {
+    if (offline) {
+      setError('已断网，置顶与收藏需要联网操作。')
+      return
+    }
+    try {
+      await requestApi.setMarkers(note.noteId, selection === 'toggle-pin'
+        ? { isPinned: !note.isPinned }
+        : { isFavorite: !note.isFavorite }, getSessionSignal())
+      await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+      assertSessionActive()
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError(`标记未更新：${errorText(failure)}`)
+    }
+  }
+
+  function startBulkMode() {
+    if (offline) {
+      setError('已断网，联网后才能更改批量选择。')
+      return
+    }
+    setBulkMode(true)
+    setError('')
+  }
+
+  function toggleBulkNote(note: NoteLibraryEntry) {
+    if (offline || bulkSelectionBusy || note.folderPath.some((segment) => selectedBulkFolders.has(segment.folderId))) return
+    setBulkMode(true)
+    setBulkSelection((current) => toggleBulkSelection(current, { kind: 'note', id: note.noteId }))
+  }
+
+  async function toggleBulkFolder(folder: NativeNoteFolder) {
+    if (offline || bulkSelectionBusy) return
+    const folderId = folder.folderId
+    const descendantIds = descendantFolderIds(allFolders, folderId)
+    const isSelected = bulkSelection.some((item) => item.kind === 'folder' && item.id === folderId)
+    setBulkSelectionBusy(true)
+    setError('')
+    try {
+      const scope = await requestApi.bulkScope({
+        scope: 'directory',
+        folderId,
+        includeDescendants: true,
+      }, getSessionSignal())
+      assertSessionActive()
+      const nextSelection = isSelected
+        ? bulkSelection.filter((item) => item.kind === 'folder'
+          ? !descendantIds.has(item.id)
+          : !scope.noteIds.includes(item.id))
+        : toggleBulkSelection(bulkSelection.filter((item) => item.kind === 'folder'
+          ? !descendantIds.has(item.id)
+          : !scope.noteIds.includes(item.id)), { kind: 'folder', id: folderId })
+      const roots = await normalizeServerBulkSelection(nextSelection)
+      assertSessionActive()
+      setBulkMode(true)
+      setBulkSelection(roots)
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError('文件夹范围未核实：' + errorText(failure))
+    } finally {
+      setBulkSelectionBusy(false)
+    }
+  }
+
+  async function selectCurrentBulkScope(searchScope = false) {
+    if (offline || bulkSelectionBusy) return
+    const query = search.trim()
+    if (searchScope && !query) return
+    const request: NativeNoteBulkScopeRequest = searchScope
+      ? { scope: 'search', q: query, match: 'all' }
+      : showingFavorites
+        ? { scope: 'favorites' }
+        : currentTagId
+          ? { scope: 'tag', tagId: currentTagId }
+          : { scope: 'directory', folderId: currentFolderId || null, includeDescendants }
+    setBulkSelectionBusy(true)
+    setError('')
+    try {
+      const scope = await requestApi.bulkScope(request, getSessionSignal())
+      assertSessionActive()
+      const roots = await normalizeServerBulkSelection(
+        mergeBulkSelection(bulkSelection, scope),
+      )
+      assertSessionActive()
+      setBulkMode(true)
+      setBulkSelection(roots)
+      setMessage(searchScope
+        ? '已把服务器全文搜索的 ' + scope.noteIds.length + ' 篇结果加入选择。'
+        : '已把当前完整范围的 ' + scope.folderIds.length + ' 个文件夹和 ' + scope.noteIds.length + ' 篇笔记加入选择。')
+    } catch (failure) {
+      if (!isAbortError(failure) && sessionIsActive()) setError('完整范围读取失败：' + errorText(failure))
+    } finally {
+      setBulkSelectionBusy(false)
+    }
+  }
+
+  async function normalizeServerBulkSelection(items: NativeNoteBulkItem[]): Promise<BulkSelectionItem[]> {
+    if (items.length === 0) return []
+    const preview = await requestApi.bulkPreview({ action: 'selection', items }, getSessionSignal())
+    return bulkSelectionRoots(preview.items)
+  }
+
+  function openBulkOperation(nextAction: 'move' | 'recycle') {
+    if (offline) {
+      setError('已断网，联网后才能移动或回收所选项目。')
+      return
+    }
+    if (bulkSelection.length === 0) {
+      setError('请先选择笔记或文件夹。')
+      return
+    }
+    const previous = bulkOperation?.attempts.at(-1)
+    const hasUnfinishedOperation = Boolean(bulkOperation && previous && (
+      !previous.receipt || previous.receipt.status === 'processing' || previous.receipt.status === 'stale' ||
+      (previous.receipt.status === 'completed' && previous.receipt.items.some((item) => item.status === 'failed'))
+    ))
+    if (hasUnfinishedOperation && bulkOperation) {
+      setBulkAction(bulkOperation.action)
+      setBulkDialogOpen(true)
+      return
+    }
+    setBulkOperation(null)
+    setBulkAction(nextAction)
+    setBulkDialogOpen(true)
+    setError('')
+  }
+
+  function openStoredBulkOperation() {
+    if (!bulkOperation) return
+    setBulkAction(bulkOperation.action)
+    setBulkDialogOpen(true)
+  }
+
+  function applyBulkReceipt(receipt: NativeNoteBulkReceipt) {
+    if (receipt.status !== 'completed') return
+    const completedKeys = new Set(receipt.items
+      .filter((item) => item.status === 'succeeded' || item.status === 'unchanged')
+      .map((item) => item.kind + ':' + item.id))
+    if (completedKeys.size === 0) return
+    setBulkSelection((current) => current.filter((item) => !completedKeys.has(bulkSelectionKey(item))))
+    void qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+  }
+
+  function cancelBulkSelection() {
+    setBulkMode(false)
+    setBulkSelection([])
+    setError('')
   }
 
   function openFolderDeleteDialog(folder: NativeNoteFolder) {
@@ -759,12 +1059,17 @@ function Workspace({
     setObjectMenu(null)
     if (menu.kind === 'folder') {
       if (selection === 'open') navigateDirectory(menu.folder.folderId, true)
+      else if (selection === 'select-for-bulk') void toggleBulkFolder(menu.folder)
       else if (selection === 'rename') openRenameFolderDialog(menu.folder, menu.trigger)
       else if (selection === 'move') openMoveFolderDialog(menu.folder, menu.trigger)
       else openFolderDeleteDialog(menu.folder)
       return
     }
     if (selection === 'open') openVersion(menu.note)
+    else if (selection === 'select-for-bulk') toggleBulkNote(menu.note)
+    else if (selection === 'toggle-pin' || selection === 'toggle-favorite') {
+      void toggleNoteMarker(menu.note, selection)
+    }
     else if (selection === 'move') openMoveNoteDialog(menu.note, menu.trigger)
     else openNoteTagsDialog(menu.note)
   }
@@ -783,6 +1088,7 @@ function Workspace({
     setError('')
     const next = directoryParams(nextSeed.folderId ?? '')
     next.delete('tag')
+    next.delete('favorites')
     changeInternalNavigation(() => setParams(next, { replace: true }))
     return true
   }
@@ -878,6 +1184,7 @@ function Workspace({
     setError('')
     const next = directoryParams(folderId, descendants)
     next.delete('tag')
+    next.delete('favorites')
     changeInternalNavigation(() => setParams(next))
   }
 
@@ -1477,6 +1784,75 @@ function Workspace({
     changeInternalNavigation(() => setParams(next, { replace: true }))
   }
 
+  function setSidebarWidth(width: number) {
+    if (layoutWidth <= 0) return
+    const bounded = Math.min(workspaceSidebarMaxWidth(layoutWidth), Math.max(240, width))
+    setLayoutPreference((current) => ({ ...current, ratio: bounded / layoutWidth }))
+  }
+
+  function beginSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const handle = event.currentTarget.getBoundingClientRect()
+    const center = handle.left + handle.width / 2
+    if (event.pointerType === 'mouse' && Math.abs(event.clientX - center) > 6) return
+    layoutDragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startRatio: layoutPreference.ratio,
+      startWidth: sidebarWidth,
+    }
+    if (typeof event.currentTarget.setPointerCapture === 'function') {
+      event.currentTarget.setPointerCapture(event.pointerId)
+    }
+    event.preventDefault()
+  }
+
+  function moveSidebarResize(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = layoutDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    setSidebarWidth(drag.startWidth + event.clientX - drag.startX)
+  }
+
+  function finishSidebarResize(event: ReactPointerEvent<HTMLDivElement>, restore = false) {
+    const drag = layoutDragRef.current
+    if (!drag || drag.pointerId !== event.pointerId) return
+    layoutDragRef.current = null
+    if (restore) setLayoutPreference((current) => ({ ...current, ratio: drag.startRatio }))
+  }
+
+  function handleSidebarResizeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape' && layoutDragRef.current) {
+      const drag = layoutDragRef.current
+      layoutDragRef.current = null
+      setLayoutPreference((current) => ({ ...current, ratio: drag.startRatio }))
+      event.preventDefault()
+      return
+    }
+    const step = event.shiftKey ? 40 : 16
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      setSidebarWidth(sidebarWidth - step)
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      setSidebarWidth(sidebarWidth + step)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      setLayoutPreference((current) => ({ ...current, ratio: 0.28 }))
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      setSidebarWidth(sidebarMaxWidth)
+    }
+  }
+
+  function returnToLibraryPane() {
+    if (!confirmDiscardEditor('返回笔记列表；未保存内容会保留为本机草稿。')) return
+    updateEditorDirty(false)
+    setSeed(null)
+    const next = directoryParams()
+    next.delete('note')
+    next.delete('version')
+    changeInternalNavigation(() => setParams(next))
+  }
+
   return <div className="space-y-4">
     <PageHeader
       title="笔记库"
@@ -1484,6 +1860,10 @@ function Workspace({
       actions={<>
         <Button size="sm" variant="ghost" onClick={() => setOrganizationDialog({ kind: 'tags' })}>
           <Tag className="size-4" aria-hidden />按标签浏览
+        </Button>
+        <Button size="sm" variant={showingFavorites ? 'secondary' : 'ghost'} aria-pressed={showingFavorites}
+          onClick={openFavorites}>
+          <Bookmark className="size-4" aria-hidden />{showingFavorites ? favoriteReturnLabel() : '收藏'}
         </Button>
         <Button size="sm" variant="primary" onClick={() => beginNew()}><FilePlus2 className="size-4" aria-hidden />新建笔记</Button>
         <input ref={packageInputRef} className="hidden" type="file" accept=".zip,application/zip" aria-label="选择 Android 笔记包"
@@ -1542,8 +1922,17 @@ function Workspace({
       </div>
     )}
 
-    <div className="grid gap-4 xl:grid-cols-[minmax(260px,.72fr)_minmax(0,1.6fr)]">
-      <div className="min-w-0">
+    <div
+      ref={workspaceLayoutRef}
+      data-native-notes-workspace
+      className="relative grid min-w-0 grid-cols-1 gap-0"
+      style={{
+        gridTemplateColumns: singleColumn || layoutPreference.collapsed
+          ? 'minmax(0, 1fr)'
+          : `${sidebarWidth}px minmax(360px, 1fr)`,
+      }}
+    >
+      <div className="min-w-0" style={{ display: listPaneVisible ? undefined : 'none' }}>
         <Card className="overflow-hidden">
           <div className="border-b border-divider p-4">
             <nav className="flex flex-wrap items-center gap-1 text-xs text-text-3" aria-label="目录位置">
@@ -1562,11 +1951,11 @@ function Workspace({
             <div className="mt-2 flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <h2 className="truncate text-sm font-semibold text-text-1">
-                  {currentTagId ? '标签：' + (currentTag?.name ?? '当前标签') :
+                {showingFavorites ? '收藏' : currentTagId ? '标签：' + (currentTag?.name ?? '当前标签') :
                     currentFolderId ? currentFolder?.name ?? '当前文件夹' : '根目录'}
                 </h2>
                 <p className="mt-1 text-xs text-text-3">
-                  {currentTagId ? '跨文件夹显示正常笔记，并保留每篇实际路径' : currentFolderId
+                  {showingFavorites ? '跨文件夹显示收藏笔记，并保留每篇实际路径' : currentTagId ? '跨文件夹显示正常笔记，并保留每篇实际路径' : currentFolderId
                     ? includeDescendants ? '包含各级子文件夹笔记' : '仅显示本层笔记'
                     : '仅显示顶层文件夹与直属笔记'}
                   {sources.data?.pages[0] ? ` · 共 ${sources.data.pages[0].total} 篇` : ''}
@@ -1577,6 +1966,10 @@ function Workspace({
                 <p className="mt-0.5 text-[11px] text-text-4">长按或右键目录或笔记可管理</p>
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                {!singleColumn && <Button size="sm" variant="ghost" aria-label="收起笔记列表"
+                  onClick={() => setLayoutPreference((current) => ({ ...current, collapsed: true }))}>
+                  收起列表
+                </Button>}
                 {!currentTagId && <Button ref={directoryToolbarFallbackRef} size="sm" variant="ghost" aria-label="新建文件夹"
                   onClick={(event) => openCreateFolderDialog(event.currentTarget)}>
                   <FolderPlus className="size-4" aria-hidden />新建文件夹
@@ -1598,6 +1991,19 @@ function Workspace({
                       >
                         <Upload className="size-3.5" aria-hidden />上传记录
                       </DropdownMenu.Item>
+                      <DropdownMenu.Item
+                        disabled={offline}
+                        onSelect={startBulkMode}
+                        className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-1.5 text-[13px] text-text-1 outline-none data-[highlighted]:bg-surface data-[disabled]:opacity-50"
+                      >
+                        批量选择
+                      </DropdownMenu.Item>
+                      {bulkOperation && <DropdownMenu.Item
+                        onSelect={openStoredBulkOperation}
+                        className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-1.5 text-[13px] text-text-1 outline-none data-[highlighted]:bg-surface"
+                      >
+                        查看批量结果
+                      </DropdownMenu.Item>}
                     </DropdownMenu.Content>
                   </DropdownMenu.Portal>
                 </DropdownMenu.Root>
@@ -1608,7 +2014,8 @@ function Workspace({
                 value={order}
                 onValueChange={(value) => {
                   const nextOrder = value as NoteLibraryOrder
-                  if (currentTagId) setTagOrder(nextOrder)
+                  if (showingFavorites) setFavoritesOrder(nextOrder)
+                  else if (currentTagId) setTagOrder(nextOrder)
                   else setDirectoryOrder(nextOrder)
                 }}
                 label="笔记排序"
@@ -1621,11 +2028,42 @@ function Workspace({
               <span className="text-[11px] text-text-4">
                 {order === 'created' ? '最近创建在前' : '最近编辑在前'}
               </span>
+              {!singleColumn && <Button size="sm" variant="ghost"
+                onClick={() => setLayoutPreference((current) => ({ ...current, ratio: 0.28 }))}>
+                默认栏宽
+              </Button>}
             </div>
-            {currentTagId && <div className="mt-2">
+            {bulkMode && <div className="mt-2 flex flex-wrap items-center gap-2 rounded-ctl border border-border bg-surface p-2" aria-label="批量选择操作">
+              <span className="mr-auto text-xs font-medium text-text-2">已选 {bulkSelection.length} 项</span>
+              <Button size="sm" variant="secondary" disabled={offline || bulkSelectionBusy}
+                loading={bulkSelectionBusy} onClick={() => void selectCurrentBulkScope()}>
+                全选当前完整范围
+              </Button>
+              {search.trim() && <Button size="sm" variant="secondary" disabled={offline || bulkSelectionBusy}
+                loading={bulkSelectionBusy} onClick={() => void selectCurrentBulkScope(true)}>
+                全选服务器搜索结果
+              </Button>}
+              <Button size="sm" variant="secondary" disabled={offline || bulkSelectionBusy || bulkSelection.length === 0}
+                onClick={() => openBulkOperation('move')}>移动</Button>
+              <Button size="sm" variant="secondary" disabled={offline || bulkSelectionBusy || bulkSelection.length === 0}
+                onClick={() => openBulkOperation('recycle')}>回收</Button>
+              <Button size="sm" variant="ghost" disabled={offline || bulkSelectionBusy || bulkSelection.length === 0}
+                onClick={() => setBulkSelection([])}>清空</Button>
+              <Button size="sm" variant="ghost" onClick={cancelBulkSelection}>取消多选</Button>
+            </div>}
+            {bulkOperation && <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-text-3" role="status">
+              <span>上次批量操作及尝试回执已保留。</span>
+              <Button size="sm" variant="ghost" onClick={openStoredBulkOperation}>查看结果或继续核实</Button>
+            </div>}
+            {currentTagId && !showingFavorites && <div className="mt-2">
               <Button size="sm" variant="ghost" onClick={returnToDirectory}>返回原目录</Button>
             </div>}
-            {currentFolderId && !currentTagId && <div className="mt-2 flex flex-wrap items-center gap-2">
+            {showingFavorites && <div className="mt-2">
+              <Button size="sm" variant="ghost" onClick={returnFromFavorites}>
+                {favoriteReturnLabel()}
+              </Button>
+            </div>}
+            {currentFolderId && !currentTagId && !showingFavorites && <div className="mt-2 flex flex-wrap items-center gap-2">
               <Button size="sm" variant="ghost" onClick={() => navigateDirectory('')}>返回根目录</Button>
               <label className="flex items-center gap-1.5 text-xs text-text-2">
                 <input type="checkbox" checked={includeDescendants} onChange={toggleDescendants}
@@ -1662,6 +2100,14 @@ function Workspace({
                   {directoryFolders.map((folder) => <FolderRow
                     key={folder.folderId}
                     folder={folder}
+                    bulkMode={bulkMode}
+                    bulkSelected={bulkSelectedKeys.has('folder:' + folder.folderId) ||
+                      folderPathSegments(allFolders, folder.parentFolderId ?? null)
+                        .some((segment) => selectedBulkFolders.has(segment.folderId))}
+                    bulkDisabled={offline || bulkSelectionBusy ||
+                      folderPathSegments(allFolders, folder.parentFolderId ?? null)
+                        .some((segment) => selectedBulkFolders.has(segment.folderId))}
+                    onToggleBulk={() => void toggleBulkFolder(folder)}
                     onEnter={() => navigateDirectory(folder.folderId, true)}
                     onManage={(x, y, trigger) => setObjectMenu({ kind: 'folder', folder, x, y, trigger })}
                   />)}
@@ -1683,6 +2129,12 @@ function Workspace({
                       return <NoteLibraryCard
                         key={item.noteId}
                         item={item}
+                        bulkMode={bulkMode}
+                        bulkSelected={bulkSelectedKeys.has('note:' + item.noteId) ||
+                          item.folderPath.some((segment) => selectedBulkFolders.has(segment.folderId))}
+                        bulkDisabled={offline || bulkSelectionBusy ||
+                          item.folderPath.some((segment) => selectedBulkFolders.has(segment.folderId))}
+                        onToggleBulk={() => toggleBulkNote(item)}
                         canViewVersions={canViewVersions}
                         selected={selectedSource?.noteId === item.noteId}
                         expanded={expandedStatus.includes(item.noteId)}
@@ -1801,7 +2253,38 @@ function Workspace({
         </details>
       </div>
 
-      <div className="min-w-0">
+      {!singleColumn && !layoutPreference.collapsed && layoutWidth > 0 && <div
+        role="separator"
+        aria-label="调整笔记列表宽度"
+        aria-orientation="vertical"
+        aria-valuemin={Math.ceil(240 / layoutWidth * 100)}
+        aria-valuemax={Math.floor(sidebarMaxWidth / layoutWidth * 100)}
+        aria-valuenow={Math.round(sidebarWidth / layoutWidth * 100)}
+        aria-valuetext={`${Math.round(sidebarWidth)} 像素`}
+        tabIndex={0}
+        className="absolute inset-y-0 z-20 w-11 -translate-x-1/2 cursor-col-resize touch-none rounded-sm bg-transparent outline-none focus-visible:ring-2 focus-visible:ring-primary/70"
+        style={{ left: sidebarWidth }}
+        onPointerDown={beginSidebarResize}
+        onPointerMove={moveSidebarResize}
+        onPointerUp={(event) => finishSidebarResize(event)}
+        onPointerCancel={(event) => finishSidebarResize(event, true)}
+        onKeyDown={handleSidebarResizeKeyDown}
+      />}
+      <div
+        className="min-w-0"
+        style={{
+          display: singleColumn && listPaneVisible ? 'none' : undefined,
+          gridColumn: !singleColumn && layoutPreference.collapsed ? '1 / -1' : undefined,
+        }}
+      >
+        {!singleColumn && layoutPreference.collapsed && <Button size="sm" variant="ghost" className="mb-3"
+          onClick={() => setLayoutPreference((current) => ({ ...current, collapsed: false }))}>
+          显示笔记列表
+        </Button>}
+        {singleColumn && !listPaneVisible && <Button size="sm" variant="ghost" className="mb-3"
+          onClick={returnToLibraryPane}>
+          返回笔记列表
+        </Button>}
         {selectedSource && !selectedVersionId && <section className="mb-3 flex flex-wrap items-center gap-2 rounded-card border border-border bg-bg p-3" aria-label="笔记处理操作">
           <span className="mr-auto text-xs font-medium text-text-2">按需处理</span>
           {recordingCount(selectedCurrent.data?.inputJson) > 0
@@ -1880,6 +2363,16 @@ function Workspace({
                 onRecoverDraft={openLocalDraft}
                 onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
               />}
+          {!seed && !selectedVersionId && selectedSource?.isCurrent && liveCurrentVersionId &&
+            currentRecordings.length > 0 && <RecordingMarkersPanel
+              noteId={selectedNoteId}
+              versionId={liveCurrentVersionId}
+              recordings={currentRecordings}
+              api={requestApi}
+              serverBinding={serverBinding}
+              editable={!selectedSource.hasConflict}
+              online={!offline}
+            />}
         </div>
       </div>
     </div>
@@ -1888,7 +2381,24 @@ function Workspace({
       menuRef={objectMenuRef}
       onClose={closeObjectMenu}
       onSelect={selectObjectMenu}
+      selectedForBulk={objectMenu.kind === 'folder'
+        ? bulkSelectedKeys.has('folder:' + objectMenu.folder.folderId)
+        : bulkSelectedKeys.has('note:' + objectMenu.note.noteId) ||
+          objectMenu.note.folderPath.some((segment) => selectedBulkFolders.has(segment.folderId))}
+      offline={offline || bulkSelectionBusy}
     />}
+    <BulkOperationDialog
+      open={bulkDialogOpen}
+      action={bulkAction}
+      selectedItems={bulkSelection.map((item) => ({ kind: item.kind, id: item.id }))}
+      folders={allFolders}
+      api={requestApi}
+      online={!offline}
+      storedOperation={bulkOperation}
+      onStoredOperationChange={setBulkOperation}
+      onClose={() => setBulkDialogOpen(false)}
+      onReceipt={applyBulkReceipt}
+    />
     {uploadRecordsTarget && <UploadRecordsDialog
       key={`${ownerId}/${serverBinding}/${uploadRecordsTarget.noteId ?? 'account'}`}
       target={uploadRecordsTarget}
@@ -2218,13 +2728,100 @@ function returnVersionStorageKey(ownerId: string, serverBinding: string) {
   return `pim:native-notes:return-version:${ownerId}:${serverBinding}`
 }
 
+function favoriteSourceStorageKey(ownerId: string, serverBinding: string) {
+  return `pim:native-notes:favorites-return:${ownerId}:${serverBinding}`
+}
+
+function bulkWorkspaceStorageKey(ownerId: string, serverBinding: string) {
+  return 'pim:native-notes:bulk-workspace:' + ownerId + ':' + serverBinding
+}
+
+function readBulkWorkspaceState(key: string): {
+  selection: BulkSelectionItem[]
+  mode: boolean
+  operation: StoredBulkOperation | null
+} {
+  try {
+    const stored = sessionStorage.getItem(key)
+    if (!stored) return { selection: [], mode: false, operation: null }
+    const value = JSON.parse(stored) as { selection?: unknown; mode?: unknown; operation?: unknown }
+    return {
+      selection: normalizeBulkSelection(value.selection),
+      mode: value.mode === true,
+      operation: normalizeStoredBulkOperation(value.operation),
+    }
+  } catch {
+    return { selection: [], mode: false, operation: null }
+  }
+}
+
+function normalizeStoredBulkOperation(value: unknown): StoredBulkOperation | null {
+  if (!value || typeof value !== 'object') return null
+  const candidate = value as Partial<StoredBulkOperation>
+  if ((candidate.action !== 'move' && candidate.action !== 'recycle') ||
+      typeof candidate.operationId !== 'string' || !Array.isArray(candidate.attempts)) return null
+  const attempts = (candidate.attempts as unknown[]).flatMap((attempt) => {
+    if (!attempt || typeof attempt !== 'object') return []
+    const item = attempt as StoredBulkOperation['attempts'][number]
+    const request = item.request
+    return request && typeof request.operationId === 'string' && typeof request.attemptId === 'string' &&
+      typeof request.previewToken === 'string' && Array.isArray(request.items) ? [item] : []
+  })
+  return {
+    action: candidate.action,
+    targetFolderId: typeof candidate.targetFolderId === 'string' ? candidate.targetFolderId : null,
+    operationId: candidate.operationId,
+    attempts,
+  }
+}
+
+interface WorkspaceLayoutPreference {
+  ratio: number
+  collapsed: boolean
+}
+
+function workspaceLayoutStorageKey(ownerId: string, serverBinding: string) {
+  return `pim:native-notes:workspace-layout:${ownerId}:${serverBinding}`
+}
+
+function readWorkspaceLayoutPreference(ownerId: string, serverBinding: string): WorkspaceLayoutPreference {
+  try {
+    const stored = localStorage.getItem(workspaceLayoutStorageKey(ownerId, serverBinding))
+    if (!stored) return { ratio: 0.28, collapsed: false }
+    const value = JSON.parse(stored) as { ratio?: unknown; collapsed?: unknown }
+    return {
+      ratio: typeof value.ratio === 'number' && Number.isFinite(value.ratio)
+        ? Math.min(0.9, Math.max(0.1, value.ratio))
+        : 0.28,
+      collapsed: value.collapsed === true,
+    }
+  } catch {
+    return { ratio: 0.28, collapsed: false }
+  }
+}
+
+function workspaceSidebarMaxWidth(workspaceWidth: number) {
+  return Math.max(0, Math.min(420, workspaceWidth * 0.45, workspaceWidth - 360))
+}
+
+function workspaceSidebarWidth(workspaceWidth: number, ratio: number) {
+  if (workspaceWidth <= 0) return 0
+  const maximum = workspaceSidebarMaxWidth(workspaceWidth)
+  const minimum = Math.min(240, maximum)
+  return Math.min(maximum, Math.max(minimum, workspaceWidth * ratio))
+}
+
 function recordingCount(inputJson?: string) {
-  if (!inputJson) return 0
+  return recordingEntries(inputJson).length
+}
+
+function recordingEntries(inputJson?: string): unknown[] {
+  if (!inputJson) return []
   try {
     const parsed = JSON.parse(inputJson) as { recordings?: unknown[] }
-    return Array.isArray(parsed.recordings) ? parsed.recordings.length : 0
+    return Array.isArray(parsed.recordings) ? parsed.recordings : []
   } catch {
-    return 0
+    return []
   }
 }
 

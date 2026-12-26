@@ -12,6 +12,8 @@ export interface NoteLibraryEntry {
   folderId: string | null
   folderPath: NoteFolderPathSegment[]
   tags: NativeNoteTagSummary[]
+  isPinned: boolean
+  isFavorite: boolean
   audio: NoteLibraryAudio
   processing: NoteLibraryProcessing
 }
@@ -51,9 +53,15 @@ export function groupNoteLibrary(items: NoteLibrarySource[]): NoteLibraryEntry[]
     folderId: folderId(item),
     folderPath: folderPath(item),
     tags: noteTags(item),
+    isPinned: markerState(item, 'isPinned'),
+    isFavorite: markerState(item, 'isFavorite'),
     audio: mapAudio(item.audio),
     processing: mapProcessing(item.processing),
   }) satisfies NoteLibraryEntry)
+}
+
+function markerState(item: NoteLibrarySource, key: 'isPinned' | 'isFavorite'): boolean {
+  return (item as unknown as Record<string, unknown>)[key] === true
 }
 
 function noteTags(item: NoteLibrarySource): NativeNoteTagSummary[] {

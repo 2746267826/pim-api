@@ -23,6 +23,11 @@ const nativeApi = vi.hoisted(() => ({
   renameFolder: vi.fn(),
   moveFolder: vi.fn(),
   moveNote: vi.fn(),
+  bulkScope: vi.fn(),
+  bulkPreview: vi.fn(),
+  bulkExecute: vi.fn(),
+  bulkReceipt: vi.fn(),
+  closeBulkAttempt: vi.fn(),
   tags: vi.fn(),
   taggedNotes: vi.fn(),
   noteTags: vi.fn(),
@@ -477,6 +482,19 @@ beforeEach(() => {
     folderId,
     folderPath: folderId ? [{ folderId, name: '目标' }] : [],
   }))
+  nativeApi.bulkScope.mockResolvedValue({ folderIds: [], noteIds: [] })
+  nativeApi.bulkPreview.mockResolvedValue({
+    previewToken: 'empty-selection', items: [], folderCount: 0, noteCount: 0, targetPath: [], canSubmit: false,
+  })
+  nativeApi.bulkExecute.mockResolvedValue({
+    operationId: 'operation-id', attemptId: 'attempt-id', status: 'completed', items: [],
+    recordedAt: '2026-11-01T10:00:00Z',
+  })
+  nativeApi.bulkReceipt.mockRejectedValue(new ApiError('回执尚未找到', -1, 404))
+  nativeApi.closeBulkAttempt.mockResolvedValue({
+    operationId: 'operation-id', attemptId: 'attempt-id', status: 'closed', items: [],
+    recordedAt: '2026-11-01T10:00:00Z',
+  })
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
   nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
   nativeApi.asrTasks.mockResolvedValue([])
@@ -660,6 +678,54 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
+  })
+
+  it('normalizes whole-scope selection to server roots before preview and keeps its receipt', async () => {
+    const folderId = '99999999-9999-4999-8999-999999999999'
+    const root = {
+      kind: 'folder', id: folderId, name: '项目', path: [], folderCount: 1, noteCount: 1,
+      members: [], status: 'ready',
+    }
+    nativeApi.bulkScope.mockResolvedValue({ folderIds: [folderId], noteIds: [noteId] })
+    nativeApi.bulkPreview
+      .mockResolvedValueOnce({
+        previewToken: 'selection-token', items: [root], folderCount: 1, noteCount: 1,
+        targetPath: [], canSubmit: false,
+      })
+      .mockResolvedValueOnce({
+        previewToken: 'move-token', items: [root], folderCount: 1, noteCount: 1,
+        targetPath: [], canSubmit: true,
+      })
+    nativeApi.bulkExecute.mockImplementation(async (request: { operationId: string; attemptId: string }) => ({
+      operationId: request.operationId, attemptId: request.attemptId, status: 'completed',
+      items: [{ kind: 'folder', id: folderId, status: 'succeeded' }],
+      recordedAt: '2026-11-01T10:00:00Z',
+    }))
+
+    page()
+    await screen.findByText('课堂笔记')
+    await userEvent.click(screen.getByRole('button', { name: '更多' }))
+    await userEvent.click(await screen.findByRole('menuitem', { name: '批量选择' }))
+    await userEvent.click(screen.getByRole('button', { name: '全选当前完整范围' }))
+    await screen.findByText('已选 1 项')
+    expect(nativeApi.bulkPreview.mock.calls[0]?.[0]).toEqual({
+      action: 'selection',
+      items: [{ kind: 'folder', id: folderId }, { kind: 'note', id: noteId }],
+    })
+
+    await userEvent.click(screen.getByRole('button', { name: '移动', exact: true }))
+    const dialog = await screen.findByRole('dialog', { name: '批量移动' })
+    await userEvent.click(within(dialog).getByRole('button', { name: '核对当前目标' }))
+    await within(dialog).findByText('文件夹 · 项目')
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认移动' }))
+    await within(dialog).findByText('已完成，请检查每项结果')
+
+    expect(nativeApi.bulkExecute).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'move',
+      items: [{ kind: 'folder', id: folderId }],
+      targetFolderId: null,
+    }), expect.anything())
+    await screen.findByText('已选 0 项')
   })
 
   it('keeps upload records out of the default library and opens them only from More', async () => {
