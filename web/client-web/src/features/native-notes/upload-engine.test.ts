@@ -22,6 +22,7 @@ function remoteFrom(bundle: Awaited<ReturnType<typeof buildMaterialBundle>>, par
     expiresAt: '2026-11-01T11:00:00Z',
     isCurrent: false,
     hasConflict: false,
+    conflicts: [],
     limits: {
       partSizeBytes: partSize,
       maxMetadataCharacters: 8_388_608,

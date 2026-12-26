@@ -36,6 +36,7 @@ function upload(overrides: Partial<NoteMaterialUpload> = {}): NoteMaterialUpload
     },
     files: [],
     ...overrides,
+    conflicts: overrides.conflicts ?? [],
   }
 }
 
