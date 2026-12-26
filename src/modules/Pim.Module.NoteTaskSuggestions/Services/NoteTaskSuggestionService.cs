@@ -210,6 +210,7 @@ internal sealed class NoteTaskSuggestionService(
             for (var ordinal = 0; ordinal < recommendations.Count; ordinal++)
             {
                 var recommendation = recommendations[ordinal];
+                var (startAt, endAt) = ResolveRecommendationEventTimes(recommendation);
                 var entity = new NoteTaskSuggestionEntity
                 {
                     UserId = owner,
@@ -226,9 +227,9 @@ internal sealed class NoteTaskSuggestionService(
                     Kind = recommendation.Kind.ToString(),
                     Description = recommendation.Description,
                     Priority = recommendation.Priority,
-                    Due = recommendation.Due,
-                    StartAt = recommendation.Start,
-                    EndAt = recommendation.End,
+                    Due = ParseRecommendationDue(recommendation.Due),
+                    StartAt = startAt,
+                    EndAt = endAt,
                     TimeZoneId = recommendation.TimeZoneId,
                     SourceReference = recommendation.SourceReference,
                     Status = NoteTaskSuggestionStatuses.Draft,
@@ -820,9 +821,9 @@ internal sealed class NoteTaskSuggestionService(
                     var possibleDuplicate = await FindPossibleDuplicateAsync(owner, entity, ct);
                     if (possibleDuplicate is not null)
                     {
-                        var targetId = CurrentTargetId(possibleDuplicate);
+                        var possibleDuplicateTargetId = CurrentTargetId(possibleDuplicate);
                         var label = entity.Kind == NoteTaskSuggestionKinds.Event ? "日程" : "任务";
-                        throw new DomainException(40901, targetId is { } duplicateTarget
+                        throw new DomainException(40901, possibleDuplicateTargetId is { } duplicateTarget
                             ? $"发现可能重复的{label}，请先关联已有对象，或明确选择另建。候选对象 {duplicateTarget:D}"
                             : "发现可能重复的建议，请先核对候选记录，或明确选择另建");
                     }
@@ -1386,6 +1387,28 @@ internal sealed class NoteTaskSuggestionService(
         unique = first >= 0 && source.IndexOf(reference, first + 1,
             StringComparison.Ordinal) < 0;
         return first >= 0;
+    }
+
+    private static DateTimeOffset? ParseRecommendationDue(string? value)
+    {
+        if (value is null) return null;
+        if (DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var due))
+            return due;
+        throw new DomainException(40001, "结构化任务建议的截止时间不是有效的 ISO-8601 时间");
+    }
+
+    private static (DateTimeOffset? Start, DateTimeOffset? End) ResolveRecommendationEventTimes(
+        NoteDerivedTaskSuggestionDraft recommendation)
+    {
+        if (recommendation.Start is null || recommendation.End is null)
+            return (null, null);
+        if (!NoteTaskSuggestionTimeZone.TryConvertToUtc(recommendation.Start,
+                recommendation.TimeZoneId, out var start, out _) ||
+            !NoteTaskSuggestionTimeZone.TryConvertToUtc(recommendation.End,
+                recommendation.TimeZoneId, out var end, out _) || end <= start)
+            return (null, null);
+        return (start, end);
     }
 
     private static Guid RecommendationImportRequestId(Guid artifactId, Guid versionId)

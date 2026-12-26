@@ -97,7 +97,7 @@ public sealed class NoteTaskSuggestionEntity : IUserOwnedEntity
     [Column("task_id")] public Guid? TaskId { get; set; }
     [Column("event_id")] public Guid? EventId { get; set; }
     [Column("stable_item_key"), MaxLength(64)] public string? StableItemKey { get; set; }
-    [Column("source_reference"), MaxLength(512)] public string? SourceReference { get; set; }
+    [Column("source_reference"), MaxLength(2_000)] public string? SourceReference { get; set; }
     [Column("item_fingerprint"), MaxLength(64)] public string? ItemFingerprint { get; set; }
     [Column("resolution"), MaxLength(32)] public string? Resolution { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

@@ -107,7 +107,7 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionObjectStateDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDuplicateCandidateDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(ImportNoteTaskSuggestionRecommendationsRequest), out _));
-        Assert.True(schemas.TryGetProperty(nameof(NoteDerivedRecommendationDto), out _));
+        Assert.True(schemas.TryGetProperty(nameof(NoteDerivedTaskSuggestionDraft), out _));
         var suggestionSchema = schemas.GetProperty(nameof(NoteTaskSuggestionDto));
         foreach (var field in new[] { "kind", "start", "end", "timeZoneId", "eventId" })
             Assert.True(suggestionSchema.GetProperty("properties").TryGetProperty(field, out _));
@@ -117,7 +117,7 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
             .GetProperty("properties");
         foreach (var field in new[] { "start", "end", "timeZoneId" })
             Assert.True(updateProperties.TryGetProperty(field, out _));
-        var recommendationProperties = schemas.GetProperty(nameof(NoteDerivedRecommendationDto))
+        var recommendationProperties = schemas.GetProperty(nameof(NoteDerivedTaskSuggestionDraft))
             .GetProperty("properties");
         foreach (var field in new[]
                  { "kind", "title", "description", "priority", "due", "start",

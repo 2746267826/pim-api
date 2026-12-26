@@ -4957,8 +4957,8 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("stable_item_key");
 
                     b.Property<string>("SourceReference")
-                        .HasMaxLength(512)
-                        .HasColumnType("character varying(512)")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
                         .HasColumnName("source_reference");
 
                     b.Property<string>("Operation")

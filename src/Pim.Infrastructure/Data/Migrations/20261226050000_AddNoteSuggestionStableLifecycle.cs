@@ -22,8 +22,8 @@ public sealed class AddNoteSuggestionStableLifecycle : Migration
         migrationBuilder.AddColumn<string>(
             name: "source_reference",
             table: "note_task_suggestions",
-            type: "character varying(512)",
-            maxLength: 512,
+            type: "character varying(2000)",
+            maxLength: 2_000,
             nullable: true);
 
         migrationBuilder.AddColumn<string>(

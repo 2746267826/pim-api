@@ -1177,8 +1177,8 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_import_race");
         harness.Source.Recommendations =
-        [new(NoteDerivedRecommendationKind.Task, "先写测试", "测试说明", 5,
-            DateTimeOffset.Parse("2026-11-02T01:00:00Z"), null, null, null, "明天先补测试。")];
+        [new("Task", "先写测试", "测试说明", 5,
+            "2026-11-02T01:00:00Z", null, null, null, "明天先补测试。")];
         harness.Source.ModelProfileId = harness.Profile.Id;
         harness.Source.ModelRevision = harness.Profile.Revision;
         harness.Source.ModelEndpoint = harness.Profile.BaseUrl;
@@ -2672,14 +2672,14 @@ public sealed class NoteTaskSuggestionTests
         {
             Source.Recommendations =
             [new(
-                kind == NoteTaskSuggestionKindDto.Task
-                    ? NoteDerivedRecommendationKind.Task : NoteDerivedRecommendationKind.Event,
+                kind.ToString(),
                 title,
                 "测试说明",
                 5,
-                kind == NoteTaskSuggestionKindDto.Task ? due ?? DateTimeOffset.Parse("2026-11-02T01:00:00Z") : null,
-                kind == NoteTaskSuggestionKindDto.Event ? start : null,
-                kind == NoteTaskSuggestionKindDto.Event ? end : null,
+                kind == NoteTaskSuggestionKindDto.Task
+                    ? (due ?? DateTimeOffset.Parse("2026-11-02T01:00:00Z")).ToString("O") : null,
+                kind == NoteTaskSuggestionKindDto.Event ? start?.ToString("O") : null,
+                kind == NoteTaskSuggestionKindDto.Event ? end?.ToString("O") : null,
                 kind == NoteTaskSuggestionKindDto.Event ? timeZoneId : null,
                 sourceReference)];
             Source.SourceReferenceCorpus = "明天先补测试。";
@@ -2831,7 +2831,7 @@ public sealed class NoteTaskSuggestionTests
         public Guid? ModelProfileId { get; set; }
         public Guid? ModelRevision { get; set; }
         public string? ModelEndpoint { get; set; }
-        public IReadOnlyList<NoteDerivedRecommendationDto>? Recommendations { get; set; } = [];
+        public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; } = [];
         public string SourceReferenceCorpus { get; set; } = "明天先补测试。";
         public int ReadCount { get; private set; }
         public Func<Task>? BeforeReturn { get; set; }
