@@ -631,7 +631,7 @@ internal static class NoteAsrTranscriptProjection
             x.Id, recordingOffset + x.StartSeconds, recordingOffset + x.EndSeconds, x.Text,
             x.ModelSpeaker, x.SpeakerId is { } id &&
                 names.TryGetValue(ResolveSpeakerId(speakers, id), out var name) ? name : null,
-            x.HasSpeakerOverride));
+            x.HasSpeakerOverride).ToArray();
     }
 
     internal static string EffectiveText(NoteAsrStep step) => step.TranscriptSentences.Count > 0

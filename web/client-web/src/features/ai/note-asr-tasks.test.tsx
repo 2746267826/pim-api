@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ApiError } from '@/api/client'
 import { NoteAsrTasks, TaskDetail } from './note-asr-tasks'
-import type { AsrPreset, Model, ModelSettings, NoteAsrSegments, NoteAsrTask } from './api'
+import type { AsrPreset, Model, ModelSettings, NoteAsrSegment, NoteAsrSegments, NoteAsrTask } from './api'
 
 const api = vi.hoisted(() => ({
   noteAsrSources: vi.fn(), noteAsrTasks: vi.fn(), asrPresets: vi.fn(), noteAsrStart: vi.fn(),
@@ -157,7 +157,7 @@ it('starts playback at the clicked sentence estimate within its logical segment'
       { id: 'result:0', ordinal: 0, startSeconds: 32_000 / 16_000, endSeconds: 33_600 / 16_000, text: '第一句' },
       { id: 'result:1', ordinal: 1, startSeconds: 33_600 / 16_000, endSeconds: 35_200 / 16_000, text: '第二句' },
     ],
-  } satisfies NoteAsrSegments['items'][number] & { sentences: NonNullable<NoteAsrSegments['items'][number]['sentences']> }
+  } satisfies NoteAsrSegment & { sentences: NonNullable<NoteAsrSegment['sentences']> }
   api.noteAsrSegments.mockResolvedValue({ total: 1, offset: 0, items: [segment] })
   render(<QueryClientProvider client={qc}>
     <TaskDetail id={task.taskId} userId={owner} serverBinding="https://synthetic.invalid" prefix={['ai', owner, 'note-asr-owner']} />
@@ -197,7 +197,7 @@ it('retries an unknown speaker assignment with the same request and accepts a ne
     transcript: '请叫我老师', attempts: [],
     sentences: [{ id: 'result:0', ordinal: 0, startSeconds: 0, endSeconds: 1,
       text: '请叫我老师', modelSpeaker: 'A', speakerId: null, hasSpeakerOverride: false }],
-  } satisfies NoteAsrSegments['items'][number] & { sentences: NonNullable<NoteAsrSegments['items'][number]['sentences']> }
+  } satisfies NoteAsrSegment & { sentences: NonNullable<NoteAsrSegment['sentences']> }
   api.noteAsrSegments.mockResolvedValue({ total: 1, offset: 0, items: [segment] })
   api.noteAsrAssignSpeaker.mockRejectedValueOnce(new ApiError('连接中断', -1, 0))
     .mockRejectedValueOnce(new ApiError('连接中断', -1, 0))

@@ -103,6 +103,7 @@ export type NoteAsrSegment = NoteAsrSegments['items'][number] & {
   pendingSentenceTimelineIssue?: string | null
   pendingSentenceTimelineHasGaps?: boolean
   pendingSentenceTimelineHasOverlaps?: boolean
+  transcriptResultIdentity?: string | null
 }
 type NoteAsrOperation = { operationId: string; expectedUserId: string; expectedRevision: string }
 export type NoteAsrTranscriptHistoryOperation = {

@@ -179,8 +179,8 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
                 source.NoContentPreviousTranscriptSentences);
             target.NoContentPreviousSentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
             target.NoContentPreviousSpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
-            if (target.NoContentPreviousTranscriptState is { } snapshot)
-                NoteAsrTranscriptProjection.Restore(target, snapshot);
+            if (target.NoContentPreviousTranscriptState is { } restoredSnapshot)
+                NoteAsrTranscriptProjection.Restore(target, restoredSnapshot);
             else
             {
                 target.DisplayedTranscript = source.NoContentPreviousTranscript;

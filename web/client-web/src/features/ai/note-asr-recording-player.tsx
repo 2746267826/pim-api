@@ -158,8 +158,7 @@ export async function buildNoteAsrRecordingPlaybackPlan(
     const recordingSegment = source?.segment
     const chunkIndex = source?.index
     const samples = source?.samples
-    if (!Number.isSafeInteger(recordingSegment) || Number(recordingSegment) <= 0 ||
-        !Number.isSafeInteger(chunkIndex) || Number(chunkIndex) <= 0 || !safeSamples(samples, true)) {
+    if (!safeSamples(recordingSegment) || !safeSamples(chunkIndex) || !safeSamples(samples, true)) {
       throw new Error('录音清单包含无效的片段范围')
     }
 

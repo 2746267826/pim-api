@@ -989,8 +989,8 @@ internal static class NoteDerivedReceipts
 
         var expectedInput = AsrFingerprint(state, context.Asr, context.Attempt, context.AsrModel,
             asrStep, context.AudioByLogId.GetValueOrDefault(log.Id), log);
-        var machineText = transcript.MachineText ?? transcript.Text;
-        var expectedOutput = Digest(machineText);
+        var logMachineText = transcript.MachineText ?? transcript.Text;
+        var expectedOutput = Digest(logMachineText);
         CheckAsrLog(local, log, state, transcript, asrStep, stepKey);
         var audio = context.AudioByLogId.GetValueOrDefault(log.Id);
         if (audio is null)
@@ -1011,7 +1011,7 @@ internal static class NoteDerivedReceipts
             AddIssue(local, "asr_output_missing", "ASR 成功回执没有可核验正文", stepKey);
         else
         {
-            if (!string.Equals(log.ResponseText, machineText, StringComparison.Ordinal))
+            if (!string.Equals(log.ResponseText, logMachineText, StringComparison.Ordinal))
                 AddIssue(local, "asr_result_mismatch",
                     "ASR 成功回执正文与固定转写快照不一致", stepKey);
             if (log.OutputHash != expectedOutput)

@@ -514,8 +514,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     step.NoContentOriginTaskId = source.NoContentOriginTaskId ?? parent.Request.TaskId;
                     step.NoContentOriginOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
                     step.LastDispositionOperationId = source.LastDispositionOperationId;
-                    if (step.NoContentPreviousTranscriptState is { } previousState)
-                        NoteAsrTranscriptProjection.Restore(step, previousState);
+                    if (step.NoContentPreviousTranscriptState is { } restoredState)
+                        NoteAsrTranscriptProjection.Restore(step, restoredState);
                     else
                     {
                         step.DisplayedTranscript = source.NoContentPreviousTranscript;

@@ -660,8 +660,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         target.NoContentPreviousSentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
         target.NoContentPreviousSpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
         target.ExecutionEpoch = source.ExecutionEpoch;
-        if (target.NoContentPreviousTranscriptState is { } snapshot)
-            NoteAsrTranscriptProjection.Restore(target, snapshot);
+        if (target.NoContentPreviousTranscriptState is { } restoredSnapshot)
+            NoteAsrTranscriptProjection.Restore(target, restoredSnapshot);
         else
         {
             target.DisplayedTranscript = source.NoContentPreviousTranscript;
