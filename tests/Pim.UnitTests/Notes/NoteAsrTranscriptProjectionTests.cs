@@ -20,7 +20,8 @@ public sealed class NoteAsrTranscriptProjectionTests
             Guid.NewGuid(), null, out var issue, out _, out _, requireAdaptiveCoverage: true);
 
         Assert.Null(issue);
-        Assert.Equal(new[] { firstRequest, secondRequest }, sentences.Select(sentence => sentence.SourceRequestId));
+        Assert.Equal(new Guid?[] { firstRequest, secondRequest },
+            sentences.Select(sentence => sentence.SourceRequestId));
     }
 
     [Fact]
