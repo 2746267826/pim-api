@@ -128,12 +128,10 @@ export function NoteExportDialog({ noteId, defaultSection }: {
         const markdownPath = Object.keys(entries).find(path => path.toLowerCase().endsWith('.md'))
         if (markdownPath) {
           const resources = Object.entries(entries)
-            .map(([name, bytes]) => ({ name, bytes, type: previewImageType(name) }))
-            .filter((item): item is {
-              name: string
-              bytes: Uint8Array
-              type: Exclude<ReturnType<typeof previewImageType>, null>
-            } => item.type !== null)
+            .flatMap(([name, bytes]) => {
+              const type = previewImageType(name)
+              return type === null ? [] : [{ name, bytes, type }]
+            })
             .sort((left, right) => left.name.localeCompare(right.name))
             .map(({ name, bytes, type }) => {
               const safeBytes = bytes.slice().buffer as ArrayBuffer
