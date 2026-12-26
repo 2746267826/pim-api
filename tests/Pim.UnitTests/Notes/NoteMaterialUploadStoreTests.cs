@@ -1758,6 +1758,11 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await UploadAll(store, fixture);
         await store.CompleteAsync(_user, fixture.Request.VersionId);
         var noteId = fixture.Request.NoteId;
+        var recordingId = ReadRecordingId(fixture.Request.InputJson);
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, true, "Windows"));
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, false));
         var cacheRoot = Directory.CreateDirectory(Path.Combine(_root, "audio-cache")).FullName;
         var pcm = Path.Combine(cacheRoot, Hash(fixture.Content[5]) + "-1600.pcm");
         var otherPcm = Path.Combine(cacheRoot, Hash("other audio"u8.ToArray()) + "-1600.pcm");
@@ -1780,6 +1785,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(await reopened.CompletePurgeAsync(_user, noteId, deleted.DeletedAt));
         Assert.Empty((await reopened.ListMcpNotesAsync(_user, "All", 0, 50)).Items);
         await Error(40401, () => reopened.GetCurrentAsync(_user, noteId));
+        await Error(40401, () => reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, true, "Windows")));
     }
 
     [Fact]
