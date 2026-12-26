@@ -29,11 +29,13 @@ public interface INoteAsrEvidenceSink
     /// <summary>Trusted background entry whose owner must come from a persisted job row, never HTTP state.</summary>
     Task<NoteAsrEvidenceWriteResult> WriteForPersistedOwnerAsync(Guid ownerId, Guid attemptId, int segmentIndex,
         string receiptKind, string providerHandle, string resultText, string? coverageJson,
-        bool updateAttemptCounters, CancellationToken ct);
+        bool updateAttemptCounters, CancellationToken ct, Guid? executionEpoch = null,
+        bool bindExecutionEpoch = false);
 
     /// <summary>Trusted background finalizer paired with WriteForPersistedOwnerAsync.</summary>
     Task<NoteAsrEvidenceSummary> FinalizeBatchForPersistedOwnerAsync(Guid ownerId, Guid attemptId,
-        bool providerTerminalSuccess, CancellationToken ct);
+        bool providerTerminalSuccess, CancellationToken ct,
+        IReadOnlyDictionary<int, Guid?>? executionEpochs = null);
 }
 
 public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tasks,
@@ -48,21 +50,24 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
     {
         var owner = RequireOwner(ownerId);
         return await WriteCoreAsync(owner, attemptId, segmentIndex, receiptKind, providerHandle,
-            resultText, coverageJson, updateAttemptCounters, ct);
+            resultText, coverageJson, updateAttemptCounters, ct, executionEpoch: null,
+            bindExecutionEpoch: false);
     }
 
     public async Task<NoteAsrEvidenceWriteResult> WriteForPersistedOwnerAsync(Guid ownerId, Guid attemptId,
         int segmentIndex, string receiptKind, string providerHandle, string resultText,
-        string? coverageJson, bool updateAttemptCounters, CancellationToken ct)
+        string? coverageJson, bool updateAttemptCounters, CancellationToken ct, Guid? executionEpoch = null,
+        bool bindExecutionEpoch = false)
     {
         if (ownerId == Guid.Empty) throw new DomainException(40101, "持久化任务缺少 owner");
         return await WriteCoreAsync(ownerId, attemptId, segmentIndex, receiptKind, providerHandle,
-            resultText, coverageJson, updateAttemptCounters, ct);
+            resultText, coverageJson, updateAttemptCounters, ct, executionEpoch, bindExecutionEpoch);
     }
 
     private async Task<NoteAsrEvidenceWriteResult> WriteCoreAsync(Guid owner, Guid attemptId,
         int segmentIndex, string receiptKind, string providerHandle, string resultText,
-        string? coverageJson, bool updateAttemptCounters, CancellationToken ct)
+        string? coverageJson, bool updateAttemptCounters, CancellationToken ct, Guid? executionEpoch,
+        bool bindExecutionEpoch)
     {
         if (receiptKind is not ("local" or "batch" or "inherited") || string.IsNullOrWhiteSpace(providerHandle) ||
             providerHandle.Length > 256 || string.IsNullOrWhiteSpace(resultText) ||
@@ -95,7 +100,8 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         string trustedCoverageJson;
         try
         {
-            trustedCoverageJson = NoteAsrSourceAudit.BindEvidenceCoverage(coverageJson, step);
+            trustedCoverageJson = NoteAsrSourceAudit.BindEvidenceCoverage(coverageJson, step,
+                executionEpoch, bindExecutionEpoch);
         }
         catch (JsonException)
         {
@@ -244,14 +250,16 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
     }
 
     public async Task<NoteAsrEvidenceSummary> FinalizeBatchForPersistedOwnerAsync(Guid ownerId,
-        Guid attemptId, bool providerTerminalSuccess, CancellationToken ct)
+        Guid attemptId, bool providerTerminalSuccess, CancellationToken ct,
+        IReadOnlyDictionary<int, Guid?>? executionEpochs = null)
     {
         if (ownerId == Guid.Empty) throw new DomainException(40101, "持久化任务缺少 owner");
-        return await FinalizeBatchCoreAsync(ownerId, attemptId, providerTerminalSuccess, ct);
+        return await FinalizeBatchCoreAsync(ownerId, attemptId, providerTerminalSuccess, ct, executionEpochs);
     }
 
     private async Task<NoteAsrEvidenceSummary> FinalizeBatchCoreAsync(Guid owner, Guid attemptId,
-        bool providerTerminalSuccess, CancellationToken ct)
+        bool providerTerminalSuccess, CancellationToken ct,
+        IReadOnlyDictionary<int, Guid?>? executionEpochs = null)
     {
         var attempt = await db.NoteAsrAttempts.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
@@ -290,6 +298,12 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
             foreach (var step in current.Steps)
             {
                 if (step.NoContentMarked || step.AwaitingExplicitRetranscription)
+                    continue;
+                var executionEpochMatches = executionEpochs is null
+                    ? step.Attempts.Count == 1
+                    : executionEpochs.TryGetValue(step.Index, out var expectedEpoch) &&
+                      expectedEpoch == step.ExecutionEpoch;
+                if (!executionEpochMatches)
                     continue;
                 var row = acceptedEvidence.LastOrDefault(x => x.SegmentIndex == step.Index);
                 if (row is not null)

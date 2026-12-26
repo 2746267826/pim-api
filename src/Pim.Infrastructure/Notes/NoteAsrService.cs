@@ -1114,7 +1114,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         }
         else if (existing is null)
         {
-            if (!AllStepsQueued(state))
+            if (!HasOnlyQueuedOrExplicitNoContentSteps(state))
             {
                 await BlockAttemptRecoveryAsync(owner, state,
                     "ASR 检查点已有执行进度但缺少执行快照；未自动重发，请核对记录后重试", ct);
@@ -1206,8 +1206,10 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         return await tasks.ReadAsync(owner, taskId, ct);
     }
 
-    private static bool AllStepsQueued(NoteAsrState state) =>
-        state.Steps.Count > 0 && state.Steps.All(step => step.Current.Status == "Queued");
+    private static bool HasOnlyQueuedOrExplicitNoContentSteps(NoteAsrState state) =>
+        state.Steps.Count > 0 && state.Steps.All(step =>
+            step.Current.Status == "Queued" ||
+            step.NoContentMarked && step.Current.Status == "NoContent");
 
     private static bool SameTaskIdentity(NoteAsrState left, NoteAsrState right) =>
         left.Owner == right.Owner &&
