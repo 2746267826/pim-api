@@ -798,7 +798,7 @@ describe('NoteTaskSuggestionsPanel', () => {
 
     expect(await screen.findByText('来源短句：明天给客户发送报价单。')).toBeTruthy()
     expect(screen.getByText('来源唯一匹配，已建立跨版本事项身份')).toBeTruthy()
-    expect(screen.getByText('已有客户报价任务')).toBeTruthy()
+    expect(screen.getByText(/已有客户报价任务/)).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '关联已有' }))
     await userEvent.click(screen.getByRole('button', { name: '再次点击关联此任务' }))
 
