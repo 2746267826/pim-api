@@ -86,14 +86,14 @@ export function parseInkDocument(
 
     let strokeWidth = inlineWidth ?? DEFAULT_STROKE_WIDTH
     let strokeColor = inlineColor ?? LEGACY_INK_COLOR
-    let pressureEnabled = inlinePressure ?? false
+    let pressureEnabled = inlinePressure
     let strokeStyle: InkStrokeStyle | undefined
     if (rawStrokeStyles !== undefined) {
       const rawStyle = rawStrokeStyles[index]
       if (!isRecord(rawStyle)) throw new Error('笔迹样式必须与笔画一一对应')
       const styleColor = normalizeColor(rawStyle.color)
       const styleWidth = finiteNumber(rawStyle.width, '笔画宽度')
-      const stylePressure = optionalBoolean(rawStyle.pressureEnabled, '笔迹样式压感模式无效') ?? false
+      const stylePressure = optionalBoolean(rawStyle.pressureEnabled, '笔迹样式压感模式无效')
       if (styleWidth < 0.5 || styleWidth > 24) throw new Error('笔画宽度超出 schema-v1 范围')
       if (inlineColor !== undefined && inlineColor !== styleColor) {
         throw new Error('笔迹颜色与样式数组不一致')
@@ -101,15 +101,18 @@ export function parseInkDocument(
       if (inlineWidth !== undefined && Math.abs(inlineWidth - styleWidth) > EPSILON) {
         throw new Error('笔画宽度与样式数组不一致')
       }
-      if (inlinePressure !== undefined && inlinePressure !== stylePressure) {
+      if (inlinePressure !== undefined && stylePressure !== undefined && inlinePressure !== stylePressure) {
         throw new Error('笔迹压感模式与样式数组不一致')
       }
       strokeColor = styleColor
       strokeWidth = styleWidth
-      pressureEnabled = stylePressure
+      pressureEnabled = stylePressure ?? inlinePressure
       strokeStyle = { ...rawStyle, color: styleColor, width: styleWidth }
     }
-    strokeStyles.push({ ...(strokeStyle ?? { color: strokeColor, width: strokeWidth }), pressureEnabled })
+    strokeStyles.push({
+      ...(strokeStyle ?? { color: strokeColor, width: strokeWidth }),
+      ...(pressureEnabled === undefined ? {} : { pressureEnabled }),
+    })
 
     pointCount += rawStroke.points.length
     if (pointCount > MAX_POINTS) throw new Error('笔迹点数超过 Web 编辑上限')
@@ -123,7 +126,13 @@ export function parseInkDocument(
       }
       return { ...rawPoint, x, y, pressure }
     })
-    return { ...rawStroke, points, width: strokeWidth, color: strokeColor, pressureEnabled }
+    return {
+      ...rawStroke,
+      points,
+      width: strokeWidth,
+      color: strokeColor,
+      ...(pressureEnabled === undefined ? {} : { pressureEnabled }),
+    }
   })
 
   const usedIds = new Set<string>()
@@ -173,14 +182,19 @@ export function replaceInkStrokes(
   const nextStyles = strokeStyles ?? strokes.map((stroke, index) => {
     const existing = ink.strokeStyles[index]
     if (existing) {
+      const pressureEnabled = stroke.pressureEnabled ?? existing.pressureEnabled
       return {
         ...existing,
         color: stroke.color,
         width: stroke.width,
-        pressureEnabled: stroke.pressureEnabled ?? existing.pressureEnabled ?? false,
+        ...(pressureEnabled === undefined ? {} : { pressureEnabled }),
       }
     }
-    return { color: stroke.color, width: stroke.width, pressureEnabled: stroke.pressureEnabled ?? false }
+    return {
+      color: stroke.color,
+      width: stroke.width,
+      ...(stroke.pressureEnabled === undefined ? {} : { pressureEnabled: stroke.pressureEnabled }),
+    }
   })
   if (nextStyles.length !== strokes.length) {
     throw new Error('笔迹样式无效：数量必须与笔画一致')

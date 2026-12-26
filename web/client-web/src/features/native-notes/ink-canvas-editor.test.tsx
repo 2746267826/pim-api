@@ -615,7 +615,7 @@ describe('InkCanvasEditor', () => {
       pointerId: 92, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0, clientX: 120, clientY: 100,
     })
 
-    expect(canvas.getAttribute('viewBox')).toBe('-40 -20 320 240')
+    expect(canvas.getAttribute('viewBox')).toBe('40 20 320 240')
     expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(0)
   })
 
