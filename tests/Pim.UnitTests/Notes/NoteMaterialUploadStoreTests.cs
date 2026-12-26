@@ -717,8 +717,11 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     public async Task PhotoOriginalMetadataAndManifestFileMustMatch()
     {
         var fixture = WithPhotoOriginal(Fixture.Create(Array.Empty<int>()));
-        var missingMetadata = EditPhotoBlock(fixture, photo => photo.Remove("originalSha256"));
-        await Error(40001, () => Store().BeginAsync(_user, missingMetadata.Request));
+        foreach (var property in new[] { "originalAssetId", "originalMimeType", "originalSha256" })
+        {
+            var missingMetadata = EditPhotoBlock(fixture, photo => photo.Remove(property));
+            await Error(40001, () => Store().BeginAsync(_user, missingMetadata.Request));
+        }
 
         var mutations = new Action<JsonObject>[]
         {
@@ -726,6 +729,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             file => file["kind"] = "Photo",
             file => file["sha256"] = Hash("different original"u8.ToArray()),
             file => file["blockId"] = Guid.NewGuid().ToString("D"),
+            file => file["sizeBytes"] = 32 * 1024 * 1024 + 1,
         };
         foreach (var mutation in mutations)
         {
