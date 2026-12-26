@@ -99,6 +99,29 @@ describe('原生笔记本机草稿存储', () => {
     })
   })
 
+  it('恢复同一服务器保存意向和上传版本身份以便刷新后续传', () => {
+    const pendingUpload = {
+      versionId: '22222222-2222-4222-8222-222222222222',
+      revision: 3,
+      savedAtMillis: now.getTime(),
+    }
+    const noteCreatedAtMillis = now.getTime() - 24 * 60 * 60 * 1_000
+    const saved = saveNoteDraft(scope, {
+      ...snapshot(),
+      noteCreatedAtMillis,
+      storageConsent: true,
+      pendingUpload,
+    }, undefined, now)
+    expect(saved.ok).toBe(true)
+
+    const loaded = loadNoteDraft(scope, now)
+    expect(loaded.status).toBe('ok')
+    if (loaded.status !== 'ok') return
+    expect(loaded.draft.storageConsent).toBe(true)
+    expect(loaded.draft.noteCreatedAtMillis).toBe(noteCreatedAtMillis)
+    expect(loaded.draft.pendingUpload).toEqual(pendingUpload)
+  })
+
   it('保存失败后重开仍保留录音块的顺序和身份', () => {
     const audio: MaterialDraftBlock = {
       kind: 'audio',

@@ -431,6 +431,10 @@ function ConflictComparison({
               loading={state?.loading ?? false}
               error={state?.error}
               tone="warn"
+              detail={candidate.upload.conflicts?.length && materialReady && current && state?.material
+                ? <ConflictMemberDetails current={current} candidate={state.material}
+                    conflicts={candidate.upload.conflicts} />
+                : null}
               action={<div className="text-right">
                 <div className="flex flex-wrap justify-end gap-2">
                   <Button
@@ -489,6 +493,7 @@ function ConflictSide({
   loading = false,
   error,
   tone,
+  detail,
   action,
 }: {
   label: string
@@ -497,6 +502,7 @@ function ConflictSide({
   loading?: boolean
   error?: unknown
   tone: 'ok' | 'warn'
+  detail?: ReactNode
   action: ReactNode
 }) {
   return (
@@ -511,6 +517,7 @@ function ConflictSide({
           : <p className="mt-1 line-clamp-3 min-h-10 whitespace-pre-wrap break-words text-xs leading-5 text-text-2">
             {summary?.excerpt || '此内容只包含材料或暂时无法读取文字摘要。'}
           </p>}
+      {detail}
       <dl className="mt-2 grid gap-x-3 gap-y-0.5 text-[11px] leading-5 text-text-3 sm:grid-cols-[4.5rem_minmax(0,1fr)]">
         {summary && <>
           <dt>正文块</dt>
@@ -522,6 +529,109 @@ function ConflictSide({
       <div className="mt-3 flex justify-end">{action}</div>
     </article>
   )
+}
+
+function ConflictMemberDetails({
+  current,
+  candidate,
+  conflicts,
+}: {
+  current: NoteMaterialVersion
+  candidate: NoteMaterialVersion
+  conflicts: NoteMaterialUpload['conflicts']
+}) {
+  const currentParsed = parseConflictMaterial(current)
+  const candidateParsed = parseConflictMaterial(candidate)
+  if (!currentParsed || !candidateParsed) return null
+  return <section className="mt-3 space-y-2 rounded-ctl border border-warn-border bg-warn-soft/40 p-2" aria-label="需要确认的内容差异">
+    <h5 className="text-[11px] font-semibold text-text-1">需要确认的部分</h5>
+    {conflicts.map((conflict) => <div key={`${conflict.kind}/${conflict.memberId}`} className="rounded-ctl border border-border bg-bg p-2">
+      <p className="text-[11px] font-medium text-text-1">{conflictMemberLabel(currentParsed, conflict.memberId)}</p>
+      <p className="mt-0.5 text-[11px] text-text-3">{conflict.reason}</p>
+      <div className="mt-1 grid gap-2 sm:grid-cols-2">
+        <div className="min-w-0">
+          <p className="text-[10px] text-text-4">服务器当前内容</p>
+          <p className="mt-0.5 max-h-24 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-5 text-text-2">
+            {conflictValue(currentParsed, conflict.memberId)}
+          </p>
+        </div>
+        <div className="min-w-0">
+          <p className="text-[10px] text-text-4">此设备的离线修改</p>
+          <p className="mt-0.5 max-h-24 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-5 text-text-2">
+            {conflictValue(candidateParsed, conflict.memberId)}
+          </p>
+        </div>
+      </div>
+    </div>)}
+  </section>
+}
+
+function parseConflictMaterial(material: NoteMaterialVersion) {
+  try {
+    return parseMaterialVersion(material)
+  } catch {
+    return null
+  }
+}
+
+function conflictValue(
+  parsed: NonNullable<ReturnType<typeof parseConflictMaterial>>,
+  memberId: string,
+): string {
+  if (memberId === '$note') {
+    const body = parsed.blocks.filter((block) => block.kind === 'markdown')
+      .map((block) => block.text).join('\n\n')
+    return `标题：${parsed.title}\n\n${body || '（无文字正文）'}`
+  }
+  if (memberId === 'title') return parsed.title || '空标题'
+  if (memberId === 'summary') return parsed.summary || '已清除'
+  if (memberId === 'overview') return parsed.overview || '已清除'
+  if (memberId === 'tags') return parsed.tags.join('、') || '已清除'
+  if (memberId === '$order') return parsed.blocks.map((block) => block.id).join(' → ')
+  if (memberId.startsWith('recording:')) {
+    const recordingId = memberId.slice('recording:'.length)
+    const recording = parsed.recordingEntries.find((entry): entry is Record<string, unknown> =>
+      isObjectRecord(entry) && entry.id === recordingId)
+    if (!recording) return '录音记录不可用'
+    const chunks = Array.isArray(recording.chunks)
+      ? recording.chunks.filter(isObjectRecord).map((chunk) =>
+        `第 ${String(chunk.segment ?? '?')} 段 · 录音块 ${String(chunk.index ?? '?')}`)
+      : []
+    return `录音状态：${String(recording.phase ?? '未知')}\n${chunks.length ? chunks.join('\n') : '尚无封口录音块'}`
+  }
+  const block = parsed.blocks.find((item) => item.id === memberId)
+  if (!block) return '此版本已删除该内容块'
+  if (block.kind === 'markdown') return block.text || '空白正文段落'
+  if (block.kind === 'photo') return `照片材料 ${block.path}`
+  if (block.kind === 'ink') return `手写材料 ${block.path}`
+  return `录音块 ${block.recordingId}`
+}
+
+function conflictMemberLabel(
+  parsed: NonNullable<ReturnType<typeof parseConflictMaterial>>,
+  memberId: string,
+): string {
+  if (memberId === '$note') return '新篇整体内容'
+  if (memberId === '$order') return '正文块顺序'
+  const fieldLabels: Record<string, string> = {
+    title: '笔记标题',
+    summary: '总结内容',
+    overview: '概览内容',
+    tags: '标签',
+  }
+  if (fieldLabels[memberId]) return fieldLabels[memberId]!
+  if (memberId.startsWith('recording:'))
+    return `录音 ${memberId.slice('recording:'.length, 'recording:'.length + 8)}`
+  const block = parsed.blocks.find((item) => item.id === memberId)
+  if (!block) return '正文或材料成员'
+  if (block.kind === 'markdown') return `正文段落 ${block.text.trim().slice(0, 24) || '（空白）'}`
+  if (block.kind === 'photo') return '照片材料'
+  if (block.kind === 'ink') return '手写材料'
+  return '录音块'
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
 function errorText(error: unknown) {

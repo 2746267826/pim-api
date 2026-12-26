@@ -56,12 +56,44 @@ public sealed record NoteMaterialUploadDto(
 
     /// <summary>Server time at which the incomplete upload entered Failed.</summary>
     public DateTimeOffset? FailedAt { get; init; }
+
+    /// <summary>Stable readback target when a member sync was merged into a new current version.</summary>
+    public Guid? MergedVersionId { get; init; }
+
+    /// <summary>Stable member identities whose edits still need an explicit conflict decision.</summary>
+    public IReadOnlyList<NativeNoteMemberConflictDto> Conflicts { get; init; } = [];
 }
+
+public sealed record NativeNoteMemberConflictDto(string MemberId, string Kind, string Reason);
 
 public sealed record NoteMaterialVersionDto(
     NoteMaterialUploadDto Upload,
     string InputJson,
     string ManifestJson);
+
+/// <summary>Begins an authenticated online member update without per-note storage consent.</summary>
+public sealed record BeginNoteMemberSyncRequest(
+    Guid VersionId,
+    Guid? BaseVersionId,
+    [property: Required, MaxLength(8_388_608)] string InputJson,
+    [property: Required, MaxLength(8_388_608)] string ManifestJson,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    Guid? FolderId = null);
+
+public sealed record NativeNoteMemberDto(
+    string MemberId,
+    string Path,
+    string Kind,
+    string Sha256,
+    long SizeBytes,
+    int FileIndex,
+    string ContentPath);
+
+public sealed record NativeNoteMembersDto(
+    Guid NoteId,
+    Guid VersionId,
+    long Revision,
+    IReadOnlyList<NativeNoteMemberDto> Members);
 
 public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId);
 

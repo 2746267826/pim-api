@@ -10,6 +10,7 @@ using Microsoft.Extensions.Options;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Storage;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -787,6 +788,100 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task OnlineMemberSyncReusesUnchangedMembersAndReturnsCurrentMemberSnapshot()
+    {
+        var original = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, original.Request);
+        await UploadAll(store, original);
+        await store.CompleteAsync(_user, original.Request.VersionId);
+
+        var next = CloneFixture(original);
+        var request = new BeginNoteMemberSyncRequest(next.Request.VersionId,
+            next.Request.BaseVersionId, next.Request.InputJson, next.Request.ManifestJson);
+        var begun = await store.BeginMemberSyncAsync(_user, next.Request.NoteId, request);
+        var resumed = await store.BeginMemberSyncAsync(_user, next.Request.NoteId, request);
+
+        Assert.Equal(next.Request.VersionId, resumed.VersionId);
+        Assert.Empty(resumed.Files[0].UploadedParts);
+        Assert.Empty(resumed.Files[1].UploadedParts);
+        Assert.All(resumed.Files.Skip(2), file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+        Assert.Equal("Uploading", begun.Phase);
+
+        await UploadPart(store, next, 0, 0);
+        await UploadPart(store, next, 1, 0);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+
+        var snapshot = await store.GetMembersAsync(_user, next.Request.NoteId);
+        Assert.Equal(next.Request.VersionId, snapshot.VersionId);
+        Assert.Equal(2, snapshot.Revision);
+        Assert.Equal(next.Content.Count, snapshot.Members.Count);
+        Assert.All(snapshot.Members, member => Assert.False(string.IsNullOrWhiteSpace(member.MemberId)));
+        Assert.All(snapshot.Members, member =>
+            Assert.Contains($"/versions/{snapshot.VersionId:D}/files/{member.FileIndex}", member.ContentPath));
+    }
+
+    [Fact]
+    public async Task SealedRecordingSegmentUploadPersistsOggMemberAndBlocksProcessingUntilRecordingEnds()
+    {
+        var fixture = RewriteInput(OpusV2Fixture(), input =>
+            input["recordings"]!.AsArray()[0]!["phase"] = "Recording");
+        var recordingId = Guid.Parse(JsonDocument.Parse(fixture.Request.InputJson)
+            .RootElement.GetProperty("recordings")[0].GetProperty("id").GetString()!);
+        var store = Store();
+        var request = new BeginNoteMemberSyncRequest(fixture.Request.VersionId, null,
+            fixture.Request.InputJson, fixture.Request.ManifestJson);
+
+        var upload = await store.BeginRecordingSegmentAsync(_user, fixture.Request.NoteId,
+            recordingId, 1, 1, request);
+        Assert.Equal(fixture.Request.VersionId, upload.VersionId);
+        await UploadAll(store, fixture);
+        var completed = await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        Assert.True(completed.IsCurrent);
+        Assert.True(await store.HasRecordingInProgressAsync(_user, fixture.Request.VersionId));
+        var members = await store.GetMembersAsync(_user, fixture.Request.NoteId);
+        Assert.Contains(members.Members, member => member.Path ==
+            $"recordings/{recordingId:D}/s0001-c000001.opus");
+    }
+
+    [Fact]
+    public async Task MemberSyncMergesIndependentSealedOggChunksFromTheSameRecording()
+    {
+        var recordingBase = RewriteInput(OpusV2Fixture(), input =>
+            input["recordings"]!.AsArray()[0]!["phase"] = "Recording");
+        var store = Store();
+        await store.BeginAsync(_user, recordingBase.Request);
+        await UploadAll(store, recordingBase);
+        await store.CompleteAsync(_user, recordingBase.Request.VersionId);
+
+        var currentChunk = AppendOpusChunk(recordingBase, 2);
+        var currentRequest = new BeginNoteMemberSyncRequest(currentChunk.Request.VersionId,
+            recordingBase.Request.VersionId, currentChunk.Request.InputJson, currentChunk.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, recordingBase.Request.NoteId, currentRequest);
+        await UploadAll(store, currentChunk);
+        await store.CompleteMemberSyncAsync(_user, currentChunk.Request.VersionId);
+
+        var offlineChunk = AppendOpusChunk(recordingBase, 3);
+        var offlineRequest = new BeginNoteMemberSyncRequest(offlineChunk.Request.VersionId,
+            recordingBase.Request.VersionId, offlineChunk.Request.InputJson, offlineChunk.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, recordingBase.Request.NoteId, offlineRequest);
+        await UploadAll(store, offlineChunk);
+        var merged = await store.CompleteMemberSyncAsync(_user, offlineChunk.Request.VersionId);
+
+        Assert.Equal("Uploaded", merged.Phase);
+        Assert.True(merged.IsCurrent);
+        var current = await store.GetCurrentAsync(_user, recordingBase.Request.NoteId);
+        using var input = JsonDocument.Parse(current.InputJson);
+        var recording = Assert.Single(input.RootElement.GetProperty("recordings").EnumerateArray());
+        Assert.Equal(3, recording.GetProperty("chunks").GetArrayLength());
+        Assert.Equal("Recording", recording.GetProperty("phase").GetString());
+        Assert.Contains(current.Upload.Files, file => file.Path.EndsWith("c000002.opus", StringComparison.Ordinal));
+        Assert.Contains(current.Upload.Files, file => file.Path.EndsWith("c000003.opus", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task SameFingerprintFailedCloneResumesAndPreservesItsAcknowledgedParts()
     {
         var original = Fixture.Create();
@@ -988,6 +1083,177 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             .ToArray();
         Assert.Contains("当前正文", persistedTexts);
         Assert.Contains("候选新增内容", persistedTexts);
+    }
+
+    [Fact]
+    public async Task MemberSyncAutomaticallyMergesIndependentEditsAndKeepsTheSubmittedCandidate()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前端新增正文");
+        var currentRequest = new BeginNoteMemberSyncRequest(current.Request.VersionId,
+            baseVersion.Request.VersionId, current.Request.InputJson, current.Request.ManifestJson);
+        var currentUpload = await store.BeginMemberSyncAsync(_user, current.Request.NoteId, currentRequest);
+        await UploadPart(store, current, 0, 0);
+        await UploadPart(store, current, 1, 0);
+        Assert.True((await store.CompleteMemberSyncAsync(_user, currentUpload.VersionId)).IsCurrent);
+
+        var candidate = RelabelPhotoBlockAndAppendMarkdown(
+            NextVersion(baseVersion, 2, 2, "基线正文"), "离线端独立新增");
+        var candidateRequest = new BeginNoteMemberSyncRequest(candidate.Request.VersionId,
+            baseVersion.Request.VersionId, candidate.Request.InputJson, candidate.Request.ManifestJson);
+        var candidateUpload = await store.BeginMemberSyncAsync(_user, candidate.Request.NoteId, candidateRequest);
+        Assert.All(candidateUpload.Files.Skip(2), file =>
+            Assert.Equal(file.PartCount, file.UploadedParts.Count));
+        await UploadAll(store, candidate);
+        var merged = await store.CompleteMemberSyncAsync(_user, candidateUpload.VersionId);
+        var replayed = await Store().CompleteMemberSyncAsync(_user, candidateUpload.VersionId);
+
+        Assert.Equal("Uploaded", merged.Phase);
+        Assert.False(merged.IsCurrent);
+        Assert.Equal(candidate.Request.VersionId, merged.VersionId);
+        Assert.NotEqual(candidate.Request.VersionId, merged.MergedVersionId);
+        Assert.Equal(merged.MergedVersionId, replayed.MergedVersionId);
+        var currentVersion = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        Assert.Equal(merged.MergedVersionId, currentVersion.Upload.VersionId);
+        Assert.Contains("当前端新增正文", currentVersion.InputJson);
+        Assert.Contains("离线端独立新增", currentVersion.InputJson);
+        Assert.Equal("Uploaded", (await store.GetForMcpAsync(_user, candidate.Request.VersionId)).Upload.Phase);
+    }
+
+    [Fact]
+    public async Task MemberSyncCombinesServerDeletionWithOfflineReorderOfRemainingBlocks()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var inkBlockId = ReadBlockId(baseVersion, "ink");
+        var serverVersion = RewriteBlocks(baseVersion, blocks =>
+        {
+            var ink = blocks.Single(block => BlockKind(block) == "ink");
+            blocks.Remove(ink);
+        }, inkBlockId);
+        var serverRequest = new BeginNoteMemberSyncRequest(serverVersion.Request.VersionId,
+            baseVersion.Request.VersionId, serverVersion.Request.InputJson, serverVersion.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, baseVersion.Request.NoteId, serverRequest);
+        await UploadAll(store, serverVersion);
+        Assert.True((await store.CompleteMemberSyncAsync(_user, serverVersion.Request.VersionId)).IsCurrent);
+
+        var offlineVersion = RewriteBlocks(baseVersion, blocks =>
+        {
+            var photo = blocks.Single(block => BlockKind(block) == "photo");
+            blocks.Remove(photo);
+            blocks.Insert(0, photo);
+        });
+        var offlineRequest = new BeginNoteMemberSyncRequest(offlineVersion.Request.VersionId,
+            baseVersion.Request.VersionId, offlineVersion.Request.InputJson, offlineVersion.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, baseVersion.Request.NoteId, offlineRequest);
+        await UploadAll(store, offlineVersion);
+        var submitted = await store.CompleteMemberSyncAsync(_user, offlineVersion.Request.VersionId);
+
+        Assert.Equal("Uploaded", submitted.Phase);
+        Assert.False(submitted.HasConflict);
+        Assert.Empty(submitted.Conflicts);
+        Assert.NotEqual(offlineVersion.Request.VersionId, submitted.MergedVersionId);
+        var current = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var document = JsonDocument.Parse(current.InputJson);
+        var blocksInOrder = document.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().ToArray();
+        Assert.Equal(new[] { "photo", "markdown" },
+            blocksInOrder.Select(block => block.GetProperty("kind").GetString()).Take(2));
+        Assert.DoesNotContain(blocksInOrder, block => block.GetProperty("id").GetString() == inkBlockId);
+        Assert.Equal(offlineVersion.Request.InputJson,
+            (await store.GetForReadOnlyAsync(_user, offlineVersion.Request.VersionId)).InputJson);
+    }
+
+    [Fact]
+    public async Task MemberSyncReportsSameBlockConflictWhileMergingIndependentEditsAndPreservesBothSides()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var cloud = NextVersion(baseVersion, 1, 2, "服务器修改了同一段");
+        var cloudRequest = new BeginNoteMemberSyncRequest(cloud.Request.VersionId,
+            baseVersion.Request.VersionId, cloud.Request.InputJson, cloud.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, baseVersion.Request.NoteId, cloudRequest);
+        await UploadAll(store, cloud);
+        await store.CompleteMemberSyncAsync(_user, cloud.Request.VersionId);
+
+        var offline = RelabelPhotoBlockAndAppendMarkdown(
+            NextVersion(baseVersion, 2, 2, "离线修改了同一段"), "离线新增的兼容内容");
+        var offlineRequest = new BeginNoteMemberSyncRequest(offline.Request.VersionId,
+            baseVersion.Request.VersionId, offline.Request.InputJson, offline.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, baseVersion.Request.NoteId, offlineRequest);
+        await UploadAll(store, offline);
+        var submitted = await store.CompleteMemberSyncAsync(_user, offline.Request.VersionId);
+
+        Assert.Equal("Conflict", submitted.Phase);
+        Assert.True(submitted.HasConflict);
+        Assert.NotNull(submitted.MergedVersionId);
+        var conflict = Assert.Single(submitted.Conflicts);
+        Assert.Equal(baseVersion.MarkdownBlockId, conflict.MemberId);
+        Assert.Equal("markdown", conflict.Kind);
+        var autoMerged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        Assert.Equal(submitted.MergedVersionId, autoMerged.Upload.VersionId);
+        Assert.Contains("服务器修改了同一段", autoMerged.InputJson);
+        Assert.Contains("离线新增的兼容内容", autoMerged.InputJson);
+        var candidateBeforeResolve = await store.GetForReadOnlyAsync(_user, offline.Request.VersionId);
+        Assert.Contains("离线修改了同一段", candidateBeforeResolve.InputJson);
+
+        var resolved = await store.ResolveConflictAsync(_user, offline.Request.VersionId,
+            submitted.MergedVersionId!.Value);
+        Assert.False(resolved.HasConflict);
+        Assert.Empty(resolved.Conflicts);
+        Assert.Equal(submitted.MergedVersionId, resolved.MergedVersionId);
+        var finalCurrent = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        Assert.Contains("服务器修改了同一段", finalCurrent.InputJson);
+        Assert.Contains("离线新增的兼容内容", finalCurrent.InputJson);
+        Assert.DoesNotContain("离线修改了同一段", finalCurrent.InputJson);
+        Assert.Equal(candidateBeforeResolve.InputJson,
+            (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
+    }
+
+    [Fact]
+    public async Task OfflineNewNoteWithAnExistingSameIdentityIsReportedAsConflictAndBothDraftsRemainReadable()
+    {
+        var noteId = Guid.NewGuid();
+        var cloud = Fixture.Create(noteId: noteId);
+        var offline = Fixture.Create(noteId: noteId);
+        var store = Store();
+        await store.BeginAsync(_user, cloud.Request);
+        await UploadAll(store, cloud);
+        await store.CompleteAsync(_user, cloud.Request.VersionId);
+
+        var request = new BeginNoteMemberSyncRequest(offline.Request.VersionId, null,
+            offline.Request.InputJson, offline.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, noteId, request);
+        await UploadAll(store, offline);
+        var submitted = await store.CompleteMemberSyncAsync(_user, offline.Request.VersionId);
+
+        Assert.Equal("Conflict", submitted.Phase);
+        Assert.True(submitted.HasConflict);
+        Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "$note");
+        Assert.Equal(cloud.Request.VersionId, (await store.GetCurrentAsync(_user, noteId)).Upload.VersionId);
+        Assert.Equal(offline.Request.InputJson,
+            (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
+
+        var confirmed = await store.ResolveConflictAsync(_user, offline.Request.VersionId,
+            cloud.Request.VersionId);
+        Assert.Equal(cloud.Request.VersionId, confirmed.MergedVersionId);
+        Assert.Equal("Uploaded",
+            (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).Upload.Phase);
+        Assert.Equal(offline.Request.InputJson,
+            (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
     }
 
     [Fact]
@@ -1288,7 +1554,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var a = Fixture.Create(); var b = Fixture.Create();
         var capacity = a.Content.Sum(bytes => (long)bytes.Length);
         _options.MaxVersionBytes = capacity;
-        _options.MaxUserReservedBytes = capacity + JsonSerializer.SerializeToUtf8Bytes(a.Request, new JsonSerializerOptions(JsonSerializerDefaults.Web)).Length + 1024;
+        var requestBytes = JsonSerializer.SerializeToUtf8Bytes(a.Request, new JsonSerializerOptions(JsonSerializerDefaults.Web)).Length;
+        var metadataBytes = Encoding.UTF8.GetByteCount(a.Request.InputJson) + Encoding.UTF8.GetByteCount(a.Request.ManifestJson);
+        var bundleReservation = capacity * 2 + metadataBytes * 2 + 1_048_576 + capacity / 100 + a.Content.Count * 512;
+        _options.MaxUserReservedBytes = capacity + requestBytes + 1024 + bundleReservation;
         async Task<int> Begin(Fixture value)
         {
             try { await Store().BeginAsync(_user, value.Request); return 0; }
@@ -1381,6 +1650,30 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
 
         Assert.Equal(Hash(first), Hash(second));
         Assert.Equal(first, second);
+    }
+
+    [Fact]
+    public async Task PersistedBundleReadsBackAfterMaterialPartCollectionIsRemoved()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var bundlePath = Path.Combine(_root, _user.ToString("D"),
+            fixture.Request.VersionId.ToString("D"), "note.pimnote.zip");
+        Assert.True(File.Exists(bundlePath));
+        var committedBytes = await File.ReadAllBytesAsync(bundlePath);
+
+        var binaries = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+        { Root = Path.Combine(_root, "binary") }));
+        await binaries.DeleteCollectionAsync(_user, ManagedBinaryStore.NoteParts,
+            fixture.Request.VersionId);
+
+        using var output = new MemoryStream();
+        await Store().WriteBundleAsync(_user, fixture.Request.VersionId, output);
+        Assert.Equal(committedBytes, output.ToArray());
     }
 
     [Fact]
@@ -2173,6 +2466,64 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         };
     }
 
+    private static Fixture AppendOpusChunk(Fixture source, int chunkIndex)
+    {
+        var versionId = Guid.NewGuid();
+        var input = JsonNode.Parse(source.Request.InputJson)!.AsObject();
+        input["id"] = versionId.ToString("D");
+        var recording = input["recordings"]!.AsArray()[0]!.AsObject();
+        var recordingId = recording["id"]!.GetValue<string>();
+        var audio = OggOpusTestData.Timed();
+        var audioHash = Hash(audio);
+        recording["chunks"]!.AsArray().Add(new JsonObject
+        {
+            ["segment"] = 1,
+            ["index"] = chunkIndex,
+            ["samples"] = 1_600,
+            ["format"] = "opus",
+            ["mimeType"] = "audio/ogg",
+            ["codec"] = "opus",
+            ["container"] = "ogg",
+            ["sampleRateHz"] = 16_000,
+            ["channels"] = 1,
+            ["bitrateBps"] = 24_000,
+            ["encoderVersion"] = "test-libopus-v1",
+            ["sampleOffsetSamples"] = 1_600L,
+            ["preSkip48kSamples"] = 312,
+            ["granulePosition48kSamples"] = 5_112L,
+            ["tailPadding48kSamples"] = 648,
+            ["sha256"] = audioHash
+        });
+        var inputJson = input.ToJsonString(Json);
+        var manifest = JsonNode.Parse(source.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = versionId.ToString("D");
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = source.Content.Select(bytes => bytes.ToArray()).ToList();
+        var manifestFiles = manifest["files"]!.AsArray();
+        var recordingPath = $"recordings/{recordingId}/manifest.json";
+        var recordingFileIndex = Enumerable.Range(0, manifestFiles.Count)
+            .Single(index => manifestFiles[index]!["path"]!.GetValue<string>() == recordingPath);
+        content[recordingFileIndex] = Encoding.UTF8.GetBytes(recording.ToJsonString(Json));
+        manifestFiles[recordingFileIndex]!["sha256"] = Hash(content[recordingFileIndex]);
+        manifestFiles[recordingFileIndex]!["sizeBytes"] = content[recordingFileIndex].LongLength;
+        var chunkPath = $"recordings/{recordingId}/s0001-c{chunkIndex:D6}.opus";
+        content.Add(audio);
+        manifestFiles.Add(new JsonObject
+        {
+            ["path"] = chunkPath,
+            ["kind"] = "AudioChunk",
+            ["sha256"] = audioHash,
+            ["sizeBytes"] = audio.LongLength,
+            ["recordingId"] = recordingId,
+            ["segment"] = 1,
+            ["chunkIndex"] = chunkIndex,
+            ["samples"] = 1_600L
+        });
+        var request = new BeginNoteMaterialUploadRequest(versionId, source.Request.NoteId,
+            source.Request.VersionId, inputJson, manifest.ToJsonString(Json), true);
+        return new(request, content, source.RootMillis, source.MarkdownBlockId);
+    }
+
     private static JsonObject AudioChunk(JsonObject input) =>
         input["recordings"]!.AsArray()[0]!["chunks"]!.AsArray()[0]!.AsObject();
 
@@ -2214,6 +2565,84 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             ManifestJson = manifest.ToJsonString(Json),
         }, content);
     }
+
+    private static Fixture RewriteBlocks(Fixture source, Action<JsonArray> edit, string? removedBlockId = null)
+    {
+        var versionId = Guid.NewGuid();
+        var input = JsonNode.Parse(source.Request.InputJson)!.AsObject();
+        input["id"] = versionId.ToString("D");
+        var note = input["note"]!.AsObject();
+        var revision = note["revision"]!.GetValue<int>() + 1;
+        note["revision"] = revision;
+        var blocks = note["blocks"]!.AsArray();
+        edit(blocks);
+
+        var inputJson = input.ToJsonString(Json);
+        var manifest = JsonNode.Parse(source.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = versionId.ToString("D");
+        manifest["revision"] = revision;
+        var files = manifest["files"]!.AsArray();
+        var content = source.Content.Select(bytes => bytes.ToArray()).ToList();
+        if (removedBlockId is not null)
+        {
+            var removedIndexes = files.Select((file, index) => (file, index))
+                .Where(item => item.file?["blockId"]?.GetValue<string>() == removedBlockId)
+                .Select(item => item.index).ToArray();
+            Assert.Single(removedIndexes);
+            var removedIndex = removedIndexes[0];
+            files.RemoveAt(removedIndex);
+            content.RemoveAt(removedIndex);
+        }
+
+        var markdown = new List<string>();
+        foreach (var blockNode in blocks)
+        {
+            var block = blockNode!.AsObject();
+            var kind = block["kind"]!.GetValue<string>();
+            if (kind == "markdown")
+            {
+                markdown.Add(block["text"]!.GetValue<string>());
+                continue;
+            }
+
+            var blockId = block["id"]!.GetValue<string>();
+            var memberPath = files.Single(file => file?["blockId"]?.GetValue<string>() == blockId)!["path"]!
+                .GetValue<string>();
+            markdown.Add(kind == "photo"
+                ? $"![照片]({memberPath})"
+                : $"![手写卡片]({memberPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+        }
+        var markdownBytes = Encoding.UTF8.GetBytes(string.Join("\n\n", markdown));
+        var noteBytes = Encoding.UTF8.GetBytes(note.ToJsonString(Json));
+        var noteIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file?["path"]?.GetValue<string>() == "note.json").index;
+        var documentIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file?["path"]?.GetValue<string>() == "document.md").index;
+        content[noteIndex] = noteBytes;
+        content[documentIndex] = markdownBytes;
+        files[noteIndex]!["sha256"] = Hash(noteBytes);
+        files[noteIndex]!["sizeBytes"] = noteBytes.Length;
+        files[documentIndex]!["sha256"] = Hash(markdownBytes);
+        files[documentIndex]!["sizeBytes"] = markdownBytes.Length;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        return new(source.Request with
+        {
+            VersionId = versionId,
+            BaseVersionId = source.Request.VersionId,
+            InputJson = inputJson,
+            ManifestJson = manifest.ToJsonString(Json),
+        }, content, source.RootMillis, source.MarkdownBlockId);
+    }
+
+    private static string ReadBlockId(Fixture fixture, string kind)
+    {
+        using var input = JsonDocument.Parse(fixture.Request.InputJson);
+        return input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
+            .Single(block => block.GetProperty("kind").GetString() == kind)
+            .GetProperty("id").GetString()!;
+    }
+
+    private static string BlockKind(JsonNode? block) => block!["kind"]!.GetValue<string>();
 
     private static Fixture RelabelPhotoBlockAndAppendMarkdown(Fixture fixture, string text)
     {

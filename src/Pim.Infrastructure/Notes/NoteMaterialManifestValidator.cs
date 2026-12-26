@@ -95,7 +95,7 @@ internal static partial class NoteMaterialManifestValidator
                 var recordingSchemaVersion = Int(recording, "schemaVersion");
                 Require(recordings.Add(recordingId) && Id(recording, "noteId") == request.NoteId &&
                     recordingSchemaVersion is 1 or 2 && currentSegment > 0 &&
-                    String(recording, "phase") is "Completed" or "Interrupted", "录音尚未结束或归属无效");
+                    String(recording, "phase") is "Recording" or "Completed" or "Interrupted", "录音状态或归属无效");
                 var problem = OptionalString(recording, "problem");
                 Require(problem is not ("Damaged" or "Storage" or "Empty"), "录音缺损，不能提交为完整材料");
                 var prefix = $"recordings/{recordingId:D}";

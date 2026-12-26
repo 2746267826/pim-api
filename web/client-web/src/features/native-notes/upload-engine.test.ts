@@ -2,7 +2,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload } from './material-model'
-import { uploadMaterialBundle, type NoteMaterialUploadApi } from './upload-engine'
+import {
+  MaterialUploadRetryExhaustedError,
+  uploadMaterialBundle,
+  type NoteMaterialUploadApi,
+} from './upload-engine'
 
 const noteId = '11111111-1111-4111-8111-111111111111'
 const versionId = '22222222-2222-4222-8222-222222222222'
@@ -83,9 +87,43 @@ describe('native note upload engine', () => {
       fail: vi.fn(async () => pending),
     } satisfies NoteMaterialUploadApi
 
-    await expect(uploadMaterialBundle(bundle, transientApi, { storageConsent: true }))
-      .rejects.toBe(transientFailure)
-    expect(transientApi.fail).not.toHaveBeenCalled()
+    const retryDelays: Array<{ attempt: number; waitMs: number }> = []
+    let retryObserved = Promise.resolve()
+    let signalRetryObserved!: () => void
+    const resetRetrySignal = () => {
+      retryObserved = new Promise<void>((resolve) => { signalRetryObserved = resolve })
+    }
+    resetRetrySignal()
+    vi.useFakeTimers()
+    try {
+      const retryingUpload = uploadMaterialBundle(bundle, transientApi, {
+        storageConsent: true,
+        onRetry: (attempt, waitMs) => {
+          retryDelays.push({ attempt, waitMs })
+          signalRetryObserved()
+        },
+      })
+      const exhaustedUpload = expect(retryingUpload).rejects.toMatchObject({
+        name: 'MaterialUploadRetryExhaustedError',
+        originalFailure: transientFailure,
+      } satisfies Partial<MaterialUploadRetryExhaustedError>)
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await retryObserved
+        const waitMs = retryDelays[attempt]!.waitMs
+        resetRetrySignal()
+        await vi.advanceTimersByTimeAsync(waitMs)
+      }
+      await exhaustedUpload
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(transientApi.uploadPart).toHaveBeenCalledTimes(9)
+    expect(retryDelays).toHaveLength(8)
+    expect(retryDelays[0]).toEqual({ attempt: 1, waitMs: 15_000 })
+    expect(retryDelays[1]).toEqual({ attempt: 2, waitMs: 30_000 })
+    expect(transientApi.fail).toHaveBeenCalledWith(
+      versionId, expect.stringContaining('连续九次暂时性失败，自动重试已暂停'), undefined,
+    )
   })
 
   it('only records a known chunk-integrity conflict and keeps unknown 4xx retryable', async () => {
@@ -180,6 +218,101 @@ describe('native note upload engine', () => {
     const bytes = new Uint8Array(await (first[3] as Blob).arrayBuffer())
     expect(first[4]).toBe(await sha256Hex(bytes))
     expect(progress.at(-1)).toBe(bundle.files.reduce((sum, file) => sum + Math.ceil(file.sizeBytes / partSize), 0))
+  })
+
+  it('shares a fixed upload across restored editor instances and reuses its completed receipt', async () => {
+    const bundle = await testBundle()
+    const partSize = 1024 * 1024
+    const uploading = remoteFrom(bundle, partSize)
+    const completed = completeReceipt(bundle, partSize)
+    const latest = { ...completed, phase: 'Conflict' as const, hasConflict: true, isCurrent: false }
+    const api = {
+      begin: vi.fn(async () => uploading),
+      uploadPart: vi.fn(async () => 'ok'),
+      complete: vi.fn(async () => completed),
+      version: vi.fn(async () => ({
+        inputJson: bundle.inputJson,
+        manifestJson: bundle.manifestJson,
+        upload: latest,
+      })),
+    } satisfies NoteMaterialUploadApi
+    const options = {
+      storageConsent: true,
+      identityScope: {
+        ownerId: 'owner-restored-draft',
+        serverBinding: 'https://restored-draft.example.test',
+      },
+    }
+
+    const firstSave = uploadMaterialBundle(bundle, api, options)
+    const restoredEditorSave = uploadMaterialBundle(bundle, api, options)
+    const [firstReceipt, restoredReceipt] = await Promise.all([firstSave, restoredEditorSave])
+
+    expect(restoredReceipt).toEqual(firstReceipt)
+    expect(api.begin).toHaveBeenCalledOnce()
+    expect(api.complete).toHaveBeenCalledOnce()
+
+    const reopenedReceipt = await uploadMaterialBundle(bundle, api, options)
+    expect(reopenedReceipt).toEqual(latest)
+    expect(api.version).toHaveBeenCalledOnce()
+    expect(api.begin).toHaveBeenCalledOnce()
+    expect(api.complete).toHaveBeenCalledOnce()
+
+    const changedBundle = await buildMaterialBundle({
+      versionId: bundle.versionId,
+      noteId: bundle.noteId,
+      baseVersionId: bundle.baseVersionId,
+      revision: bundle.revision,
+      title: '同一版本上的不同固定内容',
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: [{ id: '33333333-3333-4333-8333-333333333333', kind: 'markdown', text: '不同正文' }],
+    })
+    await expect(uploadMaterialBundle(changedBundle, api, options))
+      .rejects.toThrow('同一版本的固定材料与已完成提交不同')
+    expect(api.begin).toHaveBeenCalledOnce()
+    expect(api.complete).toHaveBeenCalledOnce()
+  })
+
+  it('uses the online member-sync endpoints and skips parts already acknowledged after refresh', async () => {
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '刷新后续传',
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: [{ id: '33333333-3333-4333-8333-333333333333', kind: 'markdown', text: '可恢复的正文'.repeat(8) }],
+    })
+    const partSize = 8
+    const pending = remoteFrom(bundle, partSize, [0])
+    const completed = { ...completeReceipt(bundle, partSize), isCurrent: true }
+    const api = {
+      begin: vi.fn(async () => { throw new Error('legacy begin must not be used') }),
+      uploadPart: vi.fn(async () => { throw new Error('legacy part upload must not be used') }),
+      complete: vi.fn(async () => { throw new Error('legacy completion must not be used') }),
+      beginMemberSync: vi.fn(async () => pending),
+      uploadMemberPart: vi.fn(async () => 'ok'),
+      completeMemberSync: vi.fn(async () => completed),
+    } satisfies NoteMaterialUploadApi
+
+    const result = await uploadMaterialBundle(bundle, api, { storageConsent: false })
+    const acknowledgedPartCount = pending.files.reduce((total, file) => total + file.uploadedParts.length, 0)
+    const expectedPartUploads = pending.files.reduce((total, file) => total + file.partCount, 0) - acknowledgedPartCount
+
+    expect(result).toBe(completed)
+    expect(api.beginMemberSync).toHaveBeenCalledWith(noteId, expect.objectContaining({
+      versionId,
+      baseVersionId: null,
+      inputJson: bundle.inputJson,
+      manifestJson: bundle.manifestJson,
+    }), undefined)
+    expect(api.uploadMemberPart).toHaveBeenCalledTimes(expectedPartUploads)
+    expect(api.completeMemberSync).toHaveBeenCalledWith(versionId, undefined)
+    expect(api.begin).not.toHaveBeenCalled()
+    expect(api.uploadPart).not.toHaveBeenCalled()
+    expect(api.complete).not.toHaveBeenCalled()
   })
 
   it('fails closed before upload if Begin returns a different fixed file', async () => {
@@ -418,7 +551,7 @@ describe('native note upload engine', () => {
     expect(api.complete).not.toHaveBeenCalled()
   })
 
-  it('requires explicit server-storage consent before the first request', async () => {
+  it('reports that an older server does not yet support online member sync', async () => {
     const bundle = await testBundle()
     const api = {
       begin: vi.fn(async () => remoteFrom(bundle, 8)),
@@ -427,7 +560,7 @@ describe('native note upload engine', () => {
     } satisfies NoteMaterialUploadApi
 
     await expect(uploadMaterialBundle(bundle, api, { storageConsent: false }))
-      .rejects.toThrow('请先确认将材料保存到当前服务器')
+      .rejects.toThrow('当前服务器尚不支持在线成员同步')
     expect(api.begin).not.toHaveBeenCalled()
   })
 

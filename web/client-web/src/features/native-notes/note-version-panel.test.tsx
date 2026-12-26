@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { buildMaterialBundle, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { NoteVersionPanel } from './note-version-panel'
@@ -117,5 +117,126 @@ describe('NoteVersionPanel candidate copy', () => {
     expect(writeText).toHaveBeenCalledWith(fullText)
     expect(fullText.length).toBeGreaterThan(180)
     expect(await screen.findByRole('button', { name: '已复制' })).toBeTruthy()
+  })
+
+  it('shows both values for a stable text block that needs conflict confirmation', async () => {
+    const blockId = '44444444-4444-4444-8444-444444444444'
+    const current = asMaterialVersion(await buildMaterialBundle({
+      versionId: currentVersionId,
+      noteId,
+      baseVersionId: null,
+      revision: 2,
+      title: '冲突笔记',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 300,
+      blocks: [{ id: blockId, kind: 'markdown', text: '服务器保存的时间是周三' }],
+    }), { isCurrent: true })
+    const candidate = asMaterialVersion(await buildMaterialBundle({
+      versionId: candidateVersionId,
+      noteId,
+      baseVersionId: currentVersionId,
+      revision: 2,
+      title: '冲突笔记',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 320,
+      blocks: [{ id: blockId, kind: 'markdown', text: '离线修改为周四' }],
+    }), {
+      hasConflict: true,
+      phase: 'Conflict',
+      conflicts: [{ memberId: blockId, kind: 'markdown', reason: '服务器与离线内容都修改了同一稳定内容块' }],
+    })
+
+    render(
+      <NoteVersionPanel
+        mode="conflict"
+        noteId={noteId}
+        versions={[current.upload, candidate.upload]}
+        versionsLoading={false}
+        versionsError={null}
+        refreshIssue={[]}
+        current={current}
+        currentLoading={false}
+        currentError={null}
+        selectedVersionId=""
+        conflictMaterials={{ [candidateVersionId]: { material: candidate, loading: false } }}
+        promoteInFlight={false}
+        promotingVersionId=""
+        resolvingVersionId=""
+        onOpenVersion={() => undefined}
+        onOpenCurrent={() => undefined}
+        onRefresh={() => undefined}
+        onCancelConflict={() => undefined}
+        onPromote={async () => ({ status: 'adopted', message: '' })}
+        onResolveConflict={async () => ({ status: 'confirmed', message: '' })}
+      />,
+    )
+
+    const conflictDetails = screen.getByRole('region', { name: '需要确认的内容差异' })
+    expect(within(conflictDetails).getByText('服务器保存的时间是周三')).toBeTruthy()
+    expect(within(conflictDetails).getByText('离线修改为周四')).toBeTruthy()
+    expect(within(conflictDetails).getByText('服务器与离线内容都修改了同一稳定内容块')).toBeTruthy()
+  })
+
+  it('shows sealed recording metadata on both sides of a recording conflict', async () => {
+    const recordingId = '66666666-6666-4666-8666-666666666666'
+    const makeVersion = async (versionId: string, phase: string, baseVersionId: string | null) =>
+      asMaterialVersion(await buildMaterialBundle({
+        versionId,
+        noteId,
+        baseVersionId,
+        revision: baseVersionId ? 2 : 1,
+        title: '录音冲突笔记',
+        noteCreatedAtMillis: 100,
+        createdAtMillis: 300,
+        blocks: [{ id: '77777777-7777-4777-8777-777777777777', kind: 'markdown', text: '课堂记录' }],
+        recordings: [{
+          id: recordingId,
+          phase,
+          currentSegment: 1,
+          chunks: [{ segment: 1, index: 1 }, { segment: 1, index: 2 }],
+        }],
+      }), baseVersionId
+        ? {
+          phase: 'Conflict',
+          hasConflict: true,
+          conflicts: [{
+            memberId: `recording:${recordingId}`,
+            kind: 'Recording',
+            reason: '服务器与离线录音在同一录音成员上存在无法自动合并的修改',
+          }],
+        }
+        : { isCurrent: true })
+    const current = await makeVersion(currentVersionId, 'Recording', null)
+    const candidate = await makeVersion(candidateVersionId, 'Completed', currentVersionId)
+
+    render(
+      <NoteVersionPanel
+        mode="conflict"
+        noteId={noteId}
+        versions={[current.upload, candidate.upload]}
+        versionsLoading={false}
+        versionsError={null}
+        refreshIssue={[]}
+        current={current}
+        currentLoading={false}
+        currentError={null}
+        selectedVersionId=""
+        conflictMaterials={{ [candidateVersionId]: { material: candidate, loading: false } }}
+        promoteInFlight={false}
+        promotingVersionId=""
+        resolvingVersionId=""
+        onOpenVersion={() => undefined}
+        onOpenCurrent={() => undefined}
+        onRefresh={() => undefined}
+        onCancelConflict={() => undefined}
+        onPromote={async () => ({ status: 'adopted', message: '' })}
+        onResolveConflict={async () => ({ status: 'confirmed', message: '' })}
+      />,
+    )
+
+    expect(screen.getByText('录音 66666666')).toBeTruthy()
+    expect(screen.getByText(/录音状态：Recording/)).toBeTruthy()
+    expect(screen.getByText(/录音状态：Completed/)).toBeTruthy()
+    expect(screen.getByText('服务器与离线录音在同一录音成员上存在无法自动合并的修改')).toBeTruthy()
   })
 })

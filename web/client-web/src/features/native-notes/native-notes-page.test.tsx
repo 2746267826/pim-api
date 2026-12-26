@@ -12,7 +12,7 @@ import type { NativeNoteSummary, NativeNoteUploadSource } from './api'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { readLocalNoteCache } from '@/features/search/local-note-search'
-import { listNoteDrafts, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { listNoteDrafts, loadNoteDraft, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
 
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(),
@@ -397,7 +397,31 @@ beforeEach(() => {
   authState.role = 'admin'
   authState.hostChannel = 'browser'
   authState.browserSession = null
-  bindNativeNotesApiMock.mockReturnValue(nativeApi)
+  bindNativeNotesApiMock.mockImplementation((context: {
+    getSignal?: () => AbortSignal | undefined
+    signal?: AbortSignal
+  }) => ({
+    ...nativeApi,
+    downloadBundle: (id: string, signal?: AbortSignal) => {
+      const workspaceSignal = context.getSignal?.() ?? context.signal
+      if (!workspaceSignal || !signal) {
+        return nativeApi.downloadBundle(id, signal ?? workspaceSignal)
+      }
+      const controller = new AbortController()
+      function dispose() {
+        workspaceSignal.removeEventListener('abort', abort)
+        signal.removeEventListener('abort', abort)
+      }
+      function abort() {
+        dispose()
+        controller.abort()
+      }
+      workspaceSignal.addEventListener('abort', abort, { once: true })
+      signal.addEventListener('abort', abort, { once: true })
+      if (workspaceSignal.aborted || signal.aborted) abort()
+      return Promise.resolve(nativeApi.downloadBundle(id, controller.signal)).finally(dispose)
+    },
+  }))
   Object.defineProperties(URL, {
     createObjectURL: { configurable: true, value: vi.fn(() => 'blob:synthetic-note-image') },
     revokeObjectURL: { configurable: true, value: vi.fn() },
@@ -579,10 +603,6 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function consentToStorage() {
-  await userEvent.click(screen.getByLabelText('确认保存到当前服务器'))
-}
-
 function uploadSource({
   versionId: sourceVersionId,
   title,
@@ -652,12 +672,12 @@ describe('NativeNotesPage', () => {
     const more = screen.getByText(/更多：旧记录与导入/).closest('details')
     expect(more?.open).toBe(false)
 
-    await userEvent.click(screen.getByText(/更多：旧记录与导入/))
-    expect(more?.open).toBe(true)
+    await userEvent.click(more!.querySelector('summary')!)
+    await waitFor(() => expect(more?.open).toBe(true))
     expect(screen.getByText('旧快速记录')).toBeTruthy()
     expect(screen.getByRole('heading', { name: '从 Android 导入' })).toBeTruthy()
     expect(screen.getByText(/云端笔记会直接显示在笔记列表中，无需导入/)).toBeTruthy()
-    expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
+    expect(screen.getByText(/此处用于 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
   })
@@ -2266,7 +2286,7 @@ describe('NativeNotesPage', () => {
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('冲突候选笔记')
     expect(screen.getByText(/这是一份历史版本，仅供查看/)).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).disabled).toBe(true)
-    expect((screen.getByLabelText('确认保存到当前服务器') as HTMLInputElement).disabled).toBe(true)
+    expect(screen.queryByLabelText('确认保存到当前服务器')).toBeNull()
     expect(screen.getByRole('button', { name: '明确设为当前版本' })).toBeTruthy()
     expect(nativeApi.promote).not.toHaveBeenCalled()
   })
@@ -2480,15 +2500,14 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText('0 个版本 · 0 个冲突候选')).toBeTruthy()
   })
 
-  it('publishes a new noteId through Begin, binary parts, and complete without generated-contract changes', async () => {
+  it('keeps the older upload flow compatible when member-sync endpoints are absent', async () => {
     page()
     await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
     expect(await screen.findByRole('heading', { name: '新建笔记' })).toBeTruthy()
     await userEvent.type(screen.getByLabelText('笔记标题'), '合成新笔记')
     await userEvent.clear(screen.getByLabelText('正文块 1'))
     await userEvent.type(screen.getByLabelText('正文块 1'), '正文与照片走同一固定版本')
-    expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(true)
-    await consentToStorage()
+    expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
 
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
@@ -2631,7 +2650,6 @@ describe('NativeNotesPage', () => {
     await userEvent.type(screen.getByLabelText('笔记标题'), '目录内新笔记')
     await userEvent.clear(screen.getByLabelText('正文块 1'))
     await userEvent.type(screen.getByLabelText('正文块 1'), '保存到当前目录')
-    await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
 
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
@@ -2974,7 +2992,6 @@ describe('NativeNotesPage', () => {
     await userEvent.type(screen.getByLabelText('笔记标题'), '混合材料笔记')
     await userEvent.clear(screen.getByLabelText('正文块 1'))
     await userEvent.type(screen.getByLabelText('正文块 1'), '照片与正文一起冻结')
-    await consentToStorage()
     const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])], 'board.png', { type: 'image/png' })
     await userEvent.upload(screen.getByLabelText('添加照片'), photo)
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
@@ -3009,7 +3026,6 @@ describe('NativeNotesPage', () => {
     page()
     await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
     await userEvent.type(screen.getByLabelText('笔记标题'), '笔迹往返')
-    await consentToStorage()
     await userEvent.click(screen.getByRole('button', { name: '添加手写卡片' }))
 
     const canvas = screen.getByTestId('ink-canvas')
@@ -3085,7 +3101,7 @@ describe('NativeNotesPage', () => {
     expect(screen.getByTestId('ink-canvas').querySelectorAll('path')).toHaveLength(1)
   })
 
-  it('imports an Android package into a local draft and still requires server-storage consent', async () => {
+  it('imports an Android package into a local draft and syncs it when saved', async () => {
     const packageBundle = await buildMaterialBundle({
       versionId: '88888888-8888-4888-8888-888888888888',
       noteId: '99999999-9999-4999-8999-999999999999',
@@ -3125,11 +3141,10 @@ describe('NativeNotesPage', () => {
       expect(importedPhoto.getAttribute('src')).toBe('blob:synthetic-note-image')
       expect(importedInk.getAttribute('src')).toBe('blob:synthetic-note-image')
     })
-    expect(await screen.findByText(/尚未上传；保存时仍需明确确认服务器存储/)).toBeTruthy()
-    expect((screen.getByLabelText('确认保存到当前服务器') as HTMLInputElement).checked).toBe(false)
+    expect(await screen.findByText(/未提交修改会保存在本机草稿/)).toBeTruthy()
+    expect(screen.queryByLabelText('确认保存到当前服务器')).toBeNull()
     expect(nativeApi.begin).not.toHaveBeenCalled()
 
-    await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     const body = nativeApi.begin.mock.calls[0]![0]
@@ -3209,7 +3224,6 @@ describe('NativeNotesPage', () => {
     await screen.findByText('课堂笔记')
     await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
     await userEvent.type(screen.getByLabelText('笔记标题'), '保存失败仍在内存')
-    await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     expect(await screen.findByText(/合成网络失败/)).toBeTruthy()
 
@@ -3337,10 +3351,8 @@ describe('NativeNotesPage', () => {
     const view = page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '上传失败也不能丢')
-    await consentToStorage()
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    fireEvent.change(title, { target: { value: '上传失败也不能丢' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
 
     expect(await screen.findByText(/合成上传中断/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '重试同一提交' })).toBeTruthy()
@@ -3356,11 +3368,63 @@ describe('NativeNotesPage', () => {
       noteId,
     })!
     await waitFor(() => expect(localStorage.getItem(key)).toContain('上传失败也不能丢'))
+    const storedDraft = loadNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    })
+    expect(storedDraft.status).toBe('ok')
+    if (storedDraft.status !== 'ok') throw new Error('未找到应恢复的本机提交')
+    const pendingVersionId = storedDraft.draft.pendingUpload?.versionId
+    expect(pendingVersionId).toBeTruthy()
     view.unmount()
 
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     page(`/native-notes?note=${noteId}`)
     expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('上传失败也不能丢')
+    await waitFor(() => expect(nativeApi.clone).toHaveBeenCalledOnce())
+    const retry = nativeApi.clone.mock.calls[0]![1] as { material: { versionId: string } }
+    expect(retry.material.versionId).toBe(pendingVersionId)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
+  })
+
+  it('does not automatically resume a draft paused after nine temporary failures', async () => {
+    const pendingVersionId = '88888888-8888-4888-8888-888888888888'
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '等待手动继续',
+      blocks: [{ kind: 'markdown', id: blockId, text: '已确认的本机提交内容' }],
+      baseVersionId: versionId,
+      storageConsent: true,
+      pendingUpload: {
+        versionId: pendingVersionId,
+        revision: 1,
+        savedAtMillis: Date.now(),
+        manualRetryRequired: true,
+      },
+    })
+
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect(nativeApi.begin).not.toHaveBeenCalled()
+    expect(nativeApi.clone).not.toHaveBeenCalled()
+    await userEvent.click(screen.getByRole('button', { name: '继续同一提交' }))
+    await waitFor(() => expect(nativeApi.clone).toHaveBeenCalledOnce())
+    const cloneBody = nativeApi.clone.mock.calls[0]![1] as { material: { versionId: string } }
+    expect(cloneBody.material.versionId).toBe(pendingVersionId)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    const draftKey = noteDraftStorageKey({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    })!
+    await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
   })
 
   it('keeps the loaded editor and local draft when a version refresh fails', async () => {
@@ -3436,7 +3500,15 @@ describe('NativeNotesPage', () => {
     ).toContain('版本已更新'))
   })
 
-  it('does not silently replace a local draft whose base version is older than the server', async () => {
+  it('restores an older local draft from its original server base and syncs it against the newer head', async () => {
+    const currentMaterial: NoteMaterialVersion = {
+      ...historyMaterial,
+      upload: { ...historyMaterial.upload, currentVersionId: historyVersionId, isCurrent: true },
+    }
+    nativeApi.current.mockResolvedValue(currentMaterial)
+    nativeApi.version.mockImplementation((id: string) =>
+      id === historyVersionId ? Promise.resolve(currentMaterial) : Promise.resolve(material))
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     saveNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
@@ -3444,51 +3516,62 @@ describe('NativeNotesPage', () => {
     }, {
       title: '旧版本本机草稿',
       blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
-      baseVersionId: 'older-version',
+      baseVersionId: versionId,
     })
 
     page(`/native-notes?note=${noteId}`)
-    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
-    expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('课堂笔记')
-    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('# 第一课\n\n保留原文。')
-
-    const title = screen.getByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '没有覆盖旧草稿槽')
-    window.dispatchEvent(new Event('pagehide'))
-    const raw = localStorage.getItem(noteDraftStorageKey({
-      ownerId: authState.userId,
-      serverBinding: window.location.origin,
-      noteId,
-    })!) ?? ''
-    expect(raw).toContain('旧版本本机草稿')
-    expect(raw).not.toContain('没有覆盖旧草稿槽')
-  })
-
-  it('keeps an older local draft when the current server version is saved', async () => {
-    saveNoteDraft({
-      ownerId: authState.userId,
-      serverBinding: window.location.origin,
-      noteId,
-    }, {
-      title: '旧版本本机草稿',
-      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
-      baseVersionId: 'older-version',
-    })
-
-    page(`/native-notes?note=${noteId}`)
-    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
-    await consentToStorage()
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('旧版本本机草稿')
+    expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('旧版本正文')
+    await waitFor(() => expect(nativeApi.clone).toHaveBeenCalledOnce())
+    const clone = nativeApi.clone.mock.calls[0]![1] as { material: { baseVersionId: string; inputJson: string } }
+    expect(clone.material.baseVersionId).toBe(versionId)
+    expect(JSON.parse(clone.material.inputJson).note.title).toBe('旧版本本机草稿')
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
-    const raw = localStorage.getItem(noteDraftStorageKey({
+    const draftKey = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!) ?? ''
-    expect(raw).toContain('旧版本本机草稿')
-    expect(raw).toContain('旧版本正文')
+    })!
+    await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
+  })
+
+  it('resumes the same pending submission id after the server head advances', async () => {
+    const pendingVersionId = '88888888-8888-4888-8888-888888888888'
+    const currentMaterial: NoteMaterialVersion = {
+      ...historyMaterial,
+      upload: { ...historyMaterial.upload, currentVersionId: historyVersionId, isCurrent: true },
+    }
+    nativeApi.current.mockResolvedValue(currentMaterial)
+    nativeApi.version.mockImplementation((id: string) =>
+      id === historyVersionId ? Promise.resolve(currentMaterial) : Promise.resolve(material))
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: versionId,
+      storageConsent: true,
+      pendingUpload: { versionId: pendingVersionId, revision: 1, savedAtMillis: Date.now() },
+    })
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    await waitFor(() => expect(nativeApi.clone).toHaveBeenCalledOnce())
+    const clone = nativeApi.clone.mock.calls[0]![1] as { material: { versionId: string } }
+    expect(clone.material.versionId).toBe(pendingVersionId)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+
+    const draftKey = noteDraftStorageKey({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    })!
+    await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
   })
 
   it('clears the persisted draft only after the server save receipt', async () => {
@@ -3499,27 +3582,25 @@ describe('NativeNotesPage', () => {
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '保存成功后清理本机草稿')
+    fireEvent.change(title, { target: { value: '保存成功后清理本机草稿' } })
     window.dispatchEvent(new Event('pagehide'))
     const key = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
     })!
-    await waitFor(() => expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿'))
+    expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿')
 
-    await consentToStorage()
     const saveButton = screen.getAllByRole('button', { name: '保存笔记' })[0] as HTMLButtonElement
     expect(saveButton.disabled).toBe(false)
-    await userEvent.click(saveButton)
+    fireEvent.click(saveButton)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿')
     resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
     await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
   })
 
-  it('keeps editing enabled and preserves changes made while upload is pending', async () => {
+  it('keeps editing enabled and automatically syncs changes made while upload is pending', async () => {
     let resolveComplete!: (upload: NoteMaterialUpload) => void
     nativeApi.complete.mockImplementationOnce(() => new Promise<NoteMaterialUpload>((resolve) => {
       resolveComplete = resolve
@@ -3527,10 +3608,8 @@ describe('NativeNotesPage', () => {
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '上传前的标题')
-    await consentToStorage()
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    fireEvent.change(title, { target: { value: '上传前的标题' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
     expect(title.disabled).toBe(false)
@@ -3540,7 +3619,9 @@ describe('NativeNotesPage', () => {
 
     await waitFor(() => expect(screen.getByText('本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')).toBeTruthy())
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('上传期间继续编辑')
-    expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledTimes(2))
+    const latestBundle = nativeApi.begin.mock.calls.at(-1)?.[0]
+    expect(latestBundle?.inputJson).toContain('上传期间继续编辑')
   })
 
   it('updates the mobile editor dock with visual viewport changes and only scrolls obscured text', async () => {
@@ -3672,6 +3753,21 @@ describe('NativeNotesPage', () => {
     expect(JSON.parse(localStorage.getItem(summary!.storageKey)!)).toMatchObject({ folderId: null })
     view.unmount()
 
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
+    nativeApi.version.mockImplementation(async (id: string) => {
+      const request = [...nativeApi.begin.mock.calls]
+        .reverse()
+        .map(([body]) => body as { versionId: string; inputJson: string; manifestJson: string })
+        .find((body) => body.versionId === id)
+      return request
+        ? {
+            ...material,
+            inputJson: request.inputJson,
+            manifestJson: request.manifestJson,
+            upload: completeMaterialUpload(id),
+          }
+        : material
+    })
     page(`/native-notes?folder=${folderId}`)
     await screen.findByRole('heading', { name: '项目' })
     const draftRow = await waitFor(() => {
@@ -3684,14 +3780,14 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByRole('heading', { name: '根目录' })).toBeTruthy()
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('根目录草稿')
 
-    await consentToStorage()
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     const body = nativeApi.begin.mock.calls[0]![0] as { folderId?: string | null }
     expect(body.folderId).toBeUndefined()
+    await waitFor(() => expect(localStorage.getItem(summary!.storageKey)).toBeNull())
   })
 
-  it('aborts the previous upload closure before it can send later parts after a switch', async () => {
+  it('continues an upload in the background after leaving the editor', async () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     let resolveBegin!: (value: NoteMaterialUpload) => void
     let beginSignal: AbortSignal | undefined
@@ -3705,24 +3801,35 @@ describe('NativeNotesPage', () => {
     await screen.findByText('课堂笔记')
     await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
     await userEvent.type(screen.getByLabelText('笔记标题'), '切换前正在上传')
-    await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
 
     const body = nativeApi.begin.mock.calls[0]![0] as { versionId: string; noteId: string }
     await userEvent.click(screen.getByText('课堂笔记').closest('button')!)
     await screen.findByRole('heading', { name: '继续写这篇笔记' })
-    await waitFor(() => expect(beginSignal?.aborted).toBe(true))
+    expect(beginSignal?.aborted).toBe(false)
+
+    const request = nativeApi.begin.mock.calls[0]![0] as { manifestJson: string }
+    const manifest = JSON.parse(request.manifestJson) as {
+      files: Array<{ path: string; kind: string; sha256: string; sizeBytes: number }>
+    }
 
     resolveBegin({
       ...material.upload,
       versionId: body.versionId,
       noteId: body.noteId,
+      baseVersionId: null,
       phase: 'Uploading',
-      files: [],
+      limits: { ...material.upload.limits!, partSizeBytes: 1024 * 1024 },
+      files: manifest.files.map((file, index) => ({
+        ...file,
+        index,
+        partCount: Math.ceil(file.sizeBytes / (1024 * 1024)),
+        uploadedParts: [],
+      })),
     })
-    await waitFor(() => expect(nativeApi.uploadPart).not.toHaveBeenCalled())
-    expect(nativeApi.complete).not.toHaveBeenCalled()
+    await waitFor(() => expect(nativeApi.uploadPart).toHaveBeenCalled())
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalled())
   })
 
   it('shows title, last modification time, cumulative recording duration and per-note processing states', async () => {
@@ -4349,8 +4456,8 @@ describe('NativeNotesPage', () => {
     const disclosure = screen.getByText('查看错误详情').closest('details')
     expect(disclosure?.open).toBe(false)
 
-    await userEvent.click(screen.getByText('查看错误详情'))
-    expect(disclosure?.open).toBe(true)
+    await userEvent.click(disclosure!.querySelector('summary')!)
+    await waitFor(() => expect(disclosure?.open).toBe(true))
     expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-a10-first-read/)).toBeTruthy()
     expect(screen.getByText('查看诊断').getAttribute('href'))
       .toBe('/diagnostics/client?id=corr-a10-first-read')

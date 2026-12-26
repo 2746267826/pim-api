@@ -84,6 +84,64 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task MemberSyncHttpEndpointsResumeTheSameVersionAndExposeThePublishedSnapshot()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-member-sync");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        using var anonymous = _factory.CreateClient();
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create();
+        var request = new BeginNoteMemberSyncRequest(fixture.Request.VersionId, null,
+            fixture.Request.InputJson, fixture.Request.ManifestJson);
+        var path = $"{Root}/{fixture.Request.NoteId:D}/member-sync";
+
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.PostAsJsonAsync(path, request)).StatusCode);
+        var begin = await client.PostAsJsonAsync(path, request);
+        Assert.Equal(HttpStatusCode.OK, begin.StatusCode);
+        var begun = (await begin.Content.ReadFromJsonAsync<ApiResponse<NoteMaterialUploadDto>>())!.Data!;
+        Assert.Equal(fixture.Request.VersionId, begun.VersionId);
+        Assert.Equal("Uploading", begun.Phase);
+
+        var versionPath = $"{Root}/member-sync/{fixture.Request.VersionId:D}";
+        var readback = await client.GetFromJsonAsync<ApiResponse<NoteMaterialVersionDto>>(versionPath);
+        Assert.Equal(fixture.Request.InputJson, readback!.Data!.InputJson);
+        Assert.Equal(fixture.Request.ManifestJson, readback.Data.ManifestJson);
+
+        for (var fileIndex = 0; fileIndex < fixture.Content.Count; fileIndex++)
+        {
+            var bytes = fixture.Content[fileIndex];
+            var partSize = begun.Limits.PartSizeBytes;
+            for (var offset = 0; offset < bytes.Length; offset += partSize)
+            {
+                var partIndex = offset / partSize;
+                var chunk = bytes.AsSpan(offset, Math.Min(partSize, bytes.Length - offset)).ToArray();
+                var hash = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(chunk)).ToLowerInvariant();
+                using var content = new ByteArrayContent(chunk);
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                var uploaded = await client.PutAsync(
+                    $"{Root}/member-sync/{fixture.Request.VersionId:D}/members/{fileIndex}/parts/{partIndex}?sha256={hash}",
+                    content);
+                Assert.Equal(HttpStatusCode.OK, uploaded.StatusCode);
+            }
+        }
+
+        var complete = await client.PostAsync(
+            $"{Root}/member-sync/{fixture.Request.VersionId:D}/complete", null);
+        Assert.Equal(HttpStatusCode.OK, complete.StatusCode);
+        var completed = (await complete.Content.ReadFromJsonAsync<
+            ApiResponse<NoteMaterialUploadDto>>())!.Data!;
+        Assert.Equal("Uploaded", completed.Phase);
+        Assert.True(completed.IsCurrent);
+
+        var snapshot = await client.GetFromJsonAsync<ApiResponse<NativeNoteMembersDto>>(
+            $"{Root}/{fixture.Request.NoteId:D}/members");
+        Assert.Equal(fixture.Request.VersionId, snapshot!.Data!.VersionId);
+        Assert.Equal(fixture.Content.Count, snapshot.Data.Members.Count);
+        Assert.Contains(snapshot.Data.Members, member => member.MemberId == "note.json");
+    }
+
+    [Fact]
     public async Task AnonymousAndOtherAccountsCannotAccessOrMutateMaterials()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "notes-alice");
@@ -371,11 +429,26 @@ public sealed class NoteMaterialEndpointsTests : IDisposable
             $"Bundle endpoint returned {(int)response.StatusCode}: {responseBody}");
         Assert.Equal("application/zip", response.Content.Headers.ContentType!.MediaType);
         using var archive = new ZipArchive(await response.Content.ReadAsStreamAsync(), ZipArchiveMode.Read);
-        Assert.Equal(fixture.Content.Count + 2, archive.Entries.Count);
+        Assert.Equal(fixture.Content.Count + 8, archive.Entries.Count);
         Assert.Equal("material-version.json", archive.Entries[0].FullName);
         Assert.Equal("materials.json", archive.Entries[1].FullName);
         Assert.Equal(fixture.Request.InputJson, await ReadEntryAsync(archive.Entries[0]));
         Assert.Equal(fixture.Request.ManifestJson, await ReadEntryAsync(archive.Entries[1]));
+        Assert.Contains($"\"versionId\":\"{fixture.Request.VersionId:D}\"",
+            await ReadEntryAsync(archive.GetEntry("meta.json")!), StringComparison.Ordinal);
+        var standardMarkdown = await ReadEntryAsync(archive.GetEntry("note.md")!);
+        using var inputDocument = JsonDocument.Parse(fixture.Request.InputJson);
+        var blocks = inputDocument.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray().ToArray();
+        var photoBlockId = blocks.Single(block => block.GetProperty("kind").GetString() == "photo")
+            .GetProperty("id").GetString()!;
+        var inkBlock = blocks.Single(block => block.GetProperty("kind").GetString() == "ink");
+        var inkBlockId = inkBlock.GetProperty("id").GetString()!;
+        Assert.Contains($"images/{photoBlockId}.png", standardMarkdown, StringComparison.Ordinal);
+        Assert.Contains($"handwriting/{inkBlockId}.png", standardMarkdown, StringComparison.Ordinal);
+        Assert.Contains("\"kind\":\"ink\"", await ReadEntryAsync(archive.GetEntry($"handwriting/{inkBlockId}.json")!), StringComparison.Ordinal);
+        Assert.Equal(fixture.Content[3], await ReadEntryBytesAsync(archive.GetEntry($"handwriting/{inkBlockId}.png")!));
+        Assert.Equal(fixture.Content[2], await ReadEntryBytesAsync(archive.GetEntry($"images/{photoBlockId}.png")!));
+        Assert.NotNull(archive.GetEntry("results/"));
         using var manifest = JsonDocument.Parse(fixture.Request.ManifestJson);
         var files = manifest.RootElement.GetProperty("files").EnumerateArray().ToArray();
         for (var index = 0; index < fixture.Content.Count; index++)

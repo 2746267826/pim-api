@@ -20,6 +20,20 @@ export interface NoteMaterialUploadApi {
   fail?(versionId: string, reason: string, signal?: AbortSignal): Promise<NoteMaterialUpload>
   clone?(sourceVersionId: string, body: components['schemas']['CloneNoteMaterialVersionRequest'], signal?: AbortSignal): Promise<NoteMaterialUpload>
   version?(versionId: string, signal?: AbortSignal): Promise<NoteMaterialVersion>
+  beginMemberSync?(
+    noteId: string,
+    body: components['schemas']['BeginNoteMemberSyncRequest'],
+    signal?: AbortSignal,
+  ): Promise<NoteMaterialUpload>
+  uploadMemberPart?(
+    versionId: string,
+    fileIndex: number,
+    partIndex: number,
+    body: Blob,
+    sha256: string,
+    signal?: AbortSignal,
+  ): Promise<unknown>
+  completeMemberSync?(versionId: string, signal?: AbortSignal): Promise<NoteMaterialUpload>
 }
 
 export interface MaterialUploadProgress {
@@ -29,14 +43,129 @@ export interface MaterialUploadProgress {
 }
 
 export interface MaterialUploadOptions {
-  /** Explicit confirmation to persist the immutable version on this server. */
-  storageConsent: boolean
+  /** Used only by older API implementations that still require per-note confirmation. */
+  storageConsent?: boolean
+  identityScope?: { ownerId: string; serverBinding: string }
   signal?: AbortSignal
   assertActive?: () => void
   cloneSourceVersionId?: string
   expectedCurrentVersionId?: string | null
   /** Desired actual folder for a brand-new note; existing-note saves must omit it. */
   folderId?: string | null
+  onRetry?: (attempt: number, waitMs: number) => void
+  onWaitingForNetwork?: (waiting: boolean) => void
+}
+
+const MAX_AUTOMATIC_RETRIES = 8
+const SHARED_UPLOAD_INTENT_TTL_MS = 30_000
+const MAX_REMEMBERED_UPLOAD_INTENTS = 64
+
+interface SharedUploadIntent {
+  promise: Promise<NoteMaterialUpload> | null
+  expiresAt: number | null
+  progressCallbacks: Set<(progress: MaterialUploadProgress) => void>
+  inputJson: string | null
+  manifestJson: string | null
+  fingerprint: string | null
+  result: NoteMaterialUpload | null
+}
+
+// A recovered draft can re-enter the save flow through a new editor instance.
+// Keep its fixed upload identity coordinated until the receipt is observed.
+const sharedUploadIntents = new Map<string, SharedUploadIntent>()
+
+export class MaterialUploadRetryExhaustedError extends Error {
+  readonly originalFailure: unknown
+
+  constructor(originalFailure: unknown) {
+    super(`连续九次暂时性失败，自动重试已暂停，请手动继续。${originalFailure instanceof Error ? originalFailure.message : ''}`)
+    this.name = 'MaterialUploadRetryExhaustedError'
+    this.originalFailure = originalFailure
+  }
+}
+
+async function retryTransientRequest<T>(
+  operation: () => Promise<T>,
+  options: MaterialUploadOptions,
+): Promise<T> {
+  let retryCount = 0
+  while (true) {
+    assertUploadActive(options)
+    await waitForNetwork(options.signal, options.onWaitingForNetwork)
+    try {
+      return await operation()
+    } catch (failure) {
+      assertUploadActive(options)
+      if (!isTransientNetworkFailure(failure)) throw failure
+      const browserOffline = typeof window !== 'undefined' &&
+        typeof navigator !== 'undefined' && navigator.onLine === false
+      if (browserOffline) {
+        await waitForNetwork(options.signal, options.onWaitingForNetwork)
+        continue
+      }
+      if (retryCount >= MAX_AUTOMATIC_RETRIES) throw new MaterialUploadRetryExhaustedError(failure)
+      const backoffMs = Math.min(15_000 * (2 ** retryCount), 5 * 60_000)
+      const waitMs = failure instanceof ApiError && failure.retryAfterMs !== null
+        ? failure.retryAfterMs
+        : backoffMs
+      retryCount++
+      options.onRetry?.(retryCount, waitMs)
+      await delay(waitMs, options.signal)
+    }
+  }
+}
+
+function isTransientNetworkFailure(failure: unknown): boolean {
+  if (failure instanceof ApiError) {
+    return failure.status === 408 || failure.status === 429 || failure.status >= 500
+  }
+  return failure instanceof TypeError ||
+    (typeof DOMException !== 'undefined' && failure instanceof DOMException &&
+      (failure.name === 'NetworkError' || failure.name === 'TimeoutError'))
+}
+
+function waitForNetwork(
+  signal?: AbortSignal,
+  onWaiting?: (waiting: boolean) => void,
+): Promise<void> {
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) return Promise.resolve()
+  if (typeof window === 'undefined') return Promise.resolve()
+  onWaiting?.(true)
+  return new Promise((resolve, reject) => {
+    const onOnline = () => {
+      cleanup()
+      onWaiting?.(false)
+      resolve()
+    }
+    const onAbort = () => { cleanup(); reject(abortFailure()) }
+    const cleanup = () => {
+      window.removeEventListener('online', onOnline)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    window.addEventListener('online', onOnline, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+    else if (navigator.onLine !== false) onOnline()
+  })
+}
+
+function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); resolve() }, milliseconds)
+    const onAbort = () => { cleanup(); reject(abortFailure()) }
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    if (signal?.aborted) onAbort()
+  })
+}
+
+function abortFailure(): Error {
+  const failure = new Error('材料上传所属会话已结束')
+  failure.name = 'AbortError'
+  return failure
 }
 
 export const MAX_UPLOAD_PART_SIZE_BYTES = 64 * 1024 * 1024
@@ -47,34 +176,206 @@ export async function uploadMaterialBundle(
   options: MaterialUploadOptions,
   onProgress?: (progress: MaterialUploadProgress) => void,
 ): Promise<NoteMaterialUpload> {
+  const identityScope = options.identityScope
+  if (!identityScope) return uploadMaterialBundleOnce(bundle, api, options, onProgress)
+
+  const key = JSON.stringify([
+    identityScope.ownerId,
+    identityScope.serverBinding,
+    bundle.noteId,
+    bundle.versionId,
+    bundle.baseVersionId,
+    options.folderId ?? null,
+    options.cloneSourceVersionId ?? null,
+    options.expectedCurrentVersionId ?? null,
+    options.storageConsent ?? null,
+  ])
+  const now = Date.now()
+  pruneSharedUploadIntents(now)
+  const existing = sharedUploadIntents.get(key)
+  if (existing?.promise) {
+    if (existing.inputJson !== bundle.inputJson || existing.manifestJson !== bundle.manifestJson) {
+      throw new Error('同一版本的固定材料与正在提交的内容不同')
+    }
+    if (onProgress) existing.progressCallbacks.add(onProgress)
+    return existing.promise
+  }
+  const cachedExpiresAt = existing?.expiresAt ?? null
+  const cachedFingerprint = existing?.fingerprint ?? null
+  const cachedResult = existing?.result ?? null
+  if (existing && cachedExpiresAt !== null && cachedExpiresAt > now &&
+      cachedFingerprint && cachedResult) {
+    const fingerprint = await sharedUploadFingerprint(bundle)
+    if (sharedUploadIntents.get(key) !== existing) {
+      return uploadMaterialBundle(bundle, api, options, onProgress)
+    }
+    if (cachedExpiresAt <= Date.now()) {
+      sharedUploadIntents.delete(key)
+      return uploadMaterialBundle(bundle, api, options, onProgress)
+    }
+    if (fingerprint !== cachedFingerprint) {
+      throw new Error('同一版本的固定材料与已完成提交不同')
+    }
+    if (api.version) {
+      const observed = await retryTransientRequest(
+        () => api.version!(bundle.versionId, options.signal), options,
+      )
+      assertSharedUploadIdentity(bundle, observed)
+      if (observed.upload.phase === 'Uploaded' || observed.upload.phase === 'Conflict') {
+        const partSize = observed.upload.limits?.partSizeBytes
+        if (!Number.isInteger(partSize) || partSize <= 0 || partSize > MAX_UPLOAD_PART_SIZE_BYTES) {
+          throw new Error('服务器返回的材料分块大小无效')
+        }
+        assertCompleteReceipt(bundle.files, observed.upload, partSize)
+        return observed.upload
+      }
+    }
+    return cachedResult
+  }
+  if (existing) sharedUploadIntents.delete(key)
+
+  const intent: SharedUploadIntent = {
+    promise: null,
+    expiresAt: null,
+    progressCallbacks: new Set(onProgress ? [onProgress] : []),
+    inputJson: bundle.inputJson,
+    manifestJson: bundle.manifestJson,
+    fingerprint: null,
+    result: null,
+  }
+  const reportProgress = (progress: MaterialUploadProgress) => {
+    for (const callback of intent.progressCallbacks) callback(progress)
+  }
+  const upload = uploadMaterialBundleOnce(bundle, api, options, reportProgress)
+  const promise = upload.then(async (result) => {
+    let fingerprint: string
+    try {
+      fingerprint = await sharedUploadFingerprint(bundle)
+    } catch (failure) {
+      if (sharedUploadIntents.get(key) === intent) sharedUploadIntents.delete(key)
+      intent.progressCallbacks.clear()
+      throw failure
+    }
+    if (sharedUploadIntents.get(key) === intent) {
+      intent.promise = null
+      intent.expiresAt = Date.now() + SHARED_UPLOAD_INTENT_TTL_MS
+      intent.inputJson = null
+      intent.manifestJson = null
+      intent.fingerprint = fingerprint
+      intent.result = result
+      intent.progressCallbacks.clear()
+      pruneSharedUploadIntents(Date.now())
+    }
+    return result
+  }, (failure: unknown) => {
+    if (sharedUploadIntents.get(key) === intent) sharedUploadIntents.delete(key)
+    intent.progressCallbacks.clear()
+    throw failure
+  })
+  intent.promise = promise
+  sharedUploadIntents.set(key, intent)
+  return promise
+}
+
+async function sharedUploadFingerprint(bundle: MaterialBundle): Promise<string> {
+  const identity = JSON.stringify([bundle.baseVersionId, bundle.inputJson, bundle.manifestJson])
+  return sha256Hex(new TextEncoder().encode(identity))
+}
+
+function assertSharedUploadIdentity(
+  bundle: MaterialBundle,
+  observed: NoteMaterialVersion,
+): void {
+  if (observed.upload.versionId !== bundle.versionId || observed.upload.noteId !== bundle.noteId ||
+      observed.upload.baseVersionId !== bundle.baseVersionId ||
+      observed.inputJson !== bundle.inputJson || observed.manifestJson !== bundle.manifestJson) {
+    throw new Error('同一版本尚未确认或服务端固定输入与本次提交不同')
+  }
+}
+
+function pruneSharedUploadIntents(now: number): void {
+  for (const [key, intent] of sharedUploadIntents) {
+    if (!intent.promise && (intent.expiresAt ?? 0) <= now) sharedUploadIntents.delete(key)
+  }
+  const completed = [...sharedUploadIntents.entries()]
+    .filter(([, intent]) => !intent.promise)
+    .sort((left, right) => (left[1].expiresAt ?? 0) - (right[1].expiresAt ?? 0))
+  while (completed.length > MAX_REMEMBERED_UPLOAD_INTENTS) {
+    const [key] = completed.shift()!
+    sharedUploadIntents.delete(key)
+  }
+}
+
+async function uploadMaterialBundleOnce(
+  bundle: MaterialBundle,
+  api: NoteMaterialUploadApi,
+  options: MaterialUploadOptions,
+  onProgress?: (progress: MaterialUploadProgress) => void,
+): Promise<NoteMaterialUpload> {
   assertUploadActive(options)
-  if (!options.storageConsent) throw new Error('请先确认将材料保存到当前服务器')
-  const beginRequest = {
+  const memberSyncApi = api.beginMemberSync && api.uploadMemberPart && api.completeMemberSync
+    ? {
+        begin: api.beginMemberSync.bind(api),
+        uploadPart: api.uploadMemberPart.bind(api),
+        complete: api.completeMemberSync.bind(api),
+      }
+    : null
+  const memberSyncMethods = [api.beginMemberSync, api.uploadMemberPart, api.completeMemberSync]
+  if (memberSyncMethods.some(Boolean) && !memberSyncApi) {
+    throw new Error('成员同步 API 不完整，未提交材料')
+  }
+  if (!memberSyncApi && !options.storageConsent) {
+    throw new Error('当前服务器尚不支持在线成员同步')
+  }
+  const memberSyncRequest: components['schemas']['BeginNoteMemberSyncRequest'] = {
     versionId: bundle.versionId,
-    noteId: bundle.noteId,
     baseVersionId: bundle.baseVersionId,
     inputJson: bundle.inputJson,
     manifestJson: bundle.manifestJson,
-    storageConsent: options.storageConsent,
     ...(options.folderId ? { folderId: options.folderId } : {}),
   }
+  const beginRequest = {
+    ...memberSyncRequest,
+    noteId: bundle.noteId,
+    storageConsent: true,
+  }
   let began: NoteMaterialUpload
-  if (options.cloneSourceVersionId) {
+  if (memberSyncApi) {
+    try {
+      began = await retryTransientRequest(
+        () => memberSyncApi.begin(bundle.noteId, memberSyncRequest, options.signal), options,
+      )
+    } catch (failure) {
+      await markTerminalUploadFailure(bundle, api, options, failure, 'begin')
+      throw failure
+    }
+  } else if (options.cloneSourceVersionId) {
     if (options.cloneSourceVersionId !== bundle.baseVersionId) {
       throw new Error('续写来源与固定材料基版本不一致')
     }
     try {
-      began = await requireClone(api)(options.cloneSourceVersionId, {
+      const clone = requireClone(api)
+      const sourceVersionId = options.cloneSourceVersionId
+      began = await retryTransientRequest(() => clone(sourceVersionId, {
         expectedCurrentVersionId: options.expectedCurrentVersionId,
         material: beginRequest,
-      }, options.signal)
+      }, options.signal), options)
     } catch (failure) {
       assertUploadActive(options)
+      if (failure instanceof MaterialUploadRetryExhaustedError) {
+        await markTerminalUploadFailure(bundle, api, options, failure, 'begin')
+        throw failure
+      }
       const observed = await recoverIntent(bundle, api, options, failure)
       began = observed.upload
     }
   } else {
-    began = await api.begin(beginRequest, options.signal)
+    try {
+      began = await retryTransientRequest(() => api.begin(beginRequest, options.signal), options)
+    } catch (failure) {
+      await markTerminalUploadFailure(bundle, api, options, failure, 'begin')
+      throw failure
+    }
   }
   assertUploadActive(options)
   if (began.noteId !== bundle.noteId || began.versionId !== bundle.versionId) {
@@ -131,14 +432,15 @@ export async function uploadMaterialBundle(
       const partHash = await sha256Hex(bytes)
       assertUploadActive(options)
       try {
-        await api.uploadPart(
+        const uploadPart = memberSyncApi?.uploadPart ?? api.uploadPart
+        await retryTransientRequest(() => uploadPart(
           bundle.versionId,
           fileIndex,
           partIndex,
           new Blob([bytes], { type: 'application/octet-stream' }),
           partHash,
           options.signal,
-        )
+        ), options)
       } catch (failure) {
         await markTerminalUploadFailure(bundle, api, options, failure, 'part')
         throw failure
@@ -152,7 +454,10 @@ export async function uploadMaterialBundle(
   assertUploadActive(options)
   let complete: NoteMaterialUpload
   try {
-    complete = await api.complete(bundle.versionId, options.signal)
+    const completeMemberSync = memberSyncApi?.complete
+    complete = await retryTransientRequest(() => completeMemberSync
+      ? completeMemberSync(bundle.versionId, options.signal)
+      : api.complete(bundle.versionId, options.signal), options)
   } catch (failure) {
     assertUploadActive(options)
     try {
@@ -186,7 +491,7 @@ async function markTerminalUploadFailure(
   api: NoteMaterialUploadApi,
   options: MaterialUploadOptions,
   failure: unknown,
-  operation: 'part' | 'complete',
+  operation: 'begin' | 'part' | 'complete',
 ): Promise<void> {
   if (!api.fail) return
   const reason = terminalFailureReason(failure, operation)
@@ -199,7 +504,22 @@ async function markTerminalUploadFailure(
   }
 }
 
-function terminalFailureReason(failure: unknown, operation: 'part' | 'complete'): string | null {
+function terminalFailureReason(
+  failure: unknown,
+  operation: 'begin' | 'part' | 'complete',
+): string | null {
+  if (failure instanceof MaterialUploadRetryExhaustedError) {
+    const original = failure.originalFailure
+    const diagnostics = original instanceof ApiError
+      ? [
+          'HTTP ' + original.status,
+          original.code >= 0 ? '错误码 ' + original.code : null,
+          original.correlationId ? '关联编号 ' + original.correlationId : null,
+        ].filter((value): value is string => value !== null)
+      : []
+    return '连续九次暂时性失败，自动重试已暂停' +
+      (diagnostics.length ? '（' + diagnostics.join(' · ') + '）' : '')
+  }
   if (!(failure instanceof ApiError)) return null
   const categories: Record<number, string> = {
     40001: '材料格式或完整性校验失败',

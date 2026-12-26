@@ -804,7 +804,7 @@ function Workspace({
       const imported = await importAndroidNotePackage(bytes)
       assertSessionActive()
       if (beginNew({ noteId: createMaterialId(), title: imported.title, body: '', blocks: imported.blocks })) {
-        setMessage(`已校验并打开 Android schema-v1 笔记包（${imported.blocks.length} 个有序正文块）。内容尚未上传；保存时仍需明确确认服务器存储。`)
+        setMessage(`已校验并打开 Android schema-v1 笔记包（${imported.blocks.length} 个有序正文块）。内容尚未上传；未提交修改会保存在本机草稿，联网后可保存到当前服务器。`)
       }
     } catch (failure) {
       if (failure instanceof Error && failure.name === 'AbortError') return
@@ -1155,9 +1155,21 @@ function Workspace({
     changeInternalNavigation(() => setParams(next, { replace: true }))
   }
 
-  async function saved(upload: NoteMaterialUpload, outcome: 'save' | 'end' = 'save') {
+  async function saved(
+    upload: NoteMaterialUpload,
+    outcome: 'save' | 'end' = 'save',
+    background = false,
+  ) {
     if (!sessionIsActive()) return
     clearSaveFailure(upload.noteId)
+    if (background) {
+      setLocalDraftLibraryVersion((current) => current + 1)
+      void Promise.all([
+        qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] }),
+        qc.invalidateQueries({ queryKey: ['native-note-material'] }),
+      ]).catch(() => undefined)
+      return
+    }
     updateEditorDirty(false)
     setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
@@ -1792,7 +1804,7 @@ function Workspace({
             </section>
             <section className="space-y-3 border-t border-divider pt-4" aria-labelledby="note-import-title">
               <h2 id="note-import-title" className="text-sm font-semibold text-text-1">从 Android 导入</h2>
-              <p className="text-xs leading-5 text-text-3">云端笔记会直接显示在笔记列表中，无需导入。此处仅用于可选的 Android 文件交换或备份恢复；内容先进入编辑器，保存到服务器前仍需确认。</p>
+              <p className="text-xs leading-5 text-text-3">云端笔记会直接显示在笔记列表中，无需导入。此处用于 Android 文件交换或备份恢复；导入内容进入编辑器后会作为本机草稿保留，联网保存时同步到当前服务器。</p>
               <Button size="sm" variant="secondary" loading={packageBusy} disabled={packageBusy} onClick={() => packageInputRef.current?.click()}>
                 <Upload className="size-4" aria-hidden />选择笔记包
               </Button>
@@ -1871,7 +1883,7 @@ function Workspace({
                 surroundingLayoutReady={editorSurroundingLayoutReady}
                 onSearchTargetStatus={setSearchTargetStatus}
                 onDirtyChange={updateEditorDirty}
-                onSaved={(upload, outcome) => void saved(upload, outcome)}
+                onSaved={(upload, outcome, background) => void saved(upload, outcome, background)}
                 onEnded={endedWithoutSave}
                 onSaveFailed={recordSaveFailure}
                 promoteInFlight={promoteInFlight}
