@@ -1149,6 +1149,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, fileIndex, files[fileIndex], ct);
         if (entry.Phase == "Uploading")
         {
+            // Commit marker sidecar state before ledger publication. If this write fails, the
+            // ledger is untouched. If the later ledger write fails, the version remains
+            // Uploading and a retry reloads both files under the same user lock. Explicit marker
+            // arrays must still match the sidecar, so intervening online edits cause a conflict
+            // instead of being replaced by this older material snapshot.
+            await SynchronizeRecordingMarkersFromMaterialAsync(
+                userId, ledger, entry.NoteId, request.InputJson, ct);
             var current = Current(ledger, entry.NoteId);
             var conflict = current != entry.BaseVersionId;
             var firstCurrent = current is null && !conflict;
@@ -2860,6 +2867,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredTagAlias> TagAliases { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteDeletion> DeletedNotes { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<Guid, StoredRecordingLease> RecordingLeases { get; init; } = [];
         public HashSet<Guid> PurgedNoteIds { get; init; } = [];
         public int SchemaVersion { get; init; } = 2;
     }

@@ -35,6 +35,205 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task RecordingSessionSurvivesRestartAndOldEndCannotReleaseNewSession()
+    {
+        var time = new MutableTime();
+        var noteId = Guid.NewGuid();
+        var firstSession = Guid.NewGuid();
+        var secondSession = Guid.NewGuid();
+        var store = Store(time);
+
+        var started = await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(firstSession, true, "Windows"));
+        Assert.True(started.Active);
+
+        var marker = await store.CreateRecordingMarkerAsync(_user, noteId, firstSession,
+            new CreateNativeNoteRecordingMarkerRequest(firstSession, 480_000, "讲师给出的例子"));
+        Assert.Equal(firstSession, marker.RecordingId);
+        Assert.Equal(480_000, marker.OffsetSamples);
+
+        time.Now = time.Now.AddDays(20);
+        var reopened = Store(time);
+        Assert.Equal(firstSession, (await reopened.GetRecordingMarkersAsync(_user, noteId, firstSession)).Items.Single().RecordingId);
+        Assert.True((await reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(firstSession, true, "Windows"))).Active);
+
+        await reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(firstSession, false));
+        var newer = await reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(secondSession, true, "Android"));
+        Assert.Equal(secondSession, newer.SessionId);
+
+        var staleEnd = await reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(firstSession, false));
+        Assert.False(staleEnd.Active);
+        Assert.Equal(firstSession, staleEnd.SessionId);
+        Assert.True((await reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(secondSession, true, "Android"))).Active);
+
+        var lateStart = await reopened.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(firstSession, true, "Windows"));
+        Assert.False(lateStart.Active);
+        await Error(40901, () => reopened.CreateRecordingMarkerAsync(_user, noteId, firstSession,
+            new CreateNativeNoteRecordingMarkerRequest(firstSession, 0, "迟到的录音事件")));
+        await reopened.CreateRecordingMarkerAsync(_user, noteId, secondSession,
+            new CreateNativeNoteRecordingMarkerRequest(secondSession, 0, "较新会话仍有效"));
+
+        var unchanged = await reopened.UpdateRecordingMarkerAsync(_user, noteId, firstSession,
+            marker.Id, new UpdateNativeNoteRecordingMarkerRequest("讲师给出的例子"));
+        Assert.Equal(marker.UpdatedAtMillis, unchanged.UpdatedAtMillis);
+        await reopened.UpdateRecordingMarkerAsync(_user, noteId, firstSession,
+            marker.Id, new UpdateNativeNoteRecordingMarkerRequest("课后核对定义"));
+        var deleted = await reopened.DeleteRecordingMarkerAsync(_user, noteId, firstSession, marker.Id);
+        Assert.Equal(marker.Id, deleted.Id);
+        Assert.Empty((await reopened.GetRecordingMarkersAsync(_user, noteId, firstSession)).Items);
+    }
+
+    [Fact]
+    public async Task OnlineMarkerUsesFinalizedRecordingEffectiveSampleUpperBound()
+    {
+        var noteId = Guid.NewGuid();
+        var store = Store();
+        var material = Fixture.Create(noteId: noteId, audioSamples: 160);
+        var recording = ReadRecordingId(material.Request.InputJson);
+        await UploadVersion(store, material);
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recording, true, "Windows"));
+
+        var atEnd = await store.CreateRecordingMarkerAsync(_user, noteId, recording,
+            new CreateNativeNoteRecordingMarkerRequest(recording, 160, "录音末尾重点"));
+        Assert.Equal(160, atEnd.OffsetSamples);
+        await Error(40901, () => store.CreateRecordingMarkerAsync(_user, noteId, recording,
+            new CreateNativeNoteRecordingMarkerRequest(recording, 161, "越界重点")));
+    }
+
+    [Fact]
+    public async Task CompletingAnotherMaterialVersionDoesNotEraseOnlineRecordingMarkers()
+    {
+        var noteId = Guid.NewGuid();
+        var first = Fixture.Create(noteId: noteId);
+        var recordingId = ReadRecordingId(first.Request.InputJson);
+        var store = Store();
+        await store.BeginAsync(_user, first.Request);
+        await UploadAll(store, first);
+        await store.CompleteAsync(_user, first.Request.VersionId);
+
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, true, "Windows"));
+        var marker = await store.CreateRecordingMarkerAsync(_user, noteId, recordingId,
+            new CreateNativeNoteRecordingMarkerRequest(recordingId, 120, "保留的在线重点"));
+
+        var second = Fixture.Create(noteId: noteId, baseId: first.Request.VersionId);
+        await store.BeginAsync(_user, second.Request);
+        await UploadAll(store, second);
+        await store.CompleteAsync(_user, second.Request.VersionId);
+
+        var markers = await Store().GetRecordingMarkersAsync(_user, noteId, recordingId);
+        Assert.Equal(marker.Id, Assert.Single(markers.Items).Id);
+    }
+
+    [Fact]
+    public async Task MaterialMarkerArraysCannotClearOrResurrectOnlineMarkersAndOmittedPropertyPreservesThem()
+    {
+        var noteId = Guid.NewGuid();
+        var recordingId = Guid.NewGuid();
+        var store = Store();
+        var original = BuildVersion(noteId, Guid.NewGuid(), null, 1, 1, 1,
+            "## 研究方法\n\n录音材料。", 1, recording: (recordingId, 160));
+        await UploadVersion(store, original);
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, true, "Windows"));
+        var marker = await store.CreateRecordingMarkerAsync(_user, noteId, recordingId,
+            new CreateNativeNoteRecordingMarkerRequest(recordingId, 120, "在线创建的重点"));
+
+        var emptyMarkers = WithRecordingMarkers(BuildVersion(noteId, Guid.NewGuid(),
+            original.Request.VersionId, 2, 1, 2, "## 研究方法\n\n录音材料。", 2,
+            recording: (recordingId, 160)), recordingId);
+        await store.BeginAsync(_user, emptyMarkers.Request);
+        await UploadAll(store, emptyMarkers);
+        await Error(40901, () => store.CompleteAsync(_user, emptyMarkers.Request.VersionId));
+        Assert.Equal(marker.Id, Assert.Single((await store.GetRecordingMarkersAsync(
+            _user, noteId, recordingId)).Items).Id);
+
+        var editedMarker = await store.UpdateRecordingMarkerAsync(_user, noteId, recordingId, marker.Id,
+            new UpdateNativeNoteRecordingMarkerRequest("在线编辑后的重点"));
+        var staleEdit = WithRecordingMarkers(BuildVersion(noteId, Guid.NewGuid(),
+            original.Request.VersionId, 3, 1, 3, "## 研究方法\n\n录音材料。", 3,
+            recording: (recordingId, 160)), recordingId,
+            new
+            {
+                id = marker.Id.ToString("D"),
+                offsetSamples = marker.OffsetSamples,
+                text = marker.Text,
+                createdAtMillis = marker.CreatedAtMillis,
+                updatedAtMillis = marker.UpdatedAtMillis
+            });
+        await store.BeginAsync(_user, staleEdit.Request);
+        await UploadAll(store, staleEdit);
+        await Error(40901, () => store.CompleteAsync(_user, staleEdit.Request.VersionId));
+        var preservedEdit = Assert.Single((await store.GetRecordingMarkersAsync(
+            _user, noteId, recordingId)).Items);
+        Assert.Equal(editedMarker.Id, preservedEdit.Id);
+        Assert.Equal(editedMarker.Text, preservedEdit.Text);
+
+        var omittedMarkers = BuildVersion(noteId, Guid.NewGuid(), original.Request.VersionId,
+            4, 1, 4, "## 研究方法\n\n录音材料。", 4, recording: (recordingId, 160));
+        await UploadVersion(store, omittedMarkers);
+        var afterOmittedUpload = Assert.Single((await store.GetRecordingMarkersAsync(
+            _user, noteId, recordingId)).Items);
+        Assert.Equal(editedMarker.Id, afterOmittedUpload.Id);
+        Assert.Equal(editedMarker.Text, afterOmittedUpload.Text);
+
+        await store.DeleteRecordingMarkerAsync(_user, noteId, recordingId, editedMarker.Id);
+        var staleMarkers = WithRecordingMarkers(BuildVersion(noteId, Guid.NewGuid(),
+            omittedMarkers.Request.VersionId, 5, 1, 5, "## 研究方法\n\n录音材料。", 5,
+            recording: (recordingId, 160)), recordingId,
+            new
+            {
+                id = editedMarker.Id.ToString("D"),
+                offsetSamples = editedMarker.OffsetSamples,
+                text = editedMarker.Text,
+                createdAtMillis = editedMarker.CreatedAtMillis,
+                updatedAtMillis = editedMarker.UpdatedAtMillis
+            });
+        await store.BeginAsync(_user, staleMarkers.Request);
+        await UploadAll(store, staleMarkers);
+        await Error(40901, () => store.CompleteAsync(_user, staleMarkers.Request.VersionId));
+        Assert.Empty((await store.GetRecordingMarkersAsync(_user, noteId, recordingId)).Items);
+    }
+
+    [Fact]
+    public async Task CompletingMaterialWithoutMarkersImportsExistingCurrentMaterialMarkersBeforeAdvancingTheHead()
+    {
+        var noteId = Guid.NewGuid();
+        var recordingId = Guid.NewGuid();
+        var markerId = Guid.NewGuid();
+        var store = Store();
+        var original = WithRecordingMarkers(BuildVersion(noteId, Guid.NewGuid(), null, 1, 1, 1,
+            "## 研究方法\n\n录音材料。", 1, recording: (recordingId, 160)), recordingId,
+            new
+            {
+                id = markerId.ToString("D"),
+                offsetSamples = 120,
+                text = "旧客户端保存的录音重点",
+                createdAtMillis = 10L,
+                updatedAtMillis = 10L
+            });
+        await UploadVersion(store, original);
+
+        // Simulate a version published before marker sidecar persistence existed.
+        File.Delete(Path.Combine(_root, _user.ToString("D"), "recording-state.json"));
+        var omittedMarkers = BuildVersion(noteId, Guid.NewGuid(), original.Request.VersionId,
+            2, 1, 2, "## 研究方法\n\n后续正文。", 2, recording: (recordingId, 160));
+        await UploadVersion(store, omittedMarkers);
+
+        var markers = await Store().GetRecordingMarkersAsync(_user, noteId, recordingId);
+        var preserved = Assert.Single(markers.Items);
+        Assert.Equal(markerId, preserved.Id);
+        Assert.Equal("旧客户端保存的录音重点", preserved.Text);
+    }
+
+    [Fact]
     public async Task Batch_jsonl_uses_and_validates_the_profile_output_token_limit()
     {
         var fixture = Fixture.Create();
@@ -2407,6 +2606,50 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     private async Task<NoteMaterialUploadStore.NativeNoteListPage> ListRows(
         NoteMaterialUploadStore store, int offset, int limit, NativeNoteSort sort) =>
         await store.ListForProcessingAsync(_user, offset, limit, sort);
+
+    private static Guid ReadRecordingId(string inputJson)
+    {
+        using var document = JsonDocument.Parse(inputJson);
+        return document.RootElement.GetProperty("recordings")[0].GetProperty("id").GetGuid();
+    }
+
+    private static Fixture WithRecordingMarkers(Fixture fixture, Guid recordingId,
+        params object[] markers)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var recording = input["recordings"]!.AsArray().Single(item =>
+            Guid.Parse(item!["id"]!.GetValue<string>()) == recordingId)!.AsObject();
+        recording["markers"] = JsonSerializer.SerializeToNode(markers, Json);
+        var inputJson = input.ToJsonString(Json);
+
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var files = manifest["files"]!.AsArray();
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        var recordingManifestIndex = Enumerable.Range(0, files.Count).Single(index =>
+            files[index]!["kind"]!.GetValue<string>() == "RecordingManifest" &&
+            Guid.Parse(files[index]!["recordingId"]!.GetValue<string>()) == recordingId);
+        using (var inputDocument = JsonDocument.Parse(inputJson))
+        {
+            var recordingJson = inputDocument.RootElement.GetProperty("recordings")
+                .EnumerateArray().Single(item => item.GetProperty("id").GetGuid() == recordingId)
+                .GetRawText();
+            var recordingBytes = Encoding.UTF8.GetBytes(recordingJson);
+            content[recordingManifestIndex] = recordingBytes;
+            files[recordingManifestIndex]!["sha256"] = Hash(recordingBytes);
+            files[recordingManifestIndex]!["sizeBytes"] = recordingBytes.LongLength;
+        }
+
+        return fixture with
+        {
+            Content = content,
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json)
+            }
+        };
+    }
 
     private static void AssertWav(byte[] bytes, int samples)
     {

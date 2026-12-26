@@ -19,7 +19,8 @@ internal static class NoteSegmentSampleLimitFixture
     internal sealed record Chunk(
         int Segment, int Index, long Samples, string Format = "opus", long? DeclaredSizeBytes = null);
 
-    internal sealed record Recording(Guid Id, int CurrentSegment, IReadOnlyList<Chunk> Chunks);
+    internal sealed record Recording(Guid Id, int CurrentSegment, IReadOnlyList<Chunk> Chunks,
+        IReadOnlyList<object>? Markers = null);
 
     internal static Recording NewRecording(Guid id, int currentSegment, params Chunk[] chunks) =>
         new(id, currentSegment, chunks);
@@ -48,24 +49,29 @@ internal static class NoteSegmentSampleLimitFixture
             createdAtMillis = 1,
             blocks,
         }, Json);
-        var recordingJsons = recordings.Select(recording => JsonSerializer.Serialize(new
+        var recordingJsons = recordings.Select(recording =>
         {
-            id = recording.Id.ToString("D"),
-            schemaVersion = 1,
-            createdAtMillis = 1,
-            noteId = noteId.ToString("D"),
-            phase = "Completed",
-            currentSegment = recording.CurrentSegment,
-            problem = (string?)null,
-            chunks = recording.Chunks.Select(chunk => new Dictionary<string, object?>
+            var value = new Dictionary<string, object?>
             {
-                ["segment"] = chunk.Segment,
-                ["index"] = chunk.Index,
-                ["samples"] = chunk.Samples,
-                ["format"] = chunk.Format,
-                ["mimeType"] = chunk.Format == "wav" ? "audio/wav" : "audio/ogg",
-            }).ToArray(),
-        }, Json)).ToArray();
+                ["id"] = recording.Id.ToString("D"),
+                ["schemaVersion"] = 1,
+                ["createdAtMillis"] = 1,
+                ["noteId"] = noteId.ToString("D"),
+                ["phase"] = "Completed",
+                ["currentSegment"] = recording.CurrentSegment,
+                ["problem"] = null,
+                ["chunks"] = recording.Chunks.Select(chunk => new Dictionary<string, object?>
+                {
+                    ["segment"] = chunk.Segment,
+                    ["index"] = chunk.Index,
+                    ["samples"] = chunk.Samples,
+                    ["format"] = chunk.Format,
+                    ["mimeType"] = chunk.Format == "wav" ? "audio/wav" : "audio/ogg",
+                }).ToArray(),
+            };
+            if (recording.Markers is not null) value["markers"] = recording.Markers;
+            return JsonSerializer.Serialize(value, Json);
+        }).ToArray();
         var inputJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1,

@@ -7,6 +7,7 @@ public partial class ModuleRegistry
     private static void MapNotes(IEndpointRouteBuilder endpoints)
     {
         endpoints.MapNoteMaterialEndpoints();
+        endpoints.MapNoteLibraryEndpoints();
         endpoints.MapNoteMaterialFailEndpoints();
         endpoints.MapNoteFolderEndpoints();
         endpoints.MapNoteAsrEndpoints();

@@ -87,6 +87,7 @@ internal static partial class NoteMaterialManifestValidator
             var exportedMarkdown = string.Join("\n\n", markdown);
             expected["document.md"] = new("Markdown", Hash(exportedMarkdown), SizeBytes: Encoding.UTF8.GetByteCount(exportedMarkdown));
             var recordings = new HashSet<Guid>();
+            var markerIds = new HashSet<Guid>();
             foreach (var recording in input.GetProperty("recordings").EnumerateArray())
             {
                 var recordingId = Id(recording, "id");
@@ -140,6 +141,7 @@ internal static partial class NoteMaterialManifestValidator
                     recordingSampleOffset = checked(recordingSampleOffset + count);
                 }
                 Require(samples > 0, "录音没有有效音频");
+                ValidateRecordingMarkers(recording, samples, markerIds);
             }
             Require(audioBlockRecordings.All(reference => recordings.Contains(reference.RecordingId)),
                 "录音块引用的录音不存在");
@@ -192,6 +194,28 @@ internal static partial class NoteMaterialManifestValidator
         return value;
     }
     private static string? OptionalString(JsonElement node, string key) => node.TryGetProperty(key, out var item) && item.ValueKind != JsonValueKind.Null ? item.GetString() : null;
+    private static void ValidateRecordingMarkers(JsonElement recording, long totalSamples,
+        HashSet<Guid> markerIds)
+    {
+        if (!recording.TryGetProperty("markers", out var markers)) return;
+        Require(markers.ValueKind == JsonValueKind.Array && markers.GetArrayLength() <= 10_000,
+            "录音标记列表无效或超过上限");
+        foreach (var marker in markers.EnumerateArray())
+        {
+            Require(marker.ValueKind == JsonValueKind.Object, "录音标记结构无效");
+            var id = Id(marker, "id");
+            var offset = Long(marker, "offsetSamples");
+            var text = String(marker, "text");
+            Require(markerIds.Add(id) && offset >= 0 && offset <= totalSamples,
+                "录音标记位置或标识无效");
+            Require(text.Length is > 0 and <= 2_000 &&
+                !text.Any(character => char.IsControl(character) && character is not '\r' and not '\n' and not '\t'),
+                "录音标记文字无效");
+            Require(Long(marker, "createdAtMillis") is >= 0 and <= 253_402_300_799_999L &&
+                Long(marker, "updatedAtMillis") is >= 0 and <= 253_402_300_799_999L,
+                "录音标记时间无效");
+        }
+    }
     private static NoteRecordingAudioMetadata ReadAudioMetadata(JsonElement chunk, NoteAudioFormat format,
         long expectedSampleOffset, long samples)
     {

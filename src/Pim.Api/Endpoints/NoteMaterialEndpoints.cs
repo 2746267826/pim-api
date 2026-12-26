@@ -17,6 +17,34 @@ public static class NoteMaterialEndpoints
         var group = endpoints.MapGroup("/api/v1/native-notes").RequireAuthorization().WithTags("Native notes");
         group.MapGet("/upload-limits", (NoteMaterialUploadStore store) => Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(store.Limits)))
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
+        group.MapGet("/{noteId:guid}/recordings/{recordingId:guid}/markers", async (
+            Guid noteId, Guid recordingId, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkersDto>.Ok(
+                await store.GetRecordingMarkersAsync(UserId(user), noteId, recordingId, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkersDto>>().Produces(401)
+            .Produces<ApiResponse<string>>(404);
+        group.MapPost("/{noteId:guid}/recordings/{recordingId:guid}/markers", async (
+            Guid noteId, Guid recordingId, CreateNativeNoteRecordingMarkerRequest request,
+            NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkerDto>.Ok(
+                await store.CreateRecordingMarkerAsync(UserId(user), noteId, recordingId, request, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkerDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+        group.MapPut("/{noteId:guid}/recordings/{recordingId:guid}/markers/{markerId:guid}", async (
+            Guid noteId, Guid recordingId, Guid markerId, UpdateNativeNoteRecordingMarkerRequest request,
+            NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkerDto>.Ok(
+                await store.UpdateRecordingMarkerAsync(UserId(user), noteId, recordingId, markerId, request, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkerDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(404);
+        group.MapDelete("/{noteId:guid}/recordings/{recordingId:guid}/markers/{markerId:guid}", async (
+            Guid noteId, Guid recordingId, Guid markerId, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkerDto>.Ok(
+                await store.DeleteRecordingMarkerAsync(UserId(user), noteId, recordingId, markerId, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkerDto>>().Produces(401)
+            .Produces<ApiResponse<string>>(404);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
             ICurrentUserService user, HttpContext context, ILoggerFactory loggerFactory, CancellationToken ct,
             int offset = 0, int limit = 20, string? sort = null, string? cursor = null) =>

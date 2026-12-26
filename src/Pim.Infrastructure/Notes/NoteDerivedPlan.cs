@@ -427,16 +427,20 @@ internal static class NoteDerivedPrompts
     internal const string AudioBatchPurpose = "note.derived.audio-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v3";
+    internal const string PromptVersion = "note-derived-prompts-v4";
 
-    internal static string PromptVersionForPlan(string planVersion) =>
-        planVersion == "note-derived-v2" ? "note-derived-prompts-v2" : PromptVersion;
+    internal static string PromptVersionForPlan(string planVersion) => planVersion switch
+    {
+        "note-derived-v2" => "note-derived-prompts-v2",
+        "note-derived-v3" => "note-derived-prompts-v3",
+        _ => PromptVersion
+    };
 
     private const string VisionSystem =
         "你是教材笔记材料的视觉证据提取器。逐张查看输入原图，准确记录文字、图表、公式、手写内容和版面关系。" +
         "不得遗漏任何输入图片，不得根据文件名猜测内容，不得输出与图片无关的概括。";
     private const string RecordSystem =
-        "你是教材笔记完整记录整理器。必须覆盖用户提供的全部 Markdown、全部 ASR 成功转写或对应的录音批次证据，以及全部视觉证据。" +
+        "你是教材笔记完整记录整理器。必须覆盖用户提供的全部 Markdown、全部 ASR 成功转写或对应的录音批次证据、全部录音时间点重点，以及全部视觉证据。" +
         "不得省略、合并掉或编造来源；空转写必须保留明确占位；输出应为可独立阅读的完整记录 Markdown。";
     private const string AnalysisSystem =
         "你是独立分析器，不是摘要器。基于用户提供的全部固定材料进行批判性分析，指出结构、论点、证据、疑点和可行动结论。" +
@@ -627,6 +631,14 @@ internal static class NoteDerivedPrompts
                     ? "（空转写：ASR 成功但未识别出文字，请复核原始录音。）"
                     : transcript.Text);
             }
+        }
+        if (input.RecordingMarkers.Count > 0)
+        {
+            text.AppendLine();
+            text.AppendLine("## 用户录音时间点重点");
+            text.AppendLine("以下是用户在连续 PCM 样本时间轴上标记的重点。按所属录音和样本位置引用，不要将其视作 ASR 逐字时间戳。");
+            foreach (var marker in input.RecordingMarkers)
+                text.AppendLine($"- recording={marker.RecordingId:D} | offsetSamples={marker.OffsetSamples} | text={JsonSerializer.Serialize(marker.Text)}");
         }
         if (includeAudioContext)
             NoteDerivedAudioContext.AppendPrompt(text, input.Audio);
