@@ -10,6 +10,7 @@ import {
   createMaterialId,
   hydrateInkMaterialBlock,
   hydrateParsedPhotos,
+  isExistingInkBlock,
   parseMaterialVersion,
   type MaterialBundle,
   type MaterialDraftBlock,
@@ -575,7 +576,7 @@ function LoadedEditor({
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
   const previewRepairPending = isCurrent && initialBlocks.some((block) =>
-    block.kind === 'ink' && block.previewNeedsSync === true)
+    isExistingInkBlock(block) && block.previewNeedsSync === true)
   const [baseVersionId, setBaseVersionId] = useState(initialBaseVersionId)
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
@@ -1428,8 +1429,8 @@ function LoadedEditor({
         session.controller.signal.aborted) return undefined
     const currentBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
     const startingBlock = currentBlocks.find((block) => block.id === blockId)
-    if (!startingBlock || startingBlock.kind !== 'ink') return undefined
-    const startingHash = startingBlock.sha256 ?? null
+    if (!startingBlock || !isExistingInkBlock(startingBlock)) return undefined
+    const startingHash = startingBlock.sha256
     const startingInk = JSON.stringify(startingBlock.ink)
     const material = await api.version(expectedVersionId, session.controller.signal)
     assertUploadSessionActive(session)
@@ -1447,7 +1448,7 @@ function LoadedEditor({
     if (baseVersionId !== expectedVersionId) return undefined
     const latestBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
     const latestBlock = latestBlocks.find((block) => block.id === blockId)
-    if (!latestBlock || latestBlock.kind !== 'ink' || latestBlock.sha256 !== startingHash ||
+    if (!latestBlock || !isExistingInkBlock(latestBlock) || latestBlock.sha256 !== startingHash ||
         JSON.stringify(latestBlock.ink) !== startingInk) return undefined
     return recovered
   }

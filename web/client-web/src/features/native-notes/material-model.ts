@@ -63,6 +63,9 @@ export interface NewInkInput {
   source?: Record<string, unknown>
 }
 
+export type ExistingInkBlock = ExistingInkInput & { kind: 'ink' }
+export type NewInkBlock = NewInkInput & { kind: 'ink' }
+
 export interface AudioBlockInput {
   id: string
   recordingId: string
@@ -72,8 +75,13 @@ export interface AudioBlockInput {
 export type MaterialDraftBlock =
   | { kind: 'markdown'; id: string; text: string; source?: Record<string, unknown> }
   | ({ kind: 'photo' } & (NewPhotoInput | ExistingPhotoInput))
-  | ({ kind: 'ink' } & (ExistingInkInput | NewInkInput))
+  | ExistingInkBlock
+  | NewInkBlock
   | ({ kind: 'audio' } & AudioBlockInput)
+
+export function isExistingInkBlock(block: MaterialDraftBlock): block is ExistingInkBlock {
+  return block.kind === 'ink' && 'sha256' in block
+}
 
 export interface ParsedPhotoBlock {
   id: string
@@ -380,7 +388,7 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
     const sourceBlockJson = sourceBlockJsonById.get(block.id)
     const sourceBlockKind = sourceBlockJson ? (JSON.parse(sourceBlockJson) as { kind?: string }).kind : undefined
     const sourceInkJson = sourceBlockKind === 'ink' && sourceBlockJson ? extractJsonValue(sourceBlockJson, ['ink']) : undefined
-    if (block.recoveryError && block.rawInkJson) {
+    if (isExistingInkBlock(block) && block.recoveryError && block.rawInkJson) {
       const inkHash = await sha256Hex(encoder.encode(block.rawInkJson))
       const path = block.path || `assets/${block.id}-${inkHash}.png`
       if (path !== `assets/${block.id}-${inkHash}.png`) {

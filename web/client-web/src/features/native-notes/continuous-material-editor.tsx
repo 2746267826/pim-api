@@ -33,6 +33,7 @@ import {
   type NodeType,
 } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
+import type { Step } from '@tiptap/pm/transform'
 import { closeHistory } from '@tiptap/pm/history'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from 'tiptap-markdown'
@@ -62,6 +63,11 @@ import {
   RotateCcw,
   Table2,
 } from 'lucide-react'
+import type {
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react'
 import { Button, Label, StatusBadge } from '@/components/ui'
 import { cn } from '@/lib/utils'
 import { InkCanvasEditor, InkStrokeView, type InkDocument } from './ink-canvas-editor'
@@ -69,6 +75,7 @@ import { PhotoImageEditor } from './photo-image-editor'
 import { parseInkDocument } from './ink-document'
 import {
   createMaterialId,
+  isExistingInkBlock,
   type MaterialDraftBlock,
   type SupportedPhotoMime,
 } from './material-model'
@@ -256,6 +263,7 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
       resolveInkEditor: () => null,
       subscribeInkEditor: () => () => undefined,
       hasCopiedPhoto: () => false,
+      canRetryInk: () => false,
       isEditorEditable: () => false,
       onEditInk: () => undefined,
       onSaveInk: () => undefined,
@@ -309,7 +317,7 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
   },
 })
 
-function MaterialNodeView({ node, extension, editor, updateAttributes, selected }: NodeViewProps) {
+function MaterialNodeView({ node, extension, editor, selected }: NodeViewProps) {
   const options = extension.options as MaterialNodeOptions
   const [, refreshSearch] = useState(0)
   useLayoutEffect(() => options.subscribeMaterialSearch(() => refreshSearch((value) => value + 1)), [options])
@@ -318,13 +326,14 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
   useLayoutEffect(() => options.subscribeInkEditor(() => refreshInkEditor((value) => value + 1)), [options])
   const contentRevision = String(node.attrs.contentRevision ?? 'initial')
   const block = options.resolveBlock(blockId, contentRevision)
+  const existingInkBlock = block?.kind === 'ink' && isExistingInkBlock(block) ? block : null
   const activeInkEditor = options.resolveInkEditor(blockId)
   const search = options.resolveMaterialSearch(blockId)
   const materialOrdinal = getMaterialOrdinal(editor, blockId)
   const documentOrdinal = getDocumentOrdinal(editor, blockId)
   const imageUrl = useObjectUrl(block)
-  const vectorPreview = block?.kind === 'ink' && block.recoveryStage === 'preview'
-    ? safeInkPreview(block.ink)
+  const vectorPreview = existingInkBlock?.recoveryStage === 'preview'
+    ? safeInkPreview(existingInkBlock.ink)
     : null
   const unavailableInkDimensions = block?.kind === 'ink'
     ? safeInkDimensions(block.ink)
@@ -427,18 +436,18 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
     data-search-hit={search?.status === 'found' ? search.field : undefined}
     data-search-highlight={search?.status === 'found' ? 'material' : undefined}
     data-search-material-status={search?.status}
-    onContextMenu={(event) => {
+    onContextMenu={(event: ReactMouseEvent<HTMLDivElement>) => {
       if (block.kind !== 'photo') return
       event.preventDefault()
       setMenuOpen(true)
     }}
-    onPointerDown={(event) => {
+    onPointerDown={(event: ReactPointerEvent<HTMLDivElement>) => {
       if (event.pointerType !== 'touch' || !editable || block.kind !== 'photo') return
       clearHoldTimer()
       holdStartRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
       holdTimerRef.current = window.setTimeout(() => setMenuOpen(true), 550)
     }}
-    onPointerMove={(event) => {
+    onPointerMove={(event: ReactPointerEvent<HTMLDivElement>) => {
       const start = holdStartRef.current
       if (!start || start.pointerId !== event.pointerId) return
       if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) clearHoldTimer()
@@ -446,7 +455,7 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
     onPointerUp={clearHoldTimer}
     onPointerCancel={clearHoldTimer}
     onPointerLeave={clearHoldTimer}
-    onKeyDown={(event) => {
+    onKeyDown={(event: ReactKeyboardEvent<HTMLDivElement>) => {
       if (event.key !== 'Escape') return
       setMenuOpen(false)
       setDeleteConfirmOpen(false)
@@ -497,7 +506,7 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
       <StatusBadge className="ml-auto" tone={block.kind === 'photo' ? 'info' : 'neutral'} dot={false}>
         {block.kind === 'photo'
           ? (isPersisted ? '原始照片' : '待保存照片')
-          : block.previewNeedsSync
+          : existingInkBlock?.previewNeedsSync
             ? '预览待同步'
             : (isPersisted ? '可编辑手写原稿' : '待保存手写')}
       </StatusBadge>
@@ -506,7 +515,7 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
           size="sm"
           variant="ghost"
           aria-label={materialOrdinal === null ? '编辑手写卡片' : `编辑手写卡片 ${materialOrdinal}`}
-          disabled={!editable || block.recoveryReadOnly === true || block.recoveryStage === 'original'}
+          disabled={!editable || existingInkBlock?.recoveryReadOnly === true || existingInkBlock?.recoveryStage === 'original'}
           onClick={() => options.onEditInk(block.id)}
         >
           <PenLine className="size-3.5" aria-hidden />编辑手写
@@ -577,11 +586,11 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
         </div>
       </section>
     </div>}
-    {block.kind === 'ink' && block.recoveryError && <div className="border-t border-warn-border bg-warn-soft px-3 py-2">
+    {existingInkBlock?.recoveryError && <div className="border-t border-warn-border bg-warn-soft px-3 py-2">
       <p className="text-xs font-medium text-text-1">
-        {block.recoveryStage === 'preview' ? '手写预览图暂不可用，正在显示原稿笔迹' : '手写原稿暂不可编辑'}
+        {existingInkBlock.recoveryStage === 'preview' ? '手写预览图暂不可用，正在显示原稿笔迹' : '手写原稿暂不可编辑'}
       </p>
-      <p className="mt-1 text-xs text-text-2">{block.recoveryError}</p>
+      <p className="mt-1 text-xs text-text-2">{existingInkBlock.recoveryError}</p>
       <Button size="sm" variant="ghost" className="mt-1" disabled={!editable || retryingInk || !options.canRetryInk()}
         loading={retryingInk} onClick={() => void retryInk()}>重试恢复原稿</Button>
     </div>}
@@ -939,9 +948,11 @@ export const ContinuousMaterialEditor = forwardRef<
         },
         onEditInk: (blockId: string) => {
           const activeEditor = editorRef.current
-          const contentRevision = activeEditor ? materialNodeRevision(activeEditor, blockId) : undefined
-          const block = contentRevision ? resolveBlock(blockId, contentRevision) : undefined
-          if (!block || block.kind !== 'ink' || !editableRef.current) return
+          if (!activeEditor || !editableRef.current) return
+          const contentRevision = materialNodeRevision(activeEditor, blockId)
+          if (!contentRevision) return
+          const block = resolveBlock(blockId, contentRevision)
+          if (!block || block.kind !== 'ink') return
           setActiveInkEditor({
             blockId,
             ink: block.ink,
@@ -963,7 +974,7 @@ export const ContinuousMaterialEditor = forwardRef<
           const nextRevision = createMaterialId()
           rememberBlock(recovered, nextRevision)
           updateMaterialNodeAttributes(activeEditor, blockId, { contentRevision: nextRevision }, { addToHistory: false })
-          if (recovered.previewNeedsSync) dirtyCallbackRef.current()
+          if (isExistingInkBlock(recovered) && recovered.previewNeedsSync) dirtyCallbackRef.current()
           return recovered
         },
         onInkPendingChange: (pending: boolean) => inkPendingCallbackRef.current(pending),
@@ -1104,7 +1115,7 @@ export const ContinuousMaterialEditor = forwardRef<
   const markInkPreviewsSynced = useCallback((savedBlocks: MaterialDraftBlock[]) => {
     if (!editor) return
     const savedInkById = new Map(savedBlocks.flatMap((block) =>
-      block.kind === 'ink' && block.previewNeedsSync ? [[block.id, block] as const] : []))
+      isExistingInkBlock(block) && block.previewNeedsSync ? [[block.id, block] as const] : []))
     if (!savedInkById.size) return
 
     const transaction = editor.state.tr
@@ -1115,7 +1126,7 @@ export const ContinuousMaterialEditor = forwardRef<
       if (!savedBlock) return
       const contentRevision = String(node.attrs.contentRevision ?? 'initial')
       const currentBlock = resolveBlock(blockId, contentRevision)
-      if (currentBlock !== savedBlock || currentBlock.kind !== 'ink') return
+      if (currentBlock !== savedBlock || !isExistingInkBlock(currentBlock)) return
 
       const syncedBlock = { ...currentBlock }
       delete syncedBlock.previewNeedsSync
@@ -1253,6 +1264,7 @@ export const ContinuousMaterialEditor = forwardRef<
     rememberBlock(placeholder, contentRevision)
     const active: ActiveInkEditor = {
       blockId,
+      ink: placeholder.ink,
       sessionId: createMaterialId(),
       isNew: true,
       insertionPoint,
@@ -1709,7 +1721,7 @@ function insertMaterialBlocks(
   let rollback: (() => void) | undefined
   if (options.draftOnly) {
     transaction.setMeta('addToHistory', false)
-    const inverseSteps = []
+    const inverseSteps: Step[] = []
     let intermediate = state.doc
     for (const step of transaction.steps) {
       inverseSteps.unshift(step.invert(intermediate))

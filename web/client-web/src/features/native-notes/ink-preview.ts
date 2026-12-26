@@ -1,4 +1,4 @@
-import { inkStrokeRadius, type InkDocument, type InkStroke } from './ink-document'
+import { inkStrokeRadius, type InkDocument } from './ink-document'
 
 const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
 

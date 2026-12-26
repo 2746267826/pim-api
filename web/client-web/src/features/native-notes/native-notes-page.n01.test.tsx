@@ -23,7 +23,7 @@ import { NativeNotesPage } from './native-notes-page'
 import type { NativeNoteSummary } from './api'
 import type { NoteMaterialVersion } from './material-model'
 import { noteDraftRegistrations } from './note-draft-protection'
-import { clearPageNoteDrafts, listNoteDrafts, loadNoteDraft, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { clearPageNoteDrafts, listNoteDrafts, loadNoteDraft, saveNoteDraft } from './note-draft-storage'
 import { nativeNotesRoutes } from './routes'
 
 const nativeApi = vi.hoisted(() => ({
