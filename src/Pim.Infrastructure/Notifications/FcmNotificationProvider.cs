@@ -78,7 +78,7 @@ public sealed class FcmNotificationProvider : INotificationPushTransport
                 HttpMethod.Post,
                 $"https://fcm.googleapis.com/v1/projects/{Uri.EscapeDataString(_projectId!)}/messages:send");
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
-            request.Content = JsonContent.Create(new
+            request.Content = new StringContent(JsonSerializer.Serialize(new
             {
                 message = new
                 {
@@ -98,7 +98,7 @@ public sealed class FcmNotificationProvider : INotificationPushTransport
                     },
                     android = new { priority = "high" }
                 }
-            }, Json);
+            }, Json), Encoding.UTF8, "application/json");
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.TimeoutSeconds)));
