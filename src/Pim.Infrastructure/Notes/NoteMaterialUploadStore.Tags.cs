@@ -41,7 +41,7 @@ public sealed partial class NoteMaterialUploadStore
 
     public async Task<NativeNoteTagAssignmentDto> SetNoteTagsAsync(
         Guid userId, Guid noteId, SetNativeNoteTagsRequest request,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Guid? expectedRevision = null)
     {
         if (request.Names is null || request.Names.Count > MaxNoteTags)
             throw Invalid($"每篇笔记最多可添加{MaxNoteTags}个标签");
@@ -55,6 +55,8 @@ public sealed partial class NoteMaterialUploadStore
         if (await SynchronizeGeneratedTagsAsync(userId, ledger, noteId, ct))
             await SaveLedgerAsync(userId, ledger, ct);
         RequireActive(ledger, noteId, "编辑笔记标签");
+        if (expectedRevision is { } expected && RevisionOf(ledger, noteId) != expected)
+            throw Conflict("笔记标签已变化，请刷新后重试");
         if (IsInDeletedFolder(ledger, noteId))
             throw Conflict("笔记所在文件夹正在回收，请等待完成后再编辑标签");
         var currentVersionId = Current(ledger, noteId);
@@ -89,7 +91,7 @@ public sealed partial class NoteMaterialUploadStore
 
     public async Task<NativeNoteTagDto> RenameTagAsync(
         Guid userId, Guid tagId, RenameNativeNoteTagRequest request,
-        CancellationToken ct = default)
+        CancellationToken ct = default, DateTimeOffset? expectedUpdatedAt = null)
     {
         var name = NormalizeTagName(request.Name);
         await using var lease = await LockAsync(userId, ct);
@@ -103,6 +105,8 @@ public sealed partial class NoteMaterialUploadStore
                 return DescribeTag(ledger, mergedTarget);
             throw new DomainException(40401, "标签不存在");
         }
+        if (expectedUpdatedAt is { } expected && source.UpdatedAt != expected)
+            throw Conflict("标签已变化，请刷新后重试");
         if (string.Equals(source.Name, name, StringComparison.Ordinal))
             return DescribeTag(ledger, source);
 
@@ -169,7 +173,8 @@ public sealed partial class NoteMaterialUploadStore
     }
 
     public async Task<NativeNoteTagRecycleDto> DeleteTagAsync(
-        Guid userId, Guid tagId, CancellationToken ct = default)
+        Guid userId, Guid tagId, CancellationToken ct = default,
+        DateTimeOffset? expectedUpdatedAt = null)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
@@ -181,6 +186,8 @@ public sealed partial class NoteMaterialUploadStore
                 previous.NoteIds.Length, false);
         if (!ledger.Tags.TryGetValue(key, out var tag) || tag.DeletedAt is not null)
             throw new DomainException(40401, "标签不存在");
+        if (expectedUpdatedAt is { } expected && tag.UpdatedAt != expected)
+            throw new DomainException(40901, "标签已变化，请刷新后重试");
 
         var noteIds = ledger.NoteTags
             .Where(pair => pair.Value.Contains(tagId))

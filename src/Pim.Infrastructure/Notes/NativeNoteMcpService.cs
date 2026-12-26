@@ -14,10 +14,11 @@ namespace Pim.Infrastructure.Notes;
 /// current user from the MCP-scoped JWT; the material, processing and derived stores keep their
 /// own owner boundaries, so one account can never address another account's note by id.
 /// </summary>
-public sealed class NativeNoteMcpService(
+public sealed partial class NativeNoteMcpService(
     NoteMaterialUploadStore materials,
     NoteProcessingService processing,
     NoteDerivedService derived,
+    NoteAsrService asr,
     NoteMcpOperationStore operations,
     NativeNoteRecycleService recycle,
     ICurrentUserService user,
@@ -65,7 +66,61 @@ public sealed class NativeNoteMcpService(
             snapshot.ConflictCandidates,
             processingStatus is null ? null : MapProcessing(processingStatus),
             artifacts.Select(MapArtifact).ToArray(),
-            ReadReceipt("get_native_note", noteId, snapshot.Revision, "已读取笔记聚合内容"));
+            ReadReceipt("get_native_note", noteId, snapshot.Revision, "已读取笔记版本摘要"));
+    }
+
+    public async Task<NativeNoteMcpToolDetailDto> GetToolDetailAsync(Guid noteId,
+        bool includeResults, int versionLimit, CancellationToken ct)
+    {
+        var detail = await GetAsync(noteId, includeResults, versionLimit, ct);
+        IReadOnlyList<NativeNoteMcpTranscriptDto> transcripts = [];
+        IReadOnlyList<NativeNoteMcpResultContentDto> resultContents = [];
+        NativeNoteMcpContentDto? content = null;
+        NativeNoteMcpFolderViewDto? folder = null;
+        IReadOnlyList<NativeNoteTagSummaryDto> tags = [];
+        DateTimeOffset? createdAt = null;
+        DateTimeOffset? lastModifiedAt = detail.Current?.LastModifiedAt;
+        if (detail.CurrentVersionId is { } currentVersionId)
+        {
+            var material = await materials.GetForMcpAsync(Owner, currentVersionId, ct);
+            var metadata = NoteMaterialUploadStore.ReadMetadata(material.InputJson);
+            createdAt = metadata.CreatedAt;
+            lastModifiedAt = material.Upload.LastModifiedAt;
+            content = BuildContent(material);
+            var assignment = await materials.GetNoteFolderAsync(Owner, noteId, ct);
+            folder = new NativeNoteMcpFolderViewDto(assignment.FolderId, assignment.FolderPath);
+            tags = (await materials.GetNoteTagsAsync(Owner, noteId, ct)).Tags;
+            if (includeResults)
+                transcripts = await ReadTranscriptsAsync(noteId, currentVersionId, ct);
+        }
+        if (includeResults)
+        {
+            var artifacts = await derived.ListArtifactsAsync(noteId, ct);
+            resultContents = await ReadResultContentsAsync(artifacts, ct);
+        }
+
+        return new NativeNoteMcpToolDetailDto(
+            detail.NoteId,
+            detail.Title,
+            detail.Status,
+            detail.Revision,
+            detail.CurrentVersionId,
+            detail.HasConflict,
+            detail.TotalVersions,
+            detail.UpdatedAt,
+            detail.Current,
+            detail.Versions,
+            detail.ConflictCandidates,
+            detail.Processing is null ? null : ExpandProcessing(detail.Processing),
+            detail.DerivedArtifacts,
+            detail.Receipt,
+            createdAt,
+            lastModifiedAt,
+            content,
+            folder,
+            tags,
+            transcripts,
+            resultContents);
     }
 
     public async Task<NativeNoteMcpVersionsDto> GetVersionsAsync(Guid noteId, int limit,
@@ -99,6 +154,23 @@ public sealed class NativeNoteMcpService(
                 "已读取处理状态、结果与回执"));
     }
 
+    public async Task<NativeNoteMcpToolResultsDto> GetToolResultsAsync(Guid noteId,
+        CancellationToken ct)
+    {
+        var snapshot = await materials.GetMcpSnapshotAsync(Owner, noteId, 1, ct);
+        var artifacts = await derived.ListArtifactsAsync(noteId, ct);
+        return new NativeNoteMcpToolResultsDto(
+            noteId,
+            snapshot.Revision,
+            snapshot.CurrentVersionId is { } currentVersion
+                ? MapToolProcessing(await processing.GetForMcpAsync(noteId, currentVersion, ct))
+                : null,
+            artifacts.Select(MapArtifact).ToArray(),
+            ReadReceipt("get_native_note_results", noteId, snapshot.Revision,
+                "已读取处理状态、结果与回执"),
+            await ReadResultContentsAsync(artifacts, ct));
+    }
+
     public async Task<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>
         GetProcessingAsync(Guid noteId, Guid? versionId, CancellationToken ct)
     {
@@ -114,6 +186,23 @@ public sealed class NativeNoteMcpService(
             ReadReceipt("get_native_note_processing", noteId, snapshot.Revision,
                 "已读取处理任务、结果链条与回执状态"),
             MapProcessing(status));
+    }
+
+    public async Task<NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>>
+        GetToolProcessingAsync(Guid noteId, Guid? versionId, CancellationToken ct)
+    {
+        var owner = Owner;
+        var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, ct);
+        var targetVersionId = versionId ?? snapshot.CurrentVersionId
+            ?? throw new DomainException(40401, "当前完整笔记不存在，无法读取处理状态");
+        var version = await materials.GetForMcpAsync(owner, targetVersionId, ct);
+        if (version.Upload.NoteId != noteId)
+            throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
+        var status = await processing.GetForMcpAsync(noteId, targetVersionId, ct);
+        return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
+            ReadReceipt("get_native_note_processing", noteId, snapshot.Revision,
+                "已读取处理任务、结果链条与回执状态"),
+            MapToolProcessing(status));
     }
 
     public async Task<(Guid NoteId, Guid VersionId)> ResolvePackageAsync(Guid noteId,
@@ -155,7 +244,6 @@ public sealed class NativeNoteMcpService(
                 packageSha256 = packageSha,
                 ExpectedCurrentVersionId = request.ExpectedCurrentVersionId,
                 ExpectedRevision = request.ExpectedRevision,
-                request.Promote,
             },
             async lockedCt =>
             {
@@ -181,13 +269,19 @@ public sealed class NativeNoteMcpService(
                 else
                 {
                     EnsureActive(snapshot, "上传整包材料");
+                    if (snapshot.CurrentVersionId is null ||
+                        request.ExpectedCurrentVersionId is null ||
+                        request.ExpectedRevision is null ||
+                        request.ExpectedCurrentVersionId == Guid.Empty ||
+                        request.ExpectedRevision == Guid.Empty)
+                        throw new DomainException(40001,
+                            "更新笔记整包必须携带 expectedCurrentVersionId 和 expectedRevision");
                     CheckRevision(snapshot, request.ExpectedRevision);
-                    if (request.ExpectedCurrentVersionId is { } expectedCurrent &&
-                        snapshot.CurrentVersionId != expectedCurrent)
+                    if (snapshot.CurrentVersionId != request.ExpectedCurrentVersionId)
                         throw new DomainException(40901,
                             "当前材料版本已变化，请先重新读取 get_native_note_versions 后再上传");
                 }
-                var baseVersionId = request.ExpectedCurrentVersionId ?? snapshot?.CurrentVersionId;
+                var baseVersionId = request.ExpectedCurrentVersionId;
                 var beginRequest = new BeginNoteMaterialUploadRequest(
                     package.VersionId,
                     noteId,
@@ -210,8 +304,8 @@ public sealed class NativeNoteMcpService(
                             Hash(chunk), new MemoryStream(chunk, writable: false), lockedCt);
                     }
                 }
-                var completed = await materials.CompleteAsync(owner, begun.VersionId,
-                    request.Promote, lockedCt);
+                var completed = await materials.CompleteMcpPackageAsync(owner, begun.VersionId,
+                    request.ExpectedRevision, baseVersionId, lockedCt);
                 var after = await materials.GetMcpSnapshotAsync(owner, noteId, 100, lockedCt);
                 var upload = after.Versions.FirstOrDefault(item => item.VersionId == begun.VersionId)
                     ?? completed;
@@ -234,10 +328,10 @@ public sealed class NativeNoteMcpService(
                         false,
                         _clock.GetUtcNow(),
                         conflict
-                            ? "整包材料已保存为冲突候选；请核对当前版本后用 promote_native_note_version 选择"
+                            ? "整包材料已保存为完整冲突候选；请读取冲突版本并明确选择后续处理"
                             : isCurrent
                                 ? "整包材料已保存并设为当前版本"
-                                : "整包材料已保存；按要求未设为当前版本，可稍后用 promote_native_note_version 选择"),
+                                : "整包材料已验证并提交"),
                     result);
             },
             ct);
@@ -263,12 +357,20 @@ public sealed class NativeNoteMcpService(
             {
                 var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 EnsureActive(snapshot, "选择当前材料版本");
+                if (request.ExpectedCurrentVersionId is null ||
+                    request.ExpectedRevision is null ||
+                    request.ExpectedCurrentVersionId == Guid.Empty ||
+                    request.ExpectedRevision == Guid.Empty)
+                    throw new DomainException(40001,
+                        "提升材料版本需要 expectedCurrentVersionId 和 expectedRevision");
                 CheckRevision(snapshot, request.ExpectedRevision);
+                if (snapshot.CurrentVersionId != request.ExpectedCurrentVersionId)
+                    throw new DomainException(40901, "当前材料版本已变化，请刷新后重试");
                 var version = await materials.GetAsync(owner, request.VersionId, lockedCt);
                 if (version.Upload.NoteId != noteId)
                     throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
                 var promoted = await materials.PromoteAsync(owner, request.VersionId,
-                    request.ExpectedCurrentVersionId ?? snapshot.CurrentVersionId, lockedCt);
+                    request.ExpectedCurrentVersionId, lockedCt);
                 var after = await materials.GetMcpSnapshotAsync(owner, noteId, 100, lockedCt);
                 var result = new NativeNoteMcpVersionMutationDto(
                     promoted,
@@ -359,6 +461,8 @@ public sealed class NativeNoteMcpService(
             async lockedCt =>
             {
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                if (request.ExpectedRevision is not { } revision || revision == Guid.Empty)
+                    throw new DomainException(40001, "回收笔记需要最近读取的 note revision");
                 CheckRevision(before, request.ExpectedRevision);
                 var status = before.Status;
                 await recycle.SoftDeleteAsync(owner, noteId, request.ExpectedRevision, lockedCt);
@@ -398,6 +502,8 @@ public sealed class NativeNoteMcpService(
             async lockedCt =>
             {
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                if (request.ExpectedRevision is not { } revision || revision == Guid.Empty)
+                    throw new DomainException(40001, "恢复笔记需要最近读取的 note revision");
                 CheckRevision(before, request.ExpectedRevision);
                 var deleted = await materials.GetDeletedAsync(owner, noteId, lockedCt);
                 await recycle.RestoreAsync(
@@ -444,12 +550,7 @@ public sealed class NativeNoteMcpService(
             request.RequestId,
             noteId,
             "start_native_note_processing",
-            new
-            {
-                noteId,
-                request.VersionId,
-                ExpectedRevision = request.ExpectedRevision,
-            },
+            new { noteId, request.VersionId, ExpectedRevision = request.ExpectedRevision },
             async lockedCt =>
             {
                 var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
@@ -478,11 +579,63 @@ public sealed class NativeNoteMcpService(
             ct);
     }
 
+    public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>>
+        StartProcessingToolAsync(Guid noteId, NativeNoteMcpToolProcessingStartRequest request,
+            CancellationToken ct)
+    {
+        var owner = Owner;
+        return operations.RunAsync(
+            owner,
+            request.RequestId,
+            noteId,
+            "start_native_note_processing",
+            new
+            {
+                noteId,
+                request.VersionId,
+                ExpectedRevision = request.ExpectedRevision,
+                request.RecordingScope,
+            },
+            async lockedCt =>
+            {
+                var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                EnsureActive(snapshot, "发起笔记处理");
+                CheckRevision(snapshot, request.ExpectedRevision);
+                if (request.RecordingScope is not ("new_recordings" or "all_recordings"))
+                    throw new DomainException(40001, "recordingScope 只支持 new_recordings 或 all_recordings");
+                var versionId = request.VersionId ?? snapshot.CurrentVersionId
+                    ?? throw new DomainException(40401, "当前完整笔记不存在，无法发起处理");
+                var version = await materials.GetAsync(owner, versionId, lockedCt);
+                if (version.Upload.NoteId != noteId)
+                    throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
+                if (version.Upload.Phase == "Uploading")
+                    throw new DomainException(40901, "请先完成整包材料上传，再发起处理");
+                if (request.RecordingScope == "new_recordings" && HasRecordings(version.InputJson))
+                    throw new DomainException(40901,
+                        "当前处理服务只支持全部固定材料范围，尚不支持仅处理新增录音；请显式选择 all_recordings");
+                var status = await processing.StartWithStandingAuthorizationAsync(
+                    noteId, versionId, lockedCt);
+                return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
+                    new NativeNoteMcpReceiptDto(
+                        NoteMcpOperationStore.BuildOperationId(owner,
+                            "start_native_note_processing", request.RequestId),
+                        "start_native_note_processing",
+                        noteId,
+                        snapshot.Revision,
+                        "applied",
+                        false,
+                        _clock.GetUtcNow(),
+                        "处理任务已按全部固定材料范围入队；重复请求会返回同一处理编排"),
+                    MapToolProcessing(status));
+            },
+            ct);
+    }
+
     public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpRetryDto>>
         RetryProcessingAsync(Guid noteId, NativeNoteMcpProcessingRetryRequest request,
             CancellationToken ct)
     {
-        var stepKeys = (request.StepKeys ?? []).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+        var stepKeys = request.StepKeys.OrderBy(key => key, StringComparer.Ordinal).ToArray();
         var owner = Owner;
         return operations.RunAsync(
             owner,
@@ -502,7 +655,7 @@ public sealed class NativeNoteMcpService(
             {
                 if (stepKeys.Length is 0 or > 20 ||
                     stepKeys.Distinct(StringComparer.Ordinal).Count() != stepKeys.Length ||
-                    stepKeys.Any(string.IsNullOrWhiteSpace) || request.Consent is null)
+                    stepKeys.Any(string.IsNullOrWhiteSpace))
                     throw new DomainException(40001, "请选择待恢复步骤并核对处理目标");
                 var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 EnsureActive(snapshot, "恢复笔记处理步骤");
@@ -536,7 +689,7 @@ public sealed class NativeNoteMcpService(
                         owner,
                         expectedTaskRevision,
                         stepKeys,
-                        request.Consent!,
+                        request.Consent,
                         request.AcknowledgePossibleDuplicateCharge),
                     lockedCt);
                 var status = await processing.GetAsync(noteId, versionId, lockedCt);
@@ -556,6 +709,207 @@ public sealed class NativeNoteMcpService(
             ct);
     }
 
+    public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpToolRetryDto>>
+        RetryProcessingToolAsync(Guid noteId, NativeNoteMcpToolProcessingRetryRequest request,
+            CancellationToken ct)
+    {
+        var stepKeys = (request.StepKeys ?? []).OrderBy(key => key, StringComparer.Ordinal).ToArray();
+        var domains = (request.Domains ?? [])
+            .Select(domain => (domain ?? string.Empty).Trim().ToLowerInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(domain => domain, StringComparer.Ordinal)
+            .ToArray();
+        var owner = Owner;
+        return operations.RunAsync(
+            owner,
+            request.RequestId,
+            noteId,
+            "retry_native_note_processing",
+            new
+            {
+                noteId,
+                request.VersionId,
+                ExpectedRevision = request.ExpectedRevision,
+                domains,
+                request.SegmentIndexes,
+                stepKeys,
+                Consent = request.Consent,
+                AsrConsent = request.AsrConsent,
+                AcknowledgePossibleDuplicateCharge = request.AcknowledgePossibleDuplicateCharge,
+            },
+            async lockedCt =>
+            {
+                if (request.ExpectedRevision is not { } expectedRevision ||
+                    expectedRevision == Guid.Empty)
+                    throw new DomainException(40001, "恢复处理需要当前 note revision 或 processing revision");
+                if (domains.Any(domain => domain is not ("asr" or "organization")) ||
+                    domains.Length > 2 || stepKeys.Length > 20 ||
+                    stepKeys.Distinct(StringComparer.Ordinal).Count() != stepKeys.Length ||
+                    stepKeys.Any(string.IsNullOrWhiteSpace) ||
+                    request.SegmentIndexes is { Count: > 5_000 } ||
+                    request.SegmentIndexes is { } indexes &&
+                    (indexes.Distinct().Count() != indexes.Count || indexes.Any(index => index < 0)))
+                    throw new DomainException(40001, "处理领域、录音片段或整理步骤无效");
+                var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                EnsureActive(snapshot, "恢复笔记处理步骤");
+                var versionId = request.VersionId ?? snapshot.CurrentVersionId
+                    ?? throw new DomainException(40401, "当前完整笔记不存在，无法恢复处理步骤");
+                var version = await materials.GetAsync(owner, versionId, lockedCt);
+                if (version.Upload.NoteId != noteId)
+                    throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
+
+                var currentStatus = await processing.GetForMcpAsync(noteId, versionId, lockedCt);
+                if (request.ExpectedRevision is { } suppliedRevision &&
+                    suppliedRevision != snapshot.Revision && suppliedRevision != currentStatus.Asr.Revision &&
+                    suppliedRevision != currentStatus.Derived.Revision)
+                    throw new DomainException(40901,
+                        "笔记或处理任务版本已变化，请先重新读取处理状态");
+
+                if (domains.Length == 0)
+                {
+                    if (request.SegmentIndexes is { Count: > 0 })
+                        domains = ["asr"];
+                    else if (stepKeys.Length > 0)
+                        domains = ["organization"];
+                    else
+                        domains = new[] {
+                            (Domain: "asr", State: currentStatus.Asr.State),
+                            (Domain: "organization", State: currentStatus.Derived.State),
+                        }
+                            .Where(item => item.State is NoteProcessingChainState.NeedsAttention or
+                                NoteProcessingChainState.PendingStart or NoteProcessingChainState.Stopped)
+                            .Select(item => item.Domain)
+                            .ToArray();
+                }
+
+                if (domains.Length == 0)
+                    throw new DomainException(40901, "当前没有失败或待处理的处理领域需要恢复");
+                if (domains.Contains("organization", StringComparer.Ordinal) &&
+                    (request.Consent is null || !request.AcknowledgePossibleDuplicateCharge))
+                    throw new DomainException(40001, "整理恢复需要核对处理目标并确认可能重复计费");
+
+                var failures = new List<NativeNoteMcpRetryFailureDto>();
+                var completedDomains = 0;
+                if (domains.Contains("asr", StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        var asrTask = (await asr.ListAsync(lockedCt))
+                            .Where(item => item.NoteId == noteId && item.VersionId == versionId &&
+                                item.IsCanonicalInitial)
+                            .OrderByDescending(item => item.UpdatedAt)
+                            .FirstOrDefault()
+                            ?? throw new DomainException(40901,
+                                "该版本尚无 ASR 任务，请先调用 start_native_note_processing");
+                        var expectedAsrRevision = request.ExpectedRevision == snapshot.Revision
+                            ? currentStatus.Asr.Revision ?? asrTask.Revision
+                            : request.ExpectedRevision.Value;
+                        if (expectedAsrRevision != asrTask.Revision)
+                            throw new DomainException(40901,
+                                "ASR 处理状态已变化，请重新读取后重试");
+                        var segments = await ReadAllAsrSegmentsAsync(asrTask.TaskId, lockedCt);
+                        var selectedIndexes = request.SegmentIndexes?.ToArray() ?? segments
+                            .Where(segment => segment.State != "Succeeded")
+                            .Select(segment => segment.Index)
+                            .ToArray();
+                        if (selectedIndexes.Length == 0)
+                            throw new DomainException(40901, "没有失败或待处理的录音片段需要恢复");
+                        if (selectedIndexes.Any(index => index >= segments.Count ||
+                            segments[index].Index != index || segments[index].State == "Succeeded"))
+                            throw new DomainException(40901,
+                                "只能恢复当前失败或待处理的录音片段；成功片段的质量重转需使用单片质量重转流程");
+                        if (asrTask.Route != NoteAsrRoute.Local &&
+                            (request.AsrConsent?.Confirmed != true ||
+                             !request.AcknowledgePossibleDuplicateCharge))
+                            throw new DomainException(40001, "云端 ASR 恢复需要重新确认目标和可能重复计费");
+                        if (asrTask.Route == NoteAsrRoute.Local && request.AsrConsent is not null)
+                            throw new DomainException(40001, "本机 ASR 恢复不接受云端目标确认");
+                        _ = await asr.RetryAsync(asrTask.TaskId, new RetryNoteAsrRequest(
+                            StableRetryId(owner, noteId, versionId, request.RequestId),
+                            owner, expectedAsrRevision, selectedIndexes, request.AsrConsent,
+                            request.AcknowledgePossibleDuplicateCharge), lockedCt);
+                        completedDomains++;
+                    }
+                    catch (DomainException error)
+                    {
+                        failures.Add(new NativeNoteMcpRetryFailureDto("asr", error.ErrorCode,
+                            SanitizePendingReason(error.Message) ?? "ASR 恢复失败"));
+                    }
+                }
+
+                if (domains.Contains("organization", StringComparer.Ordinal))
+                {
+                    try
+                    {
+                        var task = (await derived.ListAsync(noteId, lockedCt))
+                            .Where(item => item.SourceVersionId == versionId &&
+                                item.IsCanonicalInitial)
+                            .FirstOrDefault()
+                            ?? throw new DomainException(40401,
+                                "该材料版本尚无当前整理任务可恢复");
+                        var expectedTaskRevision = request.ExpectedRevision == snapshot.Revision
+                            ? currentStatus.Derived.Revision ?? task.Revision
+                            : request.ExpectedRevision.Value;
+                        if (expectedTaskRevision != task.Revision)
+                            throw new DomainException(40901,
+                                "整理处理状态已变化，请重新读取后重试");
+                        var selectedStepKeys = stepKeys.Length > 0
+                            ? stepKeys
+                            : task.Steps
+                                .Where(step => step.Status is not ("Succeeded" or "Running"))
+                                .Select(step => step.Key)
+                                .OrderBy(key => key, StringComparer.Ordinal)
+                                .ToArray();
+                        if (selectedStepKeys.Length == 0)
+                            throw new DomainException(40901, "没有失败或待处理的整理步骤需要恢复");
+                        if (selectedStepKeys.Length > 20)
+                            throw new DomainException(40001,
+                                "待恢复整理步骤超过20项，请明确选择一组步骤");
+                        if (request.Consent is not { } consent)
+                            throw new DomainException(40001,
+                                "整理恢复需要核对处理目标并确认可能重复计费");
+                        var retryId = StableRetryId(owner, noteId, versionId, request.RequestId);
+                        _ = await derived.RetryAsync(task.TaskId,
+                            new RetryNoteDerivedTaskRequest(
+                                retryId,
+                                owner,
+                                expectedTaskRevision,
+                                selectedStepKeys,
+                                consent,
+                                request.AcknowledgePossibleDuplicateCharge),
+                            lockedCt);
+                        completedDomains++;
+                    }
+                    catch (DomainException error)
+                    {
+                        failures.Add(new NativeNoteMcpRetryFailureDto("organization",
+                            error.ErrorCode, SanitizePendingReason(error.Message) ?? "整理恢复失败"));
+                    }
+                }
+                if (failures.Count > 0 && completedDomains == 0)
+                    throw new DomainException(failures[0].ErrorCode, failures[0].Message);
+
+                var status = await processing.GetAsync(noteId, versionId, lockedCt);
+                var receiptStatus = failures.Count == 0 ? "applied" : "partial";
+                var message = failures.Count == 0
+                    ? "已恢复所选处理步骤；请核对可能的重复计费提示与最新回执"
+                    : "部分处理领域恢复失败；其余领域已独立提交，请读取处理状态和具体错误";
+                return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolRetryDto>(
+                    new NativeNoteMcpReceiptDto(
+                        NoteMcpOperationStore.BuildOperationId(owner,
+                            "retry_native_note_processing", request.RequestId),
+                        "retry_native_note_processing",
+                        noteId,
+                        snapshot.Revision,
+                        receiptStatus,
+                        false,
+                        _clock.GetUtcNow(),
+                        message),
+                    new NativeNoteMcpToolRetryDto(MapToolProcessing(status), failures));
+            },
+            ct);
+    }
+
     public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>>
         AdoptResultAsync(Guid noteId, Guid artifactId, NativeNoteMcpAdoptRequest request,
             CancellationToken ct)
@@ -566,13 +920,8 @@ public sealed class NativeNoteMcpService(
             request.RequestId,
             noteId,
             "adopt_native_note_result",
-            new
-            {
-                noteId,
-                artifactId,
-                request.VersionId,
-                ExpectedHeadRevision = request.ExpectedHeadRevision,
-            },
+            new { noteId, artifactId, request.VersionId,
+                ExpectedHeadRevision = request.ExpectedHeadRevision },
             async lockedCt =>
             {
                 var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
@@ -600,6 +949,62 @@ public sealed class NativeNoteMcpService(
             ct);
     }
 
+    public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>>
+        AdoptToolResultAsync(Guid noteId, Guid artifactId, NativeNoteMcpToolAdoptRequest request,
+            CancellationToken ct)
+    {
+        var owner = Owner;
+        return operations.RunAsync(
+            owner,
+            request.RequestId,
+            noteId,
+            "adopt_native_note_result",
+            new
+            {
+                noteId,
+                artifactId,
+                request.VersionId,
+                ExpectedHeadRevision = request.ExpectedHeadRevision,
+                request.ExpectedContentSha256,
+            },
+            async lockedCt =>
+            {
+                var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
+                EnsureActive(snapshot, "采用处理结果");
+                var artifact = await derived.GetArtifactAsync(artifactId, lockedCt);
+                if (artifact.NoteId != noteId)
+                    throw new DomainException(40401, "处理结果不存在或不属于当前笔记");
+                if (!IsSha256(request.ExpectedContentSha256))
+                    throw new DomainException(40001, "采用结果需要提供读取时的64位内容 SHA-256");
+                var candidate = await derived.GetVersionAsync(artifactId, request.VersionId, lockedCt);
+                if (!string.Equals(candidate.ContentSha256, request.ExpectedContentSha256,
+                        StringComparison.OrdinalIgnoreCase))
+                    throw new DomainException(40901, "候选结果内容摘要已变化，请重新读取后再采用");
+                var selected = await derived.SelectAsync(artifactId,
+                    new SelectNoteDerivedVersionRequest(request.ExpectedHeadRevision, request.VersionId),
+                    lockedCt);
+                return new NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>(
+                    new NativeNoteMcpReceiptDto(
+                        NoteMcpOperationStore.BuildOperationId(owner,
+                            "adopt_native_note_result", request.RequestId),
+                        "adopt_native_note_result",
+                        noteId,
+                        snapshot.Revision,
+                        "applied",
+                        false,
+                        _clock.GetUtcNow(),
+                        "已采用所选处理结果版本；其他版本仍保留"),
+                    new NativeNoteMcpAdoptDto(MapArtifact(selected), request.VersionId,
+                        selected.HeadVersionId != request.VersionId));
+            },
+            ct);
+    }
+
+    public Task<bool> DiscardConflictCandidateAsync(Guid noteId, Guid versionId,
+        Guid expectedRevision, Guid expectedCurrentVersionId, CancellationToken ct)
+        => materials.DiscardConflictCandidateAsync(Owner, noteId, versionId,
+            expectedRevision, expectedCurrentVersionId, ct);
+
     public NativeNoteMcpReceiptDto ReadReceipt(string operation, Guid noteId, Guid? revision,
         string message) =>
         new(NoteMcpOperationStore.BuildReadOperationId(Owner, operation, noteId, revision),
@@ -609,6 +1014,13 @@ public sealed class NativeNoteMcpService(
     {
         if (snapshot.Status == "Active") return;
         throw new DomainException(40901, $"笔记在回收站，请先恢复后再{operation}");
+    }
+
+    private static bool HasRecordings(string inputJson)
+    {
+        using var document = JsonDocument.Parse(inputJson);
+        return document.RootElement.TryGetProperty("recordings", out var recordings) &&
+               recordings.ValueKind == JsonValueKind.Array && recordings.GetArrayLength() > 0;
     }
 
     internal static NativeNoteMcpProcessingDto MapProcessing(NoteProcessingStatusDto status)
@@ -638,10 +1050,83 @@ public sealed class NativeNoteMcpService(
             status.CreatedAt,
             status.UpdatedAt);
 
+    internal static NativeNoteMcpToolProcessingDto MapToolProcessing(
+        NoteProcessingStatusDto status)
+        => ExpandProcessing(MapProcessing(status));
+
+    private static NativeNoteMcpToolProcessingDto ExpandProcessing(
+        NativeNoteMcpProcessingDto processing,
+        NativeNoteMcpRecommendationStatusDto? recommendations = null)
+        => new(
+            processing.NoteId,
+            processing.VersionId,
+            MapToolProcessingState(processing),
+            processing.AutoProcessingEnabled,
+            processing.AutoStarted,
+            processing.ManualStartAvailable,
+            processing.RecycleStopped,
+            processing.ResumePending,
+            processing.Scope,
+            processing.IncrementalScopeSupported,
+            processing.PendingReason,
+            ExpandProcessingChain(processing.Asr),
+            ExpandProcessingChain(processing.Organization),
+            processing.Artifacts,
+            processing.Issues,
+            processing.CreatedAt,
+            processing.UpdatedAt,
+            recommendations);
+
     private static string? SanitizePendingReason(string? message)
         => string.IsNullOrWhiteSpace(message)
             ? message
             : NoteErrorSanitizer.SanitizeOperationMessage(message, 40901);
+
+    private static string MapToolProcessingState(NativeNoteMcpProcessingDto processing)
+    {
+        if (processing.RecycleStopped) return "stopped";
+        if (processing.ResumePending) return "needs_action";
+        var states = new[] { processing.Asr.State, processing.Organization.State };
+        if (states.Contains("Running", StringComparer.Ordinal)) return "running";
+        if (states.Contains("Succeeded", StringComparer.Ordinal))
+            return states.Any(state => state is "NeedsAttention" or "Stopped" or
+                "WaitingForMaterial" or "WaitingForAsr" or "PendingStart" or "Queued")
+                ? "partial"
+                : "succeeded";
+        if (states.Any(state => state is "NeedsAttention" or "Stopped"))
+            return "needs_action";
+        if (states.Any(state => state is "Queued" or "WaitingForAsr" or "WaitingForMaterial"))
+            return "queued";
+        return "idle";
+    }
+
+    private static string MapToolProcessingChainState(string state) => state switch
+    {
+        "NotApplicable" or "PendingStart" => "idle",
+        "WaitingForMaterial" or "WaitingForAsr" or "Queued" => "queued",
+        "Running" => "running",
+        "Succeeded" => "succeeded",
+        "NeedsAttention" => "needs_action",
+        "Stopped" => "stopped",
+        _ => "needs_action",
+    };
+
+    private static NativeNoteMcpProcessingChainDto ExpandProcessingChain(
+        NativeNoteMcpProcessingChainDto chain)
+        => new(
+            chain.Domain,
+            MapToolProcessingChainState(chain.State),
+            chain.Revision,
+            chain.TotalItems,
+            chain.CompletedItems,
+            chain.FailedItems,
+            chain.HasResult,
+            chain.Errors.Select(SanitizePendingReason).Where(error => error is not null)
+                .Cast<string>().Distinct(StringComparer.Ordinal).ToArray(),
+            SanitizePendingReason(chain.WaitingReason),
+            chain.Items.Select(item => new NativeNoteMcpProcessingItemDto(
+                MapProcessingItemKey(chain.Domain, item.Key), item.State,
+                SanitizePendingReason(item.Error))).ToArray());
 
     internal static NativeNoteMcpProcessingChainDto MapChain(string domain,
         NoteProcessingChainDto chain) => new(
@@ -655,9 +1140,23 @@ public sealed class NativeNoteMcpService(
             chain.Errors,
             chain.WaitingReason,
             (chain.Items ?? [])
-                .Select(item => new NativeNoteMcpProcessingItemDto(item.Key, item.State,
-                    item.Error))
+                .Select(item => new NativeNoteMcpProcessingItemDto(item.Key, item.State, item.Error))
                 .ToArray());
+
+    private static string MapProcessingItemKey(string domain, string internalKey)
+    {
+        if (string.Equals(domain, "asr", StringComparison.OrdinalIgnoreCase))
+            return "transcription";
+        if (string.Equals(internalKey, "record-synthesis", StringComparison.Ordinal))
+            return "complete_record";
+        if (string.Equals(internalKey, "analysis-synthesis", StringComparison.Ordinal))
+            return "independent_analysis";
+        if (internalKey.StartsWith("image-", StringComparison.Ordinal))
+            return "photo_material";
+        if (internalKey.StartsWith("audio-", StringComparison.Ordinal))
+            return "recording_material";
+        return "organization";
+    }
 
     internal static NativeNoteMcpResultArtifactDto MapArtifact(NoteDerivedArtifactDto artifact)
         => new(
@@ -682,6 +1181,9 @@ public sealed class NativeNoteMcpService(
         if (expected is { } value && value != snapshot.Revision)
             throw new DomainException(40901, "笔记版本已变化，请先重新读取 get_native_note_versions 后再试");
     }
+
+    private static bool IsSha256(string? value)
+        => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
     internal static PackageContents ParsePackage(Guid noteId, string packageBase64, Guid versionId)
     {

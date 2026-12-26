@@ -1157,6 +1157,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// </summary>
     public async Task<NoteMaterialUploadDto> CompleteAsync(Guid userId, Guid versionId,
         bool makeCurrent, CancellationToken ct = default, Guid? operationId = null)
+        => await CompleteCoreAsync(userId, versionId, makeCurrent, null, ct, operationId);
+
+    internal async Task<NoteMaterialUploadDto> CompleteCoreAsync(Guid userId, Guid versionId,
+        bool makeCurrent, NativeNoteMcpPublication? edit, CancellationToken ct,
+        Guid? operationId = null)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
@@ -1188,15 +1193,19 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             await SynchronizeRecordingMarkersFromMaterialAsync(userId, entry.NoteId, request.InputJson, ct);
             var current = Current(ledger, entry.NoteId);
-            var conflict = current != entry.BaseVersionId;
+            var conflict = current != entry.BaseVersionId ||
+                (edit is not null && !CanPublishMcpEdit(ledger, entry.NoteId, versionId, edit));
             var firstCurrent = current is null && !conflict;
             entry = entry with { Phase = conflict ? "Conflict" : "Uploaded", HasConflict = conflict };
             ledger.Versions[Key(versionId)] = entry;
             if (!conflict && makeCurrent)
             {
                 ledger.Heads[Key(entry.NoteId)] = versionId;
-                ApplyGeneratedTags(ledger, entry.NoteId, request.InputJson);
-                if (firstCurrent)
+                if (edit is not null)
+                    ApplyMcpEdit(ledger, request, edit);
+                else
+                    ApplyGeneratedTags(ledger, entry.NoteId, request.InputJson);
+                if (firstCurrent && (edit is null || !edit.SetFolder))
                     AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
             }
             // Publication and head comparison share one atomic ledger write.
