@@ -215,13 +215,13 @@ public static class McpToolTable
 
             // ===================== NativeNotes reads (13) =====================
             S("get_native_notes", "GET", "/api/v1/native-notes/mcp/notes", Q("status", "offset", "limit")),
-            S("get_note", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}", Q("includeResults", "versionLimit"), req: R("noteId")),
+            S("get_note", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}", Q("includeResults", "versionLimit", "markdownOffset", "markdownLimit", "blocksOffset", "blocksLimit", "blockTextOffset", "blockTextLimit", "recordingsOffset", "recordingsLimit", "recordingMaterialOffset", "recordingMaterialLimit", "transcriptOffset", "transcriptLimit", "transcriptTextOffset", "transcriptTextLimit", "suggestionOffset", "suggestionLimit", "suggestionDescriptionOffset", "suggestionDescriptionLimit", "extractionOffset", "extractionLimit", "tagOffset", "tagLimit"), req: R("noteId")),
             S("get_native_note_versions", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/versions", Q("limit"), req: R("noteId")),
             S("get_note_result", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/results", Q("artifactId", "versionId", "contentOffset", "contentLimit"), req: R("noteId")),
-            S("get_note_processing", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing", Q("versionId"), req: R("noteId")),
+            S("get_note_processing", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing", Q("versionId", "suggestionOffset", "suggestionLimit", "suggestionDescriptionOffset", "suggestionDescriptionLimit"), req: R("noteId")),
             S("get_native_note_operation", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/operations/{requestId}", req: R("noteId", "requestId")),
             S("get_native_note_package", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/package", Q("versionId"), req: R("noteId"), kind: McpToolKind.NativeNotePackage),
-            S("list_note_suggestions", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/suggestions", Q("status"), req: R("noteId")),
+            S("list_note_suggestions", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/suggestions", Q("status", "offset", "limit", "suggestionDescriptionOffset", "suggestionDescriptionLimit"), req: R("noteId")),
             S("get_native_note_folders", "GET", "/api/v1/native-notes/mcp/folders"),
             S("get_native_note_tags", "GET", "/api/v1/native-notes/mcp/tags"),
             S("get_native_note_organization_recycle", "GET", "/api/v1/native-notes/mcp/organization-recycle"),

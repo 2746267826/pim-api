@@ -13,22 +13,78 @@ public static partial class NoteMcpEndpoints
     private static void MapToolEndpoints(RouteGroupBuilder group)
     {
         group.MapGet("/tool/notes/{noteId:guid}", async (Guid noteId,
-            bool? includeResults, int? versionLimit, NativeNoteMcpService service,
+            bool? includeResults, int? versionLimit, int? markdownOffset,
+            int? markdownLimit, int? blocksOffset, int? blocksLimit,
+            int? blockTextOffset, int? blockTextLimit,
+            int? recordingsOffset, int? recordingsLimit, int? transcriptOffset,
+            int? recordingMaterialOffset, int? recordingMaterialLimit,
+            int? transcriptLimit, int? transcriptTextOffset, int? transcriptTextLimit,
+            int? suggestionOffset, int? suggestionLimit, int? suggestionDescriptionOffset,
+            int? suggestionDescriptionLimit, int? extractionOffset, int? extractionLimit,
+            int? tagOffset, int? tagLimit,
+            NativeNoteMcpService service,
             NoteTaskSuggestionService suggestions, CancellationToken ct) =>
         {
+            var page = new NativeNoteMcpDetailPageRequest(
+                MarkdownOffset: markdownOffset ?? 0,
+                MarkdownLimit: markdownLimit ?? 4_000,
+                BlocksOffset: blocksOffset ?? 0,
+                BlocksLimit: blocksLimit ?? 20,
+                BlockTextOffset: blockTextOffset ?? 0,
+                BlockTextLimit: blockTextLimit ?? 1_000,
+                RecordingsOffset: recordingsOffset ?? 0,
+                RecordingsLimit: recordingsLimit ?? 20,
+                RecordingMaterialOffset: recordingMaterialOffset ?? 0,
+                RecordingMaterialLimit: recordingMaterialLimit ?? 10,
+                TranscriptOffset: transcriptOffset ?? 0,
+                TranscriptLimit: transcriptLimit ?? 10,
+                TranscriptTextOffset: transcriptTextOffset ?? 0,
+                TranscriptTextLimit: transcriptTextLimit ?? 1_000,
+                SuggestionOffset: suggestionOffset ?? 0,
+                SuggestionLimit: suggestionLimit ?? 10,
+                SuggestionDescriptionOffset: suggestionDescriptionOffset ?? 0,
+                SuggestionDescriptionLimit: suggestionDescriptionLimit ?? 1_000,
+                ExtractionOffset: extractionOffset ?? 0,
+                ExtractionLimit: extractionLimit ?? 10,
+                TagOffset: tagOffset ?? 0,
+                TagLimit: tagLimit ?? 50);
             var detail = await service.GetToolDetailAsync(noteId, includeResults ?? true,
-                versionLimit ?? 20, ct);
-            var suggestionItems = await suggestions.ListForMcpAsync(noteId, null, ct);
-            var extractions = await suggestions.ListExtractionsAsync(noteId, ct);
-            var recommendations = await GetRecommendationStatusAsync(noteId, suggestions, ct);
-            return Results.Ok(ApiResponse<NativeNoteMcpToolDetailDto>.Ok(detail with
+                versionLimit ?? 20, page, ct);
+            var suggestionItems = await suggestions.ListForMcpAsync(noteId, null, ct,
+                page.SuggestionOffset, page.SuggestionLimit);
+            var extractions = await suggestions.ListExtractionsPageAsync(noteId,
+                page.ExtractionOffset, page.ExtractionLimit, ct);
+            var recommendations = await GetRecommendationStatusAsync(noteId, suggestions, ct,
+                0, 1, page.SuggestionDescriptionOffset, page.SuggestionDescriptionLimit);
+            var expanded = detail with
             {
-                Suggestions = MapToolSuggestions(suggestionItems).Items,
-                SuggestionExtractions = extractions.Select(MapToolExtraction).ToArray(),
+                Suggestions = MapToolSuggestions(suggestionItems,
+                    page.SuggestionDescriptionOffset, page.SuggestionDescriptionLimit).Items,
+                SuggestionTotal = suggestionItems.Total,
+                SuggestionHasMore = page.SuggestionOffset + suggestionItems.Items.Count <
+                    suggestionItems.Total,
+                SuggestionNextOffset = page.SuggestionOffset + suggestionItems.Items.Count <
+                    suggestionItems.Total ? page.SuggestionOffset + suggestionItems.Items.Count : null,
+                SuggestionExtractions = extractions.Items.Select(MapToolExtraction).ToArray(),
+                ExtractionTotal = extractions.Total,
+                ExtractionHasMore = page.ExtractionOffset + extractions.Items.Count < extractions.Total,
+                ExtractionNextOffset = page.ExtractionOffset + extractions.Items.Count < extractions.Total
+                    ? page.ExtractionOffset + extractions.Items.Count : null,
                 Processing = detail.Processing is null
                     ? null
-                    : detail.Processing with { Recommendations = recommendations },
-            }));
+                    : detail.Processing with
+                    {
+                        Recommendations = recommendations with
+                        {
+                            Items = [],
+                            Offset = page.SuggestionOffset,
+                            HasMore = false,
+                            NextOffset = null,
+                        },
+                    },
+            };
+            return Results.Ok(ApiResponse<NativeNoteMcpToolDetailDto>.Ok(
+                NativeNoteMcpService.FitToolDetailResponse(expanded)));
         })
             .Produces<ApiResponse<NativeNoteMcpToolDetailDto>>()
             .Produces(400).Produces(401).Produces<ApiResponse<string>>(404)
@@ -45,11 +101,15 @@ public static partial class NoteMcpEndpoints
             .ExcludeFromDescription();
 
         group.MapGet("/tool/notes/{noteId:guid}/processing", async (Guid noteId,
-            Guid? versionId, NativeNoteMcpService service,
+            Guid? versionId, int? suggestionOffset, int? suggestionLimit,
+            int? suggestionDescriptionOffset, int? suggestionDescriptionLimit,
+            NativeNoteMcpService service,
             NoteTaskSuggestionService suggestions, CancellationToken ct) =>
         {
             var result = await service.GetToolProcessingAsync(noteId, versionId, ct);
-            var recommendationStatus = await GetRecommendationStatusAsync(noteId, suggestions, ct);
+            var recommendationStatus = await GetRecommendationStatusAsync(noteId, suggestions, ct,
+                suggestionOffset ?? 0, suggestionLimit ?? 25,
+                suggestionDescriptionOffset ?? 0, suggestionDescriptionLimit ?? 1_000);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>>.Ok(
                 result with
                 {
@@ -60,16 +120,29 @@ public static partial class NoteMcpEndpoints
             .Produces(401).Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 
         group.MapGet("/tool/notes/{noteId:guid}/suggestions", async (Guid noteId,
-            NoteTaskSuggestionStatusDto? status, NativeNoteMcpService service,
+            NoteTaskSuggestionStatusDto? status, int? offset, int? limit,
+            int? suggestionDescriptionOffset, int? suggestionDescriptionLimit,
+            NativeNoteMcpService service,
             NoteTaskSuggestionService suggestions, CancellationToken ct) =>
         {
             var snapshot = await service.GetVersionsAsync(noteId, 1, ct);
-            var list = await suggestions.ListForMcpAsync(noteId, status, ct);
+            var pageOffset = offset ?? 0;
+            var pageLimit = limit ?? 50;
+            var list = await suggestions.ListForMcpAsync(noteId, status, ct,
+                pageOffset, pageLimit);
+            var mapped = MapToolSuggestions(list, suggestionDescriptionOffset ?? 0,
+                suggestionDescriptionLimit ?? 1_000);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpToolSuggestionListDto>>.Ok(
                 new NativeNoteMcpOperationResultDto<NativeNoteMcpToolSuggestionListDto>(
                     service.ReadReceipt("list_note_suggestions", noteId, snapshot.Revision,
                         "已读取笔记任务与日程建议"),
-                    MapToolSuggestions(list))));
+                    mapped with
+                    {
+                        Offset = pageOffset,
+                        HasMore = pageOffset + mapped.Items.Count < mapped.Total,
+                        NextOffset = pageOffset + mapped.Items.Count < mapped.Total
+                            ? pageOffset + mapped.Items.Count : null,
+                    })));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpToolSuggestionListDto>>>()
             .Produces(400).Produces(401).Produces<ApiResponse<string>>(404)

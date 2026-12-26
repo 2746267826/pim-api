@@ -325,7 +325,7 @@ public sealed class McpToolContractTests
     {
         var tool = McpToolExecutor.ToolContract.Single(item => item.Name == "get_note_result");
         var properties = tool.InputSchema.GetProperty("properties");
-        Assert.Equal(50_000, properties.GetProperty("contentLimit")
+        Assert.Equal(6_000, properties.GetProperty("contentLimit")
             .GetProperty("maximum").GetInt32());
         Assert.Equal("uuid", properties.GetProperty("artifactId")
             .GetProperty("format").GetString());

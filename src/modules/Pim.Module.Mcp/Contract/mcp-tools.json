@@ -2384,7 +2384,7 @@
   },
   {
     "name": "get_note",
-    "description": "Get one native note aggregate (current version, conflict candidates, processing and derived results) with a user-visible receipt.",
+    "description": "Read a bounded native-note aggregate for the current account. Markdown, blocks, recordings, recording material references, transcripts, suggestions, extractions and tags expose total/offset/continuation fields. Follow each next offset to read remaining items. Binary media are returned only by the package read tool.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -2400,9 +2400,152 @@
           "title": "Version Limit",
           "type": "integer",
           "default": 20
+        },
+        "markdownOffset": {
+          "title": "Markdown Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "markdownLimit": {
+          "title": "Markdown Limit",
+          "type": "integer",
+          "default": 4000,
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "blocksOffset": {
+          "title": "Blocks Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "blocksLimit": {
+          "title": "Blocks Limit",
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "blockTextOffset": {
+          "title": "Block Text Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "blockTextLimit": {
+          "title": "Block Text Limit",
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "recordingsOffset": {
+          "title": "Recordings Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "recordingsLimit": {
+          "title": "Recordings Limit",
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "recordingMaterialOffset": {
+          "title": "Recording Material Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "recordingMaterialLimit": {
+          "title": "Recording Material Limit",
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "transcriptOffset": {
+          "title": "Transcript Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "transcriptLimit": {
+          "title": "Transcript Limit",
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "transcriptTextOffset": {
+          "title": "Transcript Text Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "transcriptTextLimit": {
+          "title": "Transcript Text Limit",
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "suggestionOffset": {
+          "title": "Suggestion Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "suggestionLimit": {
+          "title": "Suggestion Limit",
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "suggestionDescriptionOffset": {
+          "title": "Suggestion Description Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "suggestionDescriptionLimit": {
+          "title": "Suggestion Description Limit",
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "extractionOffset": {
+          "title": "Extraction Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "extractionLimit": {
+          "title": "Extraction Limit",
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "tagOffset": {
+          "title": "Tag Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "tagLimit": {
+          "title": "Tag Limit",
+          "type": "integer",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 200
         }
       },
-      "title": "get_native_noteArguments",
+      "title": "get_noteArguments",
       "type": "object",
       "required": [
         "noteId"
@@ -2433,7 +2576,7 @@
   },
   {
     "name": "get_note_result",
-    "description": "Get native-note processing state and result summaries. By default, return adopted result content and the newest conflict candidate within a bounded response. Supply artifactId and versionId together to read one version in contentOffset/contentLimit pages. When hasMoreContent is true, pass nextContentOffset from that version's content response as the next contentOffset.",
+    "description": "Get native-note processing state and result summaries. By default, return adopted result content and the newest conflict candidate within a bounded response. Supply artifactId and versionId together to read one version in contentOffset/contentLimit pages of at most 6000 UTF-16 characters. When hasMoreContent is true, pass nextContentOffset from that version's content response as the next contentOffset.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -2460,8 +2603,8 @@
           "title": "Content Limit",
           "type": "integer",
           "minimum": 1,
-          "maximum": 50000,
-          "default": 10000
+          "maximum": 6000,
+          "default": 2000
         }
       },
       "title": "get_note_resultArguments",
@@ -2473,7 +2616,7 @@
   },
   {
     "name": "get_note_processing",
-    "description": "Get the high-level processing status for one native note version (or the current version when omitted).",
+    "description": "Get the high-level processing and recommendation status for one native note version (or the current version when omitted). Recommendation cards include total/offset continuation fields.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -2491,6 +2634,32 @@
           ],
           "default": null,
           "title": "Version Id"
+        },
+        "suggestionOffset": {
+          "title": "Suggestion Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "suggestionLimit": {
+          "title": "Suggestion Limit",
+          "type": "integer",
+          "default": 25,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "suggestionDescriptionOffset": {
+          "title": "Suggestion Description Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "suggestionDescriptionLimit": {
+          "title": "Suggestion Description Limit",
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 10000
         }
       },
       "title": "get_note_processingArguments",
@@ -2568,7 +2737,7 @@
   },
   {
     "name": "list_note_suggestions",
-    "description": "List task/calendar suggestions extracted from one native note with their status and revision.",
+    "description": "List task/calendar suggestions extracted from one native note with status, revision and total/offset continuation fields.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -2591,6 +2760,32 @@
           ],
           "default": null,
           "title": "Status"
+        },
+        "offset": {
+          "title": "Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "limit": {
+          "title": "Limit",
+          "type": "integer",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 200
+        },
+        "suggestionDescriptionOffset": {
+          "title": "Suggestion Description Offset",
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "suggestionDescriptionLimit": {
+          "title": "Suggestion Description Limit",
+          "type": "integer",
+          "default": 1000,
+          "minimum": 1,
+          "maximum": 10000
         }
       },
       "title": "list_note_suggestionsArguments",

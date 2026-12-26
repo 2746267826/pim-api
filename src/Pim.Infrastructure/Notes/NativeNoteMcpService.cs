@@ -71,15 +71,19 @@ public sealed partial class NativeNoteMcpService(
     }
 
     public async Task<NativeNoteMcpToolDetailDto> GetToolDetailAsync(Guid noteId,
-        bool includeResults, int versionLimit, CancellationToken ct)
+        bool includeResults, int versionLimit, NativeNoteMcpDetailPageRequest page,
+        CancellationToken ct)
     {
+        ValidateDetailPage(page);
         var detail = await GetAsync(noteId, includeResults, versionLimit, ct);
         IReadOnlyList<NativeNoteMcpTranscriptDto> transcripts = [];
+        var transcriptTotal = 0;
         IReadOnlyList<NativeNoteMcpResultContentDto> resultContents = [];
         var resultContentsTruncated = false;
         NativeNoteMcpContentDto? content = null;
         NativeNoteMcpFolderViewDto? folder = null;
         IReadOnlyList<NativeNoteTagSummaryDto> tags = [];
+        var tagTotal = 0;
         DateTimeOffset? createdAt = null;
         DateTimeOffset? lastModifiedAt = detail.Current?.LastModifiedAt;
         if (detail.CurrentVersionId is { } currentVersionId)
@@ -88,12 +92,36 @@ public sealed partial class NativeNoteMcpService(
             var metadata = NoteMaterialUploadStore.ReadMetadata(material.InputJson);
             createdAt = metadata.CreatedAt;
             lastModifiedAt = material.Upload.LastModifiedAt;
-            content = BuildContent(material);
+            content = BuildContent(material, page);
             var assignment = await materials.GetNoteFolderAsync(Owner, noteId, ct);
             folder = new NativeNoteMcpFolderViewDto(assignment.FolderId, assignment.FolderPath);
-            tags = (await materials.GetNoteTagsAsync(Owner, noteId, ct)).Tags;
+            var allTags = (await materials.GetNoteTagsAsync(Owner, noteId, ct)).Tags;
+            tagTotal = allTags.Count;
+            if (page.TagOffset > tagTotal)
+                throw new DomainException(40001, "标签分页偏移超过总数");
+            tags = allTags.Skip(page.TagOffset).Take(page.TagLimit).ToArray();
             if (includeResults)
-                transcripts = await ReadTranscriptsAsync(noteId, currentVersionId, ct);
+            {
+                var allTranscripts = await ReadTranscriptsAsync(noteId, currentVersionId, ct);
+                transcriptTotal = allTranscripts.Count;
+                if (page.TranscriptOffset > transcriptTotal)
+                    throw new DomainException(40001, "转写分页偏移超过总数");
+                transcripts = allTranscripts.Skip(page.TranscriptOffset)
+                    .Take(page.TranscriptLimit).ToArray();
+                transcripts = transcripts.Select(transcript =>
+                {
+                    var textPage = SliceText(transcript.Text, page.TranscriptTextOffset,
+                        page.TranscriptTextLimit);
+                    return transcript with
+                    {
+                        Text = textPage.Text,
+                        TextOffset = textPage.Offset,
+                        TotalTextCharacters = textPage.Total,
+                        TextHasMore = textPage.HasMore,
+                        NextTextOffset = textPage.NextOffset,
+                    };
+                }).ToArray();
+            }
         }
         if (includeResults)
         {
@@ -103,6 +131,10 @@ public sealed partial class NativeNoteMcpService(
             resultContents = resultPage.Contents;
             resultContentsTruncated = resultPage.Truncated;
         }
+        if (page.TagOffset > tagTotal)
+            throw new DomainException(40001, "标签分页偏移超过总数");
+        if (includeResults && page.TranscriptOffset > transcriptTotal)
+            throw new DomainException(40001, "转写分页偏移超过总数");
 
         return new NativeNoteMcpToolDetailDto(
             detail.NoteId,
@@ -126,7 +158,38 @@ public sealed partial class NativeNoteMcpService(
             tags,
             transcripts,
             resultContents,
-            ResultContentsTruncated: resultContentsTruncated);
+            ResultContentsTruncated: resultContentsTruncated,
+            ResultContentsReadTool: resultContentsTruncated ? "get_note_result" : null,
+            TranscriptTotal: transcriptTotal,
+            TranscriptOffset: page.TranscriptOffset,
+            TranscriptHasMore: page.TranscriptOffset + transcripts.Count < transcriptTotal,
+            TranscriptNextOffset: page.TranscriptOffset + transcripts.Count < transcriptTotal
+                ? page.TranscriptOffset + transcripts.Count : null,
+            SuggestionOffset: page.SuggestionOffset,
+            ExtractionOffset: page.ExtractionOffset,
+            TagTotal: tagTotal,
+            TagOffset: page.TagOffset,
+            TagHasMore: page.TagOffset + tags.Count < tagTotal,
+            TagNextOffset: page.TagOffset + tags.Count < tagTotal
+                ? page.TagOffset + tags.Count : null,
+            ResponseTruncated: resultContentsTruncated);
+    }
+
+    private static void ValidateDetailPage(NativeNoteMcpDetailPageRequest page)
+    {
+        if (page.MarkdownOffset < 0 || page.MarkdownLimit is < 1 or > 10_000 ||
+            page.BlocksOffset < 0 || page.BlocksLimit is < 1 or > 100 ||
+            page.BlockTextOffset < 0 || page.BlockTextLimit is < 1 or > 10_000 ||
+            page.RecordingsOffset < 0 || page.RecordingsLimit is < 1 or > 100 ||
+            page.RecordingMaterialOffset < 0 || page.RecordingMaterialLimit is < 1 or > 100 ||
+            page.TranscriptOffset < 0 || page.TranscriptLimit is < 1 or > 100 ||
+            page.TranscriptTextOffset < 0 || page.TranscriptTextLimit is < 1 or > 10_000 ||
+            page.SuggestionOffset < 0 || page.SuggestionLimit is < 1 or > 100 ||
+            page.SuggestionDescriptionOffset < 0 ||
+            page.SuggestionDescriptionLimit is < 1 or > 10_000 ||
+            page.ExtractionOffset < 0 || page.ExtractionLimit is < 1 or > 100 ||
+            page.TagOffset < 0 || page.TagLimit is < 1 or > 200)
+            throw new DomainException(40001, "笔记聚合分页范围无效");
     }
 
     public async Task<NativeNoteMcpVersionsDto> GetVersionsAsync(Guid noteId, int limit,

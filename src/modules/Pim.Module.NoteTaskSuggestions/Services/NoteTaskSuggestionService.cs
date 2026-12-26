@@ -175,21 +175,41 @@ internal sealed class NoteTaskSuggestionService(
     /// retained suggestions are still part of the deletion preview and restore view.
     /// </summary>
     public async Task<NoteTaskSuggestionListDto> ListForMcpAsync(
-        Guid noteId, NoteTaskSuggestionStatusDto? status, CancellationToken ct)
+        Guid noteId, NoteTaskSuggestionStatusDto? status, CancellationToken ct,
+        int offset = 0, int limit = 200)
     {
         var owner = Owner;
+        if (offset < 0 || limit is < 1 or > 200)
+            throw new DomainException(40001, "建议分页范围无效，单页最多200条");
         await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
         var query = db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
             .Where(x => x.UserId == owner && x.NoteId == noteId);
         if (status is { } wanted)
             query = query.Where(x => x.Status == wanted.ToString());
 
+        var total = await query.CountAsync(ct);
+        if (offset > total)
+            throw new DomainException(40001, "建议分页偏移超过总数");
         var items = await query
             .OrderByDescending(x => x.CreatedAt)
             .ThenBy(x => x.Ordinal)
-            .Take(200)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
+            .Take(limit)
             .ToListAsync(ct);
-        return new(items.Count, items.Select(Map).ToArray());
+        return new(total, items.Select(Map).ToArray());
+    }
+
+    public async Task<(int TaskCount, int EventCount)> CountForMcpAsync(
+        Guid noteId, CancellationToken ct)
+    {
+        var owner = Owner;
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
+        var query = db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == noteId);
+        var taskCount = await query.CountAsync(x => x.Kind == "Task", ct);
+        var eventCount = await query.CountAsync(x => x.Kind == "Event", ct);
+        return (taskCount, eventCount);
     }
 
     public async Task<IReadOnlyList<NoteTaskSuggestionExtractionDto>> ListExtractionsAsync(
@@ -204,6 +224,27 @@ internal sealed class NoteTaskSuggestionService(
             .Take(100)
             .ToListAsync(ct);
         return items.Select(Map).ToArray();
+    }
+
+    public async Task<NoteTaskSuggestionExtractionPageDto> ListExtractionsPageAsync(
+        Guid noteId, int offset, int limit, CancellationToken ct)
+    {
+        var owner = Owner;
+        if (offset < 0 || limit is < 1 or > 100)
+            throw new DomainException(40001, "提取记录分页范围无效，单页最多100条");
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
+        var query = db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == noteId);
+        var total = await query.CountAsync(ct);
+        if (offset > total)
+            throw new DomainException(40001, "提取记录分页偏移超过总数");
+        var items = await query
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenBy(x => x.Id)
+            .Skip(offset)
+            .Take(limit)
+            .ToListAsync(ct);
+        return new(total, offset, items.Select(Map).ToArray());
     }
 
     public async Task<NoteTaskSuggestionDto> GetAsync(Guid id, CancellationToken ct)

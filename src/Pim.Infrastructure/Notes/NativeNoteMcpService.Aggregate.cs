@@ -9,7 +9,8 @@ public sealed partial class NativeNoteMcpService
 {
     private const string MaterialReadTool = "get_native_note_package";
 
-    private static NativeNoteMcpContentDto BuildContent(NoteMaterialVersionDto version)
+    private static NativeNoteMcpContentDto BuildContent(NoteMaterialVersionDto version,
+        NativeNoteMcpDetailPageRequest page)
     {
         using var input = JsonDocument.Parse(version.InputJson);
         using var manifest = JsonDocument.Parse(version.ManifestJson);
@@ -28,6 +29,7 @@ public sealed partial class NativeNoteMcpService
                 var kind = ReadString(block, "kind") ?? "unknown";
                 var text = ReadString(block, "text");
                 if (kind == "markdown") markdown.Add(text ?? string.Empty);
+                var textPage = SliceText(text, page.BlockTextOffset, page.BlockTextLimit);
                 var assetId = ReadGuid(block, "assetId");
                 var recordingId = ReadGuid(block, "recordingId");
                 var file = manifestFiles.FirstOrDefault(candidate =>
@@ -37,13 +39,17 @@ public sealed partial class NativeNoteMcpService
                 blocks.Add(new NativeNoteMcpBlockDto(
                     blockId,
                     kind,
-                    text,
+                    textPage.Text,
                     assetId == Guid.Empty ? null : assetId,
                     recordingId == Guid.Empty ? null : recordingId,
                     ReadString(block, "mimeType"),
                     ReadString(block, "sha256") ?? file?.Sha256,
                     file is null ? null : MaterialReference(version.Upload, file.FileIndex),
-                    block.TryGetProperty("ink", out var ink) ? ink.Clone() : block.Clone()));
+                    block.TryGetProperty("ink", out var ink) ? ink.Clone() : null,
+                    textPage.Offset,
+                    textPage.Total,
+                    textPage.HasMore,
+                    textPage.NextOffset));
             }
         }
 
@@ -61,10 +67,13 @@ public sealed partial class NativeNoteMcpService
                     ? chunkArray.EnumerateArray().ToArray()
                     : [];
                 var samples = chunks.Sum(chunk => ReadInt64(chunk, "samples"));
-                var materials = manifestFiles
+                var allMaterials = manifestFiles
                     .Where(file => file.RecordingId == recordingId)
                     .Select(file => MaterialReference(version.Upload, file.FileIndex))
                     .ToArray();
+                var materialOffset = Math.Min(page.RecordingMaterialOffset, allMaterials.Length);
+                var materialPage = allMaterials.Skip(materialOffset)
+                    .Take(page.RecordingMaterialLimit).ToArray();
                 var createdMillis = ReadInt64(recording, "createdAtMillis");
                 recordings.Add(new NativeNoteMcpRecordingDto(
                     recordingId,
@@ -73,16 +82,69 @@ public sealed partial class NativeNoteMcpService
                     chunks.Select(chunk => ReadInt64(chunk, "segment")).Distinct().Count(),
                     samples,
                     samples * 1000L / Math.Max(1, metadata.Audio.SampleRate),
-                    materials.Sum(file => file.SizeBytes),
-                    materials,
-                    SanitizePendingReason(ReadString(recording, "problem"))));
+                    allMaterials.Sum(file => file.SizeBytes),
+                    materialPage,
+                    SanitizePendingReason(ReadString(recording, "problem")),
+                    materialOffset,
+                    allMaterials.Length,
+                    materialOffset + materialPage.Length < allMaterials.Length,
+                    materialOffset + materialPage.Length < allMaterials.Length
+                        ? materialOffset + materialPage.Length : null));
             }
         }
 
+        var fullMarkdown = string.Join("\n\n", markdown);
+        if (page.MarkdownOffset > fullMarkdown.Length || page.BlocksOffset > blocks.Count ||
+            page.RecordingsOffset > recordings.Count)
+            throw new DomainException(40001, "笔记内容分页偏移超过总数");
+        var markdownOffset = page.MarkdownOffset;
+        if (markdownOffset > 0 && markdownOffset < fullMarkdown.Length &&
+            char.IsLowSurrogate(fullMarkdown[markdownOffset]) &&
+            char.IsHighSurrogate(fullMarkdown[markdownOffset - 1]))
+            markdownOffset--;
+        var markdownEnd = (int)Math.Min(fullMarkdown.Length,
+            (long)markdownOffset + page.MarkdownLimit);
+        if (markdownEnd < fullMarkdown.Length && markdownEnd > markdownOffset &&
+            char.IsHighSurrogate(fullMarkdown[markdownEnd - 1]) &&
+            char.IsLowSurrogate(fullMarkdown[markdownEnd]))
+            markdownEnd++;
+        var blockPage = blocks.Skip(page.BlocksOffset).Take(page.BlocksLimit).ToArray();
+        var recordingPage = recordings.Skip(page.RecordingsOffset)
+            .Take(page.RecordingsLimit).ToArray();
         return new NativeNoteMcpContentDto(
-            string.Join("\n\n", markdown),
-            blocks,
-            recordings);
+            fullMarkdown[markdownOffset..markdownEnd],
+            blockPage,
+            recordingPage,
+            markdownOffset,
+            fullMarkdown.Length,
+            markdownEnd < fullMarkdown.Length,
+            markdownEnd < fullMarkdown.Length ? markdownEnd : null,
+            page.BlocksOffset,
+            blocks.Count,
+            page.BlocksOffset + blockPage.Length < blocks.Count,
+            page.BlocksOffset + blockPage.Length < blocks.Count
+                ? page.BlocksOffset + blockPage.Length : null,
+            page.RecordingsOffset,
+            recordings.Count,
+            page.RecordingsOffset + recordingPage.Length < recordings.Count,
+            page.RecordingsOffset + recordingPage.Length < recordings.Count
+                ? page.RecordingsOffset + recordingPage.Length : null);
+    }
+
+    private static (string? Text, int Offset, int Total, bool HasMore, int? NextOffset)
+        SliceText(string? text, int offset, int limit)
+    {
+        if (text is null) return (null, 0, 0, false, null);
+        var start = Math.Min(offset, text.Length);
+        if (start > 0 && start < text.Length && char.IsLowSurrogate(text[start]) &&
+            char.IsHighSurrogate(text[start - 1]))
+            start--;
+        var end = (int)Math.Min(text.Length, (long)start + limit);
+        if (end < text.Length && end > start && char.IsHighSurrogate(text[end - 1]) &&
+            char.IsLowSurrogate(text[end]))
+            end++;
+        return (text[start..end], start, text.Length, end < text.Length,
+            end < text.Length ? end : null);
     }
 
     private static NativeNoteMcpMaterialDto MaterialReference(
@@ -199,9 +261,336 @@ public sealed partial class NativeNoteMcpService
         return result;
     }
 
-    private const int DefaultResultContentPageCharacters = 10_000;
-    private const int MaxResultContentPageCharacters = 50_000;
-    private const int MaxDefaultResultContentBytes = 512 * 1024;
+    private const int DefaultResultContentPageCharacters = 2_000;
+    private const int MaxResultContentPageCharacters = 6_000;
+    private const int MaxDefaultResultContentBytes = 12 * 1024;
+    private const int MaxToolDetailResponseBytes = 44 * 1024;
+    private static readonly JsonSerializerOptions DetailJson =
+        new(JsonSerializerDefaults.Web);
+
+    public static NativeNoteMcpToolDetailDto FitToolDetailResponse(
+        NativeNoteMcpToolDetailDto detail)
+    {
+        while (JsonSerializer.SerializeToUtf8Bytes(detail, DetailJson).Length >
+               MaxToolDetailResponseBytes)
+        {
+            if (TryShrinkResultContents(detail, out var withSmallerResults))
+            {
+                detail = withSmallerResults;
+                continue;
+            }
+
+            if (detail.ResultContents is { Count: > 0 })
+            {
+                detail = detail with
+                {
+                    ResultContents = [],
+                    ResultContentsTruncated = true,
+                    ResultContentsReadTool = "get_note_result",
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (TryShrinkTranscriptText(detail, out var withSmallerTranscripts))
+            {
+                detail = withSmallerTranscripts;
+                continue;
+            }
+
+            if (detail.Transcripts is { Count: > 1 } transcripts)
+            {
+                var kept = KeepHalf(transcripts);
+                detail = detail with
+                {
+                    Transcripts = kept,
+                    TranscriptHasMore = true,
+                    TranscriptNextOffset = detail.TranscriptOffset + kept.Count,
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (TryShrinkBlockText(detail, out var withSmallerBlocks))
+            {
+                detail = withSmallerBlocks;
+                continue;
+            }
+
+            if (detail.Suggestions is { Count: > 1 } suggestions)
+            {
+                var kept = KeepHalf(suggestions);
+                detail = detail with
+                {
+                    Suggestions = kept,
+                    SuggestionHasMore = true,
+                    SuggestionNextOffset = detail.SuggestionOffset + kept.Count,
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.SuggestionExtractions is { Count: > 1 } extractions)
+            {
+                var kept = KeepHalf(extractions);
+                detail = detail with
+                {
+                    SuggestionExtractions = kept,
+                    ExtractionHasMore = true,
+                    ExtractionNextOffset = detail.ExtractionOffset + kept.Count,
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Tags is { Count: > 1 } tags)
+            {
+                var kept = KeepHalf(tags);
+                detail = detail with
+                {
+                    Tags = kept,
+                    TagHasMore = true,
+                    TagNextOffset = detail.TagOffset + kept.Count,
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Content is { } content &&
+                content.Recordings.Any(recording => recording.Materials.Count > 1))
+            {
+                var recordings = content.Recordings.Select(recording =>
+                {
+                    if (recording.Materials.Count <= 1) return recording;
+                    var kept = KeepHalf(recording.Materials);
+                    return recording with
+                    {
+                        Materials = kept,
+                        MaterialsHaveMore = true,
+                        NextMaterialOffset = recording.MaterialOffset + kept.Count,
+                    };
+                }).ToArray();
+                detail = detail with
+                {
+                    Content = content with { Recordings = recordings },
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Suggestions is { Count: > 0 })
+            {
+                detail = detail with
+                {
+                    Suggestions = [],
+                    SuggestionHasMore = true,
+                    SuggestionNextOffset = null,
+                    SuggestionReadTool = "list_note_suggestions",
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.SuggestionExtractions is { Count: > 0 })
+            {
+                detail = detail with
+                {
+                    SuggestionExtractions = [],
+                    ExtractionHasMore = true,
+                    ExtractionNextOffset = null,
+                    ExtractionReadTool = "get_note",
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Tags is { Count: > 0 })
+            {
+                detail = detail with
+                {
+                    Tags = [],
+                    TagHasMore = true,
+                    TagNextOffset = null,
+                    TagReadTool = "get_native_note_tags",
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Content is { Blocks.Count: > 1 } blockContent)
+            {
+                var kept = KeepHalf(blockContent.Blocks);
+                detail = detail with
+                {
+                    Content = blockContent with
+                    {
+                        Blocks = kept,
+                        BlocksHaveMore = true,
+                        NextBlocksOffset = blockContent.BlocksOffset + kept.Count,
+                    },
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Content is { Recordings.Count: > 1 } recordingContent)
+            {
+                var kept = KeepHalf(recordingContent.Recordings);
+                detail = detail with
+                {
+                    Content = recordingContent with
+                    {
+                        Recordings = kept,
+                        RecordingsHaveMore = true,
+                        NextRecordingsOffset = recordingContent.RecordingsOffset + kept.Count,
+                    },
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Content is { } singleContent &&
+                singleContent.Blocks.Any(block => block.LogicalMetadata is not null))
+            {
+                detail = detail with
+                {
+                    Content = singleContent with
+                    {
+                        Blocks = singleContent.Blocks.Select(block => block with
+                        {
+                            LogicalMetadata = null,
+                        }).ToArray(),
+                        BlockMetadataTruncated = true,
+                        BlockMetadataReadTool = "get_native_note_package",
+                    },
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Content is { Markdown.Length: > 64 } markdownContent)
+            {
+                var kept = KeepHalfText(markdownContent.Markdown);
+                detail = detail with
+                {
+                    Content = markdownContent with
+                    {
+                        Markdown = kept,
+                        MarkdownHasMore = true,
+                        NextMarkdownOffset = markdownContent.MarkdownOffset + kept.Length,
+                    },
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            throw new DomainException(41301,
+                "原生笔记聚合结果超过 MCP 响应预算；请使用分页读取工具");
+        }
+
+        return detail;
+    }
+
+    private static bool TryShrinkResultContents(NativeNoteMcpToolDetailDto detail,
+        out NativeNoteMcpToolDetailDto updated)
+    {
+        if (detail.ResultContents is not { Count: > 0 } contents ||
+            contents.All(item => item.ContentMarkdown.Length <= 64))
+        {
+            updated = detail;
+            return false;
+        }
+
+        updated = detail with
+        {
+            ResultContents = contents.Select(item =>
+            {
+                if (item.ContentMarkdown.Length <= 64) return item;
+                var text = KeepHalfText(item.ContentMarkdown);
+                var nextOffset = item.ContentOffset + text.Length;
+                return item with
+                {
+                    ContentMarkdown = text,
+                    HasMoreContent = nextOffset < item.TotalContentCharacters,
+                    NextContentOffset = nextOffset < item.TotalContentCharacters ? nextOffset : null,
+                };
+            }).ToArray(),
+            ResultContentsTruncated = true,
+            ResponseTruncated = true,
+        };
+        return true;
+    }
+
+    private static bool TryShrinkTranscriptText(NativeNoteMcpToolDetailDto detail,
+        out NativeNoteMcpToolDetailDto updated)
+    {
+        if (detail.Transcripts is not { Count: > 0 } transcripts ||
+            transcripts.All(item => item.Text is not { Length: > 64 }))
+        {
+            updated = detail;
+            return false;
+        }
+
+        updated = detail with
+        {
+            Transcripts = transcripts.Select(item =>
+            {
+                if (item.Text is not { Length: > 64 } text) return item;
+                var kept = KeepHalfText(text);
+                var nextOffset = item.TextOffset + kept.Length;
+                return item with
+                {
+                    Text = kept,
+                    TextHasMore = nextOffset < item.TotalTextCharacters,
+                    NextTextOffset = nextOffset < item.TotalTextCharacters ? nextOffset : null,
+                };
+            }).ToArray(),
+            ResponseTruncated = true,
+        };
+        return true;
+    }
+
+    private static bool TryShrinkBlockText(NativeNoteMcpToolDetailDto detail,
+        out NativeNoteMcpToolDetailDto updated)
+    {
+        if (detail.Content is not { } content ||
+            content.Blocks.All(item => item.Text is not { Length: > 64 }))
+        {
+            updated = detail;
+            return false;
+        }
+
+        updated = detail with
+        {
+            Content = content with
+            {
+                Blocks = content.Blocks.Select(item =>
+                {
+                    if (item.Text is not { Length: > 64 } text) return item;
+                    var kept = KeepHalfText(text);
+                    var nextOffset = item.TextOffset + kept.Length;
+                    return item with
+                    {
+                        Text = kept,
+                        TextHasMore = nextOffset < item.TotalTextCharacters,
+                        NextTextOffset = nextOffset < item.TotalTextCharacters ? nextOffset : null,
+                    };
+                }).ToArray(),
+            },
+            ResponseTruncated = true,
+        };
+        return true;
+    }
+
+    private static string KeepHalfText(string text)
+    {
+        var length = text.Length / 2;
+        if (length > 0 && char.IsHighSurrogate(text[length - 1])) length--;
+        return text[..length];
+    }
+
+    private static IReadOnlyList<T> KeepHalf<T>(IReadOnlyList<T> items) =>
+        items.Take(Math.Max(1, items.Count / 2)).ToArray();
 
     private async Task<(IReadOnlyList<NativeNoteMcpResultContentDto> Contents, bool Truncated)>
         ReadResultContentsAsync(IReadOnlyList<NoteDerivedArtifactDto> artifacts,
