@@ -1723,7 +1723,7 @@ function LoadedEditor({
   useEffect(() => {
     const restoredDraftSync = autoSyncRestoredDraftRef.current
     const offline = typeof navigator !== 'undefined' && navigator.onLine === false
-    if (typeof window === 'undefined' || !dirty || !isCurrent || busy || exporting ||
+    if (typeof window === 'undefined' || !dirty || !isCurrent || busy || saveInProgressRef.current || exporting ||
         continuousInkOpen || inkPending || !title.trim() || !canSubmit ||
         pendingUploadRef.current?.manualRetryRequired ||
         (restoredDraftSync && offline) ||
