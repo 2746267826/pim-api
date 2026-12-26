@@ -1107,6 +1107,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await UploadPart(store, current, 0, 0);
         await UploadPart(store, current, 1, 0);
         Assert.True((await store.CompleteMemberSyncAsync(_user, currentUpload.VersionId)).IsCurrent);
+        var currentVersionBeforeMerge = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        Assert.Contains("当前端新增正文", ReadMarkdownTexts(currentVersionBeforeMerge.InputJson));
 
         var candidate = RelabelPhotoBlockAndAppendMarkdown(
             NextVersion(baseVersion, 2, 2, ReadMarkdownText(baseVersion)), "离线端独立新增");
@@ -1130,8 +1132,9 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(merged.MergedVersionId, replayed.MergedVersionId);
         var currentVersion = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
         Assert.Equal(merged.MergedVersionId, currentVersion.Upload.VersionId);
-        Assert.Contains("当前端新增正文", currentVersion.InputJson);
-        Assert.Contains("离线端独立新增", currentVersion.InputJson);
+        var mergedTexts = ReadMarkdownTexts(currentVersion.InputJson);
+        Assert.Contains("当前端新增正文", mergedTexts);
+        Assert.Contains("离线端独立新增", mergedTexts);
         Assert.Equal("Uploaded", (await store.GetForMcpAsync(_user, candidate.Request.VersionId)).Upload.Phase);
     }
 
@@ -1215,10 +1218,11 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal("markdown", conflict.Kind);
         var autoMerged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
         Assert.Equal(submitted.MergedVersionId, autoMerged.Upload.VersionId);
-        Assert.Contains("服务器修改了同一段", autoMerged.InputJson);
-        Assert.Contains("离线新增的兼容内容", autoMerged.InputJson);
+        var autoMergedTexts = ReadMarkdownTexts(autoMerged.InputJson);
+        Assert.Contains("服务器修改了同一段", autoMergedTexts);
+        Assert.Contains("离线新增的兼容内容", autoMergedTexts);
         var candidateBeforeResolve = await store.GetForReadOnlyAsync(_user, offline.Request.VersionId);
-        Assert.Contains("离线修改了同一段", candidateBeforeResolve.InputJson);
+        Assert.Contains("离线修改了同一段", ReadMarkdownTexts(candidateBeforeResolve.InputJson));
 
         var resolved = await store.ResolveConflictAsync(_user, offline.Request.VersionId,
             submitted.MergedVersionId!.Value);
@@ -1226,9 +1230,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Empty(resolved.Conflicts);
         Assert.Equal(submitted.MergedVersionId, resolved.MergedVersionId);
         var finalCurrent = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
-        Assert.Contains("服务器修改了同一段", finalCurrent.InputJson);
-        Assert.Contains("离线新增的兼容内容", finalCurrent.InputJson);
-        Assert.DoesNotContain("离线修改了同一段", finalCurrent.InputJson);
+        var finalTexts = ReadMarkdownTexts(finalCurrent.InputJson);
+        Assert.Contains("服务器修改了同一段", finalTexts);
+        Assert.Contains("离线新增的兼容内容", finalTexts);
+        Assert.DoesNotContain("离线修改了同一段", finalTexts);
         Assert.Equal(candidateBeforeResolve.InputJson,
             (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
     }
@@ -2679,6 +2684,15 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         return input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
             .Single(block => block.GetProperty("kind").GetString() == "markdown")
             .GetProperty("text").GetString()!;
+    }
+
+    private static string[] ReadMarkdownTexts(string inputJson)
+    {
+        using var input = JsonDocument.Parse(inputJson);
+        return input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString()!)
+            .ToArray();
     }
 
     private static string BlockKind(JsonNode? block) => block!["kind"]!.GetValue<string>();

@@ -538,7 +538,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var timeoutObserved = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var timeoutRegistration = default(CancellationTokenRegistration);
-        var job = CreateJob(scope.ServiceProvider, preProviderSendProbe: async (key, token) =>
+        using var jobScope = _factory.Services.CreateScope();
+        var job = CreateJob(jobScope.ServiceProvider, preProviderSendProbe: async (key, token) =>
         {
             if (key == imageStep.Key)
             {
