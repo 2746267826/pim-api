@@ -1023,6 +1023,46 @@ public sealed class NoteTaskSuggestionTests
     }
 
     [SkippableFact]
+    public async Task StableEventSourceReferenceUsesSameIdentityAcrossCompleteRecordAndIndependentAnalysis()
+    {
+        await using var harness = await Harness.CreateAsync(
+            "test_note_task_suggestion_cross_artifact_event_identity");
+        var start = DateTimeOffset.UtcNow.AddDays(2);
+        var end = start.AddHours(1);
+        var original = await harness.ImportRecommendationAsync(
+            "机器学习答疑",
+            "明天先补测试",
+            kind: NoteTaskSuggestionKindDto.Event,
+            start: start,
+            end: end,
+            timeZoneId: "UTC",
+            artifactKind: NoteDerivedArtifactKind.CompleteRecord);
+        var stableItemKey = Assert.IsType<string>(original.StableItemKey);
+        var confirmed = await harness.Service.ConfirmAsync(
+            original.Id, new(Guid.NewGuid(), original.Revision), default);
+        var completeRecordArtifactId = harness.Source.ArtifactId;
+
+        harness.Source.ArtifactId = Guid.NewGuid();
+        harness.Source.ArtifactVersionId = Guid.NewGuid();
+        harness.Source.GenerationTaskId = Guid.NewGuid();
+        var analysis = await harness.ImportRecommendationAsync(
+            "机器学习专题答疑",
+            "明天先补测试",
+            kind: NoteTaskSuggestionKindDto.Event,
+            start: start,
+            end: end,
+            timeZoneId: "UTC",
+            artifactKind: NoteDerivedArtifactKind.IndependentAnalysis);
+
+        Assert.NotEqual(completeRecordArtifactId, harness.Source.ArtifactId);
+        Assert.Equal(stableItemKey, analysis.StableItemKey);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Confirmed, analysis.Status);
+        Assert.Equal(confirmed.EventId, analysis.EventId);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Active, analysis.LinkedObject?.State);
+        Assert.Equal(1, await harness.AdminDb.Set<EventEntity>().CountAsync());
+    }
+
+    [SkippableFact]
     public async Task StableItemLinkHistorySpansVersionsAndTracksTheLatestExplicitChoice()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_history");
