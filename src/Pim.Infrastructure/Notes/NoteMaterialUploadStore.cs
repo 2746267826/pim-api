@@ -976,6 +976,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output, CancellationToken ct = default)
+        => await WriteBundleCoreAsync(userId, versionId, output, transcript: null, ct);
+
+    public async Task WriteCompleteBundleAsync(Guid userId, Guid versionId,
+        NoteAsrTranscriptExportResult? transcript, Stream output, CancellationToken ct = default)
+        => await WriteBundleCoreAsync(userId, versionId, output, transcript, ct);
+
+    private async Task WriteBundleCoreAsync(Guid userId, Guid versionId, Stream output,
+        NoteAsrTranscriptExportResult? transcript, CancellationToken ct)
     {
         // Keep the lifecycle lock for the whole export. A per-file check would allow a purge to
         // begin after the manifest was written and leave a partial archive containing old data.
@@ -1005,6 +1013,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             entry.LastWriteTime = timestamp;
             await using var entryStream = entry.Open();
             await CopyVerifiedFileAsync(userId, versionId, index, file, entryStream, ct);
+        }
+        if (transcript is not null)
+        {
+            await WriteMetadataAsync(archive, "results/transcript.json",
+                JsonSerializer.Serialize(transcript.Transcript, Json), timestamp, ct);
+            await WriteMetadataAsync(archive, "results/transcript.md", transcript.Markdown,
+                timestamp, ct);
         }
     }
 

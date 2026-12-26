@@ -86,6 +86,28 @@ public static class NoteMaterialEndpoints
             }, "application/zip", $"{versionId:D}.pimnote.zip"))
             .Produces<Stream>(200, "application/zip").Produces(401).Produces<ApiResponse<string>>(404)
             .Produces<ApiResponse<string>>(409);
+        group.MapGet("/versions/{versionId:guid}/complete-bundle", (Guid versionId, HttpContext context,
+            NoteMaterialUploadStore store, NoteAsrService asr, ICurrentUserService user) =>
+            Results.Stream(async output =>
+            {
+                var bodyControl = context.Features.Get<IHttpBodyControlFeature>()
+                    ?? throw new InvalidOperationException("ZIP export requires an HTTP body control feature");
+                var allowSynchronousIo = bodyControl.AllowSynchronousIO;
+                bodyControl.AllowSynchronousIO = true;
+                try
+                {
+                    var transcript = await asr.ExportTranscriptForVersionAsync(versionId,
+                        context.RequestAborted);
+                    await store.WriteCompleteBundleAsync(UserId(user), versionId, transcript,
+                        output, context.RequestAborted);
+                }
+                finally
+                {
+                    bodyControl.AllowSynchronousIO = allowSynchronousIo;
+                }
+            }, "application/zip", $"{versionId:D}.pimnote.complete.zip"))
+            .Produces<Stream>(200, "application/zip").Produces(401).Produces<ApiResponse<string>>(404)
+            .Produces<ApiResponse<string>>(409);
         group.MapGet("/{noteId:guid}/versions", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<NoteMaterialUploadDto>>.Ok(await store.ListAsync(UserId(user), noteId, ct))))

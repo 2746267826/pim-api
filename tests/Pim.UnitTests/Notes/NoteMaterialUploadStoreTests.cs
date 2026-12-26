@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -1384,6 +1385,30 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CompleteBundleAddsCurrentTranscriptResultsToTheFixedMaterials()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var transcript = new NoteAsrTranscriptExportResult(
+            new NoteAsrTranscriptExportDto(1, fixture.Request.NoteId, fixture.Request.VersionId,
+                null, NoteAsrPlan.SampleRate, "recording-relative PCM samples", [], []),
+            "# 转写\n");
+        using var output = new MemoryStream();
+        await store.WriteCompleteBundleAsync(_user, fixture.Request.VersionId, transcript, output);
+        using var archive = new ZipArchive(new MemoryStream(output.ToArray()), ZipArchiveMode.Read);
+
+        Assert.NotNull(archive.GetEntry("materials.json"));
+        Assert.NotNull(archive.GetEntry("results/transcript.json"));
+        Assert.Equal("# 转写\n", await ReadEntryAsync(archive.GetEntry("results/transcript.md")!));
+        var json = await ReadEntryAsync(archive.GetEntry("results/transcript.json")!);
+        Assert.Contains(fixture.Request.VersionId.ToString("D"), json, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task DurableDeletionIntentIsFinishedWhenTheStoreReopens()
     {
         var fixture = Fixture.Create(); await Store().BeginAsync(_user, fixture.Request); await UploadPart(Store(), fixture, 0, 0);
@@ -2449,6 +2474,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         using var output = new MemoryStream();
         await store.WriteBundleAsync(_user, versionId, output, CancellationToken.None);
         return output.ToArray();
+    }
+    private static async Task<string> ReadEntryAsync(ZipArchiveEntry entry)
+    {
+        await using var stream = entry.Open();
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return await reader.ReadToEndAsync();
     }
     private async Task UploadAll(NoteMaterialUploadStore store, Fixture fixture)
     {

@@ -1672,7 +1672,8 @@ public sealed class NoteDerivedJob(
                     proof.SourceSha256 != transcript.SourceSha256 ||
                     proof.SourceOffsetSamples != transcript.SourceOffsetSamples ||
                     proof.Samples != transcript.Samples ||
-                    !string.Equals(proof.ResultText, transcript.Text, StringComparison.Ordinal) ||
+                    !string.Equals(proof.ResultText, transcript.MachineText ?? transcript.Text,
+                        StringComparison.Ordinal) ||
                     !string.Equals(proof.ProviderHandle, transcript.ProviderHandle, StringComparison.Ordinal) ||
                     !string.Equals(proof.ReceiptKind, transcript.ReceiptKind, StringComparison.Ordinal))
                 {
@@ -1691,7 +1692,8 @@ public sealed class NoteDerivedJob(
                 receipt.SourceObjectType != "native-note-asr-task" ||
                 receipt.SourceObjectId != state.Request.AsrTaskId.Value.ToString("D") ||
                 receipt.Status != "succeeded" ||
-                !string.Equals(receipt.ResponseText, transcript.Text, StringComparison.Ordinal))
+                !string.Equals(receipt.ResponseText, transcript.MachineText ?? transcript.Text,
+                    StringComparison.Ordinal))
             {
                 issues.Add(Issue("asr_receipt_mismatch",
                     "ASR 片段 owner、版本、来源、摘要、尝试或成功回执不一致",

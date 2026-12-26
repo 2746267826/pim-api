@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text;
 using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
@@ -51,7 +52,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         StartCoreAsync(owner, request, allowChain: true, ct);
 
     private async Task<NoteAsrTaskDto> StartCoreAsync(Guid owner, StartNoteAsrRequest request,
-        bool allowChain, CancellationToken ct)
+        bool allowChain, CancellationToken ct, NoteAsrSegmentRetry? segmentRetry = null)
     {
         await RequireActiveOwnerAsync(owner, ct);
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "账号已改变，请重新核对材料和目标");
@@ -92,8 +93,9 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var resolved = await ResolveRouteAsync(owner, request, ct);
         var samplesPerCall = resolved?.SamplesPerCall ?? NoteAsrPlan.SamplesPerCall;
         if (resolved is null) await ValidateDestinationAsync(request.Consent, request.Language, ct);
-        var state = await tasks.CreateAsync(owner, request, version, NoteAsrPlan.Build(version, samplesPerCall),
-            resolved?.Consent, resolved?.ExecutionMode, samplesPerCall, ct);
+        List<NoteAsrStep> steps = segmentRetry is null ? NoteAsrPlan.Build(version, samplesPerCall) : [];
+        var state = await tasks.CreateAsync(owner, request, version, steps,
+            resolved?.Consent, resolved?.ExecutionMode, samplesPerCall, ct, segmentRetry);
         await EnsureAttemptAsync(owner, state, ct);
         return await DescribeAsync(owner, await tasks.ReadAsync(owner, state.Request.TaskId, ct), ct);
     }
@@ -212,6 +214,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var owner = await RequireActiveOwnerAsync(ct);
         if (offset < 0 || limit is < 1 or > 20) throw new DomainException(40001, "分片分页范围无效，单页最多20片");
         var state = await ReconcileAsync(owner, id, ct);
+        state.Speakers = CloneSpeakers(await tasks.ReadSpeakersAsync(owner, state.NoteId, ct));
         await using var lifecycle = await materials.LockReadableNoteAsync(owner, state.NoteId, ct);
         IReadOnlyList<NoteAsrStep> steps = recordingId is { } selected
             ? state.Steps.Where(x => x.RecordingId == selected).ToArray()
@@ -223,17 +226,77 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var logs = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == owner && logIds.Contains(x.Id))
             .Select(x => new { x.Id, x.ResponseText }).ToDictionaryAsync(x => x.Id, ct);
         var evidence = await CurrentEvidenceAsync(owner, state, ct);
-        return new(steps.Count, offset, page.Select(x => new NoteAsrSegmentDto(x.Index, x.RecordingId, x.RecordingSegment,
-            x.ChunkIndex, x.FileIndex, x.Path, x.Sha256, x.SourceOffset, x.RecordingOffset, x.TimelineOffset, x.Samples,
-            evidence.TryGetValue(x.Index, out var proof) ? "Succeeded" : x.Current.Status,
-            proof?.ResultText ?? (x.Current.LogId is { } log && logs.TryGetValue(log, out var row) ? row.ResponseText : null),
-            FlattenAttempts(x.Attempts).Select(a => new NoteAsrAttemptDto(a.RequestId, a.LogId, a.Status, a.ErrorMessage,
-                a.EvidenceId, ProviderAudioSha256: a.ProviderAudioSha256,
-                DecoderVersion: a.DecoderVersion, ProviderAudioFormat: a.ProviderAudioFormat)).ToArray(),
-            proof?.Id, proof?.ReceiptKind, proof?.ProviderHandle, proof?.CoverageJson,
-            NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,
-            x.ProviderAudioFormat)).ToArray());
+        var retries = new Dictionary<Guid, NoteAsrState>();
+        foreach (var retryId in page.SelectMany(step => new[] { step.SegmentRetryTaskId, step.AdoptedSegmentRetryTaskId })
+                     .OfType<Guid>().Distinct())
+            if (await TryReadTaskAsync(owner, retryId, ct) is { } retry) retries.Add(retryId, retry);
+        return new(steps.Count, offset, page.Select(x =>
+        {
+            evidence.TryGetValue(x.Index, out var proof);
+            var retry = x.SegmentRetryTaskId is { } retryId ? retries.GetValueOrDefault(retryId) : null;
+            var adopted = x.AdoptedSegmentRetryTaskId is { } adoptedId ? retries.GetValueOrDefault(adoptedId) : null;
+            var retryStatus = retry is null ? null : SegmentRetryStatus(retry);
+            var status = x.NoContentMarked ? "NoContent" :
+                x.AwaitingExplicitRetranscription ? "Incomplete" :
+                x.Current.Status is "Queued" or "Running" && x.DisplayedTranscript is not null ? "Retranscribing" :
+                proof is not null ? "Succeeded" : x.Current.Status;
+            var transcript = x.NoContentMarked || x.AwaitingExplicitRetranscription ? null : x.DisplayedTranscript ?? proof?.ResultText ??
+                (x.Current.LogId is { } log && logs.TryGetValue(log, out var row) ? row.ResponseText : null);
+            if (transcript is not null && !x.NoContentMarked && !x.AwaitingExplicitRetranscription)
+            {
+                x.DisplayedTranscript ??= transcript;
+                x.MachineTranscript ??= transcript;
+                x.DisplayedCoverageJson ??= proof?.CoverageJson ??
+                    MimoTranscriptParser.CreateCoverageJson(transcript,
+                        x.Samples / (double)NoteAsrPlan.SampleRate);
+                x.DisplayedEvidenceId ??= proof?.Id;
+                x.DisplayedLogId ??= x.Current.LogId;
+                x.DisplayedReceiptKind ??= proof?.ReceiptKind;
+                x.DisplayedProviderHandle ??= proof?.ProviderHandle;
+                NoteAsrTranscriptProjection.EnsureCurrent(x);
+            }
+            var sentences = x.NoContentMarked || x.AwaitingExplicitRetranscription
+                ? null : NoteAsrTranscriptProjection.ToDto(x, state.Speakers);
+            var pendingSentences = x.NoContentMarked || x.PendingTranscript is null
+                ? null : NoteAsrTranscriptProjection.ToPendingDto(x, state.Speakers);
+            var pendingTimeline = x.PendingTranscript is null ? null
+                : MimoTranscriptParser.ParseCoverage(x.PendingTranscriptCoverageJson, x.PendingTranscript,
+                    x.Samples / (double)NoteAsrPlan.SampleRate);
+            var visibleTranscript = transcript is null || sentences is null
+                ? transcript : NoteAsrTranscriptProjection.EffectiveText(x);
+            var visiblePendingTranscript = x.PendingTranscript is null
+                ? null : NoteAsrTranscriptProjection.EffectivePendingText(x);
+            return new NoteAsrSegmentDto(x.Index, x.RecordingId, x.RecordingSegment,
+                x.ChunkIndex, x.FileIndex, x.Path, x.Sha256, x.SourceOffset, x.RecordingOffset, x.TimelineOffset, x.Samples, status,
+                visibleTranscript, FlattenAttempts(x.Attempts).Select(a => new NoteAsrAttemptDto(a.RequestId, a.LogId, a.Status, a.ErrorMessage,
+                    a.EvidenceId, ProviderAudioSha256: a.ProviderAudioSha256,
+                    DecoderVersion: a.DecoderVersion, ProviderAudioFormat: a.ProviderAudioFormat)).ToArray(),
+                x.NoContentMarked ? null : x.DisplayedEvidenceId ?? proof?.Id,
+                x.NoContentMarked ? null : x.DisplayedReceiptKind ?? proof?.ReceiptKind,
+                x.NoContentMarked ? null : x.DisplayedProviderHandle ?? proof?.ProviderHandle,
+                x.NoContentMarked ? null : x.DisplayedCoverageJson ?? proof?.CoverageJson,
+                NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,
+                x.ProviderAudioFormat, x.TranscriptManuallyModified, visiblePendingTranscript,
+                x.NoContentMarked, x.NoContentPreviousTranscript is not null,
+                retry?.Request.TaskId, retryStatus, retry?.Steps[0].Current.ErrorMessage,
+                x.AwaitingExplicitRetranscription, adopted?.Request.Consent,
+                adopted?.ExecutionMode, adopted?.Route, sentences, x.SentenceTimelineIssue,
+                x.SentenceTimelineHasGaps, x.SentenceTimelineHasOverlaps,
+                NoteAsrTranscriptProjection.SpeakersFor(state), x.TranscriptManuallyCleared, pendingSentences,
+                x.TranscriptEditSessionId is not null &&
+                    x.TranscriptEditSessionExpiresAt > DateTimeOffset.UtcNow,
+                x.PendingTranscriptSentenceIssue, pendingTimeline?.HasGaps ?? false,
+                pendingTimeline?.HasOverlaps ?? false,
+                x.DisplayedTranscript is null && x.TranscriptSentenceResultId is null &&
+                    x.MachineTranscript is null ? null : NoteAsrTranscriptProjection.ResultIdentity(x));
+        }).ToArray());
     }
+    private static string SegmentRetryStatus(NoteAsrState state)
+    {
+        var status = state.Steps[0].Current.Status;
+        return state.StopRequested && status is "Queued" or "Running" ? "Cancelled" : status;
+    }
+
     public async Task<NoteAsrTaskDto> StopAsync(Guid id, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
@@ -260,7 +323,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 .Select(x => x.Id)
                 .ToArrayAsync(lockedCt);
             foreach (var attemptId in attemptIds)
-                await routing.StopAttemptForOwnerAsync(owner, attemptId, lockedCt);
+                await routing.StopAttemptForOwnerLockedAsync(owner, id, attemptId, lockedCt);
             return Describe(updated, canonicalId);
         }, ct);
     }
@@ -284,7 +347,1429 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             attemptId, NoteAsrRouteConsentGuard.NonCanonicalMessage, ct);
     }
 
-    public async Task<NoteAsrTaskDto> RetryAsync(Guid id, RetryNoteAsrRequest request, CancellationToken ct)
+    public Task<NoteAsrTaskDto> RetryAsync(Guid id, RetryNoteAsrRequest request, CancellationToken ct) =>
+        RetryCoreAsync(id, request, allowSucceeded: false, ct);
+
+    public async Task<NoteAsrTaskDto> RetranscribeSegmentAsync(Guid id, int segmentIndex,
+        RetryNoteAsrRequest request, CancellationToken ct)
+    {
+        if (request.SegmentIndexes is not { Count: 1 } || request.SegmentIndexes[0] != segmentIndex)
+            throw new DomainException(40001, "单片重新转写只能提交当前片段");
+        return await RetranscribeAsChildAsync(id, segmentIndex, request, ct);
+    }
+
+    private async Task<NoteAsrTaskDto> RetranscribeAsChildAsync(Guid sourceTaskId, int segmentIndex,
+        RetryNoteAsrRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        if (request.ExpectedUserId != owner || request.RetryId == Guid.Empty)
+            throw new DomainException(40301, "账号或操作标识无效");
+        if (sourceTaskId == request.RetryId)
+            throw new DomainException(40001, "单片重新转写必须使用新的任务标识");
+        var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(new
+        {
+            sourceTaskId, segmentIndex, request.Consent, request.Route, request.AcknowledgePossibleDuplicateCharge
+        }));
+        var retry = new NoteAsrSegmentRetry(segmentIndex, request.ExpectedRevision, fingerprint);
+        var source = await tasks.ReadAsync(owner, sourceTaskId, ct);
+        var sourceStep = GetStep(source, segmentIndex);
+        await RequireActiveNoteAsync(owner, source.NoteId, "重新转写", ct);
+        var existing = await TryReadTaskAsync(owner, request.RetryId, ct);
+        if (existing is not null)
+        {
+            if (existing.Request.ParentTaskId != sourceTaskId ||
+                existing.SegmentRetry is not { } binding || binding.Fingerprint != fingerprint)
+                throw new DomainException(40901, "操作标识已绑定另一任务，原记录保留");
+            return await StartCoreAsync(owner, existing.Request, allowChain: true, ct, binding);
+        }
+        var adopted = sourceStep.AdoptedSegmentRetryTaskId is { } adoptedId
+            ? await TryReadTaskAsync(owner, adoptedId, ct) ?? source : source;
+        var route = request.Route ?? adopted.Request.Route ?? (adopted.Route is { } routeName
+            ? new NoteAsrRouteConsent(routeName, adopted.RouteConfigRevision, adopted.RouteConsentVersion,
+                true, adopted.ExecutionMode ?? NoteAsrExecutionMode.Realtime)
+            : null);
+        var consent = request.Consent ?? adopted.Request.Consent;
+        if ((route is null || NoteAsrRoute.IsCloud(route.Route)) &&
+            (!request.AcknowledgePossibleDuplicateCharge || consent?.Confirmed != true))
+            throw new DomainException(40001, "云端单片重转需确认目标与可能计费");
+        if (route?.ExecutionMode == NoteAsrExecutionMode.Batch &&
+            !configuration.GetValue<bool>("NativeNotes:Batch:AllowUnverifiedAudioBatch"))
+            throw new DomainException(40901, "管理员尚未启用 Batch 音频转写");
+        var childRequest = new StartNoteAsrRequest(request.RetryId, owner, source.Request.VersionId,
+            route?.Route == NoteAsrRoute.Local ? null : consent, source.Request.Language, route,
+            sourceTaskId, "segment-retranscription");
+        return await StartCoreAsync(owner, childRequest, allowChain: true, ct, retry);
+    }
+
+    private async Task<NoteAsrState?> TryReadTaskAsync(Guid owner, Guid taskId, CancellationToken ct)
+    {
+        try { return await tasks.ReadAsync(owner, taskId, ct); }
+        catch (DomainException error) when (error.ErrorCode == 40401) { return null; }
+    }
+
+    public async Task<NoteAsrTaskDto> MarkNoContentAsync(Guid id, int segmentIndex,
+        NoteAsrSegmentDispositionRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "标记片段", ct);
+        return await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("no-content", segmentIndex);
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out var replay))
+            {
+                await PropagateSegmentDispositionToDescendantsLockedAsync(owner, replay, segmentIndex, lockedCt);
+                return Describe(replay);
+            }
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            if (step.TranscriptEditSessionId is not null &&
+                step.TranscriptEditSessionExpiresAt > DateTimeOffset.UtcNow)
+                throw new DomainException(40901, "请先完成当前文字编辑，再标记片段无内容");
+            if (step.NoContentMarked)
+                throw new DomainException(40901, "本片已标记为无内容，请刷新后核对");
+            await using (await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt))
+            {
+                await EnsureCurrentTranscriptAsync(owner, current, step, lockedCt);
+                var previousTranscript = step.DisplayedTranscript;
+                step.NoContentPreviousEvidenceId = step.DisplayedEvidenceId ?? step.Current.EvidenceId;
+                step.NoContentPreviousLogId = step.DisplayedLogId ?? step.Current.LogId;
+                step.NoContentPreviousTranscriptState = NoteAsrTranscriptProjection.Capture(step);
+                step.NoContentPreviousTranscript = previousTranscript;
+                step.NoContentPreviousStatus = step.Current.Status;
+                step.NoContentPreviousError = step.Current.ErrorMessage;
+                step.NoContentPreviousTranscriptManuallyModified = step.TranscriptManuallyModified;
+                step.NoContentPreviousTranscriptManuallyCleared = step.TranscriptManuallyCleared;
+                step.NoContentPreviousTranscriptSentences = NoteAsrTranscriptProjection.Clone(step.TranscriptSentences);
+                step.NoContentPreviousSentenceTimelineIssue = step.SentenceTimelineIssue;
+                step.NoContentPreviousSpeakerManuallyModified = step.SpeakerManuallyModified;
+                step.TranscriptEditSessionId = null;
+                step.TranscriptEditSessionExpiresAt = null;
+                if (NoteAsrTaskStore.CloudPipeline(current) &&
+                    step.Current.Status is ("Queued" or "Running" or "Unknown") &&
+                    !step.NoContentPendingRequestIds.Contains(step.Current.RequestId))
+                    step.NoContentPendingRequestIds.Add(step.Current.RequestId);
+                step.NoContentMarked = true;
+                step.NoContentOperationId = request.OperationId;
+                step.NoContentOriginTaskId = current.Request.TaskId;
+                step.NoContentOriginOperationId = request.OperationId;
+                step.LastDispositionOperationId = request.OperationId;
+                step.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+                step.ExecutionEpoch = Guid.NewGuid();
+                current.SegmentOperations[request.OperationId] = fingerprint;
+                current.CompletionAcknowledged = current.Steps.All(IsProcessed);
+                current = await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+            }
+            await PropagateSegmentDispositionToDescendantsLockedAsync(owner, current, segmentIndex, lockedCt);
+            return Describe(current);
+        }, ct);
+    }
+
+    public async Task<NoteAsrTaskDto> RestoreNoContentAsync(Guid id, int segmentIndex,
+        NoteAsrSegmentDispositionRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "撤销无内容标记", ct);
+        return await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("restore-no-content", segmentIndex);
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out var replay))
+            {
+                await PropagateSegmentDispositionToDescendantsLockedAsync(owner, replay, segmentIndex, lockedCt);
+                return Describe(replay);
+            }
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            if (!step.NoContentMarked) return Describe(current);
+            await using (await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt))
+            {
+                step.NoContentOriginTaskId ??= current.Request.TaskId;
+                step.NoContentOriginOperationId ??= step.NoContentOperationId;
+                step.NoContentMarked = false;
+                step.NoContentOperationId = null;
+                step.LastDispositionOperationId = request.OperationId;
+                if (step.NoContentPreviousTranscriptState is { } snapshot)
+                    NoteAsrTranscriptProjection.Restore(step, snapshot);
+                else
+                {
+                    step.DisplayedTranscript = step.NoContentPreviousTranscript;
+                    step.DisplayedEvidenceId = step.NoContentPreviousEvidenceId;
+                    step.DisplayedLogId = step.NoContentPreviousLogId;
+                    step.TranscriptManuallyModified = step.NoContentPreviousTranscriptManuallyModified;
+                    step.TranscriptManuallyCleared = step.NoContentPreviousTranscriptManuallyCleared;
+                    step.TranscriptSentences = NoteAsrTranscriptProjection.Clone(step.NoContentPreviousTranscriptSentences);
+                    step.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(step.NoContentPreviousTranscriptSentences);
+                    step.SentenceTimelineIssue = step.NoContentPreviousSentenceTimelineIssue;
+                    step.SpeakerManuallyModified = step.NoContentPreviousSpeakerManuallyModified;
+                }
+                var hasTranscript = step.NoContentPreviousTranscriptState?.DisplayedTranscript is not null ||
+                    step.NoContentPreviousTranscriptState is null && step.NoContentPreviousTranscript is not null;
+                step.AwaitingExplicitRetranscription = !hasTranscript;
+                // Keep the original receipt identity and the separate disposition in history.
+                var previous = step.Attempts.Last(x => x.Status != "NoContent");
+                step.Attempts.Add(new NoteAsrAttempt
+                {
+                    RequestId = previous.RequestId, LogId = previous.LogId, EvidenceId = previous.EvidenceId,
+                    Status = hasTranscript ? "Succeeded" : "Incomplete",
+                    ErrorMessage = hasTranscript ? null : "已撤销无内容标记，请手动重新转写本片"
+                });
+                step.ExecutionEpoch = Guid.NewGuid();
+                current.SegmentOperations[request.OperationId] = fingerprint;
+                current.CompletionAcknowledged = current.Steps.All(IsProcessed);
+                current = await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+            }
+            await PropagateSegmentDispositionToDescendantsLockedAsync(owner, current, segmentIndex, lockedCt);
+            return Describe(current);
+        }, ct);
+    }
+
+    private async Task PropagateSegmentDispositionToDescendantsLockedAsync(Guid owner,
+        NoteAsrState source, int sourceIndex, CancellationToken ct)
+    {
+        var candidates = new Dictionary<Guid, NoteAsrState>();
+        foreach (var (_, candidateTaskId) in tasks.Enumerate(owner))
+        {
+            if (candidateTaskId == source.Request.TaskId)
+                continue;
+
+            var candidate = await TryReadTaskAsync(owner, candidateTaskId, ct);
+            if (candidate is not null) candidates[candidateTaskId] = candidate;
+        }
+
+        var indexes = new Dictionary<Guid, int> { [source.Request.TaskId] = sourceIndex };
+        var descendants = new List<(Guid TaskId, int StepIndex)>();
+        while (true)
+        {
+            var added = false;
+            foreach (var candidate in candidates.Values)
+            {
+                if (candidate.Request.ParentTaskId is not { } parentId ||
+                    !indexes.TryGetValue(parentId, out var parentIndex) ||
+                    indexes.ContainsKey(candidate.Request.TaskId))
+                    continue;
+
+                NoteAsrState parent;
+                if (parentId == source.Request.TaskId)
+                    parent = source;
+                else if (!candidates.TryGetValue(parentId, out var parentCandidate))
+                    continue;
+                else
+                    parent = parentCandidate;
+                var targetIndex = candidate.SegmentRetry is { } retry
+                    ? retry.SourceIndex == parentIndex && candidate.Steps.Count == 1 ? 0 : -1
+                    : FindMatchingStep(parent, candidate, parentIndex);
+                if (targetIndex < 0 || targetIndex >= candidate.Steps.Count ||
+                    parentIndex < 0 || parentIndex >= parent.Steps.Count ||
+                    !parent.Steps[parentIndex].SameAudio(candidate.Steps[targetIndex]))
+                    continue;
+
+                indexes[candidate.Request.TaskId] = targetIndex;
+                descendants.Add((candidate.Request.TaskId, targetIndex));
+                added = true;
+            }
+            if (!added) break;
+        }
+
+        var sourceStep = source.Steps[sourceIndex];
+        foreach (var (taskId, stepIndex) in descendants)
+        {
+            await tasks.UpdateLockedAsync(owner, taskId, state =>
+            {
+                var step = state.Steps[stepIndex];
+                if (!step.SameAudio(sourceStep)) return;
+                var inheritedDisposition = HasInheritedNoContentDisposition(state, step, source, sourceStep,
+                    sourceIndex);
+                if (sourceStep.NoContentMarked)
+                {
+                    if (step.NoContentMarked && !inheritedDisposition) return;
+                    CopyNoContentToDescendant(step, source.Request.TaskId, sourceStep,
+                        NoteAsrTaskStore.CloudPipeline(state));
+                }
+                else if (step.NoContentMarked && inheritedDisposition)
+                {
+                    RestoreNoContentInDescendant(step, source.Request.TaskId, sourceStep);
+                }
+                state.CompletionAcknowledged = state.Steps.All(IsProcessed);
+            }, ct);
+        }
+    }
+
+    private static int FindMatchingStep(NoteAsrState parent, NoteAsrState candidate, int parentIndex)
+    {
+        if (parentIndex < 0 || parentIndex >= parent.Steps.Count) return -1;
+        if (parentIndex < candidate.Steps.Count &&
+            parent.Steps[parentIndex].SameAudio(candidate.Steps[parentIndex]))
+            return parentIndex;
+
+        var matches = candidate.Steps.Select((step, index) => (step, index))
+            .Where(item => parent.Steps[parentIndex].SameAudio(item.step)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0].index : -1;
+    }
+
+    private static bool HasInheritedNoContentDisposition(NoteAsrState targetState, NoteAsrStep target,
+        NoteAsrState source, NoteAsrStep sourceStep, int sourceIndex)
+    {
+        var originTaskId = sourceStep.NoContentOriginTaskId ?? source.Request.TaskId;
+        var originOperationId = sourceStep.NoContentOriginOperationId ?? sourceStep.NoContentOperationId;
+        if (target.NoContentOriginTaskId == originTaskId &&
+            target.NoContentOriginOperationId == originOperationId)
+            return true;
+
+        // Older task files do not have origin fields. Recognize their direct-parent inheritance
+        // through the parent's operation ledger while they are upgraded by this propagation. A
+        // matching operation id in the child's own ledger belongs to that task and remains local.
+        return target.NoContentOriginTaskId is null && target.NoContentOperationId is { } operationId &&
+            !targetState.SegmentOperations.ContainsKey(operationId) &&
+            source.SegmentOperations.TryGetValue(operationId, out var fingerprint) &&
+            fingerprint == SegmentOperationFingerprint("no-content", sourceIndex);
+    }
+
+    private static void CopyNoContentToDescendant(NoteAsrStep target, Guid sourceTaskId, NoteAsrStep source,
+        bool trackPendingRequest)
+    {
+        if (!target.NoContentMarked)
+        {
+            if (trackPendingRequest && target.Current.Status is ("Queued" or "Running" or "Unknown") &&
+                !target.NoContentPendingRequestIds.Contains(target.Current.RequestId))
+                target.NoContentPendingRequestIds.Add(target.Current.RequestId);
+            target.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+        }
+        target.NoContentMarked = true;
+        target.NoContentOperationId = source.NoContentOperationId;
+        target.NoContentOriginTaskId = source.NoContentOriginTaskId ?? sourceTaskId;
+        target.NoContentOriginOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
+        target.LastDispositionOperationId = source.LastDispositionOperationId;
+        target.NoContentPreviousTranscript = source.NoContentPreviousTranscript;
+        target.NoContentPreviousEvidenceId = source.NoContentPreviousEvidenceId;
+        target.NoContentPreviousLogId = source.NoContentPreviousLogId;
+        target.NoContentPreviousStatus = source.NoContentPreviousStatus;
+        target.NoContentPreviousError = source.NoContentPreviousError;
+        target.NoContentPreviousTranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+        target.NoContentPreviousTranscriptManuallyCleared = source.NoContentPreviousTranscriptManuallyCleared;
+        target.NoContentPreviousTranscriptState = source.NoContentPreviousTranscriptState is { } snapshot
+            ? NoteAsrTranscriptProjection.CloneSnapshot(snapshot) : null;
+        target.NoContentPreviousTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+            source.NoContentPreviousTranscriptSentences);
+        target.NoContentPreviousSentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+        target.NoContentPreviousSpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+        target.ExecutionEpoch = source.ExecutionEpoch;
+        if (target.NoContentPreviousTranscriptState is { } restoredSnapshot)
+            NoteAsrTranscriptProjection.Restore(target, restoredSnapshot);
+        else
+        {
+            target.DisplayedTranscript = source.NoContentPreviousTranscript;
+            target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+            target.DisplayedLogId = source.NoContentPreviousLogId;
+            target.DisplayedReceiptKind = source.DisplayedReceiptKind;
+            target.DisplayedProviderHandle = source.DisplayedProviderHandle;
+            target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+            target.TranscriptSentences = NoteAsrTranscriptProjection.Clone(source.NoContentPreviousTranscriptSentences);
+            target.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(source.NoContentPreviousTranscriptSentences);
+            target.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+            target.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+        }
+        target.Current.Status = "NoContent";
+        target.Current.ErrorMessage = null;
+    }
+
+    private static void RestoreNoContentInDescendant(NoteAsrStep target, Guid sourceTaskId, NoteAsrStep source)
+    {
+        if (!target.NoContentMarked) return;
+        var transcript = source.NoContentPreviousTranscript;
+        var hasTranscript = transcript is not null;
+        var previous = target.Attempts.LastOrDefault(x => x.Status != "NoContent");
+        target.NoContentOriginTaskId ??= source.NoContentOriginTaskId ?? sourceTaskId;
+        target.NoContentOriginOperationId ??= source.NoContentOriginOperationId ?? target.NoContentOperationId;
+        target.NoContentMarked = false;
+        target.NoContentOperationId = null;
+        target.LastDispositionOperationId = source.LastDispositionOperationId;
+        if (source.NoContentPreviousTranscriptState is { } snapshot)
+            NoteAsrTranscriptProjection.Restore(target, snapshot);
+        else
+        {
+            target.DisplayedTranscript = transcript;
+            target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+            target.DisplayedLogId = source.NoContentPreviousLogId;
+            target.DisplayedReceiptKind = source.DisplayedReceiptKind;
+            target.DisplayedProviderHandle = source.DisplayedProviderHandle;
+            target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+            target.TranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+            target.TranscriptManuallyCleared = source.NoContentPreviousTranscriptManuallyCleared;
+            target.TranscriptSentences = NoteAsrTranscriptProjection.Clone(source.NoContentPreviousTranscriptSentences);
+            target.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(source.NoContentPreviousTranscriptSentences);
+            target.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+            target.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+        }
+        target.AwaitingExplicitRetranscription = !hasTranscript;
+        target.ExecutionEpoch = source.ExecutionEpoch;
+        target.Attempts.Add(new NoteAsrAttempt
+        {
+            RequestId = previous?.RequestId ?? Guid.NewGuid(),
+            LogId = source.NoContentPreviousLogId,
+            EvidenceId = source.NoContentPreviousEvidenceId,
+            Status = hasTranscript ? "Succeeded" : "Incomplete",
+            ErrorMessage = hasTranscript ? null : "已撤销无内容标记，请手动重新转写本片"
+        });
+    }
+
+    public async Task<NoteAsrTaskDto> EditSegmentTranscriptAsync(Guid id, int segmentIndex,
+        NoteAsrSegmentTranscriptRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (request.Transcript is null || request.Transcript.Length > 2_000_000)
+            throw new DomainException(40001, "转写文字长度无效");
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "修改转写", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("transcript", segmentIndex,
+                NoteMaterialManifestValidator.Hash(request.Transcript) + ":" +
+                request.EditSessionId?.ToString("N"));
+            var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                current.NoteId, lockedCt);
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            await EnsureCurrentTranscriptAsync(owner, current, step, lockedCt);
+            RequireEditableTranscript(step, request.EditSessionId);
+            var before = NoteAsrTranscriptProjection.CaptureEditValue(step);
+            step.MachineTranscript ??= "";
+            NoteAsrTranscriptProjection.TrySetWholeText(step, request.Transcript);
+            RefreshTranscriptEditLease(step, request.EditSessionId);
+            step.LastDispositionOperationId = request.OperationId;
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            var after = NoteAsrTranscriptProjection.CaptureEditValue(step);
+            return await SaveTranscriptEditWithHistoryLockedAsync(current, step, before, after,
+                null, request.EditSessionId, request.OperationId, fingerprint, history, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> EditSegmentSentenceAsync(Guid id, int segmentIndex,
+        string sentenceId, NoteAsrSegmentSentenceRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (string.IsNullOrWhiteSpace(sentenceId) || request.Text is null || request.Text.Length > 500_000)
+            throw new DomainException(40001, "句子标识或文字无效");
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "修改转写句子", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("transcript-sentence", segmentIndex,
+                sentenceId + ":" + NoteMaterialManifestValidator.Hash(request.Text) + ":" +
+                request.EditSessionId?.ToString("N"));
+            var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                current.NoteId, lockedCt);
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            await EnsureCurrentTranscriptAsync(owner, current, step, lockedCt);
+            RequireEditableTranscript(step, request.EditSessionId);
+            var before = NoteAsrTranscriptProjection.CaptureEditValue(step);
+            if (!NoteAsrTranscriptProjection.TrySetSentence(step, sentenceId, request.Text))
+                throw new DomainException(40901, "句子已变化或没有可用句级结构，请刷新后编辑整片文字");
+            RefreshTranscriptEditLease(step, request.EditSessionId);
+            step.LastDispositionOperationId = request.OperationId;
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            var after = NoteAsrTranscriptProjection.CaptureEditValue(step);
+            return await SaveTranscriptEditWithHistoryLockedAsync(current, step, before, after,
+                sentenceId, request.EditSessionId, request.OperationId, fingerprint, history, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> BeginTranscriptEditAsync(Guid id, int segmentIndex,
+        NoteAsrTranscriptEditSessionRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (request.SessionId == Guid.Empty) throw new DomainException(40001, "编辑会话标识无效");
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "修改转写", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("transcript-edit-begin", segmentIndex,
+                request.SessionId.ToString("D"));
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            await EnsureCurrentTranscriptAsync(owner, current, step, lockedCt);
+            if (step.NoContentMarked ||
+                step.Current.Status != "Succeeded" && step.DisplayedTranscript is null)
+                throw new DomainException(40901, "当前片段没有可编辑的转写文字");
+            if (step.TranscriptEditSessionId is { } activeSession && activeSession != request.SessionId &&
+                step.TranscriptEditSessionExpiresAt > DateTimeOffset.UtcNow)
+                throw new DomainException(40901, "本片正在另一设备中编辑");
+            step.TranscriptEditSessionId = request.SessionId;
+            step.TranscriptEditSessionExpiresAt = DateTimeOffset.UtcNow.AddMinutes(20);
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> RenewTranscriptEditAsync(Guid id, int segmentIndex,
+        Guid sessionId, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        if (sessionId == Guid.Empty) throw new DomainException(40001, "编辑会话标识无效");
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "继续修改转写", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var step = GetStep(current, segmentIndex);
+            if (step.TranscriptEditSessionId != sessionId ||
+                step.TranscriptEditSessionExpiresAt <= DateTimeOffset.UtcNow)
+                throw new DomainException(40901, "转写编辑会话已结束，请重新打开编辑");
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            step.TranscriptEditSessionExpiresAt = DateTimeOffset.UtcNow.AddMinutes(20);
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> EndTranscriptEditAsync(Guid id, int segmentIndex,
+        NoteAsrTranscriptEditSessionRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (request.SessionId == Guid.Empty) throw new DomainException(40001, "编辑会话标识无效");
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "结束转写编辑", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("transcript-edit-end", segmentIndex,
+                request.SessionId.ToString("D"));
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            if (step.TranscriptEditSessionId != request.SessionId)
+                throw new DomainException(40901, "转写编辑会话已变化，请刷新后核对");
+            step.TranscriptEditSessionId = null;
+            step.TranscriptEditSessionExpiresAt = null;
+            if (!step.TranscriptManuallyModified && !step.TranscriptManuallyCleared &&
+                !step.SpeakerManuallyModified && step.PendingTranscript is { } pending)
+                step.AdoptTranscript(pending, step.PendingTranscriptCoverageJson,
+                    step.PendingTranscriptResultId, step.PendingTranscriptSourceRequestId,
+                    step.PendingTranscriptEvidenceId, step.PendingTranscriptLogId,
+                    step.PendingTranscriptReceiptKind, step.PendingTranscriptProviderHandle);
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    private static void RequireEditableTranscript(NoteAsrStep step, Guid? editSessionId)
+    {
+        if (step.NoContentMarked ||
+            step.Current.Status != "Succeeded" && step.DisplayedTranscript is null)
+            throw new DomainException(40901, "当前片段没有可编辑的转写文字");
+        if (step.TranscriptEditSessionId is { } activeSession &&
+            step.TranscriptEditSessionExpiresAt > DateTimeOffset.UtcNow &&
+            editSessionId != activeSession)
+            throw new DomainException(40901, "本片正在另一设备中编辑");
+        if (editSessionId is { } suppliedSession &&
+            (step.TranscriptEditSessionId != suppliedSession ||
+             step.TranscriptEditSessionExpiresAt <= DateTimeOffset.UtcNow))
+            throw new DomainException(40901, "转写编辑会话已结束，请刷新后重新编辑");
+    }
+
+    private static void RefreshTranscriptEditLease(NoteAsrStep step, Guid? editSessionId)
+    {
+        if (editSessionId is not { } sessionId || step.TranscriptEditSessionId != sessionId) return;
+        step.TranscriptEditSessionExpiresAt = DateTimeOffset.UtcNow.AddMinutes(20);
+    }
+
+    public async Task<NoteAsrTranscriptHistoryDto> TranscriptEditHistoryAsync(Guid id,
+        CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "读取转写编辑历史", ct);
+        var history = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var currentState = await tasks.ReadAsync(owner, id, lockedCt);
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, currentState.NoteId, lockedCt);
+            var current = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                currentState.NoteId, lockedCt);
+            if (current.Revision == Guid.Empty)
+                await tasks.SaveTranscriptEditHistoryLockedAsync(current, lockedCt);
+            return current;
+        }, ct);
+        return DescribeTranscriptEditHistory(history);
+    }
+
+    public Task<NoteAsrTranscriptHistoryDto> UndoTranscriptEditAsync(Guid id,
+        NoteAsrTranscriptHistoryOperationRequest request, CancellationToken ct) =>
+        ApplyTranscriptEditHistoryAsync(id, request, redo: false, ct);
+
+    public Task<NoteAsrTranscriptHistoryDto> RedoTranscriptEditAsync(Guid id,
+        NoteAsrTranscriptHistoryOperationRequest request, CancellationToken ct) =>
+        ApplyTranscriptEditHistoryAsync(id, request, redo: true, ct);
+
+    private async Task<NoteAsrTranscriptHistoryDto> ApplyTranscriptEditHistoryAsync(Guid id,
+        NoteAsrTranscriptHistoryOperationRequest request, bool redo, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (request.ExpectedHistoryRevision == Guid.Empty)
+            throw new DomainException(40001, "文字编辑历史版本无效");
+        var initial = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, initial.NoteId, redo ? "重做转写修改" : "撤销转写修改", ct);
+
+        return await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                current.NoteId, lockedCt);
+            var action = redo ? "redo" : "undo";
+            var fingerprint = SegmentOperationFingerprint("transcript-history-" + action, -1,
+                request.ExpectedHistoryRevision.ToString("N"));
+            if (history.OperationReceipts.TryGetValue(request.OperationId, out var receipt))
+            {
+                if (!string.Equals(receipt, fingerprint, StringComparison.Ordinal))
+                    throw new DomainException(40901, "操作标识已绑定另一项文字历史操作");
+                return DescribeTranscriptEditHistory(history);
+            }
+            if (history.Revision != request.ExpectedHistoryRevision)
+                throw new DomainException(40901, "同篇笔记的文字已在另一处修改，请刷新后核对");
+
+            var sourceStack = redo ? history.RedoStack : history.UndoStack;
+            if (sourceStack.Count == 0)
+                throw new DomainException(40901, redo ? "没有可重做的转写修改" : "没有可撤销的转写修改");
+            var entry = sourceStack[^1];
+            var target = await tasks.ReadAsync(owner, entry.TaskId, lockedCt);
+            if (target.NoteId != current.NoteId)
+                throw new InvalidDataException("Transcript edit history points to another note");
+            var step = GetStep(target, entry.SegmentIndex);
+            var expectedValue = redo ? entry.Before : entry.After;
+            var nextValue = redo ? entry.After : entry.Before;
+            var currentValue = NoteAsrTranscriptProjection.CaptureEditValue(step);
+            if (step.NoContentMarked ||
+                NoteAsrTranscriptProjection.ResultIdentity(step) != entry.ResultIdentity ||
+                !NoteAsrTranscriptProjection.SameEditValue(currentValue, expectedValue))
+            {
+                history.UndoStack.RemoveAll(item => item.Id == entry.Id);
+                history.RedoStack.RemoveAll(item => item.Id == entry.Id);
+                await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+                throw new DomainException(40901, "当前转写结果已变化，旧文字历史已清除，请刷新后继续");
+            }
+
+            history.Pending.Add(new NoteAsrTranscriptEditHistoryPending
+            {
+                OperationId = request.OperationId,
+                Fingerprint = fingerprint,
+                Action = action,
+                Entry = entry,
+                EntryId = entry.Id
+            });
+            await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+
+            NoteAsrTranscriptProjection.RestoreEditValue(step, nextValue);
+            step.LastDispositionOperationId = request.OperationId;
+            target.SegmentOperations[request.OperationId] = fingerprint;
+            await tasks.SaveCheckpointLockedAsync(target, lockedCt);
+            history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                current.NoteId, lockedCt);
+            return DescribeTranscriptEditHistory(history);
+        }, ct);
+    }
+
+    private async Task<NoteAsrState> SaveTranscriptEditWithHistoryLockedAsync(NoteAsrState current,
+        NoteAsrStep step, NoteAsrTranscriptEditValue before, NoteAsrTranscriptEditValue after,
+        string? sentenceId, Guid? editSessionId, Guid operationId, string fingerprint,
+        NoteAsrTranscriptEditHistory history, CancellationToken ct)
+    {
+        if (NoteAsrTranscriptProjection.SameEditValue(before, after))
+            return await tasks.SaveCheckpointLockedAsync(current, ct);
+
+        var resultIdentity = NoteAsrTranscriptProjection.ResultIdentity(step);
+        var entry = new NoteAsrTranscriptEditHistoryEntry
+        {
+            TaskId = current.Request.TaskId,
+            SegmentIndex = step.Index,
+            SentenceId = sentenceId,
+            EditSessionId = editSessionId,
+            ResultIdentity = resultIdentity,
+            Before = before,
+            After = after,
+            LastOperationId = operationId
+        };
+        var previous = history.UndoStack.LastOrDefault();
+        var coalesceEntryId = editSessionId is { } sessionId && previous is not null &&
+            previous.EditSessionId == sessionId && previous.TaskId == entry.TaskId &&
+            previous.SegmentIndex == entry.SegmentIndex && previous.SentenceId == entry.SentenceId &&
+            previous.ResultIdentity == resultIdentity
+                ? previous.Id : (Guid?)null;
+        history.Pending.Add(new NoteAsrTranscriptEditHistoryPending
+        {
+            OperationId = operationId,
+            Fingerprint = fingerprint,
+            Action = "edit",
+            Entry = entry,
+            CoalesceEntryId = coalesceEntryId
+        });
+        await tasks.SaveTranscriptEditHistoryLockedAsync(history, ct);
+
+        var saved = await tasks.SaveCheckpointLockedAsync(current, ct);
+        history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(current.Owner,
+            current.NoteId, ct);
+        return saved;
+    }
+
+    private async Task<NoteAsrTranscriptEditHistory> ReadAndReconcileTranscriptEditHistoryLockedAsync(
+        Guid owner, Guid noteId, CancellationToken ct)
+    {
+        var history = await tasks.ReadTranscriptEditHistoryLockedAsync(owner, noteId, ct);
+        if (history.Pending.Count == 0) return history;
+
+        var changed = false;
+        var taskIds = await tasks.ListForNoteLockedAsync(owner, noteId, ct);
+        foreach (var pending in history.Pending.ToArray())
+        {
+            var taskId = pending.Entry?.TaskId ?? history.UndoStack.Concat(history.RedoStack)
+                .SingleOrDefault(entry => entry.Id == pending.EntryId)?.TaskId;
+            if (taskId is null || !taskIds.Contains(taskId.Value))
+            {
+                history.Pending.Remove(pending);
+                changed = true;
+                continue;
+            }
+
+            var task = await tasks.ReadAsync(owner, taskId.Value, ct);
+            if (!task.SegmentOperations.TryGetValue(pending.OperationId, out var recordedFingerprint))
+            {
+                history.Pending.Remove(pending);
+                changed = true;
+                continue;
+            }
+            if (!string.Equals(recordedFingerprint, pending.Fingerprint, StringComparison.Ordinal))
+                throw new DomainException(40901, "操作标识已绑定另一项文字编辑");
+
+            CompleteTranscriptEditHistoryMutation(history, pending);
+            changed = true;
+        }
+
+        if (changed) await tasks.SaveTranscriptEditHistoryLockedAsync(history, ct);
+        return history;
+    }
+
+    private static void CompleteTranscriptEditHistoryMutation(NoteAsrTranscriptEditHistory history,
+        NoteAsrTranscriptEditHistoryPending pending)
+    {
+        history.Pending.Remove(pending);
+        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
+        if (pending.Action == "edit" && pending.Entry is { } newEntry)
+        {
+            var coalesced = pending.CoalesceEntryId is { } entryId
+                ? history.UndoStack.SingleOrDefault(entry => entry.Id == entryId) : null;
+            if (coalesced is null)
+                history.UndoStack.Add(newEntry);
+            else
+            {
+                coalesced.After = newEntry.After;
+                coalesced.LastOperationId = newEntry.LastOperationId;
+                coalesced.UpdatedAt = DateTimeOffset.UtcNow;
+                if (NoteAsrTranscriptProjection.SameEditValue(coalesced.Before, coalesced.After))
+                    history.UndoStack.Remove(coalesced);
+            }
+            history.RedoStack.Clear();
+        }
+        else if (pending.Action == "undo" && pending.EntryId is { } undoId &&
+            history.UndoStack.LastOrDefault()?.Id == undoId)
+        {
+            history.UndoStack.RemoveAt(history.UndoStack.Count - 1);
+            if (pending.Entry is not { } entry)
+                throw new InvalidDataException("Transcript history undo entry is missing");
+            if (history.RedoStack.All(item => item.Id != undoId)) history.RedoStack.Add(entry);
+        }
+        else if (pending.Action == "redo" && pending.EntryId is { } redoId &&
+            history.RedoStack.LastOrDefault()?.Id == redoId)
+        {
+            history.RedoStack.RemoveAt(history.RedoStack.Count - 1);
+            history.UndoStack.Add(pending.Entry ?? throw new InvalidDataException(
+                "Transcript history redo entry is missing"));
+        }
+    }
+
+    private static NoteAsrTranscriptHistoryDto DescribeTranscriptEditHistory(
+        NoteAsrTranscriptEditHistory history) =>
+        new(history.Revision, history.UndoStack.Count > 0, history.RedoStack.Count > 0);
+
+    public async Task<NoteAsrTranscriptExportResult?> ExportTranscriptForVersionAsync(
+        Guid versionId, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var task = await tasks.TryReadInitialForVersionAsync(owner, versionId, ct);
+        if (task is null) return null;
+        return await ExportTranscriptAsync(task.Request.TaskId, ct);
+    }
+
+    public async Task<NoteAsrTranscriptExportResult> ExportTranscriptAsync(Guid id,
+        CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var state = await ReconcileAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "导出转写", ct);
+
+        var segments = new List<NoteAsrSegmentDto>();
+        var offset = 0;
+        while (true)
+        {
+            var page = await SegmentsAsync(id, offset, 20, ct);
+            segments.AddRange(page.Items);
+            offset += page.Items.Count;
+            if (offset >= page.Total || page.Items.Count == 0) break;
+        }
+
+        var speakers = segments.SelectMany(segment => segment.Speakers ?? [])
+            .GroupBy(speaker => speaker.SpeakerId).Select(group =>
+                new NoteAsrTranscriptExportSpeakerDto(group.Key, group.First().Name))
+            .OrderBy(speaker => speaker.SpeakerId).ToArray();
+        var exportedSegments = segments.Select(segment =>
+        {
+            var sentences = (segment.Sentences ?? []).Select(sentence =>
+                new NoteAsrTranscriptExportSentenceDto(
+                    sentence.Id, sentence.Ordinal,
+                    segment.RecordingOffsetSamples + (long)Math.Round(
+                        sentence.StartSeconds * NoteAsrPlan.SampleRate, MidpointRounding.AwayFromZero),
+                    segment.RecordingOffsetSamples + (long)Math.Round(
+                        sentence.EndSeconds * NoteAsrPlan.SampleRate, MidpointRounding.AwayFromZero),
+                    sentence.Text, sentence.ModelSpeaker, sentence.SpeakerId, sentence.SpeakerName,
+                    sentence.HasSpeakerOverride ? "manual" : sentence.ModelSpeaker is null ? "unlabeled" : "model",
+                    sentence.SourceRequestId, sentence.HasSpeakerOverride)).ToArray();
+            return new NoteAsrTranscriptExportSegmentDto(segment.Index, segment.RecordingId,
+                segment.RecordingOffsetSamples, segment.TimelineOffsetSamples, segment.Samples,
+                segment.Status, segment.Transcript, segment.TranscriptManuallyModified,
+                segment.TranscriptManuallyCleared, segment.SentenceTimelineIssue,
+                segment.SentenceTimelineHasGaps, segment.SentenceTimelineHasOverlaps,
+                segment.SourceSpans ?? [], sentences);
+        }).ToArray();
+        var transcript = new NoteAsrTranscriptExportDto(1, state.NoteId, state.Request.VersionId,
+            state.Request.TaskId, NoteAsrPlan.SampleRate, "recording-relative PCM samples", speakers,
+            exportedSegments);
+        return new(transcript, BuildTranscriptMarkdown(transcript));
+    }
+
+    private static string BuildTranscriptMarkdown(NoteAsrTranscriptExportDto transcript)
+    {
+        var builder = new StringBuilder();
+        builder.AppendLine("# 转写");
+        builder.AppendLine();
+        builder.AppendLine($"- 采样率：{transcript.SampleRate} Hz");
+        builder.AppendLine("- 时间基准：录音内 PCM 样本，句级位置为模型估算");
+        builder.AppendLine();
+        foreach (var segment in transcript.Segments)
+        {
+            var start = FormatSamples(segment.RecordingOffsetSamples, transcript.SampleRate);
+            var end = FormatSamples(segment.RecordingOffsetSamples + segment.Samples, transcript.SampleRate);
+            builder.AppendLine($"## 第 {segment.Index + 1} 片 · {start}–{end}");
+            if (segment.Status == "NoContent")
+            {
+                builder.AppendLine("（人工标记为无内容）");
+                builder.AppendLine();
+                continue;
+            }
+            if (segment.Sentences.Count == 0)
+            {
+                builder.AppendLine(string.IsNullOrWhiteSpace(segment.Transcript) ? "（暂无转写文字）" : segment.Transcript);
+            }
+            else
+            {
+                foreach (var sentence in segment.Sentences)
+                {
+                    var speaker = sentence.SpeakerName ?? sentence.ModelSpeaker ?? "未标注";
+                    var source = sentence.SpeakerSource == "manual" ? "人工" : "模型";
+                    builder.AppendLine($"- ≈{FormatSamples(sentence.RecordingStartSamplesEstimate, transcript.SampleRate)}–{FormatSamples(sentence.RecordingEndSamplesEstimate, transcript.SampleRate)} · {speaker}（{source}） {sentence.Text}");
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(segment.SentenceTimelineIssue))
+                builder.AppendLine($"\n> 句级定位回退：{segment.SentenceTimelineIssue}");
+            builder.AppendLine();
+        }
+        return builder.ToString();
+    }
+
+    private static string FormatSamples(long samples, int sampleRate)
+    {
+        var seconds = Math.Max(0, samples) / (double)Math.Max(1, sampleRate);
+        var minutes = (int)(seconds / 60);
+        return $"{minutes:00}:{seconds - minutes * 60:00.000}";
+    }
+
+    public async Task<NoteAsrSpeakersDto> SpeakersAsync(Guid id, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var reconciled = await ReconcileAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, reconciled.NoteId, "读取说话人", ct);
+        return await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var state = await tasks.ReadAsync(owner, id, lockedCt);
+            var speakerUsage = await tasks.ReadSpeakerUsageLockedAsync(owner, state.NoteId, lockedCt);
+            state.Speakers = CloneSpeakers(speakerUsage.Speakers);
+            await using var lifecycle = await materials.LockReadableNoteAsync(owner, state.NoteId, lockedCt);
+            foreach (var step in state.Steps) NoteAsrTranscriptProjection.EnsureCurrent(step);
+            return new NoteAsrSpeakersDto(speakerUsage.Revision,
+                NoteAsrTranscriptProjection.SpeakersFor(state, speakerUsage.SentenceCounts));
+        }, ct);
+    }
+
+    public async Task<NoteAsrTaskDto> CreateSpeakerAsync(Guid id,
+        NoteAsrSpeakerRenameRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        var name = NormalizeSpeakerName(request.Name);
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "命名说话人", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("speaker-create", -1,
+                name + "\n" + request.ExpectedSpeakerRevision.ToString("N"));
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            var registry = await tasks.ReadSpeakerRegistryLockedAsync(owner, current.NoteId, lockedCt);
+            var resumed = TryReadSpeakerOperationReceipt(registry, request.OperationId, fingerprint);
+            if (!resumed && current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var speakers = CloneSpeakers(registry.Speakers);
+            if (!resumed)
+            {
+                RequireSpeakerRegistryRevision(registry, request.ExpectedSpeakerRevision);
+                if (!speakers.Any(x => x.MergedIntoSpeakerId is null &&
+                        string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    speakers.Add(new NoteAsrSpeaker { Id = Guid.NewGuid(), Name = name });
+                registry.Speakers = speakers;
+                registry.OperationReceipts[request.OperationId] = fingerprint;
+                await tasks.SaveSpeakerRegistryLockedAsync(registry, lockedCt);
+            }
+            current.Speakers = CloneSpeakers(speakers);
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> RenameSpeakerAsync(Guid id, Guid speakerId,
+        NoteAsrSpeakerRenameRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        var name = NormalizeSpeakerName(request.Name);
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "修改说话人名称", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("speaker-rename", -1,
+                speakerId + ":" + name + ":" + request.ExpectedSpeakerRevision.ToString("N"));
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            var registry = await tasks.ReadSpeakerRegistryLockedAsync(owner, current.NoteId, lockedCt);
+            var resumed = TryReadSpeakerOperationReceipt(registry, request.OperationId, fingerprint);
+            if (!resumed && current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var speakers = CloneSpeakers(registry.Speakers);
+            var canonicalSpeakerId = NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, speakerId);
+            var speaker = speakers.SingleOrDefault(x => x.Id == canonicalSpeakerId && x.MergedIntoSpeakerId is null)
+                ?? throw new DomainException(40401, "说话人不存在");
+            if (!resumed)
+            {
+                RequireSpeakerRegistryRevision(registry, request.ExpectedSpeakerRevision);
+                if (speakers.Any(x => x.Id != canonicalSpeakerId && x.MergedIntoSpeakerId is null &&
+                        string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    throw new DomainException(40901, "本篇已有同名说话人");
+                speaker.Name = name;
+                registry.OperationReceipts[request.OperationId] = fingerprint;
+                registry.Speakers = speakers;
+                await tasks.SaveSpeakerRegistryLockedAsync(registry, lockedCt);
+            }
+            current.Speakers = CloneSpeakers(speakers);
+            foreach (var taskId in await tasks.ListForNoteLockedAsync(owner, current.NoteId, lockedCt))
+            {
+                var affected = taskId == current.Request.TaskId
+                    ? current : await tasks.ReadAsync(owner, taskId, lockedCt);
+                var changed = ProtectSpeakerForModelResults(affected, speakers, canonicalSpeakerId);
+                if (changed && taskId != current.Request.TaskId)
+                    await tasks.SaveCheckpointLockedAsync(affected, lockedCt);
+            }
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> AssignSpeakerAsync(Guid id, int segmentIndex,
+        string sentenceId, NoteAsrSpeakerAssignmentRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "归属说话人", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("speaker-assign", segmentIndex,
+                sentenceId + ":" + request.SpeakerId + ":" + request.Name + ":" +
+                request.ApplyToMatchingModelSpeaker + ":" + request.RestoreModelSpeaker + ":" +
+                request.ExpectedSpeakerRevision.ToString("N"));
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            var registry = await tasks.ReadSpeakerRegistryLockedAsync(owner, current.NoteId, lockedCt);
+            var resumed = TryReadSpeakerOperationReceipt(registry, request.OperationId, fingerprint);
+            if (!resumed && current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            if (!resumed) RequireSpeakerRegistryRevision(registry, request.ExpectedSpeakerRevision);
+            var speakers = CloneSpeakers(registry.Speakers);
+            current.Speakers = CloneSpeakers(speakers);
+            var step = GetStep(current, segmentIndex);
+            if (step.NoContentMarked ||
+                step.Current.Status != "Succeeded" && step.DisplayedTranscript is null)
+                throw new DomainException(40901, "当前片段没有可设置说话人的转写");
+            await EnsureCurrentTranscriptAsync(owner, current, step, lockedCt);
+            var sentence = step.TranscriptSentences.SingleOrDefault(x => x.Id == sentenceId)
+                ?? throw new DomainException(40401, "转写句子不存在");
+            if (request.RestoreModelSpeaker &&
+                (request.SpeakerId is not null || !string.IsNullOrWhiteSpace(request.Name)))
+                throw new DomainException(40001, "恢复模型说话人时不能指定人物名称");
+            if (request.SpeakerId is not null && !string.IsNullOrWhiteSpace(request.Name))
+                throw new DomainException(40001, "说话人名称与人物标识不能同时指定");
+            if (request.ApplyToMatchingModelSpeaker && sentence.ModelSpeaker is null)
+                throw new DomainException(40001, "当前句子没有模型说话人标记");
+            Guid? speakerId = resumed && registry.OperationSpeakerIds.TryGetValue(request.OperationId, out var resumedSpeakerId)
+                ? resumedSpeakerId : request.SpeakerId;
+            if (resumed && !registry.OperationSpeakerIds.ContainsKey(request.OperationId) &&
+                !request.RestoreModelSpeaker && speakerId is null && !string.IsNullOrWhiteSpace(request.Name))
+            {
+                var resumedName = NormalizeSpeakerName(request.Name);
+                var resumedSpeaker = speakers.SingleOrDefault(x => x.MergedIntoSpeakerId is null &&
+                    string.Equals(x.Name, resumedName, StringComparison.OrdinalIgnoreCase));
+                if (resumedSpeaker is null)
+                    throw new InvalidDataException("Speaker assignment receipt is missing its speaker identity");
+                speakerId = resumedSpeaker.Id;
+                registry.OperationSpeakerIds[request.OperationId] = speakerId.Value;
+                await tasks.SaveSpeakerRegistryLockedAsync(registry, lockedCt,
+                    updateSpeakerRevision: false);
+            }
+            var createdSpeaker = false;
+            if (!resumed && !request.RestoreModelSpeaker && speakerId is null &&
+                !string.IsNullOrWhiteSpace(request.Name))
+            {
+                var name = NormalizeSpeakerName(request.Name);
+                var existing = speakers.SingleOrDefault(x => x.MergedIntoSpeakerId is null &&
+                    string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase));
+                speakerId = existing is null
+                    ? Guid.NewGuid() : NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, existing.Id);
+                if (existing is null)
+                {
+                    speakers.Add(new NoteAsrSpeaker { Id = speakerId.Value, Name = name });
+                    createdSpeaker = true;
+                }
+            }
+            if (speakerId is not null && !speakers.Any(x => x.Id == speakerId))
+                throw new DomainException(40401, "目标说话人不存在");
+            if (speakerId is { } selectedId)
+            {
+                speakerId = NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, selectedId);
+                if (!speakers.Any(x => x.Id == speakerId && x.MergedIntoSpeakerId is null))
+                    throw new DomainException(40401, "目标说话人不存在");
+            }
+            if (!resumed)
+            {
+                registry.OperationReceipts[request.OperationId] = fingerprint;
+                if (speakerId is { } assignedSpeakerId)
+                    registry.OperationSpeakerIds[request.OperationId] = assignedSpeakerId;
+                registry.Speakers = speakers;
+                await tasks.SaveSpeakerRegistryLockedAsync(registry, lockedCt,
+                    updateSpeakerRevision: createdSpeaker);
+            }
+            var targets = request.ApplyToMatchingModelSpeaker && sentence.ModelSpeaker is not null &&
+                sentence.SourceRequestId is not null
+                ? step.TranscriptSentences.Where(x => x.ModelSpeaker == sentence.ModelSpeaker &&
+                    x.SourceRequestId == sentence.SourceRequestId).ToArray()
+                : [sentence];
+            foreach (var target in targets)
+            {
+                target.SpeakerId = request.RestoreModelSpeaker ? null : speakerId;
+                target.HasSpeakerOverride = !request.RestoreModelSpeaker;
+            }
+            current.Speakers = CloneSpeakers(speakers);
+            step.SpeakerManuallyModified = HasManualSpeakerOverride(step);
+            step.LastDispositionOperationId = request.OperationId;
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    public async Task<NoteAsrTaskDto> MergeSpeakersAsync(Guid id, Guid speakerId,
+        NoteAsrSpeakerMergeRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (speakerId == request.TargetSpeakerId)
+            throw new DomainException(40001, "说话人不能合并到自身");
+        var state = await tasks.ReadAsync(owner, id, ct);
+        await RequireActiveNoteAsync(owner, state.NoteId, "合并说话人", ct);
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("speaker-merge", -1,
+                speakerId + ":" + request.TargetSpeakerId + ":" +
+                request.ExpectedSpeakerRevision.ToString("N"));
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            var registry = await tasks.ReadSpeakerRegistryLockedAsync(owner, current.NoteId, lockedCt);
+            var resumed = TryReadSpeakerOperationReceipt(registry, request.OperationId, fingerprint);
+            if (!resumed && current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var previousSpeakers = CloneSpeakers(registry.Speakers);
+            var speakers = CloneSpeakers(registry.Speakers);
+            var source = speakers.SingleOrDefault(x => x.Id == speakerId);
+            var targetId = NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, request.TargetSpeakerId);
+            if (source is null || !speakers.Any(x => x.Id == targetId && x.MergedIntoSpeakerId is null))
+                throw new DomainException(40401, "说话人不存在");
+            if (resumed)
+            {
+                if (NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, source.Id) != targetId)
+                    throw new DomainException(40901, "说话人合并状态已变化，请刷新后核对");
+            }
+            else
+            {
+                RequireSpeakerRegistryRevision(registry, request.ExpectedSpeakerRevision);
+                if (source.MergedIntoSpeakerId is not null || source.Id == targetId)
+                    throw new DomainException(40001, "说话人不能合并到自身或已合并的说话人");
+                source.MergedIntoSpeakerId = targetId;
+                registry.OperationReceipts[request.OperationId] = fingerprint;
+                registry.Speakers = speakers;
+                await tasks.SaveSpeakerRegistryLockedAsync(registry, lockedCt);
+            }
+            current.Speakers = CloneSpeakers(speakers);
+            foreach (var taskId in await tasks.ListForNoteLockedAsync(owner, current.NoteId, lockedCt))
+            {
+                var affected = taskId == current.Request.TaskId
+                    ? current : await tasks.ReadAsync(owner, taskId, lockedCt);
+                var changed = false;
+                foreach (var step in affected.Steps)
+                {
+                    var references = resumed ? targetId : speakerId;
+                    var referenceMap = resumed ? speakers : previousSpeakers;
+                    var hasMergedSpeakerReference = HasSpeakerReference(step.TranscriptSentences,
+                        referenceMap, references) || HasSpeakerReference(step.MachineTranscriptSentences,
+                        referenceMap, references) || HasSpeakerReference(step.PendingTranscriptSentences,
+                        referenceMap, references) || HasSpeakerReference(step.NoContentPreviousTranscriptSentences,
+                        referenceMap, references);
+                    var previousSpeakerChanged = ReplaceSpeakerReferences(
+                        step.NoContentPreviousTranscriptSentences, speakerId, targetId);
+                    var stepChanged = ReplaceSpeakerReferences(step.TranscriptSentences, speakerId, targetId);
+                    stepChanged |= ReplaceSpeakerReferences(step.MachineTranscriptSentences, speakerId, targetId);
+                    stepChanged |= ReplaceSpeakerReferences(step.PendingTranscriptSentences, speakerId, targetId);
+                    stepChanged |= previousSpeakerChanged;
+                    stepChanged |= hasMergedSpeakerReference;
+                    if (step.NoContentPreviousTranscriptState is { } snapshot)
+                    {
+                        var snapshotReferencesMergedSpeaker = HasSpeakerReference(snapshot.TranscriptSentences,
+                                referenceMap, references) ||
+                            HasSpeakerReference(snapshot.MachineTranscriptSentences, referenceMap, references) ||
+                            HasSpeakerReference(snapshot.PendingTranscriptSentences, referenceMap, references);
+                        stepChanged |= snapshotReferencesMergedSpeaker;
+                        stepChanged |= ReplaceSpeakerReferences(snapshot.TranscriptSentences, speakerId, targetId);
+                        stepChanged |= ReplaceSpeakerReferences(snapshot.MachineTranscriptSentences, speakerId, targetId);
+                        stepChanged |= ReplaceSpeakerReferences(snapshot.PendingTranscriptSentences, speakerId, targetId);
+                        if (snapshotReferencesMergedSpeaker) snapshot.SpeakerManuallyModified = true;
+                    }
+                    if (stepChanged)
+                    {
+                        step.SpeakerManuallyModified = true;
+                        if (previousSpeakerChanged) step.NoContentPreviousSpeakerManuallyModified = true;
+                        changed = true;
+                    }
+                }
+                if (changed && taskId != current.Request.TaskId)
+                    await tasks.SaveCheckpointLockedAsync(affected, lockedCt);
+            }
+            current.Speakers = CloneSpeakers(speakers);
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    private static string NormalizeSpeakerName(string? value)
+    {
+        var name = value?.Trim() ?? "";
+        if (name.Length is < 1 or > 40) throw new DomainException(40001, "说话人名称不能为空且最多40字");
+        return name;
+    }
+
+    private static List<NoteAsrSpeaker> CloneSpeakers(IEnumerable<NoteAsrSpeaker> speakers) =>
+        speakers.Select(speaker => new NoteAsrSpeaker
+        {
+            Id = speaker.Id, Name = speaker.Name, MergedIntoSpeakerId = speaker.MergedIntoSpeakerId
+        }).ToList();
+
+    private static bool ProtectSpeakerForModelResults(NoteAsrState state,
+        IReadOnlyList<NoteAsrSpeaker> speakers, Guid speakerId)
+    {
+        var changed = false;
+        foreach (var step in state.Steps)
+        {
+            var previousReferencesSpeaker = HasSpeakerReference(
+                step.NoContentPreviousTranscriptSentences, speakers, speakerId);
+            var snapshotReferencesSpeaker = step.NoContentPreviousTranscriptState is { } snapshot &&
+                (HasSpeakerReference(snapshot.TranscriptSentences, speakers, speakerId) ||
+                 HasSpeakerReference(snapshot.MachineTranscriptSentences, speakers, speakerId) ||
+                 HasSpeakerReference(snapshot.PendingTranscriptSentences, speakers, speakerId));
+            var referencesSpeaker = HasSpeakerReference(step.TranscriptSentences, speakers, speakerId) ||
+                HasSpeakerReference(step.MachineTranscriptSentences, speakers, speakerId) ||
+                HasSpeakerReference(step.PendingTranscriptSentences, speakers, speakerId) ||
+                previousReferencesSpeaker || snapshotReferencesSpeaker;
+            if (!referencesSpeaker) continue;
+
+            step.SpeakerManuallyModified = true;
+            if (previousReferencesSpeaker) step.NoContentPreviousSpeakerManuallyModified = true;
+            if (step.NoContentPreviousTranscriptState is { } previousState)
+                previousState.SpeakerManuallyModified = true;
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static bool HasSpeakerReference(IEnumerable<NoteAsrTranscriptSentence> sentences,
+        IReadOnlyList<NoteAsrSpeaker> speakers, Guid speakerId) =>
+        sentences.Any(sentence => sentence.SpeakerId is { } id &&
+            NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, id) == speakerId);
+
+    private static bool HasManualSpeakerOverride(NoteAsrStep step) =>
+        HasManualSpeakerOverride(step.TranscriptSentences) ||
+        HasManualSpeakerOverride(step.PendingTranscriptSentences) ||
+        HasManualSpeakerOverride(step.NoContentPreviousTranscriptSentences) ||
+        SnapshotHasManualSpeakerOverride(step.NoContentPreviousTranscriptState);
+
+    private static bool SnapshotHasManualSpeakerOverride(NoteAsrTranscriptSnapshot? snapshot) =>
+        snapshot is not null && (HasManualSpeakerOverride(snapshot.TranscriptSentences) ||
+            HasManualSpeakerOverride(snapshot.PendingTranscriptSentences));
+
+    private static bool HasManualSpeakerOverride(IEnumerable<NoteAsrTranscriptSentence> sentences) =>
+        sentences.Any(sentence => sentence.HasSpeakerOverride || sentence.SpeakerId is not null);
+
+    private static bool ReplaceSpeakerReferences(IEnumerable<NoteAsrTranscriptSentence> sentences,
+        Guid sourceId, Guid targetId)
+    {
+        var changed = false;
+        foreach (var sentence in sentences.Where(x => x.SpeakerId == sourceId))
+        {
+            sentence.SpeakerId = targetId;
+            sentence.HasSpeakerOverride = true;
+            changed = true;
+        }
+        return changed;
+    }
+
+    public async Task<NoteAsrTaskDto> ResolveSegmentTranscriptAsync(Guid id, int segmentIndex,
+        NoteAsrSegmentResultRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        ValidateSegmentOperation(request.OperationId, request.ExpectedUserId, owner);
+        if (request.Choice is not ("current" or "new"))
+            throw new DomainException(40001, "结果选择只能是 current 或 new");
+        var updated = await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, id, lockedCt);
+            var fingerprint = SegmentOperationFingerprint("transcript-result", segmentIndex, request.Choice);
+            if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
+            if (current.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
+            var step = GetStep(current, segmentIndex);
+            if (step.NoContentMarked || step.PendingTranscript is not { } pending)
+                throw new DomainException(40901, "本片没有待采用的新结果");
+            if (step.TranscriptEditSessionId is not null &&
+                step.TranscriptEditSessionExpiresAt > DateTimeOffset.UtcNow)
+                throw new DomainException(40901, "请先完成当前文字编辑，再核对新转写");
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            if (request.Choice == "new")
+            {
+                step.AdoptTranscript(pending, step.PendingTranscriptCoverageJson,
+                    step.PendingTranscriptResultId, step.PendingTranscriptSourceRequestId,
+                    step.PendingTranscriptEvidenceId, step.PendingTranscriptLogId,
+                    step.PendingTranscriptReceiptKind, step.PendingTranscriptProviderHandle);
+                if (step.ProjectedSegmentRetryTaskId is { } childId &&
+                    await TryReadTaskAsync(owner, childId, lockedCt) is { } child)
+                    AdoptSegmentRetry(step, child);
+            }
+            else
+            {
+                NoteAsrTranscriptProjection.ClearPendingTranscript(step);
+            }
+            step.LastDispositionOperationId = request.OperationId;
+            current.SegmentOperations[request.OperationId] = fingerprint;
+            return await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+        }, ct);
+        return Describe(updated);
+    }
+
+    private static void ValidateSegmentOperation(Guid operationId, Guid expectedUserId, Guid owner)
+    {
+        if (operationId == Guid.Empty || expectedUserId != owner)
+            throw new DomainException(40301, "账号或操作标识无效");
+    }
+
+    private static void RequireSpeakerRegistryRevision(NoteAsrSpeakerRegistry registry, Guid expectedRevision)
+    {
+        if (expectedRevision == Guid.Empty || registry.Revision != expectedRevision)
+            throw new DomainException(40901, "说话人名册已变化，请刷新后重新确认");
+    }
+
+    private static bool TryReadSpeakerOperationReceipt(NoteAsrSpeakerRegistry registry,
+        Guid operationId, string fingerprint)
+    {
+        if (!registry.OperationReceipts.TryGetValue(operationId, out var recorded)) return false;
+        if (!string.Equals(recorded, fingerprint, StringComparison.Ordinal))
+            throw new DomainException(40901, "操作标识已绑定另一项说话人修改");
+        return true;
+    }
+
+    private static string SegmentOperationFingerprint(string action, int segmentIndex, string? value = null) =>
+        action + ":" + segmentIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + ":" + (value ?? "");
+
+    private static bool TryReplaySegmentOperation(NoteAsrState state, Guid operationId,
+        string fingerprint, out NoteAsrState replay)
+    {
+        if (state.SegmentOperations.TryGetValue(operationId, out var existing))
+        {
+            if (!string.Equals(existing, fingerprint, StringComparison.Ordinal))
+                throw new DomainException(40901, "操作标识已绑定另一片段操作，原记录保留");
+            replay = state;
+            return true;
+        }
+        replay = state;
+        return false;
+    }
+
+    private static NoteAsrStep GetStep(NoteAsrState state, int index)
+    {
+        if (index < 0 || index >= state.Steps.Count)
+            throw new DomainException(40401, "转写片段不存在");
+        return state.Steps[index];
+    }
+
+    private static bool IsProcessed(NoteAsrStep step) =>
+        step.Current.Status is "Succeeded" or "NoContent";
+
+    private static void SupersedeOpenAttempts(NoteAsrAttempt attempt)
+    {
+        if (attempt.Status is "Queued" or "Running")
+        {
+            attempt.Status = "Cancelled";
+            attempt.ErrorMessage = "已由人工无内容处置取代，迟到结果不会覆盖当前标记";
+        }
+        foreach (var child in attempt.Children) SupersedeOpenAttempts(child);
+    }
+
+    private async Task<string?> ReadCurrentTranscriptAsync(Guid owner, NoteAsrState state,
+        NoteAsrStep step, CancellationToken ct)
+    {
+        if (step.DisplayedTranscript is not null) return step.DisplayedTranscript;
+        var evidence = await CurrentEvidenceAsync(owner, state, ct);
+        if (evidence.TryGetValue(step.Index, out var proof)) return proof.ResultText;
+        if (step.Current.LogId is not { } logId) return null;
+        return await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == owner && x.Id == logId)
+            .Select(x => x.ResponseText).SingleOrDefaultAsync(ct);
+    }
+
+    private async Task EnsureCurrentTranscriptAsync(Guid owner, NoteAsrState state,
+        NoteAsrStep step, CancellationToken ct)
+    {
+        var evidence = await CurrentEvidenceAsync(owner, state, ct);
+        evidence.TryGetValue(step.Index, out var proof);
+        if (step.DisplayedTranscript is not null)
+        {
+            var displayed = step.DisplayedTranscript;
+            var machineMatchesEvidence = proof is not null &&
+                (step.TranscriptManuallyModified || step.TranscriptManuallyCleared ||
+                 string.Equals(displayed, proof.ResultText, StringComparison.Ordinal));
+            if (machineMatchesEvidence)
+            {
+                step.MachineTranscript ??= proof!.ResultText;
+                step.DisplayedCoverageJson ??= proof.CoverageJson;
+                step.DisplayedEvidenceId ??= proof.Id;
+                step.DisplayedLogId ??= step.Current.LogId;
+                step.DisplayedReceiptKind ??= proof.ReceiptKind;
+                step.DisplayedProviderHandle ??= proof.ProviderHandle;
+
+                if ((step.TranscriptManuallyModified || step.TranscriptManuallyCleared) &&
+                    step.MachineTranscriptSentences.Count == 0)
+                {
+                    var machineSentences = NoteAsrTranscriptProjection.Build(step, proof!.ResultText,
+                        proof.CoverageJson, proof.Id, step.Current.RequestId, out var machineIssue,
+                        out var hasGaps, out var hasOverlaps, proof.ReceiptKind == "adaptive");
+                    step.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(machineSentences);
+                    if (machineSentences.Count > 0)
+                    {
+                        step.TranscriptSentences = NoteAsrTranscriptProjection.Clone(machineSentences);
+                        step.SentenceTimelineIssue = null;
+                        step.SentenceTimelineHasGaps = hasGaps;
+                        step.SentenceTimelineHasOverlaps = hasOverlaps;
+                        _ = NoteAsrTranscriptProjection.TrySetWholeText(step, displayed);
+                    }
+                    else
+                    {
+                        step.TranscriptSentences = [];
+                        step.SentenceTimelineIssue = machineIssue;
+                        step.SentenceTimelineHasGaps = hasGaps;
+                        step.SentenceTimelineHasOverlaps = hasOverlaps;
+                    }
+                }
+            }
+            step.MachineTranscript ??= displayed;
+            NoteAsrTranscriptProjection.EnsureCurrent(step);
+            return;
+        }
+
+        if (proof is not null)
+        {
+            step.AdoptTranscript(proof.ResultText, proof.CoverageJson, proof.Id,
+                step.Current.RequestId, proof.Id, step.Current.LogId, proof.ReceiptKind,
+                proof.ProviderHandle);
+            return;
+        }
+
+        if (step.Current.LogId is not { } logId) return;
+        var transcript = await db.AiRequestLogs.AsNoTracking()
+            .Where(x => x.UserId == owner && x.Id == logId)
+            .Select(x => x.ResponseText).SingleOrDefaultAsync(ct);
+        if (transcript is null) return;
+        step.AdoptTranscript(transcript, MimoTranscriptParser.CreateCoverageJson(transcript,
+            step.Samples / (double)NoteAsrPlan.SampleRate), step.Current.LogId,
+            step.Current.RequestId, logId: step.Current.LogId);
+    }
+
+    private async Task<NoteAsrTaskDto> RetryCoreAsync(Guid id, RetryNoteAsrRequest request,
+        bool allowSucceeded, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "账号已改变，请重新核对");
@@ -378,6 +1863,11 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 hasActiveLease || !recoverableState)
                 throw new DomainException(40901, "执行快照未处于可人工恢复状态，原记录保留");
         }
+        var preservedTranscripts = new Dictionary<int, string?>();
+        if (allowSucceeded)
+            foreach (var index in request.SegmentIndexes)
+                preservedTranscripts[index] = await ReadCurrentTranscriptAsync(owner, before,
+                    before.Steps[index], ct);
         var retryIntent = retryAttempt is null ? null : new NoteAsrRetryIntent
         {
             Fingerprint = fingerprint, AttemptId = retryAttempt.Id, TaskId = retryAttempt.TaskId,
@@ -396,13 +1886,20 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             if (state.Revision != request.ExpectedRevision) throw new DomainException(40901, "任务进度已变化，请刷新后核对");
             if (state.Retries.Count >= 50) throw new DomainException(41301, "本任务恢复次数已达50，原结果保留");
             foreach (var index in request.SegmentIndexes)
-                if (index < 0 || index >= state.Steps.Count || state.Steps[index].Current.Status == "Succeeded" ||
+                if (index < 0 || index >= state.Steps.Count ||
+                    (!allowSucceeded && state.Steps[index].Current.Status == "Succeeded") ||
+                    state.Steps[index].NoContentMarked || state.Steps[index].AwaitingExplicitRetranscription ||
+                    (allowSucceeded && state.Steps[index].Current.Status != "Succeeded") ||
                     (state.Steps[index].Current.Status == "Running" &&
                         !(state.StopRequested && retryAttempt?.StopRequested == true)) ||
                     state.Steps[index].Attempts.Count >= 10) throw new DomainException(40901, "不能重跑成功/执行中分片，或已达单片10次上限");
             foreach (var index in request.SegmentIndexes)
             {
                 var step = state.Steps[index];
+                if (allowSucceeded && step.NoContentMarked)
+                    throw new DomainException(40901, "无内容片段需先撤销标记");
+                if (allowSucceeded && step.DisplayedTranscript is null && preservedTranscripts.TryGetValue(index, out var preserved))
+                    step.DisplayedTranscript = preserved;
                 // A retry is a new execution identity even when the previous pass is still Queued:
                 // an in-flight adaptive call or receipt from the old RequestId must never settle
                 // the new attempt. Superseding only open attempts keeps terminal history intact.
@@ -435,16 +1932,6 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             updated = await tasks.ReadAsync(owner, id, ct);
         }
         return await DescribeAsync(owner, updated, ct);
-    }
-
-    private static void SupersedeOpenAttempts(NoteAsrAttempt attempt)
-    {
-        if (attempt.Status is "Queued" or "Running")
-        {
-            attempt.Status = "Cancelled";
-            attempt.ErrorMessage = "已由人工恢复取代，旧执行结果不会写回";
-        }
-        foreach (var child in attempt.Children) SupersedeOpenAttempts(child);
     }
 
     private async Task RequireRetryAttemptAsync(Guid owner, NoteAsrState state, NoteAsrRetryIntent intent,
@@ -641,7 +2128,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         }
         else if (existing is null)
         {
-            if (!AllStepsQueued(state))
+            if (!HasOnlyQueuedOrExplicitNoContentSteps(state))
             {
                 await BlockAttemptRecoveryAsync(owner, state,
                     "ASR 检查点已有执行进度但缺少执行快照；未自动重发，请核对记录后重试", ct);
@@ -733,8 +2220,10 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         return await tasks.ReadAsync(owner, taskId, ct);
     }
 
-    private static bool AllStepsQueued(NoteAsrState state) =>
-        state.Steps.Count > 0 && state.Steps.All(step => step.Current.Status == "Queued");
+    private static bool HasOnlyQueuedOrExplicitNoContentSteps(NoteAsrState state) =>
+        state.Steps.Count > 0 && state.Steps.All(step =>
+            step.Current.Status == "Queued" ||
+            step.NoContentMarked && step.Current.Status == "NoContent");
 
     private static bool SameTaskIdentity(NoteAsrState left, NoteAsrState right) =>
         left.Owner == right.Owner &&
@@ -751,7 +2240,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         left.RouteConfigRevision == right.RouteConfigRevision &&
         left.RouteConsentVersion == right.RouteConsentVersion &&
         left.ExecutionMode == right.ExecutionMode &&
-        left.Steps.Count == right.Steps.Count;
+        left.SegmentRetry == right.SegmentRetry && left.Steps.Count == right.Steps.Count;
 
     private static bool MatchesFixedPlan(NoteAsrState state, NoteMaterialVersionDto version)
     {
@@ -877,12 +2366,14 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         // GET/segments may be used to inspect a recycled note, but they must stay read-only:
         // reconciliation and receipt recovery can write the task file, attempt and call log.
         if (!await IsActiveNoteAsync(owner, state.NoteId, ct)) return state;
+        state = await ReconcileNoContentLateReceiptsAsync(owner, state, ct);
         var evidence = await CurrentEvidenceAsync(owner, state, ct);
         if (evidence.Count > 0)
         {
             // Only compare accepted proofs; a step with no proof at all is simply not yet transcribed,
             // and must not force a Revision rotation on every GET.
             var unrelated = evidence.Any(x => x.Key >= 0 && x.Key < state.Steps.Count &&
+                !state.Steps[x.Key].NoContentMarked && !state.Steps[x.Key].AwaitingExplicitRetranscription &&
                 (state.Steps[x.Key].Current.EvidenceId != x.Value.Id ||
                  state.Steps[x.Key].Current.Status != "Succeeded" ||
                  state.Steps[x.Key].Current.ErrorMessage is not null));
@@ -897,21 +2388,27 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 foreach (var (segmentIndex, proof) in evidence)
                 {
                     if (segmentIndex < 0 || segmentIndex >= current.Steps.Count) continue;
+                    if (current.Steps[segmentIndex].NoContentMarked ||
+                        current.Steps[segmentIndex].AwaitingExplicitRetranscription) continue;
                     current.Steps[segmentIndex].Current.EvidenceId = proof.Id;
                     current.Steps[segmentIndex].Current.Status = "Succeeded";
                     current.Steps[segmentIndex].Current.ErrorMessage = null;
+                    current.Steps[segmentIndex].ReceiveTranscript(proof.ResultText, proof.CoverageJson,
+                        proof.Id, current.Steps[segmentIndex].Current.RequestId, proof.Id, null,
+                        proof.ReceiptKind, proof.ProviderHandle);
                 }
             }, ct);
         }
         state = await routing.RepairAcknowledgedTaskAsync(owner, state, ct);
         var waiting = state.Steps.Where(x => x.Current.Status is "Unknown" or "Running").ToArray();
-        if (waiting.Length == 0) return state;
+        if (waiting.Length == 0 || state.Route is not null)
+            return await ProjectSegmentRetriesAsync(owner, state, ct);
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var requests = waiting.Select(x => x.Current.RequestId).ToArray();
         var receipts = await db.AiRequestLogs.AsNoTracking().Where(x => x.UserId == owner &&
             x.Purpose == "ai.asr-call" && x.SourceObjectId == id.ToString() && requests.Contains(x.ClientRequestId!.Value) && x.Status != "running").ToListAsync(ct);
-        if (receipts.Count == 0) return state;
-        return await tasks.UpdateAsync(owner, id, current =>
+        if (receipts.Count == 0) return await ProjectSegmentRetriesAsync(owner, state, ct);
+        state = await tasks.UpdateAsync(owner, id, current =>
         {
             foreach (var step in current.Steps.Where(x => x.Current.Status is "Unknown" or "Running"))
             {
@@ -919,8 +2416,165 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 if (receipt is null) continue;
                 var result = AiCallAudit.Result(receipt, true);
                 step.Current.LogId = result.LogId; step.Current.Status = result.Status.ToString(); step.Current.ErrorMessage = result.ErrorMessage;
+                if (result.Status == AiRequestStatus.Succeeded && !string.IsNullOrWhiteSpace(result.ResponseText))
+                {
+                    var coverage = MimoTranscriptParser.CreateCoverageJson(result.ResponseText,
+                        step.Samples / (double)NoteAsrPlan.SampleRate);
+                    step.ReceiveTranscript(result.ResponseText, coverage, result.LogId, step.Current.RequestId,
+                        logId: result.LogId);
+                }
             }
         }, ct);
+        return await ProjectSegmentRetriesAsync(owner, state, ct);
+    }
+
+    private async Task<NoteAsrState> ReconcileNoContentLateReceiptsAsync(Guid owner,
+        NoteAsrState state, CancellationToken ct)
+    {
+        var requestIds = state.Steps.SelectMany(step => step.NoContentPendingRequestIds)
+            .Distinct().ToArray();
+        if (requestIds.Length == 0) return state;
+        var receipts = await db.AiRequestLogs.AsNoTracking().Where(log => log.UserId == owner &&
+            log.Purpose == "ai.asr-call" && log.SourceObjectId == state.Request.TaskId.ToString() &&
+            log.ClientRequestId != null && requestIds.Contains(log.ClientRequestId.Value) &&
+            log.Status != "running" && log.Status != "queued" && log.Status != "cancelling")
+            .OrderBy(log => log.StartedAt).ThenBy(log => log.Id).ToListAsync(ct);
+        if (receipts.Count == 0) return state;
+        var byRequest = receipts.GroupBy(log => log.ClientRequestId!.Value)
+            .ToDictionary(group => group.Key, group => group.Last());
+        var observedAttempt = state.AttemptId;
+        var updated = await tasks.UpdateAsync(owner, state.Request.TaskId, current =>
+        {
+            if (current.AttemptId != observedAttempt) return;
+            foreach (var step in current.Steps)
+            {
+                foreach (var requestId in step.NoContentPendingRequestIds.ToArray())
+                {
+                    if (!byRequest.TryGetValue(requestId, out var receipt)) continue;
+                    var attempt = step.Attempts.FirstOrDefault(x => x.RequestId == requestId);
+                    if (attempt is not null)
+                    {
+                        var result = AiCallAudit.Result(receipt, true);
+                        attempt.LogId = result.LogId;
+                        attempt.Status = result.Status.ToString();
+                        attempt.ErrorMessage = result.ErrorMessage;
+                    }
+                    if (AiCallAudit.Result(receipt, true).Status != AiRequestStatus.Running)
+                        step.NoContentPendingRequestIds.Remove(requestId);
+                }
+            }
+        }, ct);
+        if (updated.AttemptId is { } attemptId &&
+            receipts.Any(receipt => AiCallAudit.Result(receipt, true).Status != AiRequestStatus.Running))
+            await SyncCloudAttemptForNoContentReceiptAsync(owner, updated, attemptId, ct);
+        return updated;
+    }
+
+    private async Task SyncCloudAttemptForNoContentReceiptAsync(Guid owner, NoteAsrState state,
+        Guid attemptId, CancellationToken ct)
+    {
+        await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var current = await tasks.ReadAsync(owner, state.Request.TaskId, lockedCt);
+            if (current.Revision != state.Revision || current.AttemptId != attemptId) return false;
+            var completed = current.Steps.Count(x => x.Current.Status is "Succeeded" or "NoContent");
+            var failed = current.Steps.Count(x => x.Current.Status is not
+                ("Queued" or "Running" or "Succeeded" or "NoContent"));
+            var hasPendingReceipts = current.Steps.Any(x => x.NoContentPendingRequestIds.Count > 0);
+            var hasActiveSteps = hasPendingReceipts ||
+                current.Steps.Any(x => x.Current.Status is "Queued" or "Running" or "Unknown");
+            var terminal = current.Steps.Count > 0 && completed == current.Steps.Count && !hasPendingReceipts;
+            var nextState = terminal ? "Succeeded" : current.StopRequested || failed > 0 && !hasActiveSteps
+                ? "Failed" : "Running";
+            var observed = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(x =>
+                x.Id == attemptId && x.OwnerId == owner, lockedCt);
+            if (observed is null || observed.State is "Succeeded" or "Cancelled") return false;
+            if (db.Database.IsRelational())
+            {
+                await db.NoteAsrAttempts.Where(x => x.Id == attemptId && x.OwnerId == owner &&
+                        x.Route == observed.Route && x.VersionId == observed.VersionId &&
+                        x.FencingToken == observed.FencingToken && x.StopRequested == observed.StopRequested &&
+                        x.UpdatedAt == observed.UpdatedAt && x.State != "Succeeded" && x.State != "Cancelled")
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.CompletedSegments, completed)
+                        .SetProperty(x => x.FailedSegments, failed)
+                        .SetProperty(x => x.State, nextState)
+                        .SetProperty(x => x.UpdatedAt, DateTimeOffset.UtcNow), lockedCt);
+                return true;
+            }
+
+            var tracked = await db.NoteAsrAttempts.SingleOrDefaultAsync(x => x.Id == attemptId &&
+                x.OwnerId == owner, lockedCt);
+            if (tracked is null || tracked.UpdatedAt != observed.UpdatedAt ||
+                tracked.State is "Succeeded" or "Cancelled") return false;
+            tracked.CompletedSegments = completed;
+            tracked.FailedSegments = failed;
+            tracked.State = nextState;
+            tracked.UpdatedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(lockedCt);
+            return true;
+        }, ct);
+    }
+
+    internal async Task<NoteAsrState> ProjectSegmentRetriesAsync(Guid owner, NoteAsrState source, CancellationToken ct)
+    {
+        foreach (var step in source.Steps.Where(x => x.SegmentRetryTaskId is not null &&
+                     x.SegmentRetryTaskId != x.ProjectedSegmentRetryTaskId && !x.NoContentMarked))
+        {
+            var child = await TryReadTaskAsync(owner, step.SegmentRetryTaskId!.Value, ct);
+            if (child is null) continue;
+            await ProjectSegmentRetryAsync(owner, child, ct);
+        }
+        return await tasks.ReadAsync(owner, source.Request.TaskId, ct);
+    }
+
+    internal async Task ProjectSegmentRetryAsync(Guid owner, NoteAsrState child, CancellationToken ct)
+    {
+        if (child.SegmentRetry is not { } binding || child.Request.ParentTaskId is not { } sourceId ||
+            NoteAsrTaskStore.Describe(child).Phase != "Succeeded") return;
+        var childStep = child.Steps.Single();
+        var proof = (await CurrentEvidenceAsync(owner, child, ct)).GetValueOrDefault(0);
+        var transcript = child.Route is null
+            ? await ReadCurrentTranscriptAsync(owner, child, childStep, ct)
+            : proof?.ResultText;
+        var hasTranscript = transcript is not null;
+        await tasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var source = await tasks.ReadAsync(owner, sourceId, lockedCt);
+            var step = GetStep(source, binding.SourceIndex);
+            if (source.Request.VersionId != child.Request.VersionId || source.InputSha256 != child.InputSha256 ||
+                source.ManifestSha256 != child.ManifestSha256 || !step.SameAudio(childStep) || step.NoContentMarked ||
+                step.SegmentRetryTaskId != child.Request.TaskId || step.ExecutionEpoch != child.SourceExecutionEpoch ||
+                step.ProjectedSegmentRetryTaskId == child.Request.TaskId) return false;
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, source.NoteId, lockedCt);
+            step.ProjectedSegmentRetryTaskId = child.Request.TaskId;
+            if (hasTranscript)
+            {
+                step.ReceiveTranscript(transcript!, childStep.DisplayedCoverageJson,
+                    childStep.Current.EvidenceId, childStep.Current.RequestId,
+                    childStep.Current.EvidenceId, childStep.Current.LogId,
+                    childStep.DisplayedReceiptKind, childStep.DisplayedProviderHandle);
+                if (step.PendingTranscript is null)
+                    AdoptSegmentRetry(step, child);
+                step.AwaitingExplicitRetranscription = false;
+                step.Current.Status = "Succeeded";
+                step.Current.ErrorMessage = null;
+                source.CompletionAcknowledged = source.Steps.All(IsProcessed);
+            }
+            await tasks.SaveCheckpointLockedAsync(source, lockedCt);
+            return true;
+        }, ct);
+    }
+
+    private static void AdoptSegmentRetry(NoteAsrStep step, NoteAsrState child)
+    {
+        var result = child.Steps[0];
+        step.AdoptedSegmentRetryTaskId = child.Request.TaskId;
+        step.DisplayedEvidenceId = result.Current.EvidenceId;
+        step.DisplayedLogId = result.Current.LogId;
+        step.DisplayedReceiptKind = result.DisplayedReceiptKind;
+        step.DisplayedProviderHandle = result.DisplayedProviderHandle;
+        step.DisplayedCoverageJson = result.DisplayedCoverageJson;
     }
 
     private async Task<bool> IsActiveNoteAsync(Guid owner, Guid noteId, CancellationToken ct)

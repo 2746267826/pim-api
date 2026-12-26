@@ -569,9 +569,7 @@ internal static class NoteDerivedPrompts
                     $"segment={transcript.RecordingSegment} | chunk={transcript.ChunkIndex} | " +
                     $"sourceOffset={transcript.SourceOffsetSamples} | samples={transcript.Samples} | " +
                     $"sha256={transcript.SourceSha256}");
-                text.AppendLine(string.IsNullOrWhiteSpace(transcript.Text)
-                    ? "（空转写：ASR 成功但未识别出文字，请复核本批原始录音。）"
-                    : transcript.Text);
+                AppendTranscriptText(text, transcript, "本批原始录音");
             }
         }
         text.AppendLine();
@@ -583,6 +581,38 @@ internal static class NoteDerivedPrompts
     private static string Digest(string value) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+
+    private static void AppendTranscriptText(StringBuilder text, NoteDerivedTranscriptInput transcript,
+        string sourceDescription)
+    {
+        if (transcript.Text.Length == 0)
+        {
+            text.AppendLine($"（当前有效转写为空，请复核{sourceDescription}。）");
+            return;
+        }
+        if (transcript.Sentences is { Count: > 0 } sentences)
+        {
+            text.AppendLine("句级转写（当前有效文字、估算时间和说话人归属）");
+            foreach (var sentence in sentences)
+            {
+                var speaker = string.IsNullOrWhiteSpace(sentence.SpeakerName)
+                    ? "未标注" : sentence.SpeakerName;
+                var modelSpeaker = string.IsNullOrWhiteSpace(sentence.ModelSpeaker)
+                    ? "未标注" : sentence.ModelSpeaker;
+                var speakerSource = sentence.HasSpeakerOverride ? "人工归属"
+                    : string.IsNullOrWhiteSpace(sentence.ModelSpeaker) ? "未标注" : "模型标记";
+                text.AppendLine($"- sentenceId={sentence.Id} | ≈{sentence.StartSeconds:0.000}-{sentence.EndSeconds:0.000}s | " +
+                    $"speaker={speaker} | speakerSource={speakerSource} | modelSpeaker={modelSpeaker}");
+                text.AppendLine(string.IsNullOrWhiteSpace(sentence.Text)
+                    ? "（空句子）" : sentence.Text);
+            }
+            return;
+        }
+
+        text.AppendLine(string.IsNullOrWhiteSpace(transcript.Text)
+            ? $"（当前有效转写为空，请复核{sourceDescription}。）"
+            : transcript.Text);
+    }
 
     private static void AppendSourceMaterial(StringBuilder text, NoteDerivedInputSnapshot input,
         IReadOnlyList<NoteDerivedEvidence> evidence, bool includeTranscripts,
@@ -623,9 +653,7 @@ internal static class NoteDerivedPrompts
                     $"samples={transcript.Samples} | " +
                     $"chunk={transcript.ChunkIndex} | file={transcript.SourceFileIndex} | " +
                     $"sha256={transcript.SourceSha256} | source={transcript.SourcePath}");
-                text.AppendLine(string.IsNullOrWhiteSpace(transcript.Text)
-                    ? "（空转写：ASR 成功但未识别出文字，请复核原始录音。）"
-                    : transcript.Text);
+                AppendTranscriptText(text, transcript, "原始录音");
             }
         }
         if (includeAudioContext)

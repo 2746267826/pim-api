@@ -179,7 +179,7 @@ public sealed class NoteSearchProvider(
             try
             {
                 var state = await asrTasks.ReadAsync(owner, taskId, ct);
-                if (noteIds.Contains(state.NoteId)) tasks.Add(state);
+                if (noteIds.Contains(state.NoteId) && state.SegmentRetry is null) tasks.Add(state);
             }
             catch (Exception error) when (error is IOException or JsonException
                 or InvalidDataException or InvalidOperationException
@@ -202,6 +202,13 @@ public sealed class NoteSearchProvider(
         {
             try
             {
+                foreach (var step in task.Steps.Where(step => !step.NoContentMarked &&
+                             !step.AwaitingExplicitRetranscription && step.DisplayedTranscript is not null))
+                {
+                    NoteAsrTranscriptProjection.EnsureCurrent(step);
+                    AddTranscript(task.NoteId, task.Request.TaskId, task.Request.VersionId,
+                        step.Index, step.DisplayedEvidenceId, NoteAsrTranscriptProjection.EffectiveText(step));
+                }
                 if (task.AttemptId is { } attemptId &&
                     attempts.TryGetValue(attemptId, out var attempt))
                 {
@@ -211,8 +218,14 @@ public sealed class NoteSearchProvider(
                     foreach (var (segmentIndex, proof) in accepted.OrderBy(item => item.Key))
                     {
                         if (segmentIndex < 0 || segmentIndex >= task.Steps.Count) continue;
+                        var step = task.Steps[segmentIndex];
+                        if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+                            step.DisplayedTranscript is not null) continue;
+                        step.DisplayedTranscript = proof.ResultText;
+                        step.DisplayedCoverageJson = proof.CoverageJson;
+                        NoteAsrTranscriptProjection.EnsureCurrent(step);
                         AddTranscript(task.NoteId, task.Request.TaskId, task.Request.VersionId,
-                            segmentIndex, proof.Id, proof.ResultText);
+                            segmentIndex, proof.Id, NoteAsrTranscriptProjection.EffectiveText(step));
                     }
                     continue;
                 }
@@ -224,7 +237,7 @@ public sealed class NoteSearchProvider(
                 // version and zero-based step index instead of the old constant index 0.
                 foreach (var step in task.Steps)
                 {
-                    if (step.Current.Status == "Succeeded" && step.Current.LogId is { } logId)
+                    if (step.Current.Status == "Succeeded" && step.DisplayedTranscript is null && step.Current.LogId is { } logId)
                         legacyLogs[logId] = (task.NoteId, task.Request.TaskId,
                             task.Request.VersionId, step.Index);
                 }

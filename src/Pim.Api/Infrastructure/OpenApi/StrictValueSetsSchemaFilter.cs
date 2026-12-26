@@ -42,6 +42,9 @@ public sealed class StrictValueSetsSchemaFilter : ISchemaFilter
         // Both are declared optional on MobileUsageIngestResult; terminal replays omit them.
         ["MobileUsageIngestResult.ProcessingState"] = ["in-flight", "retry-scheduled"],
 
+        // NoteAsrService.ResolveSegmentTranscriptAsync accepts exactly these request values.
+        ["NoteAsrSegmentResultRequest.Choice"] = ["current", "new"],
+
         // AiUsageLimitService.ValidatePeriod accepts exactly these two values (others → 40001).
         // Response period values are service-generated and therefore from the same closed set.
         ["SaveAiUsageLimitRuleRequest.Period"] = AiUsageLimitPeriods.All,
