@@ -680,19 +680,20 @@ export function clearNoteDraftForSnapshot(
 }
 
 /**
- * Clear the exact draft content after the server confirms its pending upload version.
- * Retry metadata may have advanced locally, so the stable version ID and content are
- * the confirmation boundary while edits from another tab remain protected.
+ * Clear the submitted local write after the server confirms its pending upload version.
+ * The local write ID acts as a compare-and-swap token so a later tab write survives even
+ * when it happens to contain the same content. A write without a returned token is kept.
  */
 export function clearNoteDraftForConfirmedUpload(
   scope: NoteDraftScope,
   snapshot: NoteDraftSnapshot,
   confirmedVersionId: string,
+  expectedLocalWriteId: string,
 ): NoteDraftClearResult {
   return clearMatchingNoteDraft(scope,
     (draft) => draft.pendingUpload?.versionId === confirmedVersionId &&
       snapshot.pendingUpload?.versionId === confirmedVersionId &&
-      storedDraftContentMatchesSnapshot(draft, snapshot),
+      draft.localWriteId === expectedLocalWriteId,
     '本机草稿内容或上传版本已与服务器确认的提交不同，未自动清理，请核对后再决定。')
 }
 

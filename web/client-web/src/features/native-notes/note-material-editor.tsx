@@ -1263,12 +1263,12 @@ function LoadedEditor({
     !draftWritesPaused,
   )
   const persistDraft = useCallback((snapshot?: NoteDraftSnapshot, force = false, notify = true) => {
-    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
-    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
-    if (draftWritesBlockedRef.current) return
+    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return null
+    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return null
+    if (draftWritesBlockedRef.current) return null
     const gate = draftGateRef.current
-    if (gate.kind === 'stale' || gate.kind === 'corrupt') return
-    if (!draftDirtyRef.current && !force) return
+    if (gate.kind === 'stale' || gate.kind === 'corrupt') return null
+    if (!draftDirtyRef.current && !force) return null
     const current = snapshot ?? draftSnapshotRef.current
     const pendingUpload = pendingUploadRef.current
     const persistedSnapshot: NoteDraftSnapshot = {
@@ -1285,13 +1285,14 @@ function LoadedEditor({
         setDraftOmittedCount(result.draft.omittedAttachmentCount ?? 0)
         onLocalDraftChange?.()
       }
-      return
+      return result
     }
     if (notify) setDraftStorageError(result.error)
     if (result.error.code === 'cross-tab-conflict') {
       draftWritesBlockedRef.current = true
       if (notify) setDraftWritesPaused(true)
     }
+    return result
   }, [draftScope, onLocalDraftChange])
   const persistDraftRef = useRef(persistDraft)
   useLayoutEffect(() => {
@@ -1547,7 +1548,7 @@ function LoadedEditor({
       pendingUpload,
     }
     draftSnapshotRef.current = submittedSnapshot
-    persistDraftRef.current(submittedSnapshot, true)
+    const submittedDraftWrite = persistDraftRef.current(submittedSnapshot, true)
     draftWritesBlockedRef.current = true
     try {
       let batch = frozen
@@ -1604,33 +1605,32 @@ function LoadedEditor({
       const changedDuringUpload = editGenerationRef.current !== submittedGeneration
       const gate = draftGateRef.current
       const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
-      if (!changedDuringUpload && draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForConfirmedUpload(draftScope,
-          {
-            title, blocks: saveBlocks, baseVersionId, noteCreatedAtMillis, folderId: folderId ?? null,
-            storageConsent, pendingUpload,
-          }, upload.versionId)
-        if (cleared.ok) {
-          markNoteDraftDiscarded(draftScope)
-          draftRevisionRef.current = 0
-          draftWritesBlockedRef.current = true
-          draftGateRef.current = { kind: 'none' }
-          if (editorMountedRef.current) {
-            setDraftWritesPaused(false)
-            setDraftGate({ kind: 'none' })
-            setDraftLocalSavedAt(null)
-            setDraftOmittedCount(0)
-            setDraftStorageError(null)
-          }
-          onLocalDraftChange?.()
-        } else {
-          if (editorMountedRef.current) {
-            setDraftStorageError(cleared.error)
-            setDraftWritesPaused(true)
-          }
+      let cleared: ReturnType<typeof clearNoteDraftForConfirmedUpload> | null = null
+      if (!changedDuringUpload && draftSlotBelongsToThisEditor &&
+          draftScope && isUsableNoteDraftScope(draftScope)) {
+        if (submittedDraftWrite?.ok) {
+          cleared = clearNoteDraftForConfirmedUpload(draftScope, submittedSnapshot,
+            upload.versionId, submittedDraftWrite.draft.localWriteId)
         }
       } else {
         draftWritesBlockedRef.current = false
+      }
+      if (cleared?.ok && draftScope) {
+        markNoteDraftDiscarded(draftScope)
+        draftRevisionRef.current = 0
+        draftWritesBlockedRef.current = true
+        draftGateRef.current = { kind: 'none' }
+        if (editorMountedRef.current) {
+          setDraftWritesPaused(false)
+          setDraftGate({ kind: 'none' })
+          setDraftLocalSavedAt(null)
+          setDraftOmittedCount(0)
+          setDraftStorageError(null)
+        }
+        onLocalDraftChange?.()
+      } else if (cleared && editorMountedRef.current) {
+        setDraftStorageError(cleared.error)
+        setDraftWritesPaused(true)
       }
       draftDirtyRef.current = false
       // The confirmed server version is now the accepted content for this

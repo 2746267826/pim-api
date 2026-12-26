@@ -871,8 +871,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var merged = await store.CompleteMemberSyncAsync(_user, offlineChunk.Request.VersionId);
 
         Assert.Equal("Uploaded", merged.Phase);
-        Assert.True(merged.IsCurrent);
+        Assert.False(merged.IsCurrent);
+        var mergedVersionId = merged.MergedVersionId
+            ?? throw new InvalidOperationException("Independent recording chunks did not produce a merged current version");
+        Assert.NotEqual(offlineChunk.Request.VersionId, mergedVersionId);
         var current = await store.GetCurrentAsync(_user, recordingBase.Request.NoteId);
+        Assert.Equal(mergedVersionId, current.Upload.VersionId);
         using var input = JsonDocument.Parse(current.InputJson);
         var recording = Assert.Single(input.RootElement.GetProperty("recordings").EnumerateArray());
         Assert.Equal(3, recording.GetProperty("chunks").GetArrayLength());
@@ -1105,7 +1109,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True((await store.CompleteMemberSyncAsync(_user, currentUpload.VersionId)).IsCurrent);
 
         var candidate = RelabelPhotoBlockAndAppendMarkdown(
-            NextVersion(baseVersion, 2, 2, "基线正文"), "离线端独立新增");
+            NextVersion(baseVersion, 2, 2, ReadMarkdownText(baseVersion)), "离线端独立新增");
         var candidateRequest = new BeginNoteMemberSyncRequest(candidate.Request.VersionId,
             baseVersion.Request.VersionId, candidate.Request.InputJson, candidate.Request.ManifestJson);
         var candidateUpload = await store.BeginMemberSyncAsync(_user, candidate.Request.NoteId, candidateRequest);
@@ -1118,6 +1122,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var replayed = await Store().CompleteMemberSyncAsync(_user, candidateUpload.VersionId);
 
         Assert.Equal("Uploaded", merged.Phase);
+        Assert.False(merged.HasConflict);
+        Assert.Empty(merged.Conflicts);
         Assert.False(merged.IsCurrent);
         Assert.Equal(candidate.Request.VersionId, merged.VersionId);
         Assert.NotEqual(candidate.Request.VersionId, merged.MergedVersionId);
@@ -1205,7 +1211,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(submitted.HasConflict);
         Assert.NotNull(submitted.MergedVersionId);
         var conflict = Assert.Single(submitted.Conflicts);
-        Assert.Equal(baseVersion.MarkdownBlockId, conflict.MemberId);
+        Assert.Equal(ReadBlockId(baseVersion, "markdown"), conflict.MemberId);
         Assert.Equal("markdown", conflict.Kind);
         var autoMerged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
         Assert.Equal(submitted.MergedVersionId, autoMerged.Upload.VersionId);
@@ -2665,6 +2671,14 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         return input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
             .Single(block => block.GetProperty("kind").GetString() == kind)
             .GetProperty("id").GetString()!;
+    }
+
+    private static string ReadMarkdownText(Fixture fixture)
+    {
+        using var input = JsonDocument.Parse(fixture.Request.InputJson);
+        return input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
+            .Single(block => block.GetProperty("kind").GetString() == "markdown")
+            .GetProperty("text").GetString()!;
     }
 
     private static string BlockKind(JsonNode? block) => block!["kind"]!.GetValue<string>();

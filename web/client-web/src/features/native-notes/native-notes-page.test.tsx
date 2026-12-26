@@ -3704,6 +3704,10 @@ describe('NativeNotesPage', () => {
   })
 
   it('recovers an unsaved new-note draft from the library after refresh', async () => {
+    const completeGate: { resolve?: (upload: NoteMaterialUpload) => void } = {}
+    nativeApi.complete.mockImplementationOnce(() => new Promise<NoteMaterialUpload>((resolve) => {
+      completeGate.resolve = resolve
+    }))
     const view = page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))
     fireEvent.change(screen.getByLabelText('笔记标题'), { target: { value: '刷新后新建草稿' } })
@@ -3723,7 +3727,13 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     const begin = nativeApi.begin.mock.calls[0]?.[0] as { versionId: string } | undefined
-    expect(nativeApi.complete.mock.calls[0]?.[0]).toBe(begin?.versionId)
+    const resolveComplete = completeGate.resolve
+    if (!begin || !resolveComplete) throw new Error('恢复的同一上传尚未到达服务器确认步骤')
+    expect(nativeApi.complete.mock.calls[0]?.[0]).toBe(begin.versionId)
+    const pendingDraft = localStorage.getItem(summary!.storageKey)
+    expect(pendingDraft).not.toBeNull()
+    expect(JSON.parse(pendingDraft!).pendingUpload.versionId).toBe(begin.versionId)
+    resolveComplete(completeMaterialUpload(begin.versionId))
     await waitFor(() => expect(localStorage.getItem(summary!.storageKey)).toBeNull())
     await new Promise<void>((resolve) => window.setTimeout(() => resolve(), 1_000))
     expect(nativeApi.begin).toHaveBeenCalledOnce()
