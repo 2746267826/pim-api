@@ -894,6 +894,10 @@ public sealed class NoteAsrBatchPersistenceTests
             Assert.Equal("Unknown", job.Status);
             Assert.Equal("batch_create_unknown", job.LastErrorCode);
             Assert.Equal(1, factory.CreateCalls);
+            string originalIntent;
+            await using (var intentDb = NewDb(seed.Owner))
+                originalIntent = await intentDb.NoteAsrBatchJobs.AsNoTracking()
+                    .Where(x => x.Id == job.Id).Select(x => x.IntentJson).SingleAsync();
 
             await using var check = NewDb(seed.Owner);
             var attempt = await check.NoteAsrAttempts.AsNoTracking()
@@ -905,6 +909,26 @@ public sealed class NoteAsrBatchPersistenceTests
             await using (var stopDb = NewDb(seed.Owner))
                 await RealNoteAsr(stopDb, seed.Owner).StopForOwnerAsync(
                     seed.Owner, seed.TaskId, CancellationToken.None);
+            var beforeCorruptSnapshotRepair = await taskStore.ReadAsync(
+                seed.Owner, seed.TaskId, CancellationToken.None);
+            await using (var corruptDb = NewDb(seed.Owner))
+                await corruptDb.NoteAsrBatchJobs.Where(x => x.Id == job.Id)
+                    .ExecuteUpdateAsync(update => update.SetProperty(x => x.IntentJson, "{"));
+            await service.ReconcileTerminalBatchAttemptsAsync(CancellationToken.None);
+            await using (var corruptCheck = NewDb(seed.Owner))
+            {
+                var attempt = await corruptCheck.NoteAsrAttempts.AsNoTracking()
+                    .SingleAsync(x => x.Id == seed.AttemptId);
+                Assert.Equal("batch_task_checkpoint_pending", attempt.LastErrorCode);
+                Assert.Contains("执行意图快照无法解析", attempt.LastErrorMessage);
+            }
+            var afterCorruptSnapshotRepair = await taskStore.ReadAsync(
+                seed.Owner, seed.TaskId, CancellationToken.None);
+            Assert.Equal(beforeCorruptSnapshotRepair.Steps.Select(x => x.Current.Status),
+                afterCorruptSnapshotRepair.Steps.Select(x => x.Current.Status));
+            await using (var repairDb = NewDb(seed.Owner))
+                await repairDb.NoteAsrBatchJobs.Where(x => x.Id == job.Id)
+                    .ExecuteUpdateAsync(update => update.SetProperty(x => x.IntentJson, originalIntent));
             await service.ReconcileTerminalBatchAttemptsAsync(CancellationToken.None);
         }
 
@@ -3307,6 +3331,9 @@ public sealed class NoteAsrBatchPersistenceTests
             await asr.RestoreNoContentAsync(childId, 0,
                 new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), owner, marked.Revision),
                 CancellationToken.None);
+            var restoredState = await Tasks(owner).ReadAsync(owner, childId, CancellationToken.None);
+            var restoredEvidenceId = restoredState.Steps[0].Current.EvidenceId;
+            var restoredEpoch = restoredState.Steps[0].ExecutionEpoch;
 
             await batch.PollAsync(result.Job.Id, CancellationToken.None);
             var finalState = await Tasks(owner).ReadAsync(owner, childId, CancellationToken.None);
@@ -3314,6 +3341,8 @@ public sealed class NoteAsrBatchPersistenceTests
             Assert.False(segment.NoContentMarked);
             Assert.Equal("keep this text", segment.Transcript);
             Assert.Equal("Succeeded", segment.Status);
+            Assert.Equal(restoredEvidenceId, finalState.Steps[0].Current.EvidenceId);
+            Assert.Equal(restoredEpoch, finalState.Steps[0].ExecutionEpoch);
 
             var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == finalState.AttemptId);
             var lateEvidence = await db.NoteAsrSegmentEvidence.AsNoTracking().SingleAsync(x =>
@@ -3976,7 +4005,7 @@ public sealed class NoteAsrBatchPersistenceTests
             var child = await Tasks(seed.Owner).ReadAsync(seed.Owner, firstChildTaskId, CancellationToken.None);
             Assert.Equal(seed.TaskId, child.ParentTaskId);
             Assert.Equal("Succeeded", child.Steps[0].Current.Status);
-            Assert.Equal("Running", child.Steps[1].Current.Status,
+            Assert.True(child.Steps[1].Current.Status == "Running",
                 $"Batch status {result.Job.Status}, error {result.Job.LastErrorCode}: {result.Job.LastErrorMessage}");
             var attempts = await db.NoteAsrAttempts.AsNoTracking()
                 .Where(x => x.OwnerId == seed.Owner && x.TaskId == firstChildTaskId).ToListAsync();

@@ -33,6 +33,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private const string BatchDispatchGroup = "native-note-asr-batch";
     private const string TaskCheckpointPendingCode = "batch_task_checkpoint_pending";
     private const string TaskCheckpointPendingSuffix = "；任务进度写回待后台修复";
+    private const string IntentSnapshotUnreadableReason = "Batch 执行意图快照无法解析，任务执行代次尚未核验";
 
     private Guid Owner => user.UserId ?? throw new DomainException(40101, "请先登录");
     internal Func<CancellationToken, Task>? BeforeFreezeForTests { get; set; }
@@ -2045,21 +2046,31 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     {
         if (job.AttemptId is not { } attemptId) return;
         IReadOnlyDictionary<int, Guid?>? executionEpochs;
+        var intentSnapshotReadable = false;
         try
         {
-            executionEpochs = JsonSerializer.Deserialize<MimoBatchIntent>(job.IntentJson)?.ExecutionEpochs;
+            var intent = string.IsNullOrWhiteSpace(job.IntentJson)
+                ? null
+                : JsonSerializer.Deserialize<MimoBatchIntent>(job.IntentJson);
+            executionEpochs = intent?.ExecutionEpochs;
+            intentSnapshotReadable = intent is not null;
         }
         catch (JsonException)
         {
-            executionEpochs = new Dictionary<int, Guid?>();
+            executionEpochs = null;
         }
         var checkpointPersisted = false;
+        var checkpointPendingReason = "任务进度写回待后台修复";
         try
         {
             var current = await tasks.ReadAsync(job.OwnerId, job.TaskId, CancellationToken.None);
             if (current.AttemptId != attemptId)
             {
                 checkpointPersisted = true;
+            }
+            else if (!intentSnapshotReadable)
+            {
+                checkpointPendingReason = IntentSnapshotUnreadableReason;
             }
             else
             {
@@ -2094,7 +2105,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var persistedCode = checkpointPersisted ? code : TaskCheckpointPendingCode;
         var persistedMessage = checkpointPersisted
             ? message
-            : $"{message}；任务进度写回待后台修复";
+            : $"{message}；{checkpointPendingReason}";
         if (BeforeAttemptOutcomeSaveForTests?.Invoke(attemptId) is { } injected)
             throw injected;
         await db.NoteAsrAttempts
@@ -2201,6 +2212,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     message = attempt.LastErrorMessage ?? message;
                     if (message.EndsWith(TaskCheckpointPendingSuffix, StringComparison.Ordinal))
                         message = message[..^TaskCheckpointPendingSuffix.Length];
+                    var unreadableIntentSuffix = "；" + IntentSnapshotUnreadableReason;
+                    if (message.EndsWith(unreadableIntentSuffix, StringComparison.Ordinal))
+                        message = message[..^unreadableIntentSuffix.Length];
                 }
                 else if (job.Status == "Unknown" && job.BatchId is null &&
                          (job.InputFileId is null || job.LastErrorCode is "batch_upload_unknown" or

@@ -86,6 +86,111 @@ public sealed class NoteAsrRoutingConcurrencyTests
     }
 
     [SkippableFact]
+    public async Task Stale_fail_receipt_does_not_stop_a_segment_after_no_content_restore_advances_its_epoch()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "No test PostgreSQL connection is configured");
+        var owner = Guid.NewGuid();
+        var nodeA = Guid.NewGuid();
+        var attemptId = await SeedAsync(owner, nodeA, Guid.NewGuid());
+        var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = StorageRoot });
+        var tasks = new NoteAsrTaskStore(options);
+        NoteAsrAttemptEntity attempt;
+        await using (var lookup = NewDb(owner))
+        {
+            attempt = await lookup.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == attemptId);
+        }
+        NoteAsrClaimDto claim;
+        await using (var db = NewDb(owner))
+            claim = await NewService(db, owner).ClaimAsync(
+                new ClaimNoteAsrTaskRequest(nodeA, "stale-fail-after-restore"), CancellationToken.None);
+        Assert.Equal("claimed", claim.Status);
+
+        var restored = await tasks.ReadAsync(owner, attempt.TaskId, CancellationToken.None);
+        var priorEpoch = restored.Steps[0].ExecutionEpoch;
+        var step = restored.Steps[0];
+        step.Current.Status = "Succeeded";
+        step.AdoptTranscript("保留的转写");
+        step.NoContentPreviousTranscript = step.DisplayedTranscript;
+        step.NoContentPreviousStatus = step.Current.Status;
+        step.NoContentMarked = true;
+        step.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+        step.ExecutionEpoch = Guid.NewGuid();
+        step.NoContentMarked = false;
+        step.DisplayedTranscript = step.NoContentPreviousTranscript;
+        step.AwaitingExplicitRetranscription = false;
+        step.Attempts.Add(new NoteAsrAttempt { Status = "Succeeded" });
+        step.ExecutionEpoch = Guid.NewGuid();
+        restored.CompletionAcknowledged = false;
+        await WriteTaskStateAsync(restored);
+        Assert.NotEqual(priorEpoch, restored.Steps[0].ExecutionEpoch);
+
+        await using (var db = NewDb(owner))
+            await NewService(db, owner).AcknowledgeAsync(attemptId,
+                TerminalAck(claim, "fail", "Failed"), CancellationToken.None);
+
+        var current = await tasks.ReadAsync(owner, attempt.TaskId, CancellationToken.None);
+        await using (var db = NewDb(owner))
+        {
+            var repaired = await NewService(db, owner).RepairAcknowledgedTaskAsync(
+                owner, current, CancellationToken.None);
+            Assert.False(repaired.StopRequested);
+            Assert.Equal("Succeeded", repaired.Steps[0].Current.Status);
+            Assert.Equal("保留的转写", repaired.Steps[0].DisplayedTranscript);
+            Assert.Equal(current.Revision, repaired.Revision);
+        }
+        await using (var db = NewDb(owner))
+        {
+            var persisted = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == attemptId);
+            Assert.Equal("Failed", persisted.State);
+            Assert.True(await db.NoteAsrAckReceipts.AnyAsync(x => x.AttemptId == attemptId && x.Kind == "fail"));
+        }
+        await CleanupAsync(owner);
+    }
+
+    [SkippableFact]
+    public async Task Fail_receipt_does_not_stop_a_task_when_every_segment_is_marked_no_content()
+    {
+        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "No test PostgreSQL connection is configured");
+        var owner = Guid.NewGuid();
+        var nodeA = Guid.NewGuid();
+        var attemptId = await SeedAsync(owner, nodeA, Guid.NewGuid());
+        var tasks = new NoteAsrTaskStore(Options.Create(new NoteMaterialUploadOptions { StorageRoot = StorageRoot }));
+        NoteAsrAttemptEntity attempt;
+        await using (var lookup = NewDb(owner))
+            attempt = await lookup.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == attemptId);
+        var state = await tasks.ReadAsync(owner, attempt.TaskId, CancellationToken.None);
+        NoteAsrClaimDto claim;
+        await using (var db = NewDb(owner))
+            claim = await NewService(db, owner).ClaimAsync(
+                new ClaimNoteAsrTaskRequest(nodeA, "fail-after-all-no-content"), CancellationToken.None);
+        foreach (var step in state.Steps)
+        {
+            step.NoContentMarked = true;
+            step.Current.Status = "NoContent";
+            step.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+            step.ExecutionEpoch = Guid.NewGuid();
+        }
+        state.CompletionAcknowledged = true;
+        await WriteTaskStateAsync(state);
+
+        await using (var db = NewDb(owner))
+            await NewService(db, owner).AcknowledgeAsync(attemptId,
+                TerminalAck(claim, "fail", "Failed"), CancellationToken.None);
+
+        var current = await tasks.ReadAsync(owner, state.Request.TaskId, CancellationToken.None);
+        await using (var db = NewDb(owner))
+        {
+            var repaired = await NewService(db, owner).RepairAcknowledgedTaskAsync(
+                owner, current, CancellationToken.None);
+            Assert.False(repaired.StopRequested);
+            Assert.True(repaired.CompletionAcknowledged);
+            Assert.All(repaired.Steps, step => Assert.True(step.NoContentMarked));
+            Assert.Equal(current.Revision, repaired.Revision);
+        }
+        await CleanupAsync(owner);
+    }
+
+    [SkippableFact]
     public async Task Local_partial_retry_reissues_only_missing_segments_and_keeps_cross_fence_proof()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "No test PostgreSQL connection is configured");

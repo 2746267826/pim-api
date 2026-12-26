@@ -261,67 +261,79 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         bool providerTerminalSuccess, CancellationToken ct,
         IReadOnlyDictionary<int, Guid?>? executionEpochs = null)
     {
-        var attempt = await db.NoteAsrAttempts.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
-            ?? throw new DomainException(40401, "执行快照不存在");
-        if (attempt.Route != NoteAsrRoute.CloudMultimodal || attempt.ExecutionMode != "batch")
-            throw new DomainException(40901, "该执行快照不是 Batch 多模态路径");
-        var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
-            x.AttemptId == attemptId && x.FencingToken == attempt.FencingToken && (x.ReceiptKind == "batch" || x.ReceiptKind == "inherited"))
-            .OrderBy(x => x.SegmentIndex).ToListAsync(ct);
-        var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
-        var acceptedEvidence = evidence.Where(row => row.SegmentIndex >= 0 &&
-            row.SegmentIndex < state.Steps.Count && !state.Steps[row.SegmentIndex].NoContentMarked &&
-            !state.Steps[row.SegmentIndex].AwaitingExplicitRetranscription &&
-            NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex])).ToArray();
-        var indexes = acceptedEvidence.Select(x => x.SegmentIndex).Distinct().OrderBy(x => x).ToArray();
-        var noContent = state.Steps.Where(x => x.NoContentMarked).Select(x => x.Index).ToHashSet();
-        var processed = indexes.Concat(noContent).Distinct().OrderBy(x => x).ToArray();
-        var complete = providerTerminalSuccess && processed.Length == attempt.ExpectedSegments &&
-            processed.SequenceEqual(Enumerable.Range(0, attempt.ExpectedSegments));
-        var now = DateTimeOffset.UtcNow;
-        await db.NoteAsrAttempts.Where(x => x.Id == attemptId && x.OwnerId == owner &&
-                x.FencingToken == attempt.FencingToken && x.State != "Succeeded")
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.CompletedSegments, processed.Length)
-                .SetProperty(x => x.FailedSegments, complete ? 0 : Math.Max(0, attempt.ExpectedSegments - processed.Length))
-                .SetProperty(x => x.State, complete ? "Succeeded" : "Failed")
-                .SetProperty(x => x.LastErrorCode, complete ? null : "batch_partial_or_failed")
-                .SetProperty(x => x.LastErrorMessage, complete ? null :
-                    "Batch 未覆盖全部固定分片或供应商任务失败；已成功结果保留，未生成整篇成功")
-                .SetProperty(x => x.UpdatedAt, now), ct);
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
-        await tasks.UpdateAsync(owner, attempt.TaskId, current =>
+        return await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            if (current.AttemptId != attempt.Id) return;
-            foreach (var step in current.Steps)
+            var attempt = await db.NoteAsrAttempts.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, lockedCt)
+                ?? throw new DomainException(40401, "执行快照不存在");
+            if (attempt.Route != NoteAsrRoute.CloudMultimodal || attempt.ExecutionMode != "batch")
+                throw new DomainException(40901, "该执行快照不是 Batch 多模态路径");
+            var state = await tasks.ReadAsync(owner, attempt.TaskId, lockedCt);
+            var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
+                x.AttemptId == attemptId && x.FencingToken == attempt.FencingToken &&
+                (x.ReceiptKind == "batch" || x.ReceiptKind == "inherited"))
+                .OrderBy(x => x.SegmentIndex).ToListAsync(lockedCt);
+            var acceptedEvidence = evidence.Where(row => row.SegmentIndex >= 0 &&
+                row.SegmentIndex < state.Steps.Count &&
+                BatchExecutionEpochMatches(state, row.SegmentIndex, executionEpochs) &&
+                !state.Steps[row.SegmentIndex].NoContentMarked &&
+                !state.Steps[row.SegmentIndex].AwaitingExplicitRetranscription &&
+                NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex])).ToArray();
+            var indexes = acceptedEvidence.Select(x => x.SegmentIndex).Distinct().OrderBy(x => x).ToArray();
+            var noContent = state.Steps.Where(x => x.NoContentMarked).Select(x => x.Index).ToHashSet();
+            var processed = indexes.Concat(noContent).Distinct().OrderBy(x => x).ToArray();
+            var complete = providerTerminalSuccess && processed.Length == attempt.ExpectedSegments &&
+                processed.SequenceEqual(Enumerable.Range(0, attempt.ExpectedSegments));
+            var activeSteps = state.Steps.Where(step => !step.NoContentMarked).ToArray();
+            var taskExecutionMatches = state.AttemptId == attempt.Id && activeSteps.Length > 0 &&
+                activeSteps.All(step => BatchExecutionEpochMatches(state, step.Index, executionEpochs));
+            var now = DateTimeOffset.UtcNow;
+            await db.NoteAsrAttempts.Where(x => x.Id == attemptId && x.OwnerId == owner &&
+                    x.FencingToken == attempt.FencingToken && x.State != "Succeeded")
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.CompletedSegments, processed.Length)
+                    .SetProperty(x => x.FailedSegments, complete ? 0 : Math.Max(0, attempt.ExpectedSegments - processed.Length))
+                    .SetProperty(x => x.State, complete ? "Succeeded" : "Failed")
+                    .SetProperty(x => x.LastErrorCode, complete ? null : "batch_partial_or_failed")
+                    .SetProperty(x => x.LastErrorMessage, complete ? null :
+                        "Batch 未覆盖全部固定分片或供应商任务失败；已成功结果保留，未生成整篇成功")
+                    .SetProperty(x => x.UpdatedAt, now), lockedCt);
+            if (state.AttemptId == attempt.Id)
             {
-                if (step.NoContentMarked || step.AwaitingExplicitRetranscription)
-                    continue;
-                var executionEpochMatches = executionEpochs is null
-                    ? step.Attempts.Count == 1
-                    : executionEpochs.TryGetValue(step.Index, out var expectedEpoch) &&
-                      expectedEpoch == step.ExecutionEpoch;
-                if (!executionEpochMatches)
-                    continue;
-                var row = acceptedEvidence.LastOrDefault(x => x.SegmentIndex == step.Index);
-                if (row is not null)
+                await tasks.UpdateLockedAsync(owner, attempt.TaskId, current =>
                 {
-                    step.Current.Status = "Succeeded";
-                    step.Current.EvidenceId = row.Id;
-                    step.Current.ErrorMessage = null;
-                }
-                else if (!complete)
-                {
-                    step.Current.Status = "Failed";
-                    step.Current.ErrorMessage = "Batch 未返回该固定分片的成功结果";
-                }
+                    if (current.AttemptId != attempt.Id) return;
+                    foreach (var step in current.Steps)
+                    {
+                        if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+                            !BatchExecutionEpochMatches(current, step.Index, executionEpochs))
+                            continue;
+                        var row = acceptedEvidence.LastOrDefault(x => x.SegmentIndex == step.Index);
+                        if (row is not null)
+                        {
+                            step.Current.Status = "Succeeded";
+                            step.Current.EvidenceId = row.Id;
+                            step.Current.ErrorMessage = null;
+                        }
+                        else if (!complete)
+                        {
+                            step.Current.Status = "Failed";
+                            step.Current.ErrorMessage = "Batch 未返回该固定分片的成功结果";
+                        }
+                    }
+                    if (complete)
+                        current.CompletionAcknowledged = true;
+                    else if (taskExecutionMatches)
+                    {
+                        current.StopRequested = true;
+                        current.CompletionAcknowledged = false;
+                    }
+                }, lockedCt);
             }
-            current.StopRequested |= !complete;
-            current.CompletionAcknowledged = complete;
+            return new NoteAsrEvidenceSummary(attempt.ExpectedSegments, processed.Length, complete);
         }, linked.Token);
-        return new(attempt.ExpectedSegments, processed.Length, complete);
     }
 
     private async Task RecoverTaskEvidenceAsync(Guid owner, NoteAsrState state, NoteAsrAttemptEntity attempt,
@@ -330,6 +342,17 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         await ApplyTaskEvidenceAsync(owner, state, attempt, linked.Token);
+    }
+
+    private static bool BatchExecutionEpochMatches(NoteAsrState state, int segmentIndex,
+        IReadOnlyDictionary<int, Guid?>? executionEpochs)
+    {
+        if (segmentIndex < 0 || segmentIndex >= state.Steps.Count) return false;
+        var step = state.Steps[segmentIndex];
+        return executionEpochs is null
+            ? step.Attempts.Count == 1
+            : executionEpochs.TryGetValue(segmentIndex, out var expectedEpoch) &&
+              expectedEpoch == step.ExecutionEpoch;
     }
 
     private async Task SyncAttemptCounterAsync(Guid owner, NoteAsrAttemptEntity attempt, CancellationToken ct)
@@ -342,12 +365,10 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
     private async Task SyncAttemptCounterCoreAsync(Guid owner, NoteAsrAttemptEntity attempt, CancellationToken ct)
     {
         var state = await tasks.ReadAsync(owner, attempt.TaskId, ct);
-        var rows = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
-                x.AttemptId == attempt.Id && x.FencingToken == attempt.FencingToken)
-            .ToListAsync(ct);
-        var count = rows.Where(row => row.SegmentIndex >= 0 && row.SegmentIndex < state.Steps.Count &&
-                NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex]))
-            .Select(x => x.SegmentIndex).Distinct().Count();
+        var accepted = await NoteAsrAcceptedEvidence.LoadAsync(db, owner, attempt, state, ct,
+            requireProjectionBinding: false);
+        var count = accepted.Values.Where(row => row.FencingToken == attempt.FencingToken)
+            .Select(row => row.SegmentIndex).Distinct().Count();
         if (!db.Database.IsRelational())
         {
             var tracked = await db.NoteAsrAttempts.SingleOrDefaultAsync(x => x.Id == attempt.Id &&
@@ -368,26 +389,31 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
     private async Task ApplyTaskEvidenceAsync(Guid owner, NoteAsrState state, NoteAsrAttemptEntity attempt,
         CancellationToken ct)
     {
-        var evidence = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x => x.OwnerId == owner &&
-            x.AttemptId == attempt.Id && x.FencingToken == attempt.FencingToken)
-            .OrderBy(x => x.CreatedAt).ToListAsync(ct);
-        if (evidence.Count == 0) return;
-        evidence = evidence.Where(row => row.SegmentIndex >= 0 && row.SegmentIndex < state.Steps.Count &&
-            row.TaskId == attempt.TaskId && row.VersionId == attempt.VersionId &&
-            row.Route == attempt.Route && row.FencingToken == attempt.FencingToken &&
-            NoteAsrAcceptedEvidence.MatchesStep(row, state.Steps[row.SegmentIndex])).ToList();
-        if (evidence.Count == 0) return;
-        await tasks.UpdateAsync(owner, state.Request.TaskId, current =>
+        await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            foreach (var row in evidence.GroupBy(x => x.SegmentIndex).Select(x => x.Last()))
+            var current = await tasks.ReadAsync(owner, state.Request.TaskId, lockedCt);
+            if (current.AttemptId != attempt.Id || current.Request.VersionId != attempt.VersionId ||
+                current.InputSha256 != attempt.InputSha256 || current.Steps.Count != attempt.ExpectedSegments)
+                return false;
+            var accepted = await NoteAsrAcceptedEvidence.LoadAsync(db, owner, attempt, current, lockedCt,
+                requireProjectionBinding: false);
+            if (accepted.Count == 0) return false;
+            await tasks.UpdateLockedAsync(owner, state.Request.TaskId, latest =>
             {
-                if (row.SegmentIndex < 0 || row.SegmentIndex >= current.Steps.Count) continue;
-                var step = current.Steps[row.SegmentIndex];
-                if (step.NoContentMarked || step.AwaitingExplicitRetranscription) continue;
-                step.Current.EvidenceId = row.Id;
-                step.Current.Status = "Succeeded";
-                step.Current.ErrorMessage = null;
-            }
+                if (latest.AttemptId != attempt.Id || latest.Request.VersionId != attempt.VersionId ||
+                    latest.InputSha256 != attempt.InputSha256) return;
+                foreach (var (segmentIndex, row) in accepted)
+                {
+                    if (segmentIndex < 0 || segmentIndex >= latest.Steps.Count) continue;
+                    var step = latest.Steps[segmentIndex];
+                    if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+                        !NoteAsrAcceptedEvidence.MatchesStep(row, step)) continue;
+                    step.Current.EvidenceId = row.Id;
+                    step.Current.Status = "Succeeded";
+                    step.Current.ErrorMessage = null;
+                }
+            }, lockedCt);
+            return true;
         }, ct);
     }
 
