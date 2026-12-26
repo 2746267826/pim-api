@@ -322,6 +322,11 @@ internal sealed class NoteAsrStep
     // Every manual retry advances this epoch, including a retry of a still-Queued step. A job
     // pass that started before the retry can therefore never write into the new attempt.
     public Guid? ExecutionEpoch { get; set; }
+    // A durable, attempt-scoped claim identity. The step file lock prevents concurrent workers
+    // in the shared filesystem, while this key prevents a stale worker from writing after a
+    // retry advances the step epoch or request identity.
+    public string? DispatchClaimKey { get; set; }
+    public DateTimeOffset? DispatchClaimedAt { get; set; }
     public Guid RecordingId { get; set; }
     public int RecordingSegment { get; set; }
     public int ChunkIndex { get; set; }

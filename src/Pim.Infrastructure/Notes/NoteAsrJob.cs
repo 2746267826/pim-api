@@ -54,7 +54,10 @@ public sealed class NoteAsrDispatchJob(NoteAsrTaskStore tasks, NoteAsrService as
                 }
                 if (!NoteAsrTaskStore.Active(state)) continue;
                 using var lease = tasks.TryRunLease(owner, id);
-                if (lease is not null) jobs.Enqueue<NoteAsrJob>(job => job.RunAsync(owner, id, CancellationToken.None));
+                if (lease is null) continue;
+                foreach (var stepIndex in NoteAsrStepScheduler.DispatchableStepIndices(state))
+                    jobs.Enqueue<NoteAsrJob>(job => job.RunStepAsync(owner, id, stepIndex,
+                        CancellationToken.None));
             }
             catch (Exception error) when (error is IOException or DomainException or JsonException)
             { logger.LogWarning("An ASR checkpoint could not be dispatched ({ErrorType}); other tasks continue", error.GetType().Name); }
@@ -75,21 +78,39 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     [AutomaticRetry(Attempts = 0)]
     public async Task RunAsync(Guid owner, Guid id, CancellationToken ct)
     {
-        using var lease = tasks.TryRunLease(owner, id);
-        if (lease is null) return;
         var initial = await tasks.ReadAsync(owner, id, ct);
+        foreach (var stepIndex in NoteAsrStepScheduler.DispatchableStepIndices(initial))
+            await RunStepAsync(owner, id, stepIndex, ct);
+    }
+
+    [AutomaticRetry(Attempts = 0)]
+    public async Task RunStepAsync(Guid owner, Guid id, int stepIndex, CancellationToken ct)
+    {
+        var scheduler = new NoteAsrStepScheduler(tasks, db);
+        var claim = await scheduler.TryClaimAsync(owner, id, stepIndex, ct);
+        if (claim is null) return;
+
         try
         {
-            await RunLockedAsync(owner, id, ct);
+            var initial = await tasks.ReadAsync(owner, id, ct);
+            await RunLockedAsync(owner, id, stepIndex, claim, initial, ct);
         }
         catch (DomainException error) when (error.ErrorCode == 40901)
         {
-            if (await materials.GetMcpNoteStatusAsync(owner, initial.NoteId, ct) != "Recycled") throw;
-            await tasks.WithLockAsync(owner, token => tasks.StopLockedAsync(owner, id, token), ct);
+            var initial = await tasks.ReadAsync(owner, id, ct);
+            if (await materials.GetMcpNoteStatusAsync(owner, initial.NoteId, ct) == "Recycled")
+                await tasks.WithLockAsync(owner, token => tasks.StopLockedAsync(owner, id, token), ct);
+            else
+                throw;
+        }
+        finally
+        {
+            await scheduler.ReleaseAsync(claim, CancellationToken.None);
         }
     }
 
-    private async Task RunLockedAsync(Guid owner, Guid id, CancellationToken ct)
+    private async Task RunLockedAsync(Guid owner, Guid id, int stepIndex,
+        NoteAsrStepClaim claim, NoteAsrState initial, CancellationToken ct)
     {
         for (var processed = 0; processed < 64; processed++)
         {
@@ -104,13 +125,18 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 return;
             }
             if (!NoteAsrTaskStore.CloudPipeline(state)) return;
+            if (!ClaimMatches(state, claim.Snapshot)) return;
+            if (stepIndex < 0 || stepIndex >= state.Steps.Count) return;
+            var step = state.Steps[stepIndex];
+            if (step.NoContentMarked || step.AwaitingExplicitRetranscription) return;
             if (state.Route is not null && state.AttemptId is null) return;
+            NoteAsrAttemptEntity? attemptSnapshot = null;
             if (state.AttemptId is { } routedAttempt)
             {
-                var attempt = await db.NoteAsrAttempts.AsNoTracking()
+                attemptSnapshot = await db.NoteAsrAttempts.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.Id == routedAttempt && x.OwnerId == owner, ct);
-                if (attempt is null || !CanDispatchAttempt(attempt, owner, id, state)) return;
-                if (!await EnsureCloudConsentAsync(owner, attempt, ct)) return;
+                if (attemptSnapshot is null || !CanDispatchAttempt(attemptSnapshot, owner, id, state)) return;
+                if (!await EnsureCloudConsentAsync(owner, attemptSnapshot, ct)) return;
             }
             if (state.AttemptId is { } routedAttemptId && await db.NoteAsrBatchJobs.AsNoTracking()
                     .AnyAsync(x => x.OwnerId == owner && x.AttemptId == routedAttemptId, ct))
@@ -130,13 +156,12 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 }, ct);
                 return;
             }
-            var step = state.Steps.FirstOrDefault(x => x.Current.Status == "Running")
-                ?? (!state.StopRequested ? state.Steps.FirstOrDefault(x => x.Current.Status == "Queued") : null);
-            if (step is null && NoteAsrTaskStore.RecoverableRoutedStep(state) is { } recoverable)
-                step = recoverable;
-            if (step is null) return;
+            if (step.Current.Status is not ("Queued" or "Running") &&
+                !(state.Route is not null && step.Current.Status == "Incomplete") &&
+                !(state.Route is not null && step.Current.Status == "Succeeded" && step.Current.EvidenceId is null))
+                return;
             var requestId = step.Current.RequestId;
-            var executionEpoch = step.ExecutionEpoch;
+            var execution = NoteAsrStepExecutionSnapshot.Create(state, claim.Snapshot, step);
             await AiCallRecovery.RecoverExpiredAsync(db, ct);
             var receipt = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(
                 x => x.UserId == owner && x.ClientRequestId == requestId, ct);
@@ -151,7 +176,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 if (state.Route is null)
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
-                    await RecordAsync(recovered);
+                    await RecordAsync(recovered, providerDispatchStarted: true);
                     if (recovered.Status is AiRequestStatus.Running or AiRequestStatus.Blocked) return;
                     continue;
                 }
@@ -188,18 +213,17 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         return;
                     }
                     var adaptive = await RunAdaptiveAsync(owner, id, state, step,
-                        Math.Min(NoteAsrAdaptiveOptions.Default.MaxCalls, remaining), executionEpoch, ct);
+                        Math.Min(NoteAsrAdaptiveOptions.Default.MaxCalls, remaining), execution, ct);
                     var latest = await tasks.ReadAsync(owner, id, ct);
-                    if (latest.AttemptId != state.AttemptId ||
-                        !EpochMatches(latest, step.Index, executionEpoch)) return;
+                    if (!ExecutionMatches(latest, execution)) return;
                     if (adaptive.Status == NoteAsrAdaptiveRunStatus.Succeeded)
                     {
                         await RecordAdaptiveSuccessAsync(owner, id, state, step, adaptive,
-                            executionEpoch, ct);
+                            execution, ct);
                         continue;
                     }
                     await RecordAdaptiveFailureAsync(owner, id, state.AttemptId!.Value, step, adaptive,
-                        executionEpoch, ct);
+                        execution, ct);
                     return;
                 }
                 byte[] bytes;
@@ -222,7 +246,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 var providerAudioSha256 = Sha256(bytes);
                 await tasks.UpdateAsync(owner, id, current =>
                 {
-                    if (!EpochMatches(current, step.Index, executionEpoch))
+                    if (!ExecutionMatches(current, execution))
                         throw new StaleExecutionException();
                     var currentStep = current.Steps[step.Index];
                     if (currentStep.ProviderAudioSha256 is { } oldHash && oldHash != providerAudioSha256)
@@ -239,18 +263,17 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     currentStep.Current.ProviderAudioSha256 = providerAudioSha256;
                     currentStep.Current.DecoderVersion = decoderVersion;
                 }, ct);
+                execution = execution with
+                {
+                    ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+                    ProviderAudioSha256 = providerAudioSha256,
+                    DecoderVersion = decoderVersion
+                };
                 if ((await tasks.ReadAsync(owner, id, ct)).StopRequested)
                 {
                     await MarkAsync("Cancelled", "任务已停止，此片未发送", false);
                     return;
                 }
-                await tasks.UpdateAsync(owner, id, current =>
-                {
-                    if (!EpochMatches(current, step.Index, executionEpoch))
-                        throw new StaleExecutionException();
-                    if (!current.StopRequested) current.Steps[step.Index].Current.Status = "Running";
-                }, ct);
-                await SyncCloudAttemptAsync(owner, id, ct, step.Index, executionEpoch);
                 var request = new AiAsrCallRequest(requestId, owner,
                     new($"segment-{step.Index + 1:D5}.wav", "wav", Convert.ToBase64String(bytes)),
                     state.Request.Consent, state.Request.Language, state.Request.Consent.ModelId);
@@ -270,11 +293,45 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         db, owner, currentAttempt, ct);
                 }
                 await materials.EnsureVersionNoteActiveAsync(owner, state.Request.VersionId, ct);
-                var result = await calls.CallForOwnerAsync(owner, request, id, ct,
-                    (token, dispatch) => DispatchIfActiveAsync(owner, state, step.Index, executionEpoch, token, dispatch),
-                    audioProvenance);
-                await RecordAsync(result);
-                if (result.Status is AiRequestStatus.Running or AiRequestStatus.Blocked) return;
+                var providerDispatchStarted = false;
+                var admissionAcquired = 0;
+                using var callCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                using var stopMonitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var stopMonitor = WatchForStopAsync(owner, id, callCancellation,
+                    () => Volatile.Read(ref admissionAcquired) != 0, stopMonitorCancellation.Token);
+                try
+                {
+                    var result = await calls.CallForOwnerAsync(owner, request, id, callCancellation.Token,
+                        (token, dispatch) =>
+                        {
+                            // AcquireAsync has returned at this point. Stop cancellation is now
+                            // handled by DispatchIfActiveAsync, which rejects before the wire send.
+                            Interlocked.Exchange(ref admissionAcquired, 1);
+                            return DispatchIfActiveAsync(owner, execution, token, () =>
+                            {
+                                providerDispatchStarted = true;
+                                return dispatch();
+                            });
+                        },
+                        audioProvenance);
+                    await RecordAsync(result, providerDispatchStarted);
+                    if (result.Status is AiRequestStatus.Running or AiRequestStatus.Blocked) return;
+                }
+                catch (OperationCanceledException) when (callCancellation.IsCancellationRequested &&
+                    !ct.IsCancellationRequested && !providerDispatchStarted)
+                {
+                    // A stopped task may cancel a durable admission wait. The scheduler marks the
+                    // queued provider row cancelled, and this checkpoint closes the corresponding
+                    // step without treating an unstarted call as an unknown provider outcome.
+                    await MarkAsync("Cancelled", "任务已停止，此片未发送", false);
+                    return;
+                }
+                finally
+                {
+                    stopMonitorCancellation.Cancel();
+                    try { await stopMonitor; }
+                    catch (OperationCanceledException) when (stopMonitorCancellation.IsCancellationRequested) { }
+                }
             }
             catch (OperationCanceledException) { throw; }
             catch (StaleExecutionException) { return; }
@@ -295,28 +352,47 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 return;
             }
 
-            async Task RecordAsync(AiTextCallResultDto result)
+            async Task RecordAsync(AiTextCallResultDto result, bool providerDispatchStarted)
             {
                 try
                 {
                     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     var completedAfterNoContent = false;
-                    await tasks.UpdateAsync(owner, id, current =>
+                    await tasks.WithLockAsync(owner, async lockedCt =>
                     {
+                        var current = await tasks.ReadAsync(owner, id, lockedCt);
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
                         var currentStep = current.Steps[step.Index];
-                        var isCurrentExecution = EpochMatches(current, step.Index, executionEpoch) &&
+                        var isCurrentExecution = ExecutionMatches(current, execution) &&
                             currentStep.Current.RequestId == requestId;
-                        if (!isCurrentExecution &&
-                            !currentStep.NoContentPendingRequestIds.Contains(requestId))
+                        var isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
+                            throw new StaleExecutionException();
+                        await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+                        current = await tasks.ReadAsync(owner, id, lockedCt);
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
+                        currentStep = current.Steps[step.Index];
+                        isCurrentExecution = ExecutionMatches(current, execution) &&
+                            currentStep.Current.RequestId == requestId;
+                        isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
+                            throw new StaleExecutionException();
+                        if (isCurrentExecution &&
+                            !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
                             throw new StaleExecutionException();
                         var attempt = isCurrentExecution
                             ? currentStep.Current
                             : currentStep.Attempts.FirstOrDefault(x => x.RequestId == requestId);
                         if (attempt is null) throw new StaleExecutionException();
                         completedAfterNoContent = !isCurrentExecution;
+                        var cancelledBeforeSend = isCurrentExecution && result.Status == AiRequestStatus.Blocked &&
+                            !providerDispatchStarted && current.StopRequested;
                         attempt.LogId = result.LogId;
-                        attempt.Status = result.Status.ToString();
-                        attempt.ErrorMessage = result.ErrorMessage;
+                        attempt.Status = cancelledBeforeSend ? "Cancelled" : result.Status.ToString();
+                        attempt.ErrorMessage = cancelledBeforeSend
+                            ? "任务已停止，此片未发送" : result.ErrorMessage;
                         if (completedAfterNoContent && result.Status != AiRequestStatus.Running)
                             currentStep.NoContentPendingRequestIds.Remove(requestId);
                         if (isCurrentExecution && result.Status == AiRequestStatus.Succeeded)
@@ -326,14 +402,17 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                             currentStep.DisplayedLogId = result.LogId;
                         }
                         if (isCurrentExecution)
-                            current.StopRequested |= result.Status == AiRequestStatus.Blocked;
+                            current.StopRequested |= result.Status == AiRequestStatus.Blocked &&
+                                !cancelledBeforeSend;
                         current.CompletionAcknowledged |= isCurrentExecution && current.Route is not null &&
                             current.Steps.All(x => x.Current.Status is "Succeeded" or "NoContent");
+                        await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                        return true;
                     }, budget.Token);
                     if (completedAfterNoContent)
                         await SyncCloudAttemptAsync(owner, id, budget.Token);
                     else
-                        await SyncCloudAttemptAsync(owner, id, budget.Token, step.Index, executionEpoch);
+                        await SyncCloudAttemptAsync(owner, id, budget.Token, execution);
                 }
                 catch (StaleExecutionException) { }
             }
@@ -344,13 +423,29 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 {
                     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     var completedAfterNoContent = false;
-                    await tasks.UpdateAsync(owner, id, current =>
+                    await tasks.WithLockAsync(owner, async lockedCt =>
                     {
+                        var current = await tasks.ReadAsync(owner, id, lockedCt);
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
                         var currentStep = current.Steps[step.Index];
-                        var isCurrentExecution = EpochMatches(current, step.Index, executionEpoch) &&
+                        var isCurrentExecution = ExecutionMatches(current, execution) &&
                             currentStep.Current.RequestId == requestId;
-                        if (!isCurrentExecution &&
-                            !currentStep.NoContentPendingRequestIds.Contains(requestId))
+                        var isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
+                            throw new StaleExecutionException();
+                        await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+                        current = await tasks.ReadAsync(owner, id, lockedCt);
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
+                        currentStep = current.Steps[step.Index];
+                        isCurrentExecution = ExecutionMatches(current, execution) &&
+                            currentStep.Current.RequestId == requestId;
+                        isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
+                            throw new StaleExecutionException();
+                        if (isCurrentExecution &&
+                            !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
                             throw new StaleExecutionException();
                         var attempt = isCurrentExecution
                             ? currentStep.Current
@@ -362,29 +457,49 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         if (completedAfterNoContent && status is not ("Queued" or "Running" or "Unknown"))
                             currentStep.NoContentPendingRequestIds.Remove(requestId);
                         if (isCurrentExecution) current.StopRequested |= stop;
+                        await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                        return true;
                     }, budget.Token);
                     if (completedAfterNoContent)
                         await SyncCloudAttemptAsync(owner, id, budget.Token);
                     else
-                        await SyncCloudAttemptAsync(owner, id, budget.Token, step.Index, executionEpoch);
+                        await SyncCloudAttemptAsync(owner, id, budget.Token, execution);
                 }
                 catch (StaleExecutionException) { }
             }
         }
     }
 
-    private async Task<HttpResponseMessage> DispatchIfActiveAsync(Guid owner, NoteAsrState state,
-        int stepIndex, Guid? executionEpoch, CancellationToken ct, Func<Task<HttpResponseMessage>> dispatch)
+    private async Task<HttpResponseMessage> DispatchIfActiveAsync(Guid owner,
+        NoteAsrStepExecutionSnapshot execution, CancellationToken ct,
+        Func<Task<HttpResponseMessage>> dispatch)
     {
+        if (ct.IsCancellationRequested)
+        {
+            var stopped = await tasks.ReadAsync(owner, execution.Claim.TaskId, CancellationToken.None);
+            if (stopped.StopRequested) throw new AiProviderSendRejectedException();
+            ct.ThrowIfCancellationRequested();
+        }
+
         Task<HttpResponseMessage> pending;
         try
         {
             pending = await tasks.WithLockAsync(owner, async lockedCt =>
             {
-                await using var lifecycle = await materials.LockActiveNoteAsync(owner, state.NoteId, lockedCt);
-                var current = await tasks.ReadAsync(owner, state.Request.TaskId, lockedCt);
-                if (!EpochMatches(current, stepIndex, executionEpoch) || current.StopRequested ||
-                    !await tasks.IsCurrentSegmentRetryAsync(current, lockedCt))
+                var current = await tasks.ReadAsync(owner, execution.Claim.TaskId, lockedCt);
+                await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+                current = await tasks.ReadAsync(owner, execution.Claim.TaskId, lockedCt);
+                if (!ExecutionMatches(current, execution) ||
+                    !await AttemptMatchesAsync(owner, current, execution, allowStopped: false, lockedCt) ||
+                    current.StopRequested || !await tasks.IsCurrentSegmentRetryAsync(current, lockedCt))
+                    throw new AiProviderSendRejectedException();
+                var step = current.Steps[execution.Claim.StepIndex];
+                if (step.Current.Status == "Queued")
+                {
+                    step.Current.Status = "Running";
+                    await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                }
+                else if (step.Current.Status != "Running")
                     throw new AiProviderSendRejectedException();
                 lockedCt.ThrowIfCancellationRequested();
                 return dispatch();
@@ -397,8 +512,30 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         return await pending;
     }
 
+    private async Task WatchForStopAsync(Guid owner, Guid taskId,
+        CancellationTokenSource callCancellation, Func<bool> admissionAcquired,
+        CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && !admissionAcquired())
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(100), ct);
+                if (admissionAcquired()) return;
+                var state = await tasks.ReadAsync(owner, taskId, ct);
+                if (state.StopRequested && !admissionAcquired())
+                {
+                    callCancellation.Cancel();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
     private async Task<NoteAsrAdaptiveRun> RunAdaptiveAsync(Guid owner, Guid taskId, NoteAsrState rootState,
-        NoteAsrStep rootStep, int maxCalls, Guid? executionEpoch, CancellationToken ct)
+        NoteAsrStep rootStep, int maxCalls, NoteAsrStepExecutionSnapshot execution,
+        CancellationToken ct)
     {
         var options = NoteAsrAdaptiveOptions.Default with { MaxCalls = maxCalls };
         var preparedAudio = new Dictionary<Guid, PreparedNoteAsrAudio>();
@@ -410,7 +547,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 if (current.StopRequested) throw new OperationCanceledException(token);
                 if (current.AttemptId != rootState.AttemptId)
                     throw new DomainException(40901, "任务执行快照已变化");
-                if (!EpochMatches(current, rootStep.Index, executionEpoch))
+                if (!ExecutionMatches(current, execution))
                     throw new StaleExecutionException();
                 var version = await materials.GetAsync(owner, rootState.Request.VersionId, token);
                 if (NoteMaterialManifestValidator.Hash(version.InputJson) != rootState.InputSha256 ||
@@ -438,13 +575,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 if (current.StopRequested) throw new OperationCanceledException(token);
                 if (current.AttemptId != rootState.AttemptId)
                     throw new DomainException(40901, "任务执行快照已变化");
-                if (!EpochMatches(current, rootStep.Index, executionEpoch))
+                if (!ExecutionMatches(current, execution))
                     throw new StaleExecutionException();
                 await tasks.UpdateAsync(owner, taskId, state =>
                 {
                     if (state.AttemptId != rootState.AttemptId || state.StopRequested)
                         throw new DomainException(40901, "任务执行快照或停止状态已变化");
-                    if (!EpochMatches(state, rootStep.Index, executionEpoch))
+                    if (!ExecutionMatches(state, execution))
                         throw new StaleExecutionException();
                     var attempt = LocateAttempt(state.Steps, rootStep.Index, request.ChildRequestId);
                     if (attempt is null)
@@ -491,7 +628,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             async (request, token) =>
             {
                 var current = await tasks.ReadAsync(owner, taskId, token);
-                if (!EpochMatches(current, rootStep.Index, executionEpoch))
+                if (!ExecutionMatches(current, execution))
                     return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "execution_superseded");
                 var attempt = LocateAttempt(current.Steps, rootStep.Index, request.ChildRequestId);
                 if (attempt is null) return null;
@@ -504,14 +641,15 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             },
             async (request, token) =>
                 await CallAdaptiveAsync(owner, taskId, rootState, rootStep, request, preparedAudio,
-                    executionEpoch, token));
+                    execution, token));
         return await engine.RunAsync(rootStep.Current.RequestId,
             new NoteAsrAdaptiveRange(0, rootStep.Samples, NoteAsrPlan.SampleRate), ct);
     }
 
     private async ValueTask<NoteAsrAdaptiveResult> CallAdaptiveAsync(Guid owner, Guid taskId,
         NoteAsrState rootState, NoteAsrStep rootStep, NoteAsrAdaptiveRequest request,
-        Dictionary<Guid, PreparedNoteAsrAudio> preparedAudio, Guid? executionEpoch, CancellationToken ct)
+        Dictionary<Guid, PreparedNoteAsrAudio> preparedAudio,
+        NoteAsrStepExecutionSnapshot execution, CancellationToken ct)
     {
         NoteAsrState current;
         NoteAsrAttemptEntity? routedAttempt;
@@ -519,7 +657,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         {
             current = await tasks.ReadAsync(owner, taskId, ct);
             if (current.AttemptId != rootState.AttemptId ||
-                !EpochMatches(current, rootStep.Index, executionEpoch))
+                !ExecutionMatches(current, execution))
             {
                 // A retry can happen after preparation marked the child Running. The retry
                 // supersedes the open old attempt tree, so the stale pass must neither call the
@@ -529,7 +667,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             if (current.StopRequested)
             {
                 await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                    "Cancelled", "任务已停止，此调用未发送", null, executionEpoch,
+                    "Cancelled", "任务已停止，此调用未发送", null, execution,
                     CancellationToken.None);
                 return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
             }
@@ -539,14 +677,14 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         catch (OperationCanceledException)
         {
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                "Cancelled", "任务已停止或调用取消，此调用未发送", null, executionEpoch,
+                "Cancelled", "任务已停止或调用取消，此调用未发送", null, execution,
                 CancellationToken.None);
             throw;
         }
         if (!preparedAudio.Remove(request.ChildRequestId, out var prepared))
         {
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                "Blocked", "本地音频输入尚未准备完成，未发送至转写服务", null, executionEpoch,
+                "Blocked", "本地音频输入尚未准备完成，未发送至转写服务", null, execution,
                 CancellationToken.None);
             return new(NoteAsrAdaptiveOutcome.PreparationFailed,
                 ReasonCode: "input_not_prepared", Reason: "本地音频输入尚未准备完成");
@@ -555,7 +693,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         if (routedAttempt is null)
         {
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                "Blocked", "ASR 执行快照不存在，本片未发送", null, executionEpoch,
+                "Blocked", "ASR 执行快照不存在，本片未发送", null, execution,
                 CancellationToken.None);
             return new(NoteAsrAdaptiveOutcome.ConfigurationRejected,
                 ReasonCode: "attempt_missing", Reason: "ASR 执行快照不存在");
@@ -564,7 +702,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         {
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
                 "Blocked", "ASR 执行快照已停止或处于不可执行状态，本片未发送", null,
-                executionEpoch, CancellationToken.None);
+                execution, CancellationToken.None);
             return new(NoteAsrAdaptiveOutcome.ConfigurationRejected,
                 ReasonCode: "attempt_not_dispatchable",
                 Reason: "ASR 执行快照已停止或处于不可执行状态");
@@ -576,7 +714,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             string.IsNullOrWhiteSpace(routedAttempt.PromptTemplateRevision))
         {
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                "Blocked", "ASR 提示词快照缺失，本片未发送", null, executionEpoch,
+                "Blocked", "ASR 提示词快照缺失，本片未发送", null, execution,
                 CancellationToken.None);
             return new(NoteAsrAdaptiveOutcome.ConfigurationRejected,
                 ReasonCode: "prompt_snapshot_missing", Reason: "ASR 提示词快照缺失");
@@ -592,29 +730,67 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         try
         {
             var latest = await tasks.ReadAsync(owner, taskId, ct);
-            if (!EpochMatches(latest, rootStep.Index, executionEpoch))
+            if (!ExecutionMatches(latest, execution))
                 return new(NoteAsrAdaptiveOutcome.Cancelled,
                     ReasonCode: "execution_superseded");
             if (BeforeProviderCallForTests is { } beforeProviderCall) await beforeProviderCall(ct);
             await NoteAsrRouteConsentGuard.RequireCurrentForCloudAttemptAsync(
                 db, owner, routedAttempt, ct);
             await materials.EnsureVersionNoteActiveAsync(owner, rootState.Request.VersionId, ct);
-            result = await calls.CallForOwnerAsync(owner, callRequest, taskId, ct,
-                (token, dispatch) => DispatchIfActiveAsync(owner, rootState, rootStep.Index, executionEpoch, token, dispatch),
-                prepared.Provenance);
+            var providerDispatchStarted = false;
+            var admissionAcquired = 0;
+            using var callCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var stopMonitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var stopMonitor = WatchForStopAsync(owner, taskId, callCancellation,
+                () => Volatile.Read(ref admissionAcquired) != 0, stopMonitorCancellation.Token);
+            try
+            {
+                result = await calls.CallForOwnerAsync(owner, callRequest, taskId, callCancellation.Token,
+                    (token, dispatch) =>
+                    {
+                        Interlocked.Exchange(ref admissionAcquired, 1);
+                        return DispatchIfActiveAsync(owner, execution, token, () =>
+                        {
+                            providerDispatchStarted = true;
+                            return dispatch();
+                        });
+                    },
+                    prepared.Provenance);
+                if (result.Status == AiRequestStatus.Blocked && !providerDispatchStarted &&
+                    (await tasks.ReadAsync(owner, taskId, ct)).StopRequested)
+                {
+                    await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index,
+                        request.ChildRequestId, "Cancelled", "任务已停止，此调用未发送", result.LogId,
+                        execution, CancellationToken.None);
+                    return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
+                }
+            }
+            catch (OperationCanceledException) when (callCancellation.IsCancellationRequested &&
+                !ct.IsCancellationRequested && !providerDispatchStarted)
+            {
+                await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
+                    "Cancelled", "任务已停止，此调用未发送", null, execution, CancellationToken.None);
+                return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
+            }
+            finally
+            {
+                stopMonitorCancellation.Cancel();
+                try { await stopMonitor; }
+                catch (OperationCanceledException) when (stopMonitorCancellation.IsCancellationRequested) { }
+            }
         }
         catch (OperationCanceledException)
         {
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
                 "Unknown", "ASR 调用取消，未确认供应商是否处理；不会自动重发", null,
-                executionEpoch, CancellationToken.None);
+                execution, CancellationToken.None);
             throw;
         }
         catch (DomainException error)
         {
             var busy = error.ErrorCode == 50302;
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                busy ? "Queued" : "Blocked", error.Message, null, executionEpoch,
+                busy ? "Queued" : "Blocked", error.Message, null, execution,
                 CancellationToken.None);
             return busy
                 ? new(NoteAsrAdaptiveOutcome.TransientFailure, ReasonCode: "admission_busy", Reason: error.Message)
@@ -622,7 +798,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     ReasonCode: "provider_configuration_or_admission_rejected", Reason: error.Message);
         }
         await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-            result.Status.ToString(), result.ErrorMessage, result.LogId, executionEpoch,
+            result.Status.ToString(), result.ErrorMessage, result.LogId, execution,
             CancellationToken.None);
         var row = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == result.LogId &&
             x.UserId == owner && x.Purpose == "ai.asr-call" && x.SourceObjectId == taskId.ToString(), ct);
@@ -630,20 +806,29 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     }
 
     private async Task PersistAdaptiveAttemptAsync(Guid owner, Guid taskId, int segmentIndex,
-        Guid requestId, string status, string? error, Guid? logId, Guid? executionEpoch,
+        Guid requestId, string status, string? error, Guid? logId,
+        NoteAsrStepExecutionSnapshot execution,
         CancellationToken ct)
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
-        await tasks.UpdateAsync(owner, taskId, state =>
+        await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            if (!EpochMatches(state, segmentIndex, executionEpoch))
+            var state = await tasks.ReadAsync(owner, taskId, lockedCt);
+            if (!ExecutionMatches(state, execution))
+                throw new StaleExecutionException();
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, state.NoteId, lockedCt);
+            state = await tasks.ReadAsync(owner, taskId, lockedCt);
+            if (!ExecutionMatches(state, execution) ||
+                !await AttemptMatchesAsync(owner, state, execution, allowStopped: true, lockedCt))
                 throw new StaleExecutionException();
             var attempt = LocateAttempt(state.Steps, segmentIndex, requestId)
                 ?? throw new InvalidDataException("Adaptive ASR child attempt is missing");
             attempt.Status = status;
             attempt.ErrorMessage = error;
             attempt.LogId = logId ?? attempt.LogId;
+            await tasks.SaveCheckpointLockedAsync(state, lockedCt);
+            return true;
         }, linked.Token);
     }
 
@@ -692,7 +877,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     }
 
     private async Task RecordAdaptiveSuccessAsync(Guid owner, Guid taskId, NoteAsrState state,
-        NoteAsrStep step, NoteAsrAdaptiveRun run, Guid? executionEpoch, CancellationToken ct)
+        NoteAsrStep step, NoteAsrAdaptiveRun run, NoteAsrStepExecutionSnapshot execution,
+        CancellationToken ct)
     {
         if (run.Status != NoteAsrAdaptiveRunStatus.Succeeded || run.Successes.Count == 0)
             throw new InvalidDataException("Adaptive ASR success requires complete ordered transcript coverage");
@@ -701,8 +887,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         if (string.IsNullOrWhiteSpace(transcript))
             throw new InvalidDataException("Adaptive ASR success has no visible transcript");
         var auditedState = await tasks.ReadAsync(owner, taskId, ct);
-        if (!EpochMatches(auditedState, step.Index, executionEpoch) ||
+        if (!ExecutionMatches(auditedState, execution) ||
             step.Index >= auditedState.Steps.Count)
+            throw new StaleExecutionException();
+        if (!await AttemptMatchesAsync(owner, auditedState, execution, allowStopped: true, ct))
             throw new StaleExecutionException();
         var auditedStep = auditedState.Steps[step.Index];
         var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
@@ -749,7 +937,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             decoderVersion = auditedStep.DecoderVersion ??
                 NoteAsrPlan.DecoderVersionFor(sourceSpans),
             rootRequestId = step.Current.RequestId,
-            executionEpoch = executionEpoch,
+            executionEpoch = execution.Claim.ExecutionEpoch,
             promptRevision = attemptEntity.PromptRevision,
             promptSha256 = attemptEntity.PromptSha256,
             children
@@ -765,9 +953,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var recorded = await tasks.WithLockAsync(owner, async lockedCt =>
         {
             var current = await tasks.ReadAsync(owner, taskId, lockedCt);
-            if (!EpochMatches(current, step.Index, executionEpoch))
+            if (!ExecutionMatches(current, execution) ||
+                !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
                 throw new StaleExecutionException();
-            if (current.AttemptId != attemptEntity.Id || current.StopRequested) return false;
+            if (current.AttemptId != attemptEntity.Id) return false;
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
             var existing = await db.NoteAsrSegmentEvidence.SingleOrDefaultAsync(x => x.OwnerId == owner &&
                 x.AttemptId == attemptEntity.Id && x.FencingToken == attemptEntity.FencingToken &&
@@ -851,7 +1040,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         {
             // A stop or attempt change prevents the step checkpoint, but the durable attempt
             // still needs to leave StopAttemptAsync's non-terminal Unknown state.
-            await SyncCloudAttemptAsync(owner, taskId, ct, step.Index, executionEpoch);
+            await SyncCloudAttemptAsync(owner, taskId, ct, execution);
             return;
         }
         var completed = await db.NoteAsrSegmentEvidence.AsNoTracking().Where(x =>
@@ -859,7 +1048,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 x.FencingToken == attemptEntity.FencingToken)
             .Select(x => x.SegmentIndex).Distinct().CountAsync(ct);
         await UpdateAttemptCountersAsync(owner, attemptEntity, completed, ct);
-        await SyncCloudAttemptAsync(owner, taskId, ct, step.Index, executionEpoch);
+        await SyncCloudAttemptAsync(owner, taskId, ct, execution);
     }
 
     /// <summary>
@@ -895,7 +1084,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     }
 
     private async Task RecordAdaptiveFailureAsync(Guid owner, Guid taskId, Guid expectedAttemptId,
-        NoteAsrStep step, NoteAsrAdaptiveRun run, Guid? executionEpoch, CancellationToken ct)
+        NoteAsrStep step, NoteAsrAdaptiveRun run, NoteAsrStepExecutionSnapshot execution,
+        CancellationToken ct)
     {
         if (run.StopResult?.Outcome == NoteAsrAdaptiveOutcome.TransientFailure)
         {
@@ -925,19 +1115,28 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         {
             using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
-            await tasks.UpdateAsync(owner, taskId, current =>
+            await tasks.WithLockAsync(owner, async lockedCt =>
             {
-                if (!EpochMatches(current, step.Index, executionEpoch))
+                var current = await tasks.ReadAsync(owner, taskId, lockedCt);
+                if (!ExecutionMatches(current, execution) ||
+                    !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
                     throw new StaleExecutionException();
-                if (current.AttemptId != expectedAttemptId) return;
-                if (current.Steps.Count <= step.Index) return;
+                await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+                current = await tasks.ReadAsync(owner, taskId, lockedCt);
+                if (!ExecutionMatches(current, execution) ||
+                    !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
+                    throw new StaleExecutionException();
+                if (current.AttemptId != expectedAttemptId) return false;
+                if (current.Steps.Count <= step.Index) return false;
                 var target = current.Steps[step.Index].Current;
                 target.Status = nextStatus;
                 target.ErrorMessage = error;
                 current.StopRequested |= stop;
                 current.CompletionAcknowledged = false;
+                await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                return true;
             }, linked.Token);
-            await SyncCloudAttemptAsync(owner, taskId, linked.Token, step.Index, executionEpoch);
+            await SyncCloudAttemptAsync(owner, taskId, linked.Token, execution);
         }
     }
 
@@ -1083,19 +1282,65 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         return false;
     }
 
-    private static bool EpochMatches(NoteAsrState state, int stepIndex, Guid? epoch) =>
-        stepIndex >= 0 && stepIndex < state.Steps.Count &&
-        state.Steps[stepIndex].ExecutionEpoch == epoch;
+    private static bool ExecutionMatches(NoteAsrState state, NoteAsrStepExecutionSnapshot execution)
+    {
+        if (state.NoteId != execution.NoteId || state.Request.VersionId != execution.VersionId ||
+            state.InputSha256 != execution.InputSha256 || state.ManifestSha256 != execution.ManifestSha256 ||
+            state.Route != execution.Route || state.AttemptId != execution.AttemptId ||
+            !ClaimMatches(state, execution.Claim))
+            return false;
+        var index = execution.Claim.StepIndex;
+        if (index < 0 || index >= state.Steps.Count) return false;
+        var step = state.Steps[index];
+        if (step.RecordingId != execution.RecordingId ||
+            step.RecordingSegment != execution.RecordingSegment || step.ChunkIndex != execution.ChunkIndex ||
+            step.FileIndex != execution.FileIndex || step.Path != execution.Path ||
+            step.Sha256 != execution.Sha256 || step.SourceOffset != execution.SourceOffset ||
+            step.RecordingOffset != execution.RecordingOffset || step.TimelineOffset != execution.TimelineOffset ||
+            step.Samples != execution.Samples ||
+            !NoteAsrPlan.SourcesOrLegacy(step).SequenceEqual(execution.Sources))
+            return false;
+        return execution.ProviderAudioFormat is null ||
+            (step.ProviderAudioFormat == execution.ProviderAudioFormat &&
+             step.ProviderAudioSha256 == execution.ProviderAudioSha256 &&
+             step.DecoderVersion == execution.DecoderVersion);
+    }
+
+    private static bool ClaimMatches(NoteAsrState state, NoteAsrStepClaimSnapshot claim) =>
+        claim.StepIndex >= 0 && claim.StepIndex < state.Steps.Count &&
+        state.AttemptId == claim.AttemptId &&
+        string.Equals(state.Steps[claim.StepIndex].DispatchClaimKey, claim.ClaimKey,
+            StringComparison.Ordinal) &&
+        state.Steps[claim.StepIndex].Current.RequestId == claim.RequestId &&
+        state.Steps[claim.StepIndex].ExecutionEpoch == claim.ExecutionEpoch;
+
+    private async Task<bool> AttemptMatchesAsync(Guid owner, NoteAsrState state,
+        NoteAsrStepExecutionSnapshot execution, bool allowStopped, CancellationToken ct)
+    {
+        if (execution.AttemptId is not { } attemptId)
+            return state.AttemptId is null;
+        if (state.AttemptId != attemptId || state.Route != execution.Route) return false;
+        var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(
+            x => x.Id == attemptId && x.OwnerId == owner, ct);
+        return attempt is not null && attempt.TaskId == execution.Claim.TaskId &&
+            attempt.NoteId == execution.NoteId && attempt.VersionId == execution.VersionId &&
+            attempt.InputSha256 == execution.InputSha256 && attempt.Route == execution.Route &&
+            attempt.FencingToken == execution.FencingToken &&
+            (allowStopped || !attempt.StopRequested);
+    }
 
     private sealed record PreparedNoteAsrAudio(byte[] Bytes, NoteAsrAudioCallProvenance Provenance);
 
     private sealed class StaleExecutionException : Exception { }
 
     private async Task SyncCloudAttemptAsync(Guid owner, Guid taskId, CancellationToken ct,
-        int? stepIndex = null, Guid? executionEpoch = null)
+        NoteAsrStepExecutionSnapshot? execution = null)
     {
         var state = await tasks.ReadAsync(owner, taskId, ct);
-        if (stepIndex is { } index && !EpochMatches(state, index, executionEpoch)) return;
+        if (execution is not null &&
+            (!ExecutionMatches(state, execution) ||
+             !await AttemptMatchesAsync(owner, state, execution, allowStopped: true, ct)))
+            return;
         if (state.AttemptId is not { } attemptId) return;
         var completed = state.Steps.Count(x => x.Current.Status is "Succeeded" or "NoContent");
         var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
