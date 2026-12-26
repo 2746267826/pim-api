@@ -93,7 +93,7 @@ public sealed class NoteDerivedStructuredOutputTests
         Assert.Equal("overview-0001", parsed.Modules[0].Key);
         Assert.Contains("# 讨论形成两项决定", parsed.Markdown, StringComparison.Ordinal);
         Assert.Contains("## 方案比较", parsed.Markdown, StringComparison.Ordinal);
-        var recommendation = Assert.Single(parsed.Recommendations);
+        var recommendation = Assert.Single(parsed.Recommendations!);
         Assert.Equal("Event", recommendation.Kind);
         Assert.Equal("团队还需要确认发布时间", recommendation.SourceReference);
         Assert.Throws<InvalidDataException>(() =>

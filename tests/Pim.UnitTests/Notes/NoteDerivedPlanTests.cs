@@ -82,7 +82,10 @@ public sealed class NoteDerivedPlanTests
                 $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
                 NoteDerivedFixture.Digest([1, 2, 3]), 0, 160, "Full transcript text", Guid.NewGuid())
         };
-        var snapshot = NoteDerivedFixture.Snapshot(material, transcripts: transcripts);
+        var snapshot = NoteDerivedFixture.Snapshot(material, transcripts: transcripts) with
+        {
+            StructuredOutput = true
+        };
         var record = NoteDerivedPrompts.Record(snapshot, []);
         var analysis = NoteDerivedPrompts.Analysis(snapshot, Guid.NewGuid(), "Validated complete record", []);
 
@@ -104,6 +107,10 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains("字段严格为 headline、introduction、modules。", previousAnalysis,
             StringComparison.Ordinal);
         Assert.DoesNotContain("recommendations", previousAnalysis, StringComparison.Ordinal);
+        Assert.Equal("note-derived-prompts-v5",
+            NoteDerivedPrompts.PromptVersionForPlan("note-derived-v4"));
+        Assert.Equal(NoteDerivedPrompts.PromptVersion,
+            NoteDerivedPrompts.PromptVersionForPlan(NoteDerivedLimits.PlanVersion));
     }
 
     [Fact]
