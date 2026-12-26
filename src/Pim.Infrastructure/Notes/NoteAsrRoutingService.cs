@@ -59,26 +59,38 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         if (route != NoteAsrRoute.Local && request.CloudModelId is null && effectiveGlobal is not null)
             route = NoteAsrRouteResolution.EffectiveCloudRoute(route, null,
                 effectiveGlobal.AsrPresetId);
-        return await ExecuteDbTransactionAsync(async token =>
+        return await legacyTasks.WithLockAsync(owner, async lockedCt =>
         {
-            var current = await db.NoteAsrRouteConfigs.SingleOrDefaultAsync(x => x.OwnerId == owner, token);
-            if ((current?.Revision ?? Guid.Empty) != request.ExpectedRevision)
-                throw new DomainException(40901, "路由配置已变化，请刷新后重新确认");
-            if (current is null)
+            var activeBatchSubmission = await db.NoteAsrBatchJobs.AsNoTracking().AnyAsync(job =>
+                job.OwnerId == owner && job.BatchId == null && job.Status == "Creating" &&
+                db.NoteAsrAttempts.Any(attempt => attempt.Id == job.AttemptId &&
+                    attempt.OwnerId == owner && attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
+                    attempt.State == "Running"), lockedCt);
+            if (activeBatchSubmission)
+                throw new DomainException(40901,
+                    "Batch 正在上传或创建，当前外发预约结束前不能修改路由同意");
+
+            return await ExecuteDbTransactionAsync(async token =>
             {
-                current = new NoteAsrRouteConfigEntity { OwnerId = owner };
-                db.NoteAsrRouteConfigs.Add(current);
-            }
-            current.Revision = Guid.NewGuid(); current.DefaultRoute = route;
-            current.LocalModelId = string.IsNullOrWhiteSpace(request.LocalModelId) ? null : request.LocalModelId.Trim();
-            current.LocalModelRevision = string.IsNullOrWhiteSpace(request.LocalModelRevision) ? null : request.LocalModelRevision.Trim();
-            current.CloudModelId = request.CloudModelId;
-            current.ConsentVersion = request.ConsentVersion ?? ""; current.UpdatedAt = DateTimeOffset.UtcNow;
-            try { await db.SaveChangesAsync(token); }
-            catch (DbUpdateConcurrencyException) { throw new DomainException(40901, "路由配置已被并发修改，请刷新后重试"); }
-            catch (DbUpdateException) when (db.Entry(current).State == EntityState.Added)
-            { throw new DomainException(40901, "路由配置已被并发创建，请刷新后重试"); }
-            return await DescribeAsync(current, token);
+                var current = await db.NoteAsrRouteConfigs.SingleOrDefaultAsync(x => x.OwnerId == owner, token);
+                if ((current?.Revision ?? Guid.Empty) != request.ExpectedRevision)
+                    throw new DomainException(40901, "路由配置已变化，请刷新后重新确认");
+                if (current is null)
+                {
+                    current = new NoteAsrRouteConfigEntity { OwnerId = owner };
+                    db.NoteAsrRouteConfigs.Add(current);
+                }
+                current.Revision = Guid.NewGuid(); current.DefaultRoute = route;
+                current.LocalModelId = string.IsNullOrWhiteSpace(request.LocalModelId) ? null : request.LocalModelId.Trim();
+                current.LocalModelRevision = string.IsNullOrWhiteSpace(request.LocalModelRevision) ? null : request.LocalModelRevision.Trim();
+                current.CloudModelId = request.CloudModelId;
+                current.ConsentVersion = request.ConsentVersion ?? ""; current.UpdatedAt = DateTimeOffset.UtcNow;
+                try { await db.SaveChangesAsync(token); }
+                catch (DbUpdateConcurrencyException) { throw new DomainException(40901, "路由配置已被并发修改，请刷新后重试"); }
+                catch (DbUpdateException) when (db.Entry(current).State == EntityState.Added)
+                { throw new DomainException(40901, "路由配置已被并发创建，请刷新后重试"); }
+                return await DescribeAsync(current, token);
+            }, lockedCt);
         }, ct);
     }
 
@@ -761,8 +773,20 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         Guid attemptId, CancellationToken ct)
     {
         await RequireActiveOwnerAsync(owner, ct);
+        var taskId = await db.NoteAsrAttempts.AsNoTracking()
+            .Where(x => x.Id == attemptId && x.OwnerId == owner)
+            .Select(x => (Guid?)x.TaskId).SingleOrDefaultAsync(ct)
+            ?? throw new DomainException(40401, "转写 attempt 不存在");
+        return await legacyTasks.WithLockAsync(owner,
+            lockedCt => StopAttemptForOwnerLockedAsync(owner, taskId, attemptId, lockedCt), ct);
+    }
+
+    internal async Task<NoteAsrAttemptDetailDto> StopAttemptForOwnerLockedAsync(Guid owner,
+        Guid taskId, Guid attemptId, CancellationToken ct)
+    {
+        await RequireActiveOwnerAsync(owner, ct);
         var attempt = await db.NoteAsrAttempts.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
+            .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner && x.TaskId == taskId, ct)
             ?? throw new DomainException(40401, "转写 attempt 不存在");
         if (attempt.State is "Succeeded" or "Failed" or "Cancelled")
             return DescribeAttempt(attempt);

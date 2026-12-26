@@ -4802,6 +4802,10 @@
         "additionalProperties": false,
         "properties": {
           "choice": {
+            "enum": [
+              "current",
+              "new"
+            ],
             "type": "string"
           },
           "expectedRevision": {

@@ -7,7 +7,7 @@
     "auth": ["/api/v1/auth"],
     "calendar": ["/api/v1/calendar"],
     "mobile": ["/api/v1/mobile", "/api/v1/tiles", "/api/v1/diagnostics"],
-    "devices": ["/api/v1/client", "/api/client", "/api/v1/daemon", "/api/v1/endpoints"],
+    "devices": ["/api/v1/client", "/api/client", "/api/v1/daemon", "/api/v1/endpoints", "/api/v1/notifications"],
     "files": ["/api/v1/files"],
     "mcp": ["/api/v1/mcp", "/mcp"],
     "native-notes": ["/api/v1/native-notes"],

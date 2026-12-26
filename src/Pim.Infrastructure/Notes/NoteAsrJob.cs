@@ -357,39 +357,62 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 try
                 {
                     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var completedAfterNoContent = false;
                     await tasks.WithLockAsync(owner, async lockedCt =>
                     {
                         var current = await tasks.ReadAsync(owner, id, lockedCt);
-                        if (!ExecutionMatches(current, execution))
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
+                        var currentStep = current.Steps[step.Index];
+                        var isCurrentExecution = ExecutionMatches(current, execution) &&
+                            currentStep.Current.RequestId == requestId;
+                        var isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
                             throw new StaleExecutionException();
                         await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
                         current = await tasks.ReadAsync(owner, id, lockedCt);
-                        if (!ExecutionMatches(current, execution) ||
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
+                        currentStep = current.Steps[step.Index];
+                        isCurrentExecution = ExecutionMatches(current, execution) &&
+                            currentStep.Current.RequestId == requestId;
+                        isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
+                            throw new StaleExecutionException();
+                        if (isCurrentExecution &&
                             !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
                             throw new StaleExecutionException();
-                        var attempt = current.Steps[step.Index].Current;
-                        if (attempt.RequestId != requestId)
-                            throw new StaleExecutionException();
-                        var cancelledBeforeSend = result.Status == AiRequestStatus.Blocked &&
+                        var attempt = isCurrentExecution
+                            ? currentStep.Current
+                            : currentStep.Attempts.FirstOrDefault(x => x.RequestId == requestId);
+                        if (attempt is null) throw new StaleExecutionException();
+                        completedAfterNoContent = !isCurrentExecution;
+                        var cancelledBeforeSend = isCurrentExecution && result.Status == AiRequestStatus.Blocked &&
                             !providerDispatchStarted && current.StopRequested;
                         attempt.LogId = result.LogId;
                         attempt.Status = cancelledBeforeSend ? "Cancelled" : result.Status.ToString();
                         attempt.ErrorMessage = cancelledBeforeSend
                             ? "任务已停止，此片未发送" : result.ErrorMessage;
-                        if (result.Status == AiRequestStatus.Succeeded)
+                        if (completedAfterNoContent && result.Status != AiRequestStatus.Running)
+                            currentStep.NoContentPendingRequestIds.Remove(requestId);
+                        if (isCurrentExecution && result.Status == AiRequestStatus.Succeeded)
                         {
                             var transcript = result.ResponseText ?? "";
-                            current.Steps[step.Index].ReceiveTranscript(transcript);
-                            current.Steps[step.Index].DisplayedLogId = result.LogId;
+                            currentStep.ReceiveTranscript(transcript);
+                            currentStep.DisplayedLogId = result.LogId;
                         }
-                        current.StopRequested |= result.Status == AiRequestStatus.Blocked &&
-                            !cancelledBeforeSend;
-                        current.CompletionAcknowledged |= current.Route is not null &&
+                        if (isCurrentExecution)
+                            current.StopRequested |= result.Status == AiRequestStatus.Blocked &&
+                                !cancelledBeforeSend;
+                        current.CompletionAcknowledged |= isCurrentExecution && current.Route is not null &&
                             current.Steps.All(x => x.Current.Status is "Succeeded" or "NoContent");
                         await tasks.SaveCheckpointLockedAsync(current, lockedCt);
                         return true;
                     }, budget.Token);
-                    await SyncCloudAttemptAsync(owner, id, budget.Token, execution);
+                    if (completedAfterNoContent)
+                        await SyncCloudAttemptAsync(owner, id, budget.Token);
+                    else
+                        await SyncCloudAttemptAsync(owner, id, budget.Token, execution);
                 }
                 catch (StaleExecutionException) { }
             }
@@ -399,24 +422,48 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 try
                 {
                     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var completedAfterNoContent = false;
                     await tasks.WithLockAsync(owner, async lockedCt =>
                     {
                         var current = await tasks.ReadAsync(owner, id, lockedCt);
-                        if (!ExecutionMatches(current, execution))
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
+                        var currentStep = current.Steps[step.Index];
+                        var isCurrentExecution = ExecutionMatches(current, execution) &&
+                            currentStep.Current.RequestId == requestId;
+                        var isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
                             throw new StaleExecutionException();
                         await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
                         current = await tasks.ReadAsync(owner, id, lockedCt);
-                        if (!ExecutionMatches(current, execution) ||
+                        if (step.Index < 0 || step.Index >= current.Steps.Count)
+                            throw new StaleExecutionException();
+                        currentStep = current.Steps[step.Index];
+                        isCurrentExecution = ExecutionMatches(current, execution) &&
+                            currentStep.Current.RequestId == requestId;
+                        isLateNoContentReceipt = currentStep.NoContentPendingRequestIds.Contains(requestId);
+                        if (!isCurrentExecution && !isLateNoContentReceipt)
+                            throw new StaleExecutionException();
+                        if (isCurrentExecution &&
                             !await AttemptMatchesAsync(owner, current, execution, allowStopped: true, lockedCt))
                             throw new StaleExecutionException();
-                        var attempt = current.Steps[step.Index].Current;
+                        var attempt = isCurrentExecution
+                            ? currentStep.Current
+                            : currentStep.Attempts.FirstOrDefault(x => x.RequestId == requestId);
+                        if (attempt is null) throw new StaleExecutionException();
+                        completedAfterNoContent = !isCurrentExecution;
                         attempt.Status = status;
                         attempt.ErrorMessage = message;
-                        current.StopRequested |= stop;
+                        if (completedAfterNoContent && status is not ("Queued" or "Running" or "Unknown"))
+                            currentStep.NoContentPendingRequestIds.Remove(requestId);
+                        if (isCurrentExecution) current.StopRequested |= stop;
                         await tasks.SaveCheckpointLockedAsync(current, lockedCt);
                         return true;
                     }, budget.Token);
-                    await SyncCloudAttemptAsync(owner, id, budget.Token, execution);
+                    if (completedAfterNoContent)
+                        await SyncCloudAttemptAsync(owner, id, budget.Token);
+                    else
+                        await SyncCloudAttemptAsync(owner, id, budget.Token, execution);
                 }
                 catch (StaleExecutionException) { }
             }
@@ -1297,9 +1344,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         if (state.AttemptId is not { } attemptId) return;
         var completed = state.Steps.Count(x => x.Current.Status is "Succeeded" or "NoContent");
         var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
-        var terminal = state.Steps.Count > 0 && completed == state.Steps.Count;
+        var hasPendingReceipts = state.Steps.Any(x => x.NoContentPendingRequestIds.Count > 0);
+        var terminal = state.Steps.Count > 0 && completed == state.Steps.Count && !hasPendingReceipts;
         var stopped = state.StopRequested;
-        var nextState = terminal ? "Succeeded" : stopped ? "Failed" : "Running";
+        var hasActiveSteps = hasPendingReceipts ||
+            state.Steps.Any(x => x.Current.Status is "Queued" or "Running" or "Unknown");
+        var nextState = terminal ? "Succeeded" : stopped || failed > 0 && !hasActiveSteps
+            ? "Failed" : "Running";
         // CAS against the exact observed attempt row: a concurrent stop, retry convergence,
         // new attempt version or terminal transition must not be overwritten by this stale pass.
         var observed = await db.NoteAsrAttempts.AsNoTracking()

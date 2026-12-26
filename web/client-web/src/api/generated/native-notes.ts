@@ -9401,7 +9401,8 @@ export interface components {
             sourceSpans?: components["schemas"]["NoteAsrSourceSpanDto"][] | null;
         };
         NoteAsrSegmentResultRequest: {
-            choice: string;
+            /** @enum {string} */
+            choice: "current" | "new";
             /** Format: uuid */
             expectedRevision: string;
             /** Format: uuid */

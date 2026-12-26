@@ -6,19 +6,23 @@
 
 | 项 | 当前快照 |
 | --- | --- |
-| 盘点时间 | 2026-11-25 初始；2026-11-27 16:20 CST（08:20Z）整合六组只读审计（各组观测于 15:52–16:14 CST）；16:50 Asia/Shanghai（08:50Z）重新读取 #620，并冻结该时点的历史 head/run 快照。2026-12-21 17:10 CST（09:10Z）复核当前三仓库 master 与核心 160 项汇总。只读 GitHub、PR 工具与本地仓库；不访问 `pim_prod`，不运行构建或测试。 |
-| 交付包 | `PIM功能确认-最终交付-20261122.zip`，SHA-256 `b488a01e6f317a2735f387a918787204791fb32a38ad9ce064a07166f4b8a864` |
+| 盘点时间 | 2026-11-25 初始；2026-11-27 16:20 CST（08:20Z）整合六组只读审计；2026-12-21 17:10 CST（09:10Z）历史复核；2026-12-25 20:03 UTC 复核 2026-12-22 至 2026-12-25 已合并 PR、当前三仓库 master 与 CI。只读 GitHub、PR 和本地文档；不访问 pim_prod，不运行本地 build、test、lint、typecheck、service、database、browser 或 device 命令。 |
+| 交付包 | 原始需求文件 `/home/coder/T3/PIM功能确认-最终交付-20261122.zip` 已按用户提供路径复核；SHA-256 为 `b488a01e6f317a2735f387a918787204791fb32a38ad9ce064a07166f4b8a864`。需求条目及确认记录从 `/tmp/pim-confirmation/PIM功能确认-最终交付-20261122` 的已解压目录读取。 |
 | 台账文件 | 实际文件为 `docs/product/pim-delivery-ledger-20261125.md`；任务文字中的 `docs/product/pim-delivery-ledger-20251125.md` 是 `20261125` 的笔误，仓库不新增、不引用该文件。 |
-| 本轮变更规模 | 六组审计回填提交 `8f43b3b6` 相对其父提交 `3dff4e6e` 为 `+256/−72`，其中含 26 项状态变化；当前 PR 分支相对 `origin/master@4123f73f` 的最终累计差异为 `+525/−119`（仅 `docs/product/pim-delivery-ledger-20261125.md`）。前者只描述该审计提交，不是 PR 总 diff。 |
-| pim-api | `origin/master@4123f73fd03aa63503e618e6ad155bbbdf0f7f77`（CI 闸门修复 PR #619 合并；#597 Z01 隐私/授权收口为 squash merge `c47542e1`；#594 D04 Web merge `1dd3032d`；#600 Q08 merge `a4919618`；#589 I03/I04 merge `05552e84`；#585 J09、#588 R01、#601/#603/#604 版本与发布安全已落地）；当前契约 `contract/openapi.json` SHA-256 `5f5bffc67f26d70a15507d093d526c62c27270f4627a5feaba97b79be6eb73e7`（1,309,674 B，未变化）；master CI `45832602693` success（#619 合并后；修复 shard `PIPESTATUS` 退出码假绿）；#606 仍 OPEN（head `047563cc`），其 docs-only tree 已由 master 落地 |
-| pim-android | `origin/master@b23fbe89007db6f5a47ad7522286858b567a3dba`（PR #100 I03/I04 于 2026-11-25T18:07:03Z squash merge；#97 D04 merge `c7ff54f7`；#89/#91/#94 已合并）；契约快照 SHA-256 `cf04f50ff799ff51021c4842eb18f2039fbf7a844965fbbd935dc6c0fb106ddc`（1,301,488 B），来源 `pim-api@05552e84`，已落后当前 API master；合并后 master CI `45671814150` **failure**：`Contract freshness` 失败（运行时上游 `pim-api@1dd3032d` 契约 `31ebcf4c…`/1,309,035 B），其余 build/shell/connected/codegen success；契约同步 PR #93 OPEN（head `63ce05dd`，CI `45793789400` failure：`ApiService.kt:431 search` 返回类型仍为 `SearchResultPagedResultApiResponse`，契约要求 `GlobalSearchResultApiResponse`） |
-| pim-windows | `origin/master@70b735a5c7067be1a277cd19e18aa45ff50dc1c4`（PR #59 M06 工作台/载荷收口；#58 M05、#57 R04、#52 D04 鼠标手写、#53 M06 热键子项已合并）；契约快照 SHA-256 `893af01abbecd4bab0cd46600e1c6a7a3ee6777e5a9cbef33a3a9a6bc05fe318`（1,300,373 B），来源 `pim-api@b0f92b16`，已落后当前 API master；master CI `45652799869` success（含 `release`）；契约同步 PR #60 OPEN（head `7bf52b7a`，CI `45793795936` failure：`test-client-core` CS9035 `NoteTaskSuggestionDto.Kind` 测试夹具缺必填字段，需先合入 #62 的夹具修复）；#61/#62/#63 仍 OPEN |
-| 当前主干复核 | 2026-12-21 17:10 CST（09:10Z）GitHub `master` SHA：pim-api `420e9d3c0fc3df2f76587f0801bc8d182bbadedc`（PR #731 已合入）；pim-android `e1cf75b27460b1c8a42ca71d2fe6e0e259c58b97`（#181 已合入；#183 的 G02/C17 已合入）；pim-windows `38b9f54c4fb66ad16ba54857bcf9b32e9d9d87f6`（#119 的 G02/C17 已合入）。这些 SHA 是本次复核时的 master 快照。 |
+| 本轮变更规模 | 本轮只更新本台账文档，依据 2026-12-22 至 2026-12-25 已合并 PR、PR CI 和三仓库 master CI 事实刷新当前状态；不把代码合并或 CI 绿直接记为 PASS。 |
+| pim-api | origin/master@5ad2e2afd2ed31843cef71dc2fdd649da05a6483（包含 #733、#734、#736、#737、#738、#739、#740、#741、#742、#743、#744、#746、#747、#750）；master CI 51831215143 failure，build-api / build 在 Verify client contract is up to date 处失败，六个 API test shard、Web build、Docker build success，build-mcp 与 release skipped。 |
+| pim-android | origin/master@fcaccda2a395aaffd19bb677ba3ac59a195fdc44（#181、#187、#191、#192、#195、#196 已合并）；master push CI 51787547332 cancelled，Contract freshness、Contract codegen freshness、stable connected tests success，build-android cancelled，CI Gate failure；契约同步 run 51792657979 success。 |
+| pim-windows | origin/master@1577b90a4bafb47b2e9a7641f21f7cefbf87a66d（#122、#124、#128、#129、#131、#133 已合并）；master CI 51824606742 success，包含 CI Gate、Windows/扩展构建、测试、契约、CodeQL 与 release。 |
+| 2026-12-21 主干复核（历史快照） | 2026-12-21 17:10 CST（09:10Z）GitHub `master` SHA：pim-api `420e9d3c0fc3df2f76587f0801bc8d182bbadedc`（PR #731 已合入）；pim-android `e1cf75b27460b1c8a42ca71d2fe6e0e259c58b97`（#181 已合入；#183 的 G02/C17 已合入）；pim-windows `38b9f54c4fb66ad16ba54857bcf9b32e9d9d87f6`（#119 的 G02/C17 已合入）。这些 SHA 是本次复核时的 master 快照。 |
+| 2026-12-25 Q07 定向复核（历史快照） | 2026-12-25 21:32 CST（13:32Z）只复核 Q07 时记录的 API 146ab571、Android fcaccda2、Windows 5d46e212；当时 Windows #131 尚未合并。该行保留为历史，不代表当前三仓库快照。 |
 | 状态口径 | `PASS`：当前 head 且适用平台完整验收；`FAIL`：确认缺口仍存在或实现未合并；`NOT-VERIFIED`：实现存在但当前 head 无完整验收；`BLOCKED`：缺产品裁决/外部前提；`APPROVED-EXCEPTION`：交付包明确跳过或替代。不使用 `PARTIAL`；部分实现或未完成边界写入事实列。历史行中的“部分实现”是当时审计用词，不是当前状态值。 |
 | 2026-11-27 初始审计汇总 | **0 PASS**。六组只读审计没有建议任何 PASS。A–R、Z 核心 160 项当时合计 `0 PASS / 103 FAIL / 49 NOT-VERIFIED / 2 BLOCKED / 6 APPROVED-EXCEPTION`；S01 为独立补充项 `NOT-VERIFIED`，不计入 160 项。分组为 A–C `0/32/13/0/3`、D–F `0/12/9/0/1`、G–H `0/18/6/0/0`、I–J `0/11/2/0/0`、K–M `0/12/12/0/0`、N–R/Z `0/18/7/2/2`。Q01/Q07 当时为 `BLOCKED`；R05-AC05 另有永久墓碑容量策略阻塞。初始六项批准例外为 B15/C14/C21/E03/O04/Q02。对应仓库 SHA、契约和 PR 状态见下方 2026-11-27 历史记录。 |
-| 当前核心 160 项汇总 | 依据下方逐项状态表及 #731 合并后的当前行：`0 PASS / 98 FAIL / 54 NOT-VERIFIED / 2 BLOCKED / 6 APPROVED-EXCEPTION`，合计 160。S01 仍单独为 `NOT-VERIFIED`，不计入交付包 160 项。C02、G02、C17、P01 已从 FAIL 调整为 NOT-VERIFIED，代码/CI 已有证据，但完整用户流程仍未完成验收。 |
+| 2026-12-21 核心 160 项汇总（历史快照） | 当时记录为 `0 PASS / 98 FAIL / 54 NOT-VERIFIED / 2 BLOCKED / 6 APPROVED-EXCEPTION`，合计 160。12 月 21 日后已有多项 PR 合并，不能把这组数字当作当前计数；完整汇总需等待逐项表按当前三仓 master 重新复核。S01 单独为 `NOT-VERIFIED`，不计入交付包 160 项。 |
+| 2026-12-25 Q07 状态更正（历史快照） | 当时将 Q07 从 BLOCKED 改为 FAIL；随后确认 ZIP 允许完整 Conflict 回执后清理本机副本，API #750、Android #195、Windows #131 已合并，当前全量复核将 Q07 定为 NOT-VERIFIED。 |
+| 2026-12-25 2026-12-22 至 2026-12-25 全量复核 | 当前 master 为 API 5ad2e2afd2ed31843cef71dc2fdd649da05a6483、Android fcaccda2a395aaffd19bb677ba3ac59a195fdc44、Windows 1577b90a4bafb47b2e9a7641f21f7cefbf87a66d；核心 160 项重算为 0 PASS / 92 FAIL / 61 NOT-VERIFIED / 1 BLOCKED / 6 APPROVED-EXCEPTION，S01 单独为 NOT-VERIFIED。 |
+| 2026-12-22 至 2026-12-25 已合并 PR/CI 核对 | pim-api #733/#734/#736/#737/#738/#739/#740/#741/#742/#743/#744/#746/#747/#750、pim-android #181/#187/#191/#192/#195/#196、pim-windows #122/#124/#128/#129/#131/#133 均已合并；目标行记录各自 merge SHA 与可用 CI run。当前三仓库 master CI 详见上方快照；未将合并或自动化 CI 直接记为 PASS。 |
 
-> 关键防回归规则：不把旧 PR head、旧 CI、demo、历史源码审计或客户端契约快照当作当前 head 的 PASS；`NOT-VERIFIED` 不是通过；**代码合并 ≠ PASS**。原始状态以 2026-11-05 `PIM功能表.md` 为准（64 `[x] ✅` / 57 `[~] 🟡` / 39 `[ ] ❌`），该基线保持不可变。下方“2026-11-27 仓库与契约基线”及其 PR/CI 记录均为该时点的历史快照，不代表当前 master；当前 master SHA 和核心 160 项汇总见上方 2026-12-21 复核行。`api-v26.11.1174`/`1182`/`1273` 是历史 pre-release 记录，不等同于正式发布或生产部署证据。
+> 关键防回归规则：不把旧 PR head、旧 CI、demo、历史源码审计或客户端契约快照当作当前 head 的 PASS；NOT-VERIFIED 不是通过；代码合并不等于 PASS。原始状态以 2026-11-05 PIM功能表.md 为准（64 [x]、57 [~]、39 [ ]），该基线保持不可变。下方 2026-11-27 仓库与契约基线及其 PR/CI 记录均为历史快照，当前三仓库 SHA 和核心 160 项汇总见本轮复核行与状态汇总。api-v26.11.1174/1182/1273 是历史 pre-release 记录，不等同于正式发布或生产部署证据。
 
 ### 2026-11-27 16:20 CST 仓库与契约基线
 
@@ -137,7 +141,7 @@
 | I03/I04 | #589 + Android #100 已合并；Windows #62 待合并；Android #93/Windows #60 契约刷新 | API/Web + Android 代码已落地；Android master 契约 freshness 红；Windows #62 绿但契约陈旧；真实浏览器/Android/Windows 三端闭环 NOT-VERIFIED | FAIL |
 | J09 | #585 已合并；#590 待合并；依赖真实 provider 用量与管理员浏览器 | #590 当前 head `0e6262f2`，run `45848909302` success；6 shard 原始日志 `Passed 6943 / Failed 0 / Skipped 29`；费用上限已产品性降级为 Token-only；PR OPEN，真实 provider Token/费用、管理员浏览器、真实部署、崩溃恢复 NOT-VERIFIED；历史 `f669f9bc`/`45816213564` job success 但 shard-5 `Failed: 1`，为无效证据 | FAIL |
 | R02 | #598 已合并；#610 待合并；R02-AC12 依赖 R03 #615 | #610 当前 head `fd7b7c7a`，run `45752009493` success；6 shard 原始日志 `Passed 6824 / Failed 0 / Skipped 103`；REST/MCP 显式偏移、IANA-only、unknown、查询窗口 UTC、DST fold 已实现；PR OPEN，真实 Microsoft Graph、真实浏览器→API→PostgreSQL NOT-VERIFIED；R02-AC12 依赖 R03 | FAIL |
-| R03 | #615 待合并；依赖真实 Microsoft Graph 与故障注入 | #615 当前 head `9d7af01d`，run `45867495126` success；6 shard 原始日志 `Passed 6906 / Failed 0 / Skipped 103`；Outlook 写回账本/ETag/幂等/撤销/MCP 409/502 回执已实现；PR OPEN，真实 Microsoft Graph/OAuth、外部独立 MCP、真实崩溃与连接中断未验 | FAIL |
+| R03 | #740 已合并；依赖真实 Microsoft Graph 与故障注入 | #740 merge 689b9dff（head 06576cf8），CI success；MCP create_event、update_event、delete_event 已接入 Outlook 写回、ETag、幂等和冲突回执；真实 Microsoft Graph/OAuth、外部独立 MCP、真实崩溃与连接中断未验 | FAIL |
 | R05 | #613 当前 head CI 已绿、待合并；#621 堆叠在其上但无 master 目标 PR CI；依赖外部独立 MCP 客户端和 AC-05 容量裁决 | #613 当前 head `add843e9`，run `45881012067` success；6 shard 原始日志 `Passed 6866 / Failed 0 / Skipped 103`；19 个 native-note 工具、fail-closed 读权限、operationId/CAS/整包已实现；PR OPEN，正文 create/update、文件夹/标签、discard/永久删除、ASR 片段重试、按板块采用未包含；#621 手动 run `45940234593` shard-6 有 2 个失败，AC-05 容量策略 BLOCKED；外部独立 MCP NOT-VERIFIED | FAIL |
 | Q03 | #614 CI 绿、待合并；Android/Windows 原生回收站未实现 | #614 当前 head `e1c15b99`，run `45863519886` success；6 shard 原始日志 `Passed 6872 / Failed 0 / Skipped 103`；API/Web 四域回收站、operationId 幂等、租约 fencing、409/CAS 回读已实现；PR OPEN，Android/Windows 原生回收站、真实浏览器/跨端流程 NOT-VERIFIED | FAIL |
 | Q04 | #607 + Android #101 + Windows #63 三仓同批；真实公网 TLS 最后验 | API #607 当前 head `cfd4f573`（基于 master `4123f73f`）run `45841606243` success；六片原始日志 Passed 6890 / Failed 0 / Skipped 103 / Total 6993；指定核验 run `45838362637`（head `83738876`，base `4123f73f`）completed failure（`CI Gate` failure；六片 Passed 6889 / Failed 1 / Skipped 103，shard-5 唯一失败 `OneDriveCreateFolderRealHttpTests.CreateFolder_UsesChildrenEndpointForm`）；前序 `e019b39a`/`45835250661` cancelled（六片均 cancelled、`CI Gate` failure），`0c8f7a1a`/`45831709378` success；Q04-10 契约/生成类型 PASS，Q04-5 仅隔离拓扑 PASS，Q04-3 客户端例外整体未闭环，Q04-9 NOT-VERIFIED；mergeStateStatus=`CLEAN`、mergeable=`MERGEABLE`、reviews=[]，无正式 review；Android #101/Windows #63 仍 OPEN，客户端契约快照陈旧；真实证书/反代/生产入口 NOT-VERIFIED | FAIL |
@@ -145,26 +149,26 @@
 | P05 | #602 待合并；依赖 Android/Windows 真机只读消费 | #602 最终 head/run 见 PR 正文；上一 head `0497ed15` 用隔离 PostgreSQL + Test API + Vite + Chromium 159.0.8154.6 跑过真实浏览器全流程 PASS（11/11 检查，0 console/page error）：单点纠正、单点/批量排除与恢复、相邻分段合并、缺样补点、永久删除二次确认、常去地点命名、地图/分段/里程/停留/统计重算、旧 revision 409（含覆盖确认）；真实 HTTP+PostgreSQL 与旧 revision 直连 409 亦 PASS；rebase 后当前 head 未重跑真实浏览器；API/Web 已实现；PR OPEN，Android/Windows 真机只读消费未验 | FAIL |
 | H03 | #583 已合并最小切片；#612 待合并；依赖真实多模态 provider/Hangfire 多进程 | #612 当前 head `f12c4c23`，run `45857319607` success；6 shard 原始日志 `Passed 6924 / Failed 0 / Skipped 103`；长音频分批、预算/并发上限、失败批次恢复、汇总不重放音频已实现；PR OPEN，真实 provider 质量/费用、Hangfire 多进程、真实 PostgreSQL 行锁竞争、三端真机 NOT-VERIFIED | FAIL |
 | J05/J06/J08 | #617 待合并；J05 依赖 LiteLLM 退场；J06 依赖用途默认；J08 依赖按 revision 测试连接 | #617 当前 head `95568663`，run `45835093386` success；6 shard 原始日志 `Passed 6846 / Failed 0 / Skipped 100`；`build-mcp` SDK 1.x/2.x/package success；LiteLLM 退场、用途默认、ASR 跟随全局、连接测试/熔断已实现；PR OPEN，真实第三方 provider、管理员浏览器、无 LiteLLM 生产、Batch/音频理解 NOT-VERIFIED；MCP .NET 148 vs 退役 Python 147 的等价性证据仍不完整（部分场景已验，整体未完成验证） | FAIL |
-| C12 | Android/Windows 采集侧 15 秒分片 + Windows 分片；服务端 #596 仅 Opus 材料支持 | #596 当前 head `3594289e`，run `45850989877` success；6 shard 原始日志 `Passed 6935 / Failed 0 / Skipped 65`；只实现服务端 Ogg Opus 材料/WAV 兜底；Android 15 秒分片、Windows 分片仍未实现；真实 FFmpeg 解码/恢复 2 用例因 runner 无 FFmpeg skip | FAIL |
+| C12 | API #737、Android #191、Windows #128 已合并；依赖真实设备/provider 闭环 | API #737 merge 3d02c984，master CI 51699872880 success；Android #191 merge f33b59e6、Windows #128 merge a3a1f8ff 的 CI 均 success。服务端 Ogg/Opus、样本轴、Provider WAV 摘要、固定 Opus、15 秒检查点、60 秒封口和恢复已进入主干；真实云端/设备/provider 闭环与 Android 离线 ZIP 未验 | NOT-VERIFIED |
 | C14 | 原决议并入 C12，客户端直接采集 Opus/Ogg | 保留交付包 APPROVED-EXCEPTION；#596 的服务端 Ogg Opus 材料支持不改变客户端采集决议 | APPROVED-EXCEPTION |
 | S01 | API #601/#603/#604 已合并；Windows #61 待合并；真实 dispatch/生产最后验 | API 双轨版本/提升守卫已落地；Windows #61 当前 head `ee730075` 仍 OPEN、契约陈旧；真实 release dispatch、并发重跑、`/releases/latest` 收敛与生产部署 NOT-VERIFIED；pre-release 不是正式发布 | NOT-VERIFIED |
 | Q01 | 需求确认缺口 | 平台范围与验收口径未确认 | BLOCKED |
-| Q07 | 产品语义冲突 | `Uploaded`/`Conflict` 清理与本机原件保留冲突；#611 当前 head `9787ae26`/run `45798579871` success 仅清理 Web 临时缓存并保护草稿，明确未改 Android/Windows Conflict 语义，不裁决 Conflict 清理 | BLOCKED |
+| Q07 | #738/#750、Android #195、Windows #131 已合并；依赖真实三端清理与恢复闭环 | #738 merge 03204f39、#750 merge aa17f726，Android #195 merge 63c6715d、Windows #131 merge 215c0f1c；完整 Uploaded 与 Conflict 回执均可触发本机持久副本清理，F09 继续保全服务器冲突候选。Windows master run 51812269756 success；真实设备/浏览器清理、共享引用和失败重启路径未验 | NOT-VERIFIED |
 | M06 | Windows 原生工作台已收口；通知/深链/本地编辑器/旧壳退役未完成 | #59 已合并但 M06-UMBRELLA 自评 FAIL；真实桌面/安装升级未验 | FAIL |
 
-### 2026-11-27 16:20 CST 六组只读审计逐项回填
+### 2026-12-25 20:03 UTC 全量状态回填
 
-本节是当前状态的权威回填。六组审计分别覆盖 A–C、D–F、G–H、I–J、K–M、N–R/Z 与 S01，均只读 GitHub、PR 与源码；没有一组建议 `PASS`。下方全量逐项表的“历史/既有验收文本”列和 2026-11-05 原始状态列保持不可变，状态列按本节刷新。CI 绿、已合并、`CLEAN`、Android 模拟器、Windows WPF、Web jsdom 或组件测试都不能替代真实用户流程验收。
+本节按当前三仓库 master 与 2026-12-22 至 2026-12-25 已合并 PR/CI 刷新。逐项表的历史/既有验收文本和 2026-11-05 原始状态列保持不可变，代码合并、CI 绿、模拟器、Windows WPF、Web jsdom 或组件测试都不能替代真实用户流程验收。
 
 | 分组 | 项数 | PASS | FAIL | NOT-VERIFIED | BLOCKED | APPROVED-EXCEPTION |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A–C | 48 | 0 | 32 | 13 | 0 | 3 |
+| A–C | 48 | 0 | 24 | 21 | 0 | 3 |
 | D–F | 22 | 0 | 12 | 9 | 0 | 1 |
-| G–H | 24 | 0 | 18 | 6 | 0 | 0 |
+| G–H | 24 | 0 | 17 | 7 | 0 | 0 |
 | I–J | 13 | 0 | 11 | 2 | 0 | 0 |
 | K–M | 24 | 0 | 12 | 12 | 0 | 0 |
-| N–R/Z | 29 | 0 | 18 | 7 | 2 | 2 |
-| **核心合计** | **160** | **0** | **103** | **49** | **2** | **6** |
+| N–R/Z | 29 | 0 | 16 | 10 | 1 | 2 |
+| **核心合计** | **160** | **0** | **92** | **61** | **1** | **6** |
 | S01 补充项 | 1 | 0 | 0 | 1 | 0 | 0 |
 
 #### A–C 笔记、编辑器、录音
@@ -175,7 +179,7 @@
 | A02 | NOT-VERIFIED | 旧基线描述已过时：Android、Windows、Web 主干均有逐篇录音摘要和上传/转写/整理状态实现，Web/API 列表契约也提供创建/最后编辑时间与逐篇处理摘要；Android #118、Windows #70、API/Web #625 的 A02 CI 证据通过，当前 API/Web #729 CI 也通过。三端完整错误、重试、权限/冲突与恢复用户流程尚未作为同一真实用户流程闭环验收 | WO-A02-LIBRARY |
 | A03 | FAIL | Android #102 OPEN；A03-07 正文同步写入受当前契约阻塞，OPPO/平板/断网/多窗口未验 | WO-A03-BODY-SYNC |
 | A04 | FAIL | API #600 已合并 API/Web 全文搜索；Android/Windows 未消费，字段级定位和真实浏览器双账号未验 | WO-A04-CLIENTS |
-| A05 | FAIL | 契约无笔记 folder/tag/folderId，三端无文件夹/分类/标签模型与入口；Windows 应用知识与分类不能替代 | WO-A05-A06-ORG |
+| A05 | FAIL | API/Web + Android/Windows 主链路：#736 merge a79fd568，CI 51519558857 success，文件夹、标签、回收/恢复主链路已实现；Android/Windows 接入与 A07 离线路径仍缺失 | WO-A05-A06-ORG |
 | A06 | FAIL | 契约无 pinned/favorite/pinnedAt，三端无置顶/收藏入口 | WO-A05-A06-ORG |
 | A07 | FAIL | #614 仅 API/Web 四域回收站且 OPEN；Android/Windows 原生回收站、恢复/永久清理未交付 | WO-A07-Q03 |
 | A08 | FAIL | Android 平板仍单页编辑；三端均缺“可收起列表 + 共享材料侧栏 + 可调栏宽/偏好”完整实现 | WO-A08-A09-WORKSPACE |
@@ -201,20 +205,20 @@
 | C02 | NOT-VERIFIED | Windows 原生窗口和托盘已接入暂停/继续。Pause 停止采集并封口当前内部段、冻结按 PCM 样本计算的累计时长；TryContinue 按原 recordingId 续录。Windows #68 的 exact-head test-client-app 211 项通过，required CI Gate 通过；真实 Windows 界面、麦克风和完整恢复流程尚未实测 | WO-C-WIN-REC |
 | C03 | NOT-VERIFIED | Android 前台服务+唤醒锁；Windows 进程内单例/最小化继续；OPPO/ColorOS、划除任务、睡眠恢复未验 | WO-C-ACCEPT |
 | C04 | NOT-VERIFIED | Android #89 已合并，但 Android 16 QPR1+ 实况胶囊、锁屏隐私、拒绝权限未真机验 | WO-C-ACCEPT |
-| C05 | FAIL | Android 通知有暂停/继续/结束；Windows 托盘只有开始/停止，无暂停/继续/直接结束 | WO-C-WIN-REC |
-| C06 | FAIL | Android 真实 PCM 波形；Windows 仅累计峰值文字、无波形绘制 | WO-C-WIN-REC |
-| C07 | FAIL | Android 左下悬浮条/宽屏右上/5 秒收起；Windows 仍在顶部工具栏，无悬浮控件 | WO-C-WIN-REC |
+| C05 | NOT-VERIFIED | Android 通知控制已有；Windows #129 merge d4de3e57、CI 51518403699 success，已补暂停/继续/停止和动态托盘控制；真实 Windows 通知、会话绑定和恢复流程未验 | WO-C-WIN-REC |
+| C06 | NOT-VERIFIED | Android 真实 PCM 波形已有；Windows #129 merge d4de3e57、CI 51518403699 success，已补真实 PCM 峰值驱动波形；真实麦克风与暂停清空未验 | WO-C-WIN-REC |
+| C07 | NOT-VERIFIED | Android 悬浮条已有；Windows #129 merge d4de3e57、CI 51518403699 success，已补响应式悬浮录音控件；真实窗口、收起和恢复行为未验 | WO-C-WIN-REC |
 | C08 | FAIL | Android 有“录音 N”分组；Windows 多次录音仍平铺 WAV，无会话身份/录音 N/统一状态 | WO-C-WIN-REC |
 | C09 | FAIL | Android 3 小时内部段；Windows 单 WAV 无上限；服务端未按 `(recordingId, segment)` 累计校验 | WO-C-WIN-REC |
 | C10 | FAIL | Android 到 3 小时自动续段；Windows 无自动续段；服务端无同段累计校验 | WO-C-WIN-REC |
 | C11 | FAIL | Android 按样本计时；Windows 无暂停，Stopwatch 墙上时间无法实现暂停冻结 | WO-C-WIN-REC |
-| C12 | FAIL | #596 仅服务端 Ogg Opus；Android `RecordingModels.kt` 仍 60 秒 WAV 分片，Windows 单 WAV，无客户端 Opus 采集；真实 FFmpeg 用例 skip | WO-C-FORMAT |
+| C12 | NOT-VERIFIED | API #737 merge 3d02c984、Android #191 merge f33b59e6、Windows #128 merge a3a1f8ff 均已合并且相关 CI 通过；Ogg/Opus、样本轴、固定 Opus、15 秒检查点、60 秒封口、恢复和历史 WAV 兼容已覆盖，真实设备/provider/云端闭环未验 | WO-C-FORMAT |
 | C13 | FAIL | Android `START_NOT_STICKY`，无等待麦克风恢复/通话状态/自动重开状态机；Windows 无中断恢复 | WO-C-WIN-REC |
 | C14 | APPROVED-EXCEPTION | 保留交付包决议：由 C12 直接采集 Opus/Ogg 取代“结束后合成”，随 C12 验收，不单独立项 | 随 C12 |
 | C15 | NOT-VERIFIED | Android 结束后可补录；Windows 可再次录音；云端恢复例外、真实设备流程未验 | WO-C-ACCEPT |
 | C16 | FAIL | Web #729、Android #183 和 Windows #119 已加入笔记内录音播放器、样本时间轴和分片播放。Android #183 仍将后台/锁屏续播与系统媒体控制列为后续，未满足 C16 的确认要求 | WO-C-PLAYBACK |
 | C17 | NOT-VERIFIED | Android #183、Web #729 与 Windows #119 已接入转写片段样本定位和空转写试听；对应 Android、Web、Windows CI 均通过。真实浏览器与设备播放流程未验 | WO-C-PLAYBACK |
-| C18 | FAIL | Android #96 已补麦克风/通知/渠道/设置入口；Windows 仍无麦克风隐私预检和“打开隐私设置”入口 | WO-C-WIN-REC |
+| C18 | NOT-VERIFIED | Android #187 merge 60f740f6、Windows #122/#124 merge a184c376/ac57866c 已补权限硬门槛、麦克风预检、隐私设置入口和拒绝后重试；真实 Android/Windows 权限设备流程未验 | WO-C-WIN-REC |
 | C19 | FAIL | Android 开始 64 MiB 门禁，但录音中每 1 秒检查 16 MiB，与“只开始前检查一次”不符；Windows 开始前无空间检查 | WO-C19-STORAGE |
 | C20 | FAIL | 契约无 marker/bookmark 字段，无标记 API/通知/托盘入口/时间轴列表 | WO-C-PLAYBACK |
 | C21 | APPROVED-EXCEPTION | 保留交付包决议：实时转写暂缓，仅保留本地小模型定义勘误 | 不排期 |
@@ -224,7 +228,7 @@
 
 | 编号 | 状态 | 当前证据 | 下一工单 / 边界 |
 | --- | --- | --- | --- |
-| D01 | NOT-VERIFIED | Android 正文内手写块已有；Web 仍追加末尾；Windows 进材料列表；三端端到端未验 | WO-D01-WEB-WIN-INLINE |
+| D01 | NOT-VERIFIED | API/Web #741/#743 已合并连续编辑、结束流程和正文内录音材料块；Android/Windows 手写位置、保存回读和三端端到端流程未验 | WO-D01-WEB-WIN-INLINE |
 | D02 | NOT-VERIFIED | Android 尺寸拖拽/缩放保护；Web 固定 320×240；Windows 固定窗口；真实触摸/笔未验 | WO-D02-RESIZE |
 | D03 | NOT-VERIFIED | Android #97 已进 master，发布包在合并后生成；未安装 APK、未在真机确认手写入口 | WO-D03-RELEASE-APK |
 | D04 | FAIL | #594/#97 已合并；Windows 只有画笔/选择/撤销/粘贴/删除/清除，无颜色/粗细/橡皮；Web 已保存 `sha256` 块不可再编辑 | WO-D04-WINDOWS-TOOLS、WO-D04-WEB-REEDIT、WO-D04-CROSS-END-E2E |
@@ -233,7 +237,7 @@
 | D07 | NOT-VERIFIED | API 已把手写 PNG 作为 `InkPreview` 进入视觉批次；真实视觉 provider 质量/费用/失败恢复未验 | WO-D07-VISION-PROVIDER |
 | D08 | NOT-VERIFIED | Windows #52 已合并鼠标绘制/选择/整组移动/撤销重做/复制粘贴/删除；真实桌面、DPI、多屏、托盘未验 | WO-D08-WINDOWS-DESKTOP |
 | E01 | FAIL | 笔记二进制用 `ManagedBinaryStore.NoteParts` 分块，ZIP 下载时组装；没有稳定成员路径的完整 ZIP 持久化和在线成员写 API | WO-E01-NOTE-FS-ZIP |
-| E02 | FAIL | Android 笔记库仍内联 `NoteUploadJobs`；#102 才把完整上传记录收进“更多”，尚未合并且契约陈旧 | WO-E02-MERGE-102 |
+| E02 | FAIL | API #733 merge 8ce53c50、CI 50915907009 success，已持久化上传失败原因和时间；Android 默认收起与完整上传记录入口仍未闭合 | WO-E02-MERGE-102 |
 | E03 | APPROVED-EXCEPTION | 用户明确不做 PDF/通用文档附件，只保留 Markdown、照片、手写、录音 | 不排期 |
 | F01 | FAIL | 新确认要求在线成员同步 + 封口 Ogg 自动上传；当前 API 只有固定版本上传，Android 仍整版冻结+旧持续授权，Windows 手动上传 | WO-F01-F02-ONLINE-MEMBERS |
 | F02 | FAIL | F02 已并入 F01/C12；Android 仍是可撤销的整版自动提交，Windows 无自动队列，不是封口 Ogg 自动上传 | WO-F01-F02-ONLINE-MEMBERS |
@@ -245,7 +249,7 @@
 | F08 | FAIL | Android 打开云端笔记会下载成本机副本；Windows 服务器来源只读；Web 笔记页无 Ogg 播放器 | WO-F08-ONLINE-SAME-NOTE |
 | F09 | FAIL | 版本级冲突选择已具备：Android 冲突面板、Web 比较、Windows 设为云端当前版本；文字块级合并、不同 ID 材料自动合并、媒体冲突选择仍缺 | WO-F09-BLOCK-MERGE |
 | F10 | NOT-VERIFIED | 用户已确认不做 Wi-Fi-only；Android 上传约束为 CONNECTED；自动 Ogg 队列未闭环，信息性流量估算 UI 未做 | WO-F10-NETWORK-COPY |
-| F11 | NOT-VERIFIED | 三端已有失败原因与重试；确认的后台汇总通知 `uploads.attention_digest` 未实现，依赖 Q06 扩展通知类别 | WO-F11-ATTENTION-NOTIFY |
+| F11 | NOT-VERIFIED | API #733 持久化失败原因/时间，Android #192 merge 53fea6c6、CI 51434339150 success，已加入后台上传待处理汇总通知；真实通知权限、锁屏显示和跨端投递未验 | WO-F11-ATTENTION-NOTIFY |
 
 #### G–H ASR、整理
 
@@ -256,7 +260,7 @@
 | G03 | NOT-VERIFIED | 后端有 ASR 预设注册表和 MiMo ASR/多模态预设；Web 可选内置预设，新增厂商仍需写 C# 并注册；真实 MiMo 未验 | WO-G03-G05-PROVIDER |
 | G04 | FAIL | `AllowUnverifiedAudioBatch` 默认 false，`NoteAsrBatchService` 提交前直接拒绝；真实 Batch 上游、24 小时窗口、计费/失败恢复未验 | WO-G03-G05-PROVIDER |
 | G05 | NOT-VERIFIED | Web 已有 ASR 配置、默认模型、执行位置、Batch 监控和本机节点入口；真实 Test API + provider 保存/调用/错误恢复未验 | WO-G03-G05-PROVIDER |
-| G06 | FAIL | 只有进程级固定闸门普通 4、视觉 2、ASR 2；模型 DTO、Web 编辑器、Windows 节点均无 provider 级并发配置或跨实例共享配额 | WO-G06-PROVIDER-CONCURRENCY |
+| G06 | FAIL | #744/#746/#747 已合并持久 Provider 调度、provider 并发配置和 Batch durable lease；同笔记 ASR 分片并行、普通请求重启恢复和真实多实例/provider 流程仍有缺口 | WO-G06-PROVIDER-CONCURRENCY |
 | G07 | FAIL | 重试接口拒绝 Succeeded/Running，只恢复失败/未知/排队片；没有成功片质量重试、费用确认和修订幂等 | WO-G07-QUALITY-RETRY |
 | G08 | FAIL | 未找到“标为无内容/课间”“撤销标记”的字段、接口或三端按钮；空文字仍按失败/未完成处理 | WO-G08-NO-CONTENT |
 | G09 | FAIL | `NoteAsrSegmentDto` 只有片级偏移和整段 Transcript，没有句级时间戳；Web 诊断解析不等于正式转写时间轴 | WO-G09-G10-TRANSCRIPT-DTO |
@@ -301,7 +305,7 @@
 | K01 | NOT-VERIFIED | 有内置服务器存储、云盘回退、默认云盘、20 GiB/10 万对象和 Web 文件页；当前 head 无真实浏览器+隔离 PG 完整 E2E | WO-K01-FILES-E2E |
 | K02 | FAIL | OneDrive 设备码、Google OAuth 代码存在；正式生产 compose 未传 Google client ID/secret，默认回调仍是 `home.hsww.party:15858`；真实 OAuth 未验 | WO-K02-CLOUD-OAUTH-CONFIG |
 | K03 | FAIL | Web 文件页完整；Android 无“文件”导航和文件 API，Windows 无文件窗口 | WO-K03-FILES-CLIENTS |
-| K04 | FAIL | 无容量/占用接口或 DTO；OneDrive quota 读取后被丢弃，Web 无数字，内置存储只在写入超限时报错 | WO-K04-STORAGE-USAGE |
+| K04 | FAIL | #734 merge 2159761e 已提供内置存储容量 API 与 Web 摘要首阶段；完整 OneDrive/Google/统一额度、旧材料统计和 Android/Windows 展示未覆盖 | WO-K04-STORAGE-USAGE |
 | L01 | FAIL | `client-shell-android` 和构建 workflow 仍在，最新 release 仍发 `pim-shell-android-*.apk`，README 仍写旧壳待退役 | WO-L01-SHELL-RETIRE |
 | L02 | NOT-VERIFIED | Android 采集/笔记/录音同包，Windows 同 `Pim.Client.App.exe`；无真实安装入口验收 | WO-L02-DEVICE-SINGLE-ENTRY |
 | L03 | NOT-VERIFIED | 原生今日页和待传/拒绝/死信芯片已存在；任务仍只取前 100 条，真机边界未验 | WO-L03-DEVICE-TODAY |
@@ -327,7 +331,7 @@
 
 | 编号 | 状态 | 当前证据 | 下一工单 / 边界 |
 | --- | --- | --- | --- |
-| N01 | FAIL | Web 有列表、打开、编辑、追加材料；无笔记录音播放器，正文仍是分段 Textarea，已有照片/手写不能删除/替换，保存确认默认不勾且必填 | WO-N01-WEB-NOTES |
+| N01 | NOT-VERIFIED | API/Web #741/#743 已合并连续编辑、保存/结束流程和正文内录音材料块；真实浏览器、跨端回读、媒体播放/替换与完整恢复未验 | WO-N01-WEB-NOTES |
 | N02 | FAIL | `/native-notes/processing` 和 5 秒轮询存在，但 `NativeNoteSummaryDto` 只有 noteId/title/currentVersionId/hasConflict，列表无处理状态；真实浏览器未验 | WO-N02-WEB-STATUS |
 | N03 | FAIL | 设置已有笔记处理、管理员 AI/ASR、MCP、数据/回收站；无“外观”入口，无个人完整调用记录与保留清理 | WO-N03-WEB-SETTINGS |
 | O01 | NOT-VERIFIED | Web 主色 `#2563eb`，Android `#1D63D8`，未完全对齐；旧壳通知主题缺口仍在，无跨端视觉验收 | WO-VISUAL-FINISH |
@@ -336,7 +340,7 @@
 | O04 | APPROVED-EXCEPTION | 交付包明确跳过 OPPO 笔记动画和字体采用 | 不排期 |
 | O05 | FAIL | 三端仍暴露版本、材料、CAS、TaskId 等工程文案，与 Z01 重叠 | WO-Z01-USER-FACING、WO-VISUAL-FINISH |
 | O06 | FAIL | Web 有统一空状态、骨架屏和错误组件；Android/Windows 仍不完整 | WO-VISUAL-FINISH |
-| P01 | FAIL | Android 定位主要依赖精度门限与重复合并，未覆盖速度、模拟定位、高铁/飞机等场景 ；关联 pim-android PR #181（open，head `8ac78a7f82bd9d3a9b6eb08ce03af025ba77111f`）标记为 **CI 挂死-待查**：`build-android / build` job 的 `Unit tests & build release (parallel)` step 在同一 workflow run 中连续 3 次取消，约 353 分钟、45 分钟、42 分钟；workflow 从创建到最终取消约 527 分钟。| WO-P01-LOCATION-QUALITY ；先查 PR #181 的 CI 挂死-待查记录，再补当前版本定位采集正常、异常与恢复验收。|
+| P01 | NOT-VERIFIED | API/Web #728 与 Android #181 已合并；#181 merge e1cf75b2、required CI 50650010106 success，修复定位服务恢复测试和高速恢复清理；真实定位供应商、真机采集和异常流程未验 | WO-P01-LOCATION-QUALITY |
 | P02 | NOT-VERIFIED | 手机使用记录基线存在，无当前版本真实流程验收 | WO-P02-PHONE-USAGE-E2E |
 | P03 | NOT-VERIFIED | Windows 守护程序和浏览器扩展链路存在，无真实扩展/桌面环境验收 | WO-P03-EXTENSION-E2E |
 | P04 | NOT-VERIFIED | Android #95 head `8d95efae` CI success 但未合并；真实 OEM 设置返回、电池豁免、Doze 未验，Windows/API/Web 不在该 PR | WO-P04-PERMISSIONS-E2E |
@@ -346,25 +350,25 @@
 | Q03 | FAIL | #614 OPEN/CLEAN，API/Web 四域回收站已实现；Android/Windows 原生回收站未交付，真实跨端流程未验 | WO-Q03-Q08-E2E |
 | Q04 | FAIL | #607 API/Web TLS 门禁 OPEN；Android #101、Windows #63 OPEN；真实公网 TLS、1Panel/OpenResty/证书链未验 | WO-Q04-PUBLIC-TLS |
 | Q05 | FAIL | #609 OPEN/DIRTY，API/Web 诊断事件/概览/ZIP/脱敏/限额已实现；真实 Android/Windows 客户端、生产诊断导出未验 | WO-Q05-DIAGNOSTICS-E2E |
-| Q06 | FAIL | #616 OPEN/CLEAN，CI `45926319904` success；精确 categoryKey、设备 dismiss/click/vendor message id/90 天保留、时区/DND、FCM/WNS、真实 Web Push 未实现或未验 | WO-Q06-PUSH-E2E |
-| Q07 | BLOCKED | #611 只清理 Web 查询缓存/缩略图/播放器/传输历史并保护草稿；不裁决 Conflict 终态，不改 Android/Windows；Android 仍保留双方材料 | WO-Q07-UPLOAD-RETENTION |
+| Q06 | FAIL | API/Web #742 merge 5ad2e2af、required run 51823457871 success，通知中心、SSE、Web Push 与 F11 事件源已实现；FCM/WNS、精确通知字段、保留策略和真实 Web Push 未实现或未验 | WO-Q06-PUSH-E2E |
+| Q07 | NOT-VERIFIED | #738/#750、Android #195、Windows #131 已合并；完整 Uploaded/Conflict 回执清理语义已明确，F09 保全服务器冲突候选；真实三端清理、共享引用和失败恢复未验 | WO-Q07-UPLOAD-RETENTION |
 | Q08 | FAIL | #600 已合并，head `a3b6b568`，merge `a4919618`；真实浏览器双账号、持久索引/重建/离线缓存、字段级定位未验 | WO-Q08-SEARCH-E2E |
-| R01 | NOT-VERIFIED | #588 已合并，14 个 snake_case 别名移除、149 工具不变、旧名 400；外部独立 MCP 客户端未验 | WO-R01-EXTERNAL-MCP |
+| R01 | NOT-VERIFIED | #739 merge e6335c45、CI 51526285368 success；camelCase 契约和旧 snake_case 拒绝已通过自动化检查，外部独立 MCP 客户端未验 | WO-R01-EXTERNAL-MCP |
 | R02 | FAIL | #610 OPEN/DIRTY，REST/MCP 显式偏移、IANA、unknown、UTC 查询、DST fold 已实现；真实 Graph、真实浏览器→API→PostgreSQL、AC12 未验 | WO-R02-R03-GRAPH |
-| R03 | FAIL | #615 OPEN/CLEAN，fake Graph + 真实 PostgreSQL/TestServer 通过；真实 Graph/OAuth、外部 MCP、真实崩溃/连接中断未验 | WO-R02-R03-GRAPH |
+| R03 | FAIL | #740 merge 689b9dff，MCP create/update/delete Outlook 写回、ETag、幂等和冲突回执已实现；真实 Graph/OAuth、外部 MCP、崩溃和连接中断未验 | WO-R02-R03-GRAPH |
 | R04 | NOT-VERIFIED | #576、Windows #57、Android #94 已合并；真实 Windows 桌面、Android OEM、外部独立 MCP 未验 | WO-R04-CLIENTS-EXTERNAL |
 | R05 | FAIL | #613 OPEN，19 个 native-note 工具；正文 create/update、文件夹/标签、discard/永久删除、ASR 片段级重试、按板块采用未交付；#621 无 master 目标 PR CI，AC-05 容量策略缺失，AC-06 BLOCKED | WO-R05-COMPLETE-MCP、WO-R05-AC05-CAPACITY |
 | Z01 | FAIL | #597 已合并，Web 版本历史仅管理员、数据中心/审计 RequireAdmin、普通冲突不显示版本 ID；Android/Windows 仍有材料版本/恢复/设为云端当前版本，协议与诊断例外仍在 | WO-Z01-USER-FACING |
 | Z02 | NOT-VERIFIED | #572/#50/#82 已合并高层编排；#620 截至 2026-11-27 16:50 Asia/Shanghai（08:50Z）head `b884f3ec`，run `45967984281` 仍在进行（上一 `225834fa`/`45965628196` 与更早 `3235ec37`/`45963742316` 均为 failure），只覆盖 API/Web 持续授权与单链；真实 provider/Hangfire/浏览器/Android/Windows 换端未验 | WO-Z02-CONSENT-E2E、WO-Z02-CROSS-DEVICE |
 | S01 | NOT-VERIFIED | #601/#603/#604 已合并；正式版仍是 `api-v26.11.1157` target `f79cc3e8`，`1182`/`1273` 为 pre-release；#604 后无真实 bump/promote dispatch，Windows #61 OPEN，生产 `:latest` 未验 | WO-RELEASE-REAL-PROMOTION |
 
-> 审计限制：六组均未运行构建/测试，未连接 `pim_prod`，未执行真实 Android OEM、Windows 交互桌面、真实浏览器、真实 provider、Microsoft Graph、外部独立 MCP、FCM/WNS/Web Push 或生产发布。报告中的 CI/单测/组件测试/模拟器只证明自动化和代码切片，不证明用户流程。
+> 审计限制：本轮未运行任何本地 build、test、lint、typecheck、service、database、browser 或 device 命令，未连接 pim_prod，也未执行真实 Android OEM、Windows 交互桌面、真实浏览器、真实 provider、Microsoft Graph、外部独立 MCP、FCM/WNS/Web Push 或生产发布。GitHub CI 只证明自动化和代码切片，不证明用户流程。
 
 ### 代码合并 ≠ PASS / Merge is not acceptance
 
 | 证据类别 | 本轮可用证据 | 不能证明 |
 | --- | --- | --- |
-| 代码合并 | #594、#597、#600、#589、#97、#100、#59、#604 的 merge SHA 与 PR CI | 合并本身不是 PASS；#594 已合并但 D04 跨端验收未闭合 |
+| 代码合并 | 2026-12-22 至 2026-12-25 的目标 PR merge SHA 与对应 PR/master CI，见当前快照和逐项行 | 合并本身不是 PASS；真实设备、浏览器、provider、外部 MCP、生产部署和恢复流程仍需单独验收 |
 | CI/自动化 | API 6 shard、Web Vitest、Android connected/AVD、Windows WPF/单元测试、Docker smoke | 不能替代真实设备、真实浏览器、真实 provider、生产部署 |
 | 真实 Android 设备 | **无本轮证据** | D04、I03/I04、Q04、Q03、Q05、P05、H03、C12 的真机/OEM 行为未验 |
 | 真实 Windows 桌面 | **无本轮证据** | D04、I03/I04、Q04、Q03、Q05、S01 的真实桌面、安装/升级、私有 CA 未验 |
@@ -423,7 +427,7 @@
 | I02 / I03 | `01-讨论记录/H02-I01-I04-结构化产出与推荐事项.md` | 原始功能表 I02 `[x] ✅`、I03 `[ ] ❌`；推荐卡片与创建交互沿用该记录 | 交付包未提供 I02/I03 单文件，不得补造 |
 | B15 / C14 / C21 / E03 / Q02 | `B08-B16-编辑器基础能力.md`、`C12-压缩录音格式与处理链路.md`、`C21-实时转写.md`、`E03-文档附件.md`、`Q02-全量备份与导出.md` | 交付包原决议：B15 不做长笔记性能验收；C14 由 C12 直接采集方案取代；C21 暂缓；E03 不做；Q02 不做 | 以上是范围/产品决议，不是当前实现或真实验收 PASS |
 | O04 | `O03-Android视觉组件接入.md` 与 `README.md`；交付包无独立 `O04-*.md` | 2026-11-18 用户明确取消 OPPO 笔记动画和字体采用项 | 保留 `APPROVED-EXCEPTION`；不补造专属记录 |
-| Q01 / Q07 | Q07 见 `Q07-本地缓存清理.md`；Q01 无专属记录，使用 `README.md` 与原始功能表，`L09-登录与服务器配置.md` 仅记“用户注册和首次管理员建号后续在 Q01 核实” | Q01 平台范围与验收口径未确认；Q07 的 `Conflict` 清理与 Android 冲突保护冲突，需用户裁决 | 两项保持 `BLOCKED`；未确认前不实现、不销项 |
+| Q01 / Q07 | Q07 见 Q07-本地缓存清理.md；Q01 无专属记录，使用 README.md 与原始功能表，L09-登录与服务器配置.md 仅记“用户注册和首次管理员建号后续在 Q01 核实” | Q01 平台范围与验收口径仍未确认；Q07 的 Conflict 语义已由 #750 明确，三端真实清理与恢复流程仍未验 | Q01 保持 BLOCKED；Q07 为 NOT-VERIFIED，继续补真实三端验收 |
 | H03 / R04 / Z02 漂移 | `H01-H03-多模态整理产出与原始录音.md`、`R04-REST多状态筛选.md`、`Z02-服务器为中心与客户端边界.md` / `Z02-系统围绕API.md`；原始行见功能表 | H03 `[ ] ❌`、R04 `[x] ✅`（仅 #446 非法值 400）、Z02 `[ ] ❌`；旧台账漂移已在上节纠正 | 不改写历史文件；当前状态仍按本轮证据判定 |
 | S01 | 交付包无 S01 专属讨论记录，`README.md` 与原始功能表均无 S01 行；补充依据 API PR #601/#603/#604 与 master CI | 发布/版本安全为补充项，不计入 A–R、Z 原始 160 项 | 真实 dispatch/并发重跑/生产部署未验，保持 `NOT-VERIFIED` |
 
@@ -432,9 +436,9 @@
 | 状态 | 数量 | 编号 |
 | --- | ---: | --- |
 | PASS | 0 | 无 |
-| FAIL | 98 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C05 C06 C07 C08 C09 C10 C11 C12 C13 C16 C18 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N01 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
-| NOT-VERIFIED | 54 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C02 C03 C04 C15 C17 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G02 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 O01 P01 P02 P03 P04 R01 R04 Z02 |
-| BLOCKED | 2 | Q01 Q07 |
+| FAIL | 92 | A01 A03 A04 A05 A06 A07 A08 A09 B05 B06 B07 B08 B09 B13 B16 C08 C09 C10 C11 C13 C16 C19 C20 C22 D04 D05 E01 E02 F01 F02 F03 F04 F06 F07 F08 F09 G04 G06 G07 G08 G09 G10 G12 G13 H02 H03 H04 H05 H07 H08 H09 H10 H11 I01 I03 I04 J01 J03 J04 J05 J06 J07 J08 J09 K02 K03 K04 L01 L07 L08 L10 L11 L13 M02 M03 M06 N02 N03 O02 O03 O05 O06 P05 Q03 Q04 Q05 Q06 Q08 R02 R03 R05 Z01 |
+| NOT-VERIFIED | 61 | A02 A10 B01 B02 B03 B04 B10 B11 B12 B14 C01 C02 C03 C04 C05 C06 C07 C12 C15 C17 C18 D01 D02 D03 D06 D07 D08 F05 F10 F11 G01 G02 G03 G05 G11 H01 H06 I02 J02 K01 L02 L03 L04 L05 L06 L09 L12 L14 M01 M04 M05 N01 O01 P01 P02 P03 P04 Q07 R01 R04 Z02 |
+| BLOCKED | 1 | Q01 |
 | APPROVED-EXCEPTION | 6 | B15 C14 C21 E03 O04 Q02 |
 | **合计** | **160** | A–R、Z（不含 S01） |
 
@@ -442,7 +446,7 @@
 | --- | ---: | ---: | ---: | ---: | ---: |
 | A 笔记列表与组织 | 0 | 8 | 2 | 0 | 0 |
 | B 编辑器 | 0 | 7 | 8 | 0 | 1 |
-| C 录音 | 0 | 14 | 6 | 0 | 2 |
+| C 录音 | 0 | 9 | 11 | 0 | 2 |
 | D 手写 | 0 | 2 | 6 | 0 | 0 |
 | E 材料与文件输入 | 0 | 2 | 0 | 0 | 1 |
 | F 上传与同步 | 0 | 8 | 3 | 0 | 0 |
@@ -453,13 +457,13 @@
 | K 文件与云盘 | 0 | 3 | 1 | 0 | 0 |
 | L Android 原生客户端 | 0 | 6 | 8 | 0 | 0 |
 | M Windows 原生客户端 | 0 | 3 | 3 | 0 | 0 |
-| N Web 客户端 | 0 | 3 | 0 | 0 | 0 |
+| N Web 客户端 | 0 | 2 | 1 | 0 | 0 |
 | O 视觉与体验 | 0 | 4 | 1 | 0 | 1 |
 | P 采集与定位 | 0 | 1 | 4 | 0 | 0 |
-| Q 基础服务 | 0 | 5 | 0 | 2 | 1 |
+| Q 基础服务 | 0 | 5 | 1 | 1 | 1 |
 | R MCP / API | 0 | 3 | 2 | 0 | 0 |
 | Z 反向要求 | 0 | 1 | 1 | 0 | 0 |
-| **合计** | **0** | **98** | **54** | **2** | **6** |
+| **合计** | **0** | **92** | **61** | **1** | **6** |
 
 ### S01 补充项（Release / 版本与发布安全，不计入 A–R、Z 160 项）
 
@@ -467,14 +471,13 @@
 | --- | --- | --- | --- |
 | S01 | NOT-VERIFIED | #601（merge `f79cc3e8`）、#603（merge `b0f92b16`）、#604（head `033f3a5f`，merge `fa60b58e`）已落地；#604 required CI `45630816563` success；#589 合并后 master CI `45653708869` success（含 `release`）；正式版仍为 `api-v26.11.1157` target `f79cc3e8`，`api-v26.11.1174`/`1182`/`1273` 均为 pre-release；Windows #61 当前 head `ee730075` 仍 OPEN | 真实 `release.yml` dispatch（正常 bump 与 `promote_tag`）、并发调度/旧 run 重跑、`/releases/latest` 收敛与生产从 `:latest` 拉取部署均未执行；pre-release 不是正式发布或生产部署证据。 |
 
-> 2026-11-27 16:20 CST（08:20Z）审计汇总、16:50 Asia/Shanghai（08:50Z）重新读取 #620：A–R、Z 原始 160 项按六组审计的当前状态重算为 `PASS 0 / FAIL 103 / NOT-VERIFIED 49 / BLOCKED 2 / APPROVED-EXCEPTION 6`；S01 单独为 `NOT-VERIFIED`，合计 161 = 160 + S01。Q08/Z01/D04/I03/I04/H03/R05 等已合并或 CI 绿但真实验收未完成的项仍按 FAIL 处理。Q01/Q07 保持 BLOCKED；R05-AC05 的永久身份墓碑容量策略另记 BLOCKED；六个例外仍为 B15、C14、C21、E03、O04、Q02。#620 截至 16:50 Asia/Shanghai 的 head 为 `b884f3ec`，run `45967984281` 仍在进行；上一 head `225834fa`/run `45965628196` 与更早 `3235ec37`/run `45963742316` 均为 failure（shard-5、`CI Gate`），`45923880411` 仅作历史；Z02 仍 NOT-VERIFIED。
+> 历史记录：2026-11-27 16:20 CST（08:20Z）审计汇总、16:50 Asia/Shanghai（08:50Z）重新读取 #620：
 
 ## 明确阻塞
 
 | 编号/范围 | 阻塞 | 已确认事实 | 解除条件 |
 | --- | --- | --- | --- |
 | Q01 | 需求确认缺口 | API 已有登录、续期、管理员账号与用户隔离；Android L-P-Q 盘点明确不能按跳过处理，三端平台范围与验收尚未确认 | 用户补齐 Q01 平台范围和验收口径，再执行真实注册/登录/续期/管理员/停用流程 |
-| Q07 | 产品语义冲突 | Q07 要求 `Uploaded` 与 `Conflict` 都清理本机持久副本；Android 冲突保护要求保留双方完整材料与本机原件 | 用户裁决 Conflict 终态是否清理；决定前不实现 Android 清理，不销项 |
 | R05 AC-05 | 产品/运营容量策略未批准 | #613 的 19 个 native-note 工具仍 OPEN；后续 #621 将 `(owner, requestId)` 永久身份写入 PostgreSQL，方案只在 30 天/每 owner 最近 200 条范围内尽力清理响应，永久墓碑仍无上限、无归档/告警；#621 当前无 master 目标 PR `CI Gate`，且手动 run `45940234593` 在 shard-6 有 2 个失败 | 产品/运营确认永久墓碑保留期限、容量上限与告警/归档策略；修 #621 两个失败测试、rebase #613、改为 master 目标并取得当前 head 绿色 `CI Gate`；完成前 R05 不销项 |
 | H03-AC10 | 真实验收缺口 | #612 已实现长音频自动分批、总预算/批数/并发上限、失败批次恢复与汇总不重放音频；当前 head `f12c4c23` / run `45857319607` success（6 shard `Passed 6924 / Failed 0 / Skipped 103`）；旧 head `0f367b49` / run `45750782446` 仅作历史。PR 仍 OPEN，真实多模态 provider 的质量/费用、Hangfire 多进程/多实例恢复、Web/Android/Windows 真机流程未验 | 合并 #612；用真实多模态 provider 执行长音频分批/汇总/失败恢复；记录 Hangfire 多实例与三端真机环境 |
 | R04 | 真实 Windows 桌面、Android 实机/OEM 与外部 MCP 未验 | REST 重复 `status`、MCP `statuses`、Web 多选、Windows PR #57 原生复选多选和 Android PR #94 原生多状态 chips 均已合并，required CI 全绿；但真实 Windows 桌面人工操作、Android 实机/OEM、外部独立 MCP 客户端仍未执行 | 在真实 Windows 桌面操作多选；在 Android 实机/OEM 验证筛选与恢复；外部 MCP 复验，并记录客户端版本与请求日志 |
@@ -499,7 +502,7 @@
 | 9 | WO-M06-WINDOWS-SHELL | pim-windows #53 已合并（head `4677763`，merge `ae5f61ae`）；#59 已合并（head `c4266cc`，merge `70b735a5`） | 收口 M06 伞项剩余子项 | #59 已移除 daemon MainShellWindow/EmbeddedWebViewHost/WebView2 并排除旧壳载荷；剩余系统通知/深链、本地编辑器/Tauri、独立旧壳/安装工件退役、发布门禁/契约验收、真实桌面与安装升级 |
 | 10 | WO-Z01-USER-FACING | pim-api #597 已合并（head `bcee101f`，merge `c47542e1`）；协议例外保留 | 补真实浏览器与 Android/Windows 呈现验收 | 普通用户无数据中心/版本 ID/审计字段；真实冲突仅比较内容；管理员入口保留；真实浏览器与 Android/Windows 呈现通过 |
 | 11 | WO-M05-WINDOWS-TODAY | pim-windows #58 已合并（head `911ad809`，merge `af558d03`） | 补真实 Windows 桌面验收 | 真实桌面登录、托盘点击、刷新、新建/完成任务通过；M06 不扩大，Web 兼容入口保留 |
-| 12 | WO-Q01-Q07-DECISIONS | 产品裁决 | 解除两个 BLOCKED | Q01 范围与验收补齐；Q07 Conflict 清理语义裁决并落实现 |
+| 12 | WO-Q01-DECISION | 产品裁决 | 解除 Q01 的 BLOCKED 状态 | Q01 平台范围与验收口径补齐后执行真实注册、登录、续期、管理员和停用流程 |
 | 13 | WO-D04-CROSS-END | pim-android #97 已合并（head `cdbda8f`，merge `c7ff54f`）；pim-api Web #594 已合并（head `d3a55ceb`，merge `1dd3032d`）；Windows D04 未闭合 | 补齐 D04 三端闭环 | Windows D04 实现/验收闭合；Web 保存后继续编辑闭合；Android 实机/OEM 的笔、橡皮、颜色、粗细、撤销通过；Android↔Web 往返保留同一 ink JSON 与样式；真实浏览器/设备/跨端回读与正常/错误/重试/权限/冲突/恢复分支通过 |
 | 14 | WO-RELEASE-REAL-PROMOTION | pim-api #601/#603/#604 已合并（#604 head `033f3a5f`，merge `fa60b58e`）；#589 合并后 master CI `45653708869` success，pre-release `api-v26.11.1182` target `05552e84` | 补真实发布提升、并发重跑与生产部署边界 | #604/#589 之后真实 dispatch `release.yml` 的正常 bump 与 `promote_tag` 均通过；`/releases/latest` 收敛；旧 run 重跑不改正式版/`:latest`；生产从 `:latest` 拉取的实际行为有记录 |
 | 15 | WO-I03-I04-CLIENTS | pim-api #589 已合并（head `743a77ac`，merge `05552e84`）；pim-android #100 已合并（head `d7fb9052`，merge `b23fbe89`），但 Android #93 契约刷新因 search 返回类型失败；pim-windows #62 仍 OPEN（head `e7be0936`，CI `45746423130` 绿，契约快照陈旧），Windows #60 契约刷新因 `Kind` 夹具失败 | 收口 I03/I04 Android/Windows 客户端与契约 | 合入 #101/#102 的 search 类型适配并让 Android #93 绿；合入 #62 并让 Windows #60 绿；任务/日程建议与确认回执在真实 Android/Windows 和 Web 浏览器通过；重复点击/并发/重启/删除原对象/回执缺失分支通过 |
@@ -509,7 +512,7 @@
 
 ## 全量逐项台账（历史/既有验收文本 + 当前证据回填）
 
-列说明：`验收条件` 为确认记录摘要；完整规则见交付包对应记录。**本节的“历史/既有验收文本（基线 2026-11-25，含后续回填）”列保留历史实现/验收描述，不是 2026-11-27 的当前实现；`状态` 列已按 2026-11-27 16:20 CST 六组审计刷新，当前事实与工单以“六组只读审计逐项回填”“开放 PR 当前证据”和“功能项依赖与当前状态”为准。** 旧行中的“待创建”“当前 head 未发现变更”“仍 OPEN”不得再当作当前事实；`证据` 只列当时实际查到的证据，不把 demo、旧 CI 或组件测试写成当前 PASS。S01 是 Release/版本与发布安全补充项，不计入交付包原 160 项。
+列说明：验收条件为确认记录摘要，完整规则见交付包对应记录。本节的历史/既有验收文本列保留历史基线，当前事实以 2026-12-25 全量状态回填、功能项依赖与当前状态、当前三仓库快照和目标逐项证据为准。PASS 仍要求当前 head、适用平台和确认记录中的正常、异常、恢复分支均实际执行。S01 是补充项，不计入原 160 项。
 
 ### A 笔记列表与组织
 
@@ -519,7 +522,7 @@
 | A02 | Android；Windows；Web | 按交付包 A02 的最终确认完成「笔记列表按时间排列，显示标题、时间、录音时长、处理状态」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 旧源码核对描述仅保留为历史事实。Android `NoteRecordingSummary` 按稳定录音会话身份逐篇累计，去重实时会话与归档，并区分无录音、读取中、读取失败、暂停和录制中；`NoteLibraryScreen` 已接入。Web/API `NativeNoteSummaryDto` 返回创建时间、可空最后编辑时间、逐篇录音摘要及处理摘要；Web `NoteLibraryCard` 展示双时间、录音时长、同步及处理状态，并可展开任务各自时间。Windows `LocalNoteSummary` 保留可空累计录音时长，主列表展示时间、录音与逐篇处理状态。 | native-note summary DTO、Android NoteLibraryScreen、Web NoteLibraryCard、Windows NativeNotesWindow list template | Android/Windows/Web Agent；API/Web 协调 | Android #118、Windows #70、API/Web #625 | A02 确认记录；Android #118 合并 head 的 [run 46939203055](https://github.com/2746267826/pim-android/actions/runs/46939203055) 中 Android build、stable API 34 connected tests 和 CI Gate 通过，PR 映射列出 A02 双时间/排序、累计录音、无录音与读取失败区分、行内状态和读取重试回归。Windows #70 的 [run 46928034688](https://github.com/2746267826/pim-windows/actions/runs/46928034688) 中 app/core tests、Windows build 和 CI Gate 通过，覆盖 A02 双时间、录音时长和逐篇状态。API/Web #625 的 A02 验收映射及 [run 46212733366](https://github.com/2746267826/pim-api/actions/runs/46212733366) 记录 API、Web、Docker 与 CI Gate 通过；当前 API/Web 主干在 [run 50649811603](https://github.com/2746267826/pim-api/actions/runs/50649811603) 的 web-build、Docker build 与 CI Gate 通过。上述 CI 证明相关实现进入可构建与自动化测试路径，不证明三端错误、重试、权限/冲突和恢复流程已作为真实跨端用户流程闭环。 | NOT-VERIFIED | 复核跨端逐篇状态优先级、未知编辑时间与分页一致性；以隔离 API fixture 覆盖错误/重试、权限/冲突及恢复的端到端读回。 |
 | A03 | Android | 按交付包 A03 的最终确认完成「安卓笔记页去掉「笔记」「本机·离线记录」等多余文字和提示」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓笔记页右上仍有「本机 · 离线记录」，还有大标题「笔记」和「N 篇记录，保存在这台设备」，下面一条长提示「笔记和原始材料保存在本机……需单独核对 ASR 目标并明确同意」；编辑页还有「· 本机原稿」「正文支持 Markdown · 右下角插入照片与手写」，宽屏侧栏写着已过时的「云端处理尚未接入」；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 01-讨论记录/A03-E02-页面清理与上传入口.md；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | A04 | Android；Windows；Web | 按交付包 A04 的最终确认完成「笔记全文搜索（标题、正文、转写、整理结果）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓只搜本机笔记的标题和正文文字，搜不到转写和整理结果，也不搜云端笔记；Web 只搜标题（输入框就写「搜索标题…」）；Windows 搜标题和正文；服务器笔记列表接口没有搜索参数；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A04 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| A05 | Android；Windows；Web | 按交付包 A05 的最终确认完成「文件夹/分类/标签整理笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：三端都没有文件夹、分类或标签；笔记数据只有 id、标题、版本号、创建时间和正文块，服务器列表只返回 id、标题、当前版本、是否冲突；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| A05 | Android；Windows；Web | 按交付包 A05 的最终确认完成「文件夹/分类/标签整理笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API/Web 与客户端主链路已有实现：pim-api #736 merged a79fd568（head b01bbaa6），CI 51519558857 success，已覆盖文件夹、标签、回收/恢复主链路；Android/Windows 接入与 A07 离线路径仍缺失，三端真实流程未验。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | pim-api #736（merged；head b01bbaa6；merge a79fd568） | #736 CI 51519558857 success；文件夹/标签和回收/恢复主链路进入主干，Android/Windows 接入及真实跨端流程未验。 | FAIL | 补齐 Android/Windows 与 A07 离线路径，再做当前主干三端端到端验收。 |
 | A06 | Android；Windows；Web | 按交付包 A06 的最终确认完成「置顶、收藏」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：三端都没有置顶或收藏，数据里也没有对应字段（字段情况同 A05）；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A06 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | A07 | Android；Windows；Web | 按交付包 A07 的最终确认完成「删除进回收站，可恢复」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：新笔记在三端都删不掉，更没有回收站：安卓 NoteRepository 只有新建、编辑、导入，没有删除；服务器唯一的 DELETE 只是取消没传完的上传；Windows LocalNoteStore 也没有删除方法（只有旧「快速记录」有软删除，那是另一套系统）；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A07 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | A08 | Android；Windows；Web | 按交付包 A08 的最终确认完成「平板列表+编辑双栏布局」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓 ❌：平板上点笔记仍跳到单独的全屏编辑页，没有列表和编辑并排；宽度 ≥1000dp 时编辑页左边多出的是本篇「材料」侧栏，不是笔记列表。Web 宽度 ≥1280px 时左列表右编辑 ✅；Windows 固定三栏（列表 300 / 编辑 / 云端 340）✅；当前 head 未发现该编号的完成变更。 | native-note 数据模型、服务器同步、三端列表/编辑 UI | Android/Windows/Web Agent；API/Web 协调 | 待创建 | 交付包 A08 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
@@ -555,20 +558,20 @@
 | C02 | Android；Windows（Web 仅查看/回放） | 按交付包 C02 的最终确认完成「暂停/继续」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Windows WindowsRecordingService.Pause 停止采集并封口当前内部段，暂停期间按 PCM 样本累计的时长冻结；TryContinue 在原 recordingId 下追加续录。原生笔记窗口和托盘均提供暂停/继续控件。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | pim-windows #68（merged，head f0d101d7659eb926fc8ddc6e877b1498256d46b7） | [#68 exact-head CI run](https://github.com/2746267826/pim-windows/actions/runs/46226928140) 的 test-client-app 211 项通过，required CI Gate 和其余报告检查通过；自动化覆盖窗口累计时长冻结、同一录音身份续接与暂停/恢复状态。未执行真实 Windows GUI、麦克风权限/设备异常或完整用户恢复流程。 | NOT-VERIFIED | 在真实 Windows 桌面验收窗口与托盘暂停/继续、暂停不采集且计时冻结、同一录音续接，以及封口失败和权限/设备恢复路径。 |
 | C03 | Android；Windows（Web 仅查看/回放） | 按交付包 C03 的最终确认完成「锁屏、切换应用后继续录音（前台服务）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：录音是 microphone 类型前台服务，从最近任务划掉也不停（stopWithTask=false），录音时持有 CPU 唤醒锁，离开编辑页不停。OPPO/ColorOS 后台会不会杀，需实测。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | C04 | Android；Windows（Web 仅查看/回放） | Android 后台录音持续显示状态；Android 16 支持时显示实况胶囊；锁屏不泄露笔记标题/ID；停止/暂停仍绑定原录音会话。 | Android 8–15 保持低优先级静默常驻通知；PR #89 已合并，Android 16 QPR1+ 且系统允许时增加 promoted ongoing 实况胶囊，锁屏公开版本只显示通用状态、时长和段号，不暴露笔记标题/ID、session ID、token 或 GraphEventId；停止/暂停/结束仍绑定原录音会话。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | pim-android #89（merged，head `a0a980c0`，merge `629e4c5`） | PR #89 最终 head required CI `45500141959` 全绿；合并后 master CI `45502883654` 全绿；JVM/emulator 自动化不证明 Android 16 QPR1+ 实机策略、胶囊视觉、锁屏渲染与通知拒绝权限。 | NOT-VERIFIED | 在 Android 16 QPR1+ 真机验证实况胶囊、锁屏隐私与拒绝权限；自动化 CI 不得写成真机 PASS。 |
-| C05 | Android；Windows（Web 仅查看/回放） | 按交付包 C05 的最终确认完成「通知里可暂停/停止」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：通知里有「暂停/继续」和「结束录音」两个按钮，按录音 ID 绑定，旧通知的按钮控制不了后来的录音。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 托盘/通知补暂停、继续与结束。 |
-| C06 | Android；Windows（Web 仅查看/回放） | 按交付包 C06 的最终确认完成「实时波形，由真实音频驱动」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：波形用麦克风每次读到的真实 PCM 峰值，保留最近 32 个值画 12 根柱（32×20dp），暂停时清空。按线性幅度画，小声说话柱子可能很矮，观感需实测。Windows 只有「实际输入峰值 xx%」文字；Web 无。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C06 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 补 12 柱真实 PCM 波形。 |
-| C07 | Android；Windows（Web 仅查看/回放） | 按交付包 C07 的最终确认完成「录音控制缩小成左下角悬浮条，不占大位置」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：录音时左下角是小胶囊（波形 + 时长 + 段号 + 暂停键），右边是插入按钮，正文底部留 88dp 不被挡；没在录音时同一位置是「开始录音」小胶囊。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C07 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 录音控制改为左下悬浮布局。 |
+| C05 | Android；Windows（Web 仅查看/回放） | 按交付包 C05 的最终确认完成「通知里可暂停/停止」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android 通知控制已有；Windows #129 已补暂停、继续、停止，动态托盘控制与录音会话绑定进入主干。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | Windows #129（merged；head d4de3e57）；CI 51518403699 success | 自动化检查已通过；真实 Windows 通知/托盘、录音 ID 绑定与设备恢复流程未验。 | NOT-VERIFIED | 在真实 Windows 桌面验证暂停、继续、停止及旧通知不误控新录音。 |
+| C06 | Android；Windows（Web 仅查看/回放） | 按交付包 C06 的最终确认完成「实时波形，由真实音频驱动」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android 真实 PCM 波形已有；Windows #129 已补真实 PCM 峰值驱动的 12 柱波形和响应式呈现。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | Windows #129（merged；head d4de3e57）；CI 51518403699 success | 代码与自动化验证已进入主干；真实麦克风输入、暂停清空和不同窗口尺寸未验。 | NOT-VERIFIED | 在真实 Windows 麦克风与暂停/恢复流程中确认波形跟随实际 PCM。 |
+| C07 | Android；Windows（Web 仅查看/回放） | 按交付包 C07 的最终确认完成「录音控制缩小成左下角悬浮条，不占大位置」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android 悬浮条已有；Windows #129 已补响应式悬浮录音控件、开始/暂停/继续/停止入口和窗口边界适配。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | Windows #129（merged；head d4de3e57）；CI 51518403699 success | 自动化验证已通过；真实 Windows 窗口、托盘与控件收起/恢复行为未验。 | NOT-VERIFIED | 在真实 Windows 桌面验证悬浮位置、收起、恢复和录音控制可达性。 |
 | C08 | Android；Windows（Web 仅查看/回放） | 按交付包 C08 的最终确认完成「一篇笔记支持多段录音」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：每次开始都新建一次录音并绑定笔记 ID，「本篇录音」面板按「录音 1、录音 2…」列出，点「结束」时全部录音一起进材料版本。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C08 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 多段录音需有会话身份与“录音 N”。 |
 | C09 | Android；Windows（Web 仅查看/回放） | 按交付包 C09 的最终确认完成「每段录音 3 小时上限」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：每段上限 16000×3×60×60 = 172,800,000 个样本，正好 3 小时，服务端校验同一个数。Windows 一次录音只有一个 WAV，没有 3 小时上限。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C09 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 分段与 3 小时上限，服务端累计校验。 |
 | C10 | Android；Windows（Web 仅查看/回放） | 按交付包 C10 的最终确认完成「到 3 小时自动保存并续下一段」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：满 3 小时时关闭当前 WAV、写清单，段号加 1 后接着录，麦克风不停、不断档；界面写明「单段录音满 3 小时自动接续下一段」。3 小时长录需实测。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C10 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 自动续段。 |
 | C11 | Android；Windows（Web 仅查看/回放） | 按交付包 C11 的最终确认完成「暂停不计入录音时长」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：时长按实际写入的样本数算（样本数×1000/16000）；暂停时停麦、不写样本，所以不计时。面板也写明「暂停时间不计入时长」。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C11 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-C-WIN-REC：Windows 暂停计时冻结。 |
-| C12 | Android；Windows（Web 仅查看/回放） | 按交付包 C12 的最终确认完成「每 15 秒一个 WAV 分片（当前 60 秒）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：分片机制有，但常量仍是 16000×60，即 60 秒一片，没改成 15 秒。服务端按样本数切 ASR，每个版本允许 2 万个文件，改成 15 秒不用动服务端。Windows 整次录音一个 WAV，不分片。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C12 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| C12 | Android；Windows（Web 仅查看/回放） | 按交付包 C12 的最终确认完成「每 15 秒一个 WAV 分片（当前 60 秒）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API #737 merge 3d02c984（CI 51699872880 success）提供 Ogg/Opus、样本轴、Provider WAV 摘要和 fail-closed 回执；Android #191 merge f33b59e6（CI 51515227464 success）与 Windows #128 merge a3a1f8ff（CI 51436007753 success）覆盖固定 Opus、15 秒检查点、60 秒封口、恢复和历史 WAV 兼容。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | API #737；Android #191；Windows #128 | 三仓相关 CI 通过，服务端与客户端实现已合并；真实云端/设备/provider 闭环及 Android 离线 ZIP 未验。 | NOT-VERIFIED | 在真实 Android/Windows 设备与 provider 上验收分片、封口、恢复、历史 WAV 和离线补传。 |
 | C13 | Android；Windows（Web 仅查看/回放） | 按交付包 C13 的最终确认完成「被打断（来电、被杀、出错）自动继续录制」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：来电或别的应用抢麦（被系统静音）、权限被收回、空间不足、麦克风 5 秒没数据，都会直接结束并标「已中断」。服务是 START_NOT_STICKY，进程被杀后不会重启；也没有音频焦点和通话状态处理。界面原话「上次录音已中断，没有自动重新开启麦克风」，用户只能手动再点开始，算作新的一次录音。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C13 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | C14 | Android；Windows | 原决议：由 C12 直接采集 Opus/Ogg 取代“结束后 WAV 合成 Opus 再删除”；随 C12 验收。 | 历史基线：三个仓库都没有 OPUS 编码（搜不到 opus、MediaCodec、Concentus、ffmpeg）。点「结束」时每个 60 秒 WAV 原样逐个上传，服务端和云端恢复也只认 .wav。录音 WAV 从不自动删除，材料面板原话「暂无自动清理」。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 01-讨论记录/C12-压缩录音格式与处理链路.md（README 标注“并入 C12，无独立讨论”）；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | APPROVED-EXCEPTION | 保留范围决议，不排期。 |
 | C15 | Android；Windows（Web 仅查看/回放） | 按交付包 C15 的最终确认完成「结束后可在同篇继续补录新段」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：「结束」后录音按钮恢复可用，完成页写明「可以继续编辑或补录」；再点「结束」会生成新版本，包含旧录音和新录音。从云端恢复到本机的笔记是例外，见额外发现 4。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 01-讨论记录/C08-一篇笔记支持多段录音.md（README 标注“并入 C08，无独立讨论”）；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | C16 | Android；Windows（Web 仅查看/回放） | 按交付包 C16 的最终确认完成「录音回放：播放/暂停、拖动进度、倍速」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Web #729 和 Windows #119 提供笔记内播放器与连续分片播放；Android #183 接入样本时间轴和跨块回放。Android PR #183 明确后台/锁屏续播与系统媒体控制尚待实现或验收，C16 的跨平台播放要求尚未齐备。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | [pim-api #729](https://github.com/2746267826/pim-api/pull/729)；[pim-android #183](https://github.com/2746267826/pim-android/pull/183)；[pim-windows #119](https://github.com/2746267826/pim-windows/pull/119) | Web run 50646974150、Android run 50659195426、Windows run 50660690675 的对应 build/test 和 required CI Gate 均通过；Android 后台/锁屏与系统媒体控制仍未完成，且三端真实播放流程未执行。 | FAIL | 补齐 Android 后台/锁屏播放与系统媒体控制，验证录音活动/暂停时播放门禁、可视化进度和倍速，再在真实客户端验收后台与窗口隐藏行为。 |
 | C17 | Android；Windows；Web | 按交付包 C17 的最终确认完成「点转写文字跳到对应录音位置」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android #183、Web #729 和 Windows #119 均已接入按 RecordingId 与录音内样本位置定位播放，并为无文字片段提供试听入口。自动化 CI 已通过；真实浏览器和设备播放流程未验。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | [pim-api #729](https://github.com/2746267826/pim-api/pull/729)；[pim-android #183](https://github.com/2746267826/pim-android/pull/183)；[pim-windows #119](https://github.com/2746267826/pim-windows/pull/119) | Web run 50646974150、Android run 50659195426、Windows run 50660690675 的播放器相关 build/test 和 required CI Gate 均通过。未执行真实客户端跳播流程。 | NOT-VERIFIED | 在真实 Web、Android、Windows 客户端验证所选 RecordingId、片段起始样本、空转写试听及材料/身份变化时的停止行为。 |
-| C18 | Android；Windows（Web 仅查看/回放） | 按交付包 C18 的最终确认完成「首次使用引导麦克风、通知、电池优化白名单权限」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：没有首次引导：第一次点「开始录音」才弹麦克风和通知权限，拒绝后只提示一句，不带去设置页。电池优化豁免只在通用「权限」列表里有一行，录音流程从不提；那个列表里也没有麦克风。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C18 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| C18 | Android；Windows（Web 仅查看/回放） | 按交付包 C18 的最终确认完成「首次使用引导麦克风、通知、电池优化白名单权限」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android #187 merge 60f740f6 与 Windows #122/#124 merge a184c376/ac57866c 已补权限硬门槛；Android 有麦克风/通知权限与渠道/设置入口，Windows 有麦克风预检、隐私设置入口，拒绝预检后保留已录音频并可重试。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | Android #187；Windows #122/#124 | 相关 CI 通过，权限拒绝和重试代码路径已合并；真实 Android/Windows 权限弹窗、后台限制和设备流程未验。 | NOT-VERIFIED | 在 Android OEM 与真实 Windows 环境验证首次引导、拒绝、设置返回和重试。 |
 | C19 | Android；Windows（Web 仅查看/回放） | 按交付包 C19 的最终确认完成「存储空间不足时提前提醒」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：只有硬门槛：剩余不足 64 MiB（约 35 分钟录音）不让开始；录音中每秒检查一次，不足 16 MiB（约 9 分钟）直接中止。没有「还能录多久」的提前提醒，拒绝开始时文案是「本地写入失败…请检查存储空间」，没直说空间不够。点「结束」时还要再复制一份同样大的 WAV，空间不够会准备失败，事先也不提醒。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C19 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | C20 | Android；Windows（Web 仅查看/回放） | 按交付包 C20 的最终确认完成「录音中打时间点标记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：录音数据结构里没有时间点标记字段，悬浮条和录音面板也没有打标记的按钮。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C20 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | C21 | Android | 原决议：实时转写暂缓；仅保留“本地小模型、不联网、不上传音频”的定义勘误。 | 历史基线：没有实时转写。转写要等上传后由服务端按 60 秒一片逐片做（用户说过不紧急）。；当前 head 未发现该编号的完成变更。 | Android/Windows 录音服务、Opus/Ogg 编解码、设备权限 | Android/Windows Agent | 待创建 | 交付包 C21 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | APPROVED-EXCEPTION | 保留范围决议，不排期。 |
@@ -578,7 +581,7 @@
 
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| D01 | Android；Windows；Web | 按交付包 D01 的最终确认完成「手写卡片像代码块一样插在正文里」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓：「+ → 手写卡片」在光标处把正文拆开，手写卡片作为一个块插在两段正文之间，和正文同一列上下排（Web 只能追加到全文末尾；Windows 手写进单独的材料列表，上传时排在全部正文之后，不在正文里）；当前 head 未发现该编号的完成变更。 | 笔迹模型、PNG 派生、画布/InkCanvas、离线材料 | Android/Windows/Web Agent | 待创建 | 交付包无 D01 专属讨论记录，使用 01-讨论记录/README.md 与 00-交付说明/原始输入/PIM功能表.md；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
+| D01 | Android；Windows；Web | 按交付包 D01 的最终确认完成「手写卡片像代码块一样插在正文里」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API/Web #741 merged 55a98d06，连续编辑与结束流程进入主干；#743 4c415b1e 进一步加入正文内录音材料块。Android 正文内手写块已有，Windows 仍需验证手写材料在正文位置的消费方式。 | 笔迹模型、PNG 派生、画布/InkCanvas、离线材料 | Android/Windows/Web Agent | pim-api #741/#743（merged；merge 55a98d06/4c415b1e） | CI runs 51548315294、51550232323、51578917258 success；三端手写位置、保存回读与跨端端到端流程未验。 | NOT-VERIFIED | 在真实三端验证光标位置插入、编辑、保存、重载与跨端回读。 |
 | D02 | Android；Windows；Web | 按交付包 D02 的最终确认完成「右下角拖拽柄调大小，拉多大就是多大」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓：卡片右下角有 48dp 拖拽柄，默认 320×240，宽高跟手指走，宽最大到当前正文列宽（≤760dp）、高最大 4096，缩小时不会裁掉已有笔迹（Web 画布固定 320×240 不能拖；Windows 弹窗画布固定 680×420）；当前 head 未发现该编号的完成变更。 | 笔迹模型、PNG 派生、画布/InkCanvas、离线材料 | Android/Windows/Web Agent | 待创建 | 交付包 D02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | D03 | Android | 按交付包 D03 的最终确认完成「手写随首个安卓可用版一起交付」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：手写 10-26 随原生笔记进主干（提交 ec59b09），笔记页在 release 用的 main 清单和底部导航里，不是 debug 专属（debug 只多一个录音探针页）；最新 release android-v26.11.1169（11-05，APK 15 MB，CI 日志显示带签名密钥构建）包含它；当前 head 未发现该编号的完成变更。 | 笔迹模型、PNG 派生、画布/InkCanvas、离线材料 | Android/Windows/Web Agent | 待创建 | 交付包无 D03 专属讨论记录，使用 01-讨论记录/README.md 与 00-交付说明/原始输入/PIM功能表.md；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | D04 | Android；Windows；Web | 按交付包 D04 的最终确认完成「笔、橡皮、颜色、粗细、撤销」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | Android #97 已合并（head `cdbda8fb`，merge `c7ff54f7`）：逐笔四色/三档粗细、稳定笔迹 ID、局部/整笔橡皮、按手势撤销、平板默认仅手写笔、设备级画笔偏好、严格 ink-v1 读写。Web #594 已合并（head `d3a55ceb`，merge `1dd3032d`，PR CI `45664309218` success）。Windows D04 缺失；Web 保存后继续编辑未闭合；Android 真机/OEM、Android↔Web 同一 ink JSON 往返、真实浏览器笔/触控与跨端回读 NOT-VERIFIED，D04 不记 PASS。 | 笔迹模型、PNG 派生、画布/InkCanvas、离线材料 | Android/Windows/Web Agent | pim-android #97（merged `c7ff54f7`；head `cdbda8fb`）；pim-api #594（merged `1dd3032d`；head `d3a55ceb`） | #97 required CI `45609248297` success，合并后 master CI `45625276305` success；#594 PR CI `45664309218`：`CI Gate`、`web-build`、`build-api` 6/6、`build-docker` success（`build-mcp`/`release`/契约通知 skipped）；Windows D04、Web 保存后继续编辑、真实设备/浏览器与跨端回读未验。 | FAIL | 闭合 Windows D04；修复 Web 保存后继续编辑；在 Android 实机/OEM 与真实浏览器做同一 ink JSON 往返、真实设备/跨端回读及异常/恢复验收。 |
@@ -592,7 +595,7 @@
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | E01 | API；Android；Windows；Web | 按交付包 E01 的最终确认完成「附件放进「文件」系统」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：新笔记的照片、手写、录音存在服务器单独的目录（默认 /data/pim/native-notes），完全不经过「文件」模块，在文件页看不到；只有旧「快速记录」的附件走文件模块（存进网盘 /PIM 目录）；当前 head 未发现该编号的完成变更。 | PIM 文件系统、schema-v1 材料包、上传协议 | API/Web + Android/Windows Agent | 待创建 | 交付包 E01 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| E02 | API；Android；Windows；Web | 按交付包 E02 的最终确认完成「材料上传列表默认收起隐藏」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓笔记库首页只要有上传任务，就在搜索框下直接展开「材料上传」，默认露出 3 张卡片（版本号、服务器地址、KiB 进度），超过 3 张才折叠剩下的，没有默认收起；「只露 3 张」从 10-28 首版就这样，不是按这条改的；当前 head 未发现该编号的完成变更。 | PIM 文件系统、schema-v1 材料包、上传协议 | API/Web + Android/Windows Agent | 待创建 | 交付包 E02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| E02 | API；Android；Windows；Web | 按交付包 E02 的最终确认完成「材料上传列表默认收起隐藏」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API #733 merged 8ce53c50，CI 50915907009 success，已持久化上传失败原因和时间；Android 完整上传记录收进“更多”的实现仍未形成当前主干验收证据，默认收起要求未闭合。 | PIM 文件系统、schema-v1 材料包、上传协议 | API/Web + Android/Windows Agent | pim-api #733（merged；head a8f6b25b；merge 8ce53c50） | #733 required CI 50915907009 success；失败原因/时间持久化已合并，但默认收起和三端真实流程仍未完成。 | FAIL | 完成 Android 上传记录入口与契约同步，再验证默认收起、展开与失败重试。 |
 | E03 | API；Android；Windows；Web | 原决议：不做通用 PDF/文档附件；笔记仅保留 Markdown、照片、手写和录音。 | 历史基线：三端都只能插照片和手写（Windows 另可加 WAV），不能插 PDF 或其他文档：安卓「+」菜单只有拍照、相册、手写，Web 只收 jpg/png/webp，服务器遇到其他内容块直接拒收（「未知内容块不能被视为完整材料」）；当前 head 未发现该编号的完成变更。 | PIM 文件系统、schema-v1 材料包、上传协议 | API/Web + Android/Windows Agent | 待创建 | 交付包 E03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | APPROVED-EXCEPTION | 保留范围决议，不排期。 |
 
 ### F 上传与同步
@@ -609,7 +612,7 @@
 | F08 | API；Android；Windows；Web | 按交付包 F08 的最终确认完成「其他设备（平板、电脑、Web）打开同一篇笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Web 能列出并打开所有云端笔记，可续写正文、追加照片和手写，但没有录音播放；安卓/平板在笔记库「云端笔记」点开会下载到本机，正文、照片、手写可用，录音只放进只读归档，不能播放也不能编辑；单篇总量超过 192 MiB（约 105 分钟 16kHz WAV）安卓直接拒绝恢复，一节 100 分钟的课（约 183 MiB）加几张照片就会超；Windows 从服务器打开的笔记标题、正文、照片、手写、录音全部只读；当前 head 未发现该编号的完成变更。 | 逐项/逐分块回执、持久队列、断点续传、服务器版本 | API/Web + Android/Windows Agent | 待创建 | 交付包 F08 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | F09 | API；Android；Windows；Web | 按交付包 F09 的最终确认完成「多端冲突先保留两份，不默认覆盖」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：服务器在提交时比较「基于哪一版」和当前版，不一致就标成「冲突候选」，两份都留，不覆盖；Web 和 Windows 有「设为当前版本」可以选；安卓只显示一句「冲突比较与选择尚未开放」，没有入口；安卓从云端恢复的笔记不记来源版本号，编辑后再上传必然算冲突，而且新版本很可能不带原录音（需实测）；当前 head 未发现该编号的完成变更。 | 逐项/逐分块回执、持久队列、断点续传、服务器版本 | API/Web + Android/Windows Agent | 待创建 | 交付包 F09 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | F10 | API；Android；Windows；Web | 按交付包 F10 的最终确认完成「仅 Wi‑Fi 上传选项 / 流量提醒」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：没有「仅 Wi‑Fi 上传」开关，也没有流量提醒；上传任务只要求「有网络」，流量下照传；录音是未压缩 WAV，每分钟约 1.83 MiB，一节 100 分钟的课约 183 MiB 全走流量；当前 head 未发现该编号的完成变更。 | 逐项/逐分块回执、持久队列、断点续传、服务器版本 | API/Web + Android/Windows Agent | 待创建 | 交付包 01-讨论记录/F10-网络可用时上传与流量提示.md、F10-非计量网络方案-已被替代.md；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | WO-F10-NETWORK-COPY：用户已确认不做 Wi‑Fi-only，补自动 Ogg 队列与信息性流量估算。 |
-| F11 | API；Android；Windows；Web | 按交付包 F11 的最终确认完成「上传失败显示原因并可重试」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓按失败类型显示中文原因（登录失效、服务器容量满、版本冲突、服务器要求等待、网络未确认），并有「核对此版本并继续」重试按钮，网络类失败自动重试；不过原因只在笔记库和材料版本面板里看得到，没有系统通知，编辑页仍只写「未上传」；Windows 弹窗显示异常原文，再点上传即重试；Web 提示「可在本页重试」；当前 head 未发现该编号的完成变更。 | 逐项/逐分块回执、持久队列、断点续传、服务器版本 | API/Web + Android/Windows Agent | 待创建 | 交付包 F11 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
+| F11 | API；Android；Windows；Web | 按交付包 F11 的最终确认完成「上传失败显示原因并可重试」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API #733 已持久化失败原因与时间；Android #192 merge 53fea6c6（CI 51434339150 success）已加入后台上传待处理汇总通知。真实通知权限、锁屏显示、跨端事件投递与完整重试流程未验。 | 逐项/逐分块回执、持久队列、断点续传、服务器版本 | API/Web + Android/Windows Agent | pim-api #733；pim-android #192 | API/Android CI 通过；uploads.attention_digest 事件源和后台汇总通知进入代码，真实通知呈现与跨端闭环未验。 | NOT-VERIFIED | 在 Android/Windows/Web 真实流程中验证失败原因、重试、后台通知和锁屏可见性。 |
 
 ### G ASR 与转写
 
@@ -620,7 +623,7 @@
 | G03 | API；Web；Android；Windows | 按交付包 G03 的最终确认完成「ASR 厂商做成可添加的预设模板，先放 mimo」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：后端有 IAiAsrPreset 策略接口和注册表，内置两个预设：「MiMo 语音识别」mimo-asr（模型 mimo-v2.5-asr，wav/mp3，单片≤4 MiB）和「MiMo 多模态」mimo-multimodal（v2.6-flash/pro，5 种格式，≤50 MiB）；Web「添加 ASR 配置」选预设后自动带出地址和模型；加新厂商要写一个 C# 预设类并在 DI 注册一行，界面上不能新建模板。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | G04 | API；Web；Android；Windows | 按交付包 G04 的最终确认完成「mimo 批量推理 provider（#516）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：后端和 Web 设置都写了，但开关 AllowUnverifiedAudioBatch 默认 false，仓库配置都没打开，提交一律被拒（40901）；Web 发起后被拒的任务会一直挂在排队里。客户端不需要接 Batch，由 API 按配置选用；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G04 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | G05 | API；Web；Android；Windows | 按交付包 G05 的最终确认完成「Web 端能配置 ASR」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Web「AI 设置 → ASR 配置」可以添加、编辑 ASR 配置（预设、地址、模型、Key、超时、输出上限、提示词、Batch 地址），能开全局开关、选默认转写模型，下面还有执行位置（本机/云端）、Batch 监控和本机节点列表；安卓只读取 Web 配好的目标列表。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
-| G06 | API；Web；Android；Windows | 按交付包 G06 的最终确认完成「云端转写/处理并发进行，每个 provider 可设并发数」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：同一篇笔记的片段严格一片接一片地跑（每个任务一把文件锁，每次只取第一个排队片，100 分钟课堂约 100 次串行调用），AI 整理也是同样的串行；系统里只有全进程写死的闸门：ASR 同时最多 2 个、所有 AI 调用同时最多 4 个，模型配置表和 Web 编辑器都没有「并发数」字段，Windows 本机节点设置里也没有。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G06 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| G06 | API；Web；Android；Windows | 按交付包 G06 的最终确认完成「云端转写/处理并发进行，每个 provider 可设并发数」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | #744 merge 3e103d10、#746 merge 146ab571、#747 merge 4d6ad659 已进入主干，分别补持久 Provider 调度、provider 并发配置和 Batch durable lease；同一笔记 ASR 分片并行、普通请求重启恢复及真实多实例/provider 流程仍有确认缺口。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | pim-api #744/#746/#747（merged） | CI runs 51586408296、51781155062、51802442348 success；当前 master run 51831215143 仍在契约 freshness 处 failure，产品缺口未闭合。 | FAIL | 补同笔记分片并行与普通请求重启恢复，再用真实 provider 和多实例环境验收。 |
 | G07 | API；Web；Android；Windows | 按交付包 G07 的最终确认完成「单独重新转写某一片段」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：只能重跑失败、未知或被阻止的片，服务器明确拒绝重跑「成功」片（单片最多 10 次）；一片已经转出来但内容不对时，只能整篇新建重处理任务全部重转，这个入口只在 Web「高级选项：重处理与历史」里，安卓连整篇重处理都没有。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G07 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | G08 | API；Web；Android；Windows | 按交付包 G08 的最终确认完成「把片段标为无内容（课间），直接丢弃其结果」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：三个仓库都搜不到「标为无内容、丢弃结果」的字段、接口或按钮；静音片反而会被当成「空结果」处理：新流水线会把它对半切开重试，单片最多调 31 次，最后仍判失败并停掉整个任务，而 AI 整理要求每一片都成功且有字，安卓也要求每片有字才显示「生成完整记录与独立分析」，所以课间静音可能直接卡住整理（MiMo 对静音到底返回什么需实测）。；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G08 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | G09 | API；Web；Android；Windows | 按交付包 G09 的最终确认完成「转写带时间戳」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：界面只有片级时间（Web 每片标「第 N 片 · 3:00–4:00」，安卓标「录音内/全篇」时偏，并注明「不代表模型逐字时间戳」）；句级时间只靠 MiMo 多模态的提示词要求输出「起始秒-结束秒；当前 head 未发现该编号的完成变更。 | ASR provider、服务端任务编排、转写/时间轴 DTO | API/Web + Android/Windows Agent | 待创建 | 交付包 G09 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
@@ -675,7 +678,7 @@
 | K01 | API；Web | 按交付包 K01 的最终确认完成「没配云盘时默认带一个本地盘，以云盘形式接入」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：用户第一次打开文件列表时，服务器自动建一个「内置存储（服务器）」账号，和 OneDrive/Google 一样作为文件来源接入；没连云盘时它就是默认，Web 文件页写着「服务器持久化存储 · 无需连接云盘」。数据放在服务器 /data/pim/storage，每人上限 20 GiB、10 万个对象。没手动设默认时，一连上云盘，默认就自动换成云盘。安卓/Windows 没有文件页；当前 head 未发现该编号的完成变更。 | 存储后端、OAuth、文件系统与配额 | API/Web Agent | 待创建 | 交付包 K01 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | K02 | API；Web | 按交付包 K02 的最终确认完成「OneDrive / Google Drive 接入」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：代码齐全：Web 设置里能绑 OneDrive（设备码，要用户自己注册 Azure 应用填 Client ID）和 Google Drive（浏览器跳转授权），支持同步、上传、断开、同一来源多个账号。问题：Google 的 Client ID/Secret 只能从服务器配置读，正式 compose 没传这两个变量，回调地址写死为 https://home.hsww.party:15858/...，换部署能否用需实测…；当前 head 未发现该编号的完成变更。 | 存储后端、OAuth、文件系统与配额 | API/Web Agent | 待创建 | 交付包 K02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | K03 | API；Android；Windows；Web | 按交付包 K03 的最终确认完成「文件浏览、上传、下载、预览」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Web ✅ / 安卓 ❌ / Windows ❌。Web 文件页有目录树、列表/网格视图、分片上传、下载（超过 100MB 先确认）、预览（图片直接显示，文本可编辑，内置存储另支持 PDF），还能移动、重命名、删除、搜索。安卓和 Windows 没有原生文件页，内嵌网页的导航里也没有「文件」入口；当前 head 未发现该编号的完成变更。 | 存储后端、OAuth、文件系统与配额 | API/Web + Android/Windows Agent | 待创建 | 交付包 K03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐 Android/Windows 原生文件页与 API 能力后新建 PR，并在四端做端到端复验。 |
-| K04 | API；Android；Windows；Web | 按交付包 K04 的最终确认完成「存储空间占用显示」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：任何端都不显示存储占用。OneDrive 授权时读到了已用/总容量，但随手丢掉了；内置存储只在写入时内部算已用量，和 20 GiB 比，满了才报「内置存储空间不足」；没有占用量接口，Web 文件页只写了一句「存储容量受服务器配额限制」，没有数字；当前 head 未发现该编号的完成变更。 | 存储后端、OAuth、文件系统与配额 | API/Web + Android/Windows Agent | 待创建 | 交付包 K04 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 增加容量接口与四端显示后新建 PR，并在当前 head 做端到端复验。 |
+| K04 | API；Android；Windows；Web | 按交付包 K04 的最终确认完成「存储空间占用显示」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API/Web #734 merged 2159761e，已实现内置存储容量 API 与 Web 摘要首阶段；完整 OneDrive/Google 容量、统一额度、旧材料统计及 Android/Windows 展示仍未覆盖。 | 存储后端、OAuth、文件系统与配额 | API/Web + Android/Windows Agent | pim-api #734（merged；head 8117861d；merge 2159761e） | 内置容量接口和摘要进入主干；完整云盘/统一额度与客户端消费未验。 | FAIL | 补齐 OneDrive/Google/统一额度及 Android/Windows 展示，再做真实跨端容量验收。 |
 
 ### L Android 原生客户端
 
@@ -711,7 +714,7 @@
 
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| N01 | Web；API | 按交付包 N01 的最终确认完成「Web 保留，可查看编辑笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Web「笔记」能看列表、按标题搜、打开当前版、改标题和正文、加照片/拍照/手写并保存到服务器。缺：笔记相关页面都没有录音播放器（全站只有 AI 设置的测试页有 <audio>），录音听不了；正文是分段纯文本框，不渲染 Markdown（Tiptap 只用在旧快速记录）；已有照片/手写不能删也不能换；保存前必须先勾「确认保存到当前服务器」（默认不勾）；当前 head 未发现该编号的完成变更。 | Web 路由、native-note API、Web 生成契约 | API/Web Agent | 待创建 | 交付包 N01 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| N01 | Web；API | 按交付包 N01 的最终确认完成「Web 保留，可查看编辑笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API/Web #741 merged 55a98d06，连续编辑、结束和保存流程进入主干；#743 merged 4c415b1e，正文内录音材料块进入主干。真实浏览器、跨端回读、照片/手写替换、录音播放和完整保存恢复流程未验。 | Web 路由、native-note API、Web 生成契约 | API/Web Agent | pim-api #741/#743（merged；merge 55a98d06/4c415b1e） | CI runs 51548315294、51550232323、51578917258 success；实现进入主干但真实 Web 流程未验。 | NOT-VERIFIED | 在真实浏览器验证列表、编辑、媒体播放/替换、保存、刷新和恢复。 |
 | N02 | Web；API | 按交付包 N02 的最终确认完成「Web 处理状态页」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：有处理页 /native-notes/processing：从笔记点「转写录音」或「整理笔记」进入，分「先完成录音转写 → 整理并生成」两步，任务进行中每 5 秒自动刷新，显示阶段、每步尝试次数和错误，可重试。缺口：笔记列表本身不显示处理状态；步骤里直接露出 step key、errorCode、调用 ID 等工程字段；当前 head 未发现该编号的完成变更。 | Web 路由、native-note API、Web 生成契约 | API/Web Agent | 待创建 | 交付包 N02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-N02-WEB-STATUS：列表 DTO 增加处理状态并真实浏览器验收。 |
 | N03 | Web；API | 按交付包 N03 的最终确认完成「Web 设置齐全（AI、ASR、文件、同步）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Web 设置覆盖：AI 与 ASR（模型、ASR 预设与默认模型、调用记录、统计，仅管理员可见）、Microsoft（Outlook 日历同步 + OneDrive）、Google Drive、服务器、账号、MCP、回收站；文件存储（本地/OneDrive/Google）在文件页设默认。没有单独的「笔记同步/上传」设置；当前 head 未发现该编号的完成变更。 | Web 路由、native-note API、Web 生成契约 | API/Web Agent | 待创建 | 交付包 N03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | WO-N03-WEB-SETTINGS：补外观入口、个人完整调用记录与保留清理。 |
 
@@ -730,7 +733,7 @@
 
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| P01 | API；Android；Web | 按交付包 P01 的最终确认完成「安卓定位采集误判少」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓端只做精度过滤（没有精度或精度≥30 米就丢）和重复回调合并，不看速度、不识别模拟定位，漂移和跳点交给服务端；服务端也只给速度>30 米/秒的点打「跳点」标记、算里程时跳过，不删点，而且这个门槛会把高铁、飞机轨迹整段当成跳点（按代码推断，需实测）。明细见附录 3；当前已合入 API/Web P01 定位质量切片，仍缺 Android 采集端与真实设备、定位供应商及完整异常流程验收。 | 采集权限、上传队列、轨迹/使用记录 API | API/Web + Android/Windows Agent | pim-api #728（merged；head `21fe726e02a4b64eea9608dee1aa45de87762e7d`；merge `99a468e0496db23c5d34772021347aed576c0242`） | #728 required `CI Gate`、API 6 个 test shard、Web、Docker 均通过；服务端对迟到单点/批量写入刷新定位分析缓存，Web 历史分段显示服务端缺口时长。Android 真实采集、实际定位供应商、漂移/高速/缺口端到端流程和设备验收仍未执行。 | NOT-VERIFIED | 继续补 Android 采集端与真实设备/供应商验收，确认迟到乱序、漂移、高速及缺口展示的完整跨端流程。|
+| P01 | API；Android；Web | 按交付包 P01 的最终确认完成「安卓定位采集误判少」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API/Web #728 已合并，补迟到单点/批量写入后的定位分析缓存刷新和历史分段缺口显示；Android #181 merge e1cf75b2，required CI 50650010106 success，修复定位服务恢复测试和高速恢复清理。真实定位供应商、真机采集、漂移/高速/缺口和完整异常流程未验。 | 采集权限、上传队列、轨迹/使用记录 API | API/Web + Android/Windows Agent | pim-api #728；pim-android #181（merged；head 8ac78a7f） | #181 required CI 50650010106 success；API/Web 与 Android 代码进入主干，但真实设备/供应商流程未执行。 | NOT-VERIFIED | 在真实 Android 设备和定位供应商上验证正常、漂移、高速、权限、进程恢复与缺口展示。 |
 | P02 | API；Android；Web | 按交付包 P02 的最终确认完成「手机使用记录」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓通过系统「使用情况访问」权限读前台应用事件（读不到事件时退回按应用汇总），每 15 分钟同步上传；服务端做会话、时间线和分类统计；Web「手机记录」页有图表，安卓在 更多→轨迹→查看手机使用 里有纯文字列表（一次最多查 7 天，夹着「完整度」「同步批次」「置信度」等工程字段）；当前 head 未发现该编号的完成变更。 | 采集权限、上传队列、轨迹/使用记录 API | API/Web + Android/Windows Agent | 待创建 | 交付包 P02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | P03 | API；Windows；Web；Android（查看） | 按交付包 P03 的最终确认完成「电脑使用记录、浏览器使用」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：Windows 托盘守护程序启动后记录前台窗口（每 10 秒采一次，闲置 300 秒算离开，每 30 秒上传）；浏览器扩展每 60 秒把当前标签页发给本机守护程序的 15601 端口，两边端口一致；服务端有电脑活动和网站活动的上传接口；Web「电脑记录」「浏览器」页、安卓工作台的「电脑活动记录」、Windows 历史窗口都能看。扩展要另外装进浏览器，整条链路需实测；当前 head 未发现该编号的完成变更。 | 采集权限、上传队列、轨迹/使用记录 API | API/Web + Android/Windows Agent | 待创建 | 交付包 P03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
 | P04 | Android；Windows；Web | 按交付包 P04 的最终确认完成「采集状态可见，缺权限时提示」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：安卓「状态中心」逐项列出缺失权限（通知、前台定位、后台定位、使用情况、运动识别、电池优化），每项有「去授权」直达系统设置，顶部有保活健康红点；Windows 托盘菜单和双击都能打开状态中心。缺口：安卓首页「今日」只看同步和待传数量，不提示缺权限，要进 更多→状态 才看得到；Windows 托盘图标固定不变，出问题时不变色；当前 head 未发现该编号的完成变更。 | 采集权限、上传队列、轨迹/使用记录 API | API/Web + Android/Windows Agent | 待创建 | 交付包 P04 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | NOT-VERIFIED | 在当前 head 重跑端到端验收；旧 CI/旧 PR head 不计 PASS。 |
@@ -745,17 +748,17 @@
 | Q03 | API；Android；Windows；Web | 按交付包 Q03 的最终确认完成「回收站」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：API 只把日历一块做全了：日历、任务本、日程、任务 4 类有软删、回收站列表、恢复预览、恢复为副本，Web 有对应页面（设置入口写的是「日历域回收站」）；文件在 API 里能软删和恢复，但只有本地盘支持恢复，没有「列出已删文件」的接口，客户端也没有恢复入口，OneDrive 文件要用户自己去 OneDrive 网页版还原；笔记在 API 里没有删除和回收站（删笔记的方法会立刻物理清除，且没有接口调用它）；安卓和…；当前 head 未发现该编号的完成变更。 | 认证、回收站/存储、TLS、诊断、通知、全局搜索 | API/Web + Android/Windows Agent | 待创建 | 交付包 Q03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
 | Q04 | API；Android；Windows；Web | 按交付包 Q04 的最终确认完成「敏感数据传输加密（HTTPS）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 2026-11-26 快照：pim-api #607 当前 head `cfd4f573` 基于 master `4123f73f`，run `45841606243` success；API/Web 已实现传输门禁、可信反代转发、OpenAPI 426/42600、传输头与 Web 生成类型；六个 shard Failed 均为 0。指定核验 run `45838362637`（head `83738876`）completed failure（`CI Gate` failure；shard-5 唯一失败 `OneDriveCreateFolderRealHttpTests.CreateFolder_UsesChildrenEndpointForm`，合计 Passed 6889 / Failed 1 / Skipped 103），由后续 `cfd4f573` 修复；前序 `e019b39a`/`45835250661` 为 cancelled，无测试汇总。Android #101/Windows #63 仍 OPEN；Q04-3 客户端例外整体未闭环，Q04-5 仅隔离拓扑 PASS，Q04-9 真实公网证书/生产反代 NOT-VERIFIED。 | 认证、回收站/存储、TLS、诊断、通知、全局搜索 | API/Web + Android/Windows Agent | pim-api #607（open；head `cfd4f573`）；pim-android #101（open）；pim-windows #63（open） | #607 run `45841606243`：六片 Passed 6890 / Failed 0 / Skipped 103 / Total 6993；契约 sha256 `eec9cd5d…` / 1,354,511 B，`generated.ts` sha256 `9bc6940d…` / 1,186,070 B；隔离拓扑通过；真实公网 TLS、生产 1Panel/OpenResty/证书链与客户端真机未验。 | FAIL | 合并 #607、#101、#63 后，在真实 Android/Windows 与真实公网 TLS/生产反代完成端到端验收；未完成前不销项。 |
 | Q05 | API；Android；Windows；Web | 按交付包 Q05 的最终确认完成「崩溃/错误上报，一键导出诊断」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：API 只收到一类错误：安卓下次同步时上报上一次进程的退出原因（崩溃、无响应、被杀，含系统给的退出记录），API 存下来，Web「设备存活」按死因统计。其余错误都到不了 API：安卓 Java 崩溃堆栈只存本机；Windows 心跳只报平台、版本、上传状态、缓存条数，崩溃只写本机日志；Web 渲染出错只打到浏览器控制台。「一键导出诊断」也不经过 API：服务端自己的日志只能用运维密钥（OpsKey）调 /api/v…；当前 head 未发现该编号的完成变更。 | 认证、回收站/存储、TLS、诊断、通知、全局搜索 | API/Web + Android/Windows Agent | 待创建 | 交付包 Q05 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| Q06 | API；Android；Windows；Web | 按交付包 Q06 的最终确认完成「推送通知」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | 历史基线：API 不发任何通知：整个仓库没有推送通道（没有 FCM、WebPush、SSE、SignalR，也没有邮件或 webhook），转写、整理任务跑完不通知；提醒能建、能列、能延后，但到点没人发，生成提醒通知内容的方法没有调用方。客户端也就没有可展示的推送：安卓只有自己录音、定位、保活的常驻通知；Windows 只有托盘气泡警告，注册的通知动作路由没有调用方。；当前 head 未发现该编号的完成变更。 | 通知事件、FCM/WNS/Web Push/SSE、设备订阅与偏好 | API/Web + Android/Windows Agent | 待创建 | 交付包 Q06 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| Q07 | Android；Windows；Web | 服务器返回完整 Uploaded/Conflict 回执后清理本机持久副本；待上传/回执未知/处理占用/共享引用保护；先裁决与 Android 冲突保护的矛盾。 | 当前没有自动清理编排；Android 冲突保护要求保留双方完整材料，与 Q07 的 Conflict 清理规则直接冲突。 | 完整上传回执、引用计数、Android/Windows 清理编排、Web 缓存 | API/Web + Android/Windows Agent | 待创建 | Q07 记录要求 Conflict 清理；Android 冲突保护保留双方原件；无实现/PR，裁决未完成。 | BLOCKED | 先由用户裁决 Conflict 终态是否清理本机原件，再实现引用计数与三端入口。 |
+| Q06 | API；Android；Windows；Web | 按交付包 Q06 的最终确认完成「推送通知」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | API/Web #742 merged 5ad2e2af，required run 51823457871 success，已实现通知中心、SSE、Web Push 与 F11 事件源；精确 categoryKey、设备级 dismiss/click/vendor message id、90 天保留、时区/DND、Android FCM、Windows WNS 和真实 Web Push 未实现或未验。 | 通知事件、FCM/WNS/Web Push/SSE、设备订阅与偏好 | API/Web + Android/Windows Agent | pim-api #742（merged；head 07520662；merge 5ad2e2af） | required run 51823457871 success；API/Web 主链路已合并，但 Android/Windows 通道和真实通知流程缺证据。 | FAIL | 补齐 FCM/WNS、精确通知字段与保留策略，再做三端真实通知验收。 |
+| Q07 | Android；Windows；Web | 服务器返回完整 Uploaded 或 Conflict 回执后清理本机持久副本；待上传、回执未知、处理占用与共享引用受保护。Conflict 清理只涉及本机副本，服务端继续保留冲突双方。 | #738 merged 03204f39 提供 Web 站点数据重置入口；#750 merged aa17f726 明确完整 Uploaded 与 Conflict 回执均可触发本机持久副本清理，F09 继续保全服务器冲突候选；Android #195 与 Windows #131 已合并。 | 完整上传回执、引用计数、Android/Windows 清理编排、Web 缓存 | API/Web + Android/Windows Agent | API #738/#750；Android #195；Windows #131 | API #738 CI 51520936359 success，#750 master CI 51795478252 success；Android #195 CI 51552486968 success；Windows #131 CI 51789374045 success，合并后 master run 51812269756 success。真实 Android/Windows/Web 清理、共享引用、失败重启路径未验。 | NOT-VERIFIED | 在真实三端执行 Uploaded/Conflict、待上传、处理占用、共享引用和失败重启流程。 |
 | Q08 | API；Android；Windows；Web | 按交付包 Q08 的最终确认完成「跨任务、日历、笔记的全局搜索」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | PR #600 已合并（head `a3b6b568`，merge `a4919618`，PR CI `45662774385` success）：`GET /api/v1/search` 聚合 note/task/event，分页/排序/范围/领域失败隔离，owner 隔离与任务/日程详情端点，真实 PostgreSQL HTTP 测试通过。Q08-10 真实浏览器双账号、Q08-11 持久索引/重建/离线缓存、Q08-12 字段级定位 NOT-VERIFIED；承接 A04 的笔记全文搜索范围仍需最终验收。 | 认证、搜索索引/查询、owner 隔离、Web 入口 | API/Web + Android/Windows Agent | pim-api #600（merged `a4919618`；head `a3b6b568`） | #600 CI `45662774385` 全绿；shard-6 真实 PostgreSQL 双账号/分页/详情通过；Web 677 tests；真实浏览器/Android/Windows 未验。 | FAIL | 在真实浏览器做双账号与刷新复现；补 Q08-11 持久索引/重建/离线缓存与 Q08-12 字段级定位验收。 |
 
 ### R MCP / API
 
 | 编号 | 平台 | 验收条件（摘要） | 历史/既有验收文本（基线 2026-11-25，含后续回填） | 依赖 | 负责 Agent | PR/HEAD | 证据 | 状态 | 下一批/阻塞 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| R01 | API/MCP | 14 个 snake_case 参数统一为 camelCase 并拒绝旧名；路径/查询/JSON/multipart 全覆盖；缺参/冲突返回 400 与替代参数。 | PR #588 已合并（head `5e2768d7`，merge `667da4fc`）：移除 14 个 snake_case 兼容别名（9 个唯一旧名）；旧名在鉴权/分发前返回 400，并在 `error` 中给出 camelCase 替代名；camelCase 为唯一声明形态，149 个工具数不变，`get_tasks.status` 仍保留为独立 deprecated 单值别名。外部独立 MCP 客户端仍未验证。 | MCP schema/工具表/执行器与外部 MCP 客户端 | API/MCP Agent | pim-api #588（merged；head `5e2768d7`，merge `667da4fc`） | required CI run `45507678632`：`CI Gate` success；`build-api`、`web-build`、`build-docker` success（`build-mcp` 与 `release` skipped）。PR 自述 MCP 225 passed/0 failed；14 个旧名 400、14 个 camelCase 正常分发、JSON/multipart 与协议级测试通过。外部独立 MCP 客户端 NOT-VERIFIED。 | NOT-VERIFIED | 用外部独立 MCP 客户端调用 `tools/list`、camelCase 与 9 个旧 snake_case 名，记录客户端版本和请求日志。 |
+| R01 | API/MCP | 14 个 snake_case 参数统一为 camelCase 并拒绝旧名；路径/查询/JSON/multipart 全覆盖；缺参/冲突返回 400 与替代参数。 | #739 merged e6335c45（head 48b734a7），camelCase 契约和旧 snake_case 拒绝已通过自动化检查；外部独立 MCP 客户端仍未验证。 | MCP schema/工具表/执行器与外部 MCP 客户端 | API/MCP Agent | pim-api #739（merged；head 48b734a7；merge e6335c45） | CI 51526285368 success；camelCase 正常分发和旧名 400 已验证，外部独立 MCP 未验。 | NOT-VERIFIED | 用外部独立 MCP 客户端调用 tools/list、camelCase 与旧 snake_case 名并保留请求日志。 |
 | R02 | API/MCP；Web | 按交付包 R02 的最终确认完成「事件时区可判定（#450）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | MCP 只有部分查询区间校验；事件本地时间/解析状态、全天日期、重复区间和 REST 查询契约仍不完整。 | MCP 契约、OpenAPI、日历/任务/Outlook/native-note 服务 | API/MCP Agent | 待创建 | 交付包 R02 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
-| R03 | API/MCP | 按交付包 R03 的最终确认完成「create_event 能写回 Outlook（#458）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | MCP 写入仍只支持本地日历；Outlook 写回只有 REST，缺少 MCP 映射、幂等账本和安全恢复。 | MCP 契约、OpenAPI、日历/任务/Outlook/native-note 服务 | API/MCP Agent | 待创建 | 交付包 R03 讨论记录；历史源码审计（e1eccd55）；当前 head 未执行该项完整验收。 | FAIL | 补齐确认缺口后新建 PR，并在当前 head 做端到端复验。 |
+| R03 | API/MCP | 按交付包 R03 的最终确认完成「create_event 能写回 Outlook（#458）」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | #740 merged 689b9dff（head 06576cf8），MCP create_event、update_event、delete_event 已接入 Outlook 写回、ETag、幂等和冲突回执；真实 Microsoft Graph/OAuth、外部独立 MCP、真实进程崩溃与 PostgreSQL 连接中断未验。 | MCP 契约、OpenAPI、日历/任务/Outlook/native-note 服务 | API/MCP Agent | pim-api #740（merged；head 06576cf8；merge 689b9dff） | PR CI success，fake Graph/TestServer/真实 PostgreSQL 路径通过；真实 Graph/OAuth、外部 MCP 与故障注入未验。 | FAIL | 在真实 Microsoft Graph/OAuth、外部 MCP 和进程/连接中断条件下完成写回与恢复验收。 |
 | R04 | API/MCP；Web；Android；Windows | REST 重复 status 为 OR、MCP statuses 数组、Web/Android/Windows 多选；空/重复/非法/冲突规则一致，非法整单 400/02057。 | PR #576 已合并 REST OR 多选、MCP statuses、Web 多选与整单 400/02057；Windows PR #57 已合并原生复选多选；Android PR #94 已合并原生多状态 chips、重复 `status` OR 编码和服务端规则对齐的客户端校验；真实 Windows 桌面、Android 实机/OEM 与外部独立 MCP 客户端仍未验证。 | 任务 REST/MCP 契约、Web/Android/Windows 多选入口 | API/MCP Agent；Android/Windows Agent | pim-api #576（merged `cb96fc30`）；Windows #57（merged `f278996a`，head `bd45e21e`）；Android #94（merged `1ee2fe28`，head `e3e496bc`） | PR #576；REST 19/19、MCP 14/14、Chromium 通过。Windows #57 required CI `45511045329` 全绿，合并后 CI `45511644639` 成功。Android #94 required CI `45515208111` 的 `CI Gate`、`build-android`、`build-shell-android`、`Connected tests (stable)`、`Contract freshness`、`Contract codegen freshness` 成功（`release` skipped；独立 instrumented workflow skipped）；真实 Windows 桌面、Android 实机/OEM、外部 MCP 未验。 | NOT-VERIFIED | 在真实 Windows 桌面操作多选；在 Android 实机/OEM 验证筛选、搜索/刷新保持与恢复；补外部 MCP 客户端验收并记录客户端版本与请求日志。 |
 | R05 | API/MCP | 按交付包 R05 的最终确认完成「MCP 可读写笔记」；覆盖正常、错误/重试、权限/冲突、恢复分支。 | #613 已实现 19 个 native-note MCP 工具（聚合读取、整包上传、处理/结果/采用/生命周期）、requestId 幂等、CAS 与整包；当前 head `add843e9`，run `45881012067` success，mergeStateStatus=`CLEAN`；旧 head `a2387bba`/`45818069269`、`c52f3225`/`45814550769` 仅历史。真实外部独立 MCP、真实部署 NOT-VERIFIED。 | MCP 契约、OpenAPI、日历/任务/Outlook/native-note 服务 | API/MCP Agent | pim-api #613（open；head `add843e9`） | 当前 head run `45881012067` success（`CI Gate`、6 shard、`build-docker` 等 success）；6 shard 原始日志合计 `Passed 6866 / Failed 0 / Skipped 103`；旧 head `a2387bba`/`45818069269` 仅历史；外部独立 MCP 客户端未验。 | FAIL | 合并 #613，并用外部独立 MCP 客户端验证 19 个工具、requestId 幂等/CAS/整包和错误分支。 |
 

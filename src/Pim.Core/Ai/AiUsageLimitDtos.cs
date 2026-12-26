@@ -43,10 +43,16 @@ public sealed record AiProviderConnectionDto(
     Guid Revision,
     string Name,
     int ModelCount,
+    int StandardConcurrencyLimit,
+    int BatchConcurrencyLimit,
     AiUsageLimitRuleDto Limit,
     DateTimeOffset UpdatedAt);
 
-public sealed record SaveAiProviderConnectionRequest(string Name, Guid? ExpectedRevision = null);
+public sealed record SaveAiProviderConnectionRequest(
+    string Name,
+    Guid? ExpectedRevision = null,
+    int? StandardConcurrencyLimit = null,
+    int? BatchConcurrencyLimit = null);
 
 public sealed record AiUsageLimitRuleDto(
     Guid ConnectionId,

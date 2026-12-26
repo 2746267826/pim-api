@@ -35,7 +35,8 @@ public sealed class AiProviderDispatchScheduler(
 
     public async Task<AiProviderDispatchLease> AcquireAsync(Guid connectionId, Guid? requestLogId,
         string requestKey, string dispatchGroup, string kind, TimeSpan leaseDuration,
-        CancellationToken ct = default, bool cancelQueuedOnCancellation = true)
+        CancellationToken ct = default, bool cancelQueuedOnCancellation = true,
+        bool holdUntilReleased = false)
     {
         if (connectionId == Guid.Empty) throw new ArgumentException("Provider connection is required", nameof(connectionId));
         if (string.IsNullOrWhiteSpace(requestKey) || requestKey.Trim().Length > 200)
@@ -43,12 +44,17 @@ public sealed class AiProviderDispatchScheduler(
         if (string.IsNullOrWhiteSpace(dispatchGroup) || dispatchGroup.Trim().Length > 200)
             throw new ArgumentException("Dispatch group is required and must be at most 200 characters", nameof(dispatchGroup));
         if (!AiProviderDispatchKinds.IsKnown(kind)) throw new ArgumentException("Unknown dispatch kind", nameof(kind));
+        if (holdUntilReleased && kind != AiProviderDispatchKinds.Batch)
+            throw new ArgumentException("Only Batch leases may be held until an explicit release", nameof(holdUntilReleased));
         if (leaseDuration <= TimeSpan.Zero || leaseDuration > TimeSpan.FromSeconds(MaxLeaseSeconds))
             throw new ArgumentOutOfRangeException(nameof(leaseDuration));
 
         var key = requestKey.Trim();
         var group = dispatchGroup.Trim();
-        var seconds = Math.Max(1, (int)Math.Ceiling(leaseDuration.TotalSeconds));
+        // A persistent Batch job occupies one Batch slot until its provider lifecycle reaches a
+        // terminal state. Zero means no scheduler expiry. The requested duration is still
+        // validated so callers cannot accidentally pass an unbounded or nonsensical budget.
+        var seconds = holdUntilReleased ? 0 : Math.Max(1, (int)Math.Ceiling(leaseDuration.TotalSeconds));
         try
         {
             await WithDbAsync(async db =>
@@ -94,14 +100,62 @@ public sealed class AiProviderDispatchScheduler(
         }
     }
 
+    /// <summary>
+    /// Releases a queued or running lease. A no-expiry Batch lease in the unknown state can
+    /// be released after explicit reconciliation. Other unknown, released, and cancelled rows
+    /// remain idempotent no-ops, and an unknown request key stays blocked from replay.
+    /// </summary>
     public Task ReleaseAsync(AiProviderDispatchLease lease, CancellationToken ct = default) =>
         WithDbAsync(async db =>
         {
             await AdvisoryLock.RunAsync(db, LockKey(lease.ConnectionId), async () =>
             {
                 var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(x => x.Id == lease.Id, ct);
-                if (row is null || row.Status != "running") return false;
+                if (row is null || !CanRelease(row)) return false;
                 row.Status = "released";
+                row.ReleasedAt = Now;
+                await db.SaveChangesAsync(ct);
+                return true;
+            }, ct);
+        }, ct);
+
+    /// <summary>
+    /// Releases a durable lease by its deterministic parent-job key. Missing, already released,
+    /// or cancelled rows are successful no-ops so terminal cleanup can be replayed. A no-expiry
+    /// Batch lease in the unknown state is released only by this explicit reconciliation path.
+    /// </summary>
+    public Task ReleaseAsync(Guid connectionId, string requestKey, string kind,
+        CancellationToken ct = default) =>
+        WithDbAsync(async db =>
+        {
+            await AdvisoryLock.RunAsync(db, LockKey(connectionId), async () =>
+            {
+                var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(
+                    x => x.ConnectionId == connectionId && x.RequestKey == requestKey, ct);
+                if (row is null || row.Kind != kind || !CanRelease(row)) return false;
+                row.Status = "released";
+                row.ReleasedAt = Now;
+                await db.SaveChangesAsync(ct);
+                return true;
+            }, ct);
+        }, ct);
+
+    /// <summary>
+    /// Records an unverified provider outcome without making the request key eligible for
+    /// acquisition again. Standard leases free capacity. No-expiry Batch leases keep capacity
+    /// reserved until an explicit reconciliation proves the provider work is terminal.
+    /// </summary>
+    public Task MarkUnknownAsync(Guid connectionId, string requestKey, string kind,
+        CancellationToken ct = default) =>
+        WithDbAsync(async db =>
+        {
+            await AdvisoryLock.RunAsync(db, LockKey(connectionId), async () =>
+            {
+                var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(
+                    x => x.ConnectionId == connectionId && x.RequestKey == requestKey, ct);
+                if (row is null || row.Kind != kind || row.Status is "released" or "cancelled" or "unknown")
+                    return false;
+                row.Status = "unknown";
                 row.ReleasedAt = Now;
                 await db.SaveChangesAsync(ct);
                 return true;
@@ -142,13 +196,16 @@ public sealed class AiProviderDispatchScheduler(
             if (own is null) throw new DomainException(40401, "调度请求不存在");
             if (own.Status == "running")
                 return ToLease(own);
-            if (own.Status != "queued") return null;
+            if (own.Status != "queued")
+                throw new DomainException(40901, "调度请求已终结，请先核对原Provider结果");
 
             var limit = kind == AiProviderDispatchKinds.Batch
                 ? connection.BatchConcurrencyLimit : connection.StandardConcurrencyLimit;
             if (limit <= 0) throw new DomainException(50001, "Provider并发配置无效");
             var running = await db.AiProviderDispatchLeases.CountAsync(x =>
-                x.ConnectionId == connectionId && x.Kind == kind && x.Status == "running", ct);
+                x.ConnectionId == connectionId && x.Kind == kind &&
+                (x.Status == "running" ||
+                 kind == AiProviderDispatchKinds.Batch && x.LeaseDurationSeconds == 0 && x.Status == "unknown"), ct);
             var available = limit - running;
             if (available <= 0)
             {
@@ -163,7 +220,9 @@ public sealed class AiProviderDispatchScheduler(
             {
                 candidate.Status = "running";
                 candidate.StartedAt = now;
-                candidate.LeaseExpiresAt = now.AddSeconds(candidate.LeaseDurationSeconds);
+                candidate.LeaseExpiresAt = candidate.LeaseDurationSeconds > 0
+                    ? now.AddSeconds(candidate.LeaseDurationSeconds)
+                    : null;
                 connection.LastDispatchGroup = candidate.DispatchGroup;
             }
             await db.SaveChangesAsync(ct);
@@ -207,6 +266,10 @@ public sealed class AiProviderDispatchScheduler(
             // another send, and the durable row remains queued for explicit reconciliation.
         }
     }
+
+    private static bool CanRelease(AiProviderDispatchLeaseEntity row) =>
+        row.Status is "queued" or "running" ||
+        row.Kind == AiProviderDispatchKinds.Batch && row.LeaseDurationSeconds == 0 && row.Status == "unknown";
 
     private static IEnumerable<AiProviderDispatchLeaseEntity> FairSelection(
         IReadOnlyList<AiProviderDispatchLeaseEntity> queued, string? lastGroup, int take)

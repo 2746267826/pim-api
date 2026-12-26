@@ -1280,6 +1280,10 @@
       "AiProviderConnectionDto": {
         "additionalProperties": false,
         "properties": {
+          "batchConcurrencyLimit": {
+            "format": "int32",
+            "type": "integer"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -1298,17 +1302,23 @@
             "format": "uuid",
             "type": "string"
           },
+          "standardConcurrencyLimit": {
+            "format": "int32",
+            "type": "integer"
+          },
           "updatedAt": {
             "format": "date-time",
             "type": "string"
           }
         },
         "required": [
+          "batchConcurrencyLimit",
           "id",
           "limit",
           "modelCount",
           "name",
           "revision",
+          "standardConcurrencyLimit",
           "updatedAt"
         ],
         "type": "object"
@@ -2927,6 +2937,11 @@
       "SaveAiProviderConnectionRequest": {
         "additionalProperties": false,
         "properties": {
+          "batchConcurrencyLimit": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
           "expectedRevision": {
             "format": "uuid",
             "nullable": true,
@@ -2934,6 +2949,11 @@
           },
           "name": {
             "type": "string"
+          },
+          "standardConcurrencyLimit": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
           }
         },
         "required": [

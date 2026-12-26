@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
@@ -209,6 +210,14 @@ public sealed class NoteAsrCanonicalBatchTests
         var configRevision = Guid.NewGuid();
         var consentVersion = "consent-v1";
         var now = DateTimeOffset.UtcNow;
+        var providerConnection = new AiProviderConnectionEntity
+        {
+            Id = Guid.NewGuid(),
+            Name = "Canonical batch " + owner.ToString("N")[..8] + " dispatch",
+            NormalizedName = "canonical-batch-" + owner.ToString("N")[..8] + "-dispatch",
+            StandardConcurrencyLimit = 4,
+            BatchConcurrencyLimit = 1
+        };
         var profile = new AiModelProfileEntity
         {
             Id = Guid.NewGuid(),
@@ -223,6 +232,7 @@ public sealed class NoteAsrCanonicalBatchTests
             AsrBatchBaseUrl = "https://batch-api-cn.xiaomimimo.com/v1/",
             ApiKeySecret = "synthetic-key",
             MaxOutputTokens = 8192,
+            ProviderConnectionId = providerConnection.Id,
             CreatedAt = now,
             UpdatedAt = now
         };
@@ -257,6 +267,7 @@ public sealed class NoteAsrCanonicalBatchTests
                 IsActive = true
             });
             seedDb.AiModelProfiles.Add(profile);
+            seedDb.AiProviderConnections.Add(providerConnection);
             seedDb.AiModelRuntime.Add(new AiModelRuntimeEntity
             {
                 Id = AiModelRuntimeEntity.SingletonId,
@@ -296,10 +307,13 @@ public sealed class NoteAsrCanonicalBatchTests
             MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
         });
         var serviceDb = NewDb(temp.ConnectionString, owner);
+        var dispatchScheduler = new AiProviderDispatchScheduler(
+            new DbContextOptionsBuilder<PimDbContext>().UseNpgsql(temp.ConnectionString).Options,
+            user);
         var service = new NoteAsrBatchService(serviceDb, user, tasks, materials,
             new NoteAsrEvidenceService(serviceDb, tasks, user),
             new EfMimoBatchHandleSink(serviceDb), factory, new PassthroughSecrets(),
-            batchOptions);
+            batchOptions, dispatchScheduler: dispatchScheduler);
         return new Seeded(temp, storageRoot, owner, profile.Id, profile.Revision,
             material.Request.VersionId, steps, prompt.Text, materials, duplicateTaskId,
             duplicateAttemptId, canonicalTaskId, canonicalAttemptId, canonical, duplicate,
