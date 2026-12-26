@@ -67,6 +67,26 @@ internal static partial class NoteMaterialManifestValidator
                     var path = $"assets/{assetId:D}.{extension}";
                     Require(expected.TryAdd(path, new("Photo", String(block, "sha256"), BlockId: blockId.ToString("D"))),
                         "原稿包含重复附件路径");
+                    var hasOriginalAssetId = block.TryGetProperty("originalAssetId", out _);
+                    var hasOriginalMimeType = block.TryGetProperty("originalMimeType", out _);
+                    var hasOriginalSha256 = block.TryGetProperty("originalSha256", out _);
+                    var hasPhotoOriginal = hasOriginalAssetId || hasOriginalMimeType || hasOriginalSha256;
+                    Require(!hasPhotoOriginal || hasOriginalAssetId && hasOriginalMimeType && hasOriginalSha256,
+                        "照片原图元数据必须完整");
+                    if (hasPhotoOriginal)
+                    {
+                        var originalAssetId = Id(block, "originalAssetId");
+                        var originalExtension = String(block, "originalMimeType") switch
+                        {
+                            "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                            _ => throw Invalid("照片原图格式不受支持")
+                        };
+                        var originalSha256 = String(block, "originalSha256");
+                        Require(IsDigest(originalSha256), "照片原图摘要无效");
+                        var originalPath = $"originals/{originalAssetId:D}.{originalExtension}";
+                        Require(expected.TryAdd(originalPath, new("PhotoOriginal", originalSha256,
+                            BlockId: blockId.ToString("D"))), "原稿包含重复原图路径");
+                    }
                     if (placement == "inline") markdown.Add($"![照片]({path})");
                     continue;
                 }
@@ -166,7 +186,8 @@ internal static partial class NoteMaterialManifestValidator
                         audioFormat == NoteAudioFormat.Wav
                             ? "录音 WAV 大小与样本数不一致"
                             : "录音 Opus 文件大小无效或超过 64 MiB");
-                if (source.Kind == "Photo") Require(size is > 0 and <= 32 * 1024 * 1024, "照片大小无效或超过 32 MB");
+                if (source.Kind is "Photo" or "PhotoOriginal")
+                    Require(size is > 0 and <= 32 * 1024 * 1024, "照片大小无效或超过 32 MB");
                 if (source.Kind == "InkPreview") Require(size is > 0 and <= 40 * 1024 * 1024, "手写预览图大小无效或超过 40 MB");
                 total = checked(total + size);
                 Require(total <= options.MaxVersionBytes, "本次材料超过服务器单版本容量上限");

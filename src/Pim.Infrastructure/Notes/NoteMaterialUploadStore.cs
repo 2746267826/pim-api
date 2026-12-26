@@ -528,6 +528,31 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
                 blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
                 source.File.Samples, null, source.File, source.Index, sourceVersionId));
+            if (kind == "photo" && blockObject.TryGetPropertyValue("originalAssetId", out var originalAssetNode) &&
+                originalAssetNode is not null)
+            {
+                var originalAssetId = Guid.Parse(StringAt(blockObject, "originalAssetId"));
+                var originalExtension = StringAt(blockObject, "originalMimeType") switch
+                {
+                    "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                    _ => throw new InvalidDataException("Invalid merged photo original type"),
+                };
+                var originalPath = $"originals/{originalAssetId:D}.{originalExtension}";
+                var originalSha = StringAt(blockObject, "originalSha256");
+                if (!expectedPaths.Add(originalPath)) return null;
+                Guid originalSourceVersionId;
+                (NoteUploadedMaterial File, int Index) originalSource;
+                if (TryFindMaterialFile(originalPath, originalSha, currentByPath, out originalSource))
+                    originalSourceVersionId = currentVersionId.Value;
+                else if (TryFindMaterialFile(originalPath, originalSha, candidateByPath, out originalSource))
+                    originalSourceVersionId = candidateVersionId;
+                else
+                    throw new DomainException(40901, "候选兼容材料缺少照片原图，双方原包仍保留");
+                manifestFiles.Add(new(originalPath, originalSource.File.Kind, originalSource.File.Sha256,
+                    originalSource.File.SizeBytes, blockId, originalSource.File.RecordingId,
+                    originalSource.File.Segment, originalSource.File.ChunkIndex, originalSource.File.Samples,
+                    null, originalSource.File, originalSource.Index, originalSourceVersionId));
+            }
         }
         // Recordings are not editable blocks. The current version stays the audio authority.
         foreach (var source in currentByPath.Values
@@ -895,7 +920,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
-        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest" or "Photo" or "InkPreview"))
+        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest" or "Photo" or "PhotoOriginal" or "InkPreview"))
         {
             if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
                     file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
@@ -2228,7 +2253,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         if (Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() != file.Sha256)
             throw Invalid("材料文件摘要不匹配，未接受为完整版本");
-        if (file.Kind is "Photo" or "InkPreview")
+        if (file.Kind is "Photo" or "PhotoOriginal" or "InkPreview")
         {
             var mime = ImageFileSignature.Detect(header.AsSpan(0, headerLength));
             var valid = file.Path.EndsWith(".png", StringComparison.Ordinal) && mime == "image/png" ||

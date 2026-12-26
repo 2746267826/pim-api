@@ -674,6 +674,66 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(0, afterPhoto.Audio.RecordingCount);
     }
 
+    [Fact]
+    public async Task LegacyPhotoMaterialWithoutOriginalMetadataRemainsValid()
+    {
+        var fixture = Fixture.Create(Array.Empty<int>());
+        var store = Store();
+
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+
+        Assert.Equal("Uploaded", (await store.CompleteAsync(_user, fixture.Request.VersionId)).Phase);
+    }
+
+    [Fact]
+    public async Task PhotoOriginalIsValidatedAndPreservedByClone()
+    {
+        var original = WithPhotoOriginal(Fixture.Create(Array.Empty<int>()));
+        var store = Store();
+        await UploadVersion(store, original);
+
+        var saved = await store.GetAsync(_user, original.Request.VersionId);
+        var originalFile = Assert.Single(saved.Upload.Files.Where(file => file.Kind == "PhotoOriginal"));
+        Assert.Equal(PhotoOriginalPath(original), originalFile.Path);
+
+        var next = CloneFixture(original);
+        var cloned = await store.CloneAsync(_user, original.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(original.Request.VersionId, next.Request));
+        Assert.Contains(cloned.Files, file => file.Kind == "Photo");
+        Assert.Contains(cloned.Files, file => file.Kind == "PhotoOriginal");
+        await UploadPart(store, next, 0, 0);
+        await UploadPart(store, next, 1, 0);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+        var clonedOriginal = Assert.Single(completed.Files.Where(file => file.Kind == "PhotoOriginal"));
+        Assert.Equal(originalFile.Path, clonedOriginal.Path);
+
+        using var output = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, clonedOriginal.Index, output);
+        Assert.Equal(original.Content[originalFile.Index], output.ToArray());
+    }
+
+    [Fact]
+    public async Task PhotoOriginalMetadataAndManifestFileMustMatch()
+    {
+        var fixture = WithPhotoOriginal(Fixture.Create(Array.Empty<int>()));
+        var missingMetadata = EditPhotoBlock(fixture, photo => photo.Remove("originalSha256"));
+        await Error(40001, () => Store().BeginAsync(_user, missingMetadata.Request));
+
+        var mutations = new Action<JsonObject>[]
+        {
+            file => file["path"] = $"originals/{Guid.NewGuid():D}.png",
+            file => file["kind"] = "Photo",
+            file => file["sha256"] = Hash("different original"u8.ToArray()),
+            file => file["blockId"] = Guid.NewGuid().ToString("D"),
+        };
+        foreach (var mutation in mutations)
+        {
+            var invalidManifest = MutatePhotoOriginalManifest(fixture, mutation);
+            await Error(40001, () => Store().BeginAsync(_user, invalidManifest.Request));
+        }
+    }
+
     [Theory]
     [InlineData("\n\n", 2, 8_000L, 8_000L)]
     [InlineData("\r\n\r\n", 2, 8_000L, 8_000L)]
@@ -1115,7 +1175,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     [Fact]
     public async Task ConfirmingCompatibleCandidateRelabelsManifestToMergedBlockAndReadsBackCurrentVersion()
     {
-        var baseVersion = Fixture.Create();
+        var baseVersion = WithPhotoOriginal(Fixture.Create());
         var store = Store();
         await store.BeginAsync(_user, baseVersion.Request);
         await UploadAll(store, baseVersion);
@@ -1159,6 +1219,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             .Where(file => file.GetProperty("kind").GetString() == "Photo"));
         Assert.Equal(mergedPhotoBlockId, photoEntry.GetProperty("blockId").GetString());
         Assert.Equal(PhotoPath(baseVersion), photoEntry.GetProperty("path").GetString());
+        var photoOriginalEntry = Assert.Single(manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.GetProperty("kind").GetString() == "PhotoOriginal"));
+        Assert.Equal(mergedPhotoBlockId, photoOriginalEntry.GetProperty("blockId").GetString());
+        Assert.Equal(PhotoOriginalPath(baseVersion), photoOriginalEntry.GetProperty("path").GetString());
 
         var mergedTexts = blocks
             .Where(block => block.GetProperty("kind").GetString() == "markdown")
@@ -2394,8 +2458,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         manifest["versionId"] = versionId.ToString("D");
         manifest["revision"] = revision;
         var files = manifest["files"]!.AsArray();
-        var photoPath = (string)files[2]!["path"]!;
-        var inkPath = (string)files[3]!["path"]!;
+        var photoPath = files.Single(file => file!["kind"]!.GetValue<string>() == "Photo")!["path"]!.GetValue<string>();
+        var inkPath = files.Single(file => file!["kind"]!.GetValue<string>() == "InkPreview")!["path"]!.GetValue<string>();
         var markdown = $"{text}\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})\n"
             + "<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
         var markdownBytes = Encoding.UTF8.GetBytes(markdown);
@@ -2438,9 +2502,11 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         files[0]!["sizeBytes"] = noteBytes.Length;
         files[1]!["sha256"] = Hash(markdownBytes);
         files[1]!["sizeBytes"] = markdownBytes.Length;
-        var photoFile = files.Single(file => file!["kind"]!.GetValue<string>() == "Photo")!;
-        Assert.Equal(oldBlockId, photoFile["blockId"]!.GetValue<string>());
-        photoFile["blockId"] = newBlockId;
+        foreach (var photoFile in files.Where(file => file!["kind"]!.GetValue<string>() is "Photo" or "PhotoOriginal"))
+        {
+            Assert.Equal(oldBlockId, photoFile!["blockId"]!.GetValue<string>());
+            photoFile["blockId"] = newBlockId;
+        }
         manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
         var content = new List<byte[]>(fixture.Content) { [0] = noteBytes, [1] = markdownBytes };
         return new(fixture.Request with
@@ -2463,6 +2529,84 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         return manifest["files"]!.AsArray()
             .Single(file => file!["kind"]!.GetValue<string>() == "Photo")!["path"]!
             .GetValue<string>();
+    }
+
+    private static string PhotoOriginalPath(Fixture fixture)
+    {
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        return manifest["files"]!.AsArray()
+            .Single(file => file!["kind"]!.GetValue<string>() == "PhotoOriginal")!["path"]!
+            .GetValue<string>();
+    }
+
+    private static Fixture WithPhotoOriginal(Fixture fixture)
+    {
+        var originalAssetId = Guid.NewGuid();
+        var originalBytes = PhotoBytes();
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var photo = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        photo["originalAssetId"] = originalAssetId.ToString("D");
+        photo["originalMimeType"] = "image/png";
+        photo["originalSha256"] = Hash(originalBytes);
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var photoIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Photo").index;
+        files.Insert(photoIndex + 1, new JsonObject
+        {
+            ["path"] = $"originals/{originalAssetId:D}.png",
+            ["kind"] = "PhotoOriginal",
+            ["sha256"] = Hash(originalBytes),
+            ["sizeBytes"] = originalBytes.Length,
+            ["blockId"] = photo["id"]!.GetValue<string>(),
+        });
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.Length;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content.Insert(photoIndex + 1, originalBytes);
+        return fixture with
+        {
+            Request = fixture.Request with { InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json) },
+            Content = content
+        };
+    }
+
+    private static Fixture EditPhotoBlock(Fixture fixture, Action<JsonObject> edit)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var photo = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        edit(photo);
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["files"]!.AsArray()[0]!["sha256"] = Hash(noteBytes);
+        manifest["files"]!.AsArray()[0]!["sizeBytes"] = noteBytes.Length;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        return fixture with
+        {
+            Request = fixture.Request with { InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json) },
+            Content = content
+        };
+    }
+
+    private static Fixture MutatePhotoOriginalManifest(Fixture fixture, Action<JsonObject> edit)
+    {
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var original = manifest["files"]!.AsArray()
+            .Single(file => file!["kind"]!.GetValue<string>() == "PhotoOriginal")!.AsObject();
+        edit(original);
+        return fixture with
+        {
+            Request = fixture.Request with { ManifestJson = manifest.ToJsonString(Json) }
+        };
     }
 
     private static long Sep(int day) =>
@@ -2726,8 +2870,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         manifest["files"]![0]!["sizeBytes"] = content[0].LongLength;
         using (var parsedManifest = JsonDocument.Parse(original.Request.ManifestJson))
         {
-            var photoPath = parsedManifest.RootElement.GetProperty("files")[2].GetProperty("path").GetString();
-            var inkPath = parsedManifest.RootElement.GetProperty("files")[3].GetProperty("path").GetString();
+            var photoPath = parsedManifest.RootElement.GetProperty("files").EnumerateArray()
+                .Single(item => item.GetProperty("kind").GetString() == "Photo")
+                .GetProperty("path").GetString();
+            var inkPath = parsedManifest.RootElement.GetProperty("files").EnumerateArray()
+                .Single(item => item.GetProperty("kind").GetString() == "InkPreview")
+                .GetProperty("path").GetString();
             content[1] = Encoding.UTF8.GetBytes($"## 研究方法\n\n续写正文。\n\n![照片]({photoPath})\n\n![手写卡片]({inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
         }
         manifest["files"]![1]!["sha256"] = Hash(content[1]);
