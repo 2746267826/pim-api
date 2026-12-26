@@ -1721,15 +1721,19 @@ function LoadedEditor({
   saveRef.current = () => save()
 
   useEffect(() => {
+    const restoredDraftSync = autoSyncRestoredDraftRef.current
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
     if (typeof window === 'undefined' || !dirty || !isCurrent || busy || exporting ||
         continuousInkOpen || inkPending || !title.trim() || !canSubmit ||
-        pendingUploadRef.current?.manualRetryRequired || autoSyncRestoredDraftRef.current ||
+        pendingUploadRef.current?.manualRetryRequired ||
+        (restoredDraftSync && offline) ||
         draftGate.kind === 'stale' || draftGate.kind === 'corrupt' ||
         autoSaveBlockedGenerationRef.current === editGenerationRef.current) return
     const generation = editGenerationRef.current
+    const delayMs = restoredDraftSync ? 0 : 900
     const timer = window.setTimeout(() => {
       if (generation === editGenerationRef.current) void saveRef.current?.()
-    }, 900)
+    }, delayMs)
     return () => window.clearTimeout(timer)
   }, [
     blocks, busy, canSubmit, continuousInkOpen, dirty, draftGate.kind, exporting,
@@ -1739,7 +1743,6 @@ function LoadedEditor({
   useEffect(() => {
     if (typeof window === 'undefined') return
     let wasOffline = typeof navigator !== 'undefined' && navigator.onLine === false
-    let restoreTimer: number | null = null
     const resumeUpload = () => {
       if (wasOffline) {
         wasOffline = false
@@ -1751,13 +1754,9 @@ function LoadedEditor({
     const markOffline = () => { wasOffline = true }
     window.addEventListener('offline', markOffline)
     window.addEventListener('online', resumeUpload)
-    if (autoSyncRestoredDraftRef.current && typeof navigator !== 'undefined' && navigator.onLine) {
-      restoreTimer = window.setTimeout(() => void saveRef.current?.(), 0)
-    }
     return () => {
       window.removeEventListener('offline', markOffline)
       window.removeEventListener('online', resumeUpload)
-      if (restoreTimer !== null) window.clearTimeout(restoreTimer)
     }
   }, [])
 
