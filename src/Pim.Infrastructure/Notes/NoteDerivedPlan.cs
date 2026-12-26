@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using Pim.Core.Notes;
 
@@ -421,6 +422,11 @@ internal sealed record NoteDerivedEvidence(
 
 internal static class NoteDerivedPrompts
 {
+    private static readonly JsonSerializerOptions MarkerJsonOptions = new()
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
     internal const string RecordKey = "record-synthesis";
     internal const string AnalysisKey = "analysis-synthesis";
     internal const string SourceObjectType = "native-note-derived-task";
@@ -639,7 +645,7 @@ internal static class NoteDerivedPrompts
             text.AppendLine("## 用户录音时间点重点");
             text.AppendLine("以下是用户在连续 PCM 样本时间轴上标记的重点。按所属录音和样本位置引用，不要将其视作 ASR 逐字时间戳。");
             foreach (var marker in input.RecordingMarkers)
-                text.AppendLine($"- recording={marker.RecordingId:D} | offsetSamples={marker.OffsetSamples} | text={JsonSerializer.Serialize(marker.Text)}");
+                text.AppendLine($"- recording={marker.RecordingId:D} | offsetSamples={marker.OffsetSamples} | text={JsonSerializer.Serialize(marker.Text, MarkerJsonOptions)}");
         }
         if (includeAudioContext)
             NoteDerivedAudioContext.AppendPrompt(text, input.Audio);

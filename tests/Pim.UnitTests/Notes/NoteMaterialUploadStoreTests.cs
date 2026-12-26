@@ -42,6 +42,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var firstSession = Guid.NewGuid();
         var secondSession = Guid.NewGuid();
         var store = Store(time);
+        var material = Fixture.Create(noteId: noteId);
+        await UploadVersion(store, material);
 
         var started = await store.SetRecordingLeaseAsync(_user, noteId,
             new SetNativeNoteRecordingLeaseRequest(firstSession, true, "Windows"));
