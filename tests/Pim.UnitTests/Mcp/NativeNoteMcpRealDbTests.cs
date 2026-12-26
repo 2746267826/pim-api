@@ -215,7 +215,6 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
         var emptyHeadCas = await host.CallAsync(host.McpAWrite, "upload_native_note_package",
@@ -274,7 +273,6 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(package),
-                promote = false,
             });
         Assert.True(mismatchedReplay.IsError);
         Assert.Equal(409, mismatchedReplay.Payload.GetProperty("code").GetInt32());
@@ -284,7 +282,6 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(package),
-                promote = true,
                 expectedRevision = Guid.NewGuid().ToString("D"),
             });
         Assert.True(mismatchedRevisionReplay.IsError);
@@ -503,7 +500,6 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId,
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
         var uploaded = await host.CallAsync(host.McpBWrite,
@@ -563,7 +559,6 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId,
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
         var uploaded = await host.CallAsync(host.McpBWrite,
@@ -637,7 +632,6 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = firstRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
         var first = await host.CallAsync(host.McpAWrite, "upload_native_note_package", firstArgs);
@@ -654,7 +648,6 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = secondRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
-            promote = false,
         });
         Assert.True(rejected.IsError, rejected.Payload.GetRawText());
         Assert.Equal(409, rejected.Payload.GetProperty("code").GetInt32());
@@ -695,7 +688,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = retainedRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: retainedNoteId))),
-            promote = true,
         };
         var retainedWrite = await host.CallAsync(host.McpBWrite,
             "upload_native_note_package", retainedArgs);
@@ -709,7 +701,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = foldedRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: foldedNoteId))),
-            promote = true,
         };
         var foldedWrite = await host.CallAsync(host.McpBWrite,
             "upload_native_note_package", foldedArgs);
@@ -742,7 +733,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = lastRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: lastNoteId))),
-            promote = true,
         };
         var lastWrite = await host.CallAsync(host.McpBWrite, "upload_native_note_package",
             lastArgs);
@@ -815,7 +805,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = rejectedRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: rejectedNoteId))),
-            promote = true,
         });
         Assert.True(rejected.IsError, rejected.Payload.GetRawText());
         Assert.Equal(409, rejected.Payload.GetProperty("code").GetInt32());
@@ -863,7 +852,6 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(Package(fixture)),
-                promote = true,
             });
             Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
             var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
@@ -934,7 +922,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
-            promote = true,
         };
 
         // The real MCP write takes the seeded account from 39,999 to 40,000 retained full
@@ -1223,7 +1210,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
-            promote = true,
         };
         var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
@@ -1403,7 +1389,6 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
-            promote = true,
         };
         var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
@@ -1522,7 +1507,6 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(Package(fixture)),
-                promote = true,
             });
             Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
             var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
@@ -1832,6 +1816,7 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             versionId = versionId.ToString("D"),
+            recordingScope = "all_recordings",
         });
         if (start.IsError)
         {
@@ -1891,6 +1876,7 @@ public sealed class NativeNoteMcpRealDbTests
             artifactId = Guid.NewGuid().ToString("D"),
             versionId = Guid.NewGuid().ToString("D"),
             expectedHeadRevision = Guid.NewGuid().ToString("D"),
+            expectedContentSha256 = new string('0', 64),
         });
         Assert.True(adopt.IsError);
         Assert.Contains(adopt.Payload.GetProperty("code").GetInt32(), new[] { 404, 409 });
@@ -1948,6 +1934,7 @@ public sealed class NativeNoteMcpRealDbTests
         var artifact = await host.DerivedStore.EnsureArtifactAsync(host.UserA, noteId,
             NoteDerivedArtifactKind.CompleteRecord, default);
         var derivedVersionId = Guid.NewGuid();
+        const string derivedContent = "# 采用测试\n\n已覆盖真实 PostgreSQL 派生版本。";
         await host.DerivedStore.AppendGeneratedAsync(host.UserA, artifact.ArtifactId,
             new NoteDerivedVersionDraft(
                 derivedVersionId,
@@ -1956,7 +1943,7 @@ public sealed class NativeNoteMcpRealDbTests
                 null,
                 fixture.Request.VersionId,
                 null,
-                "# 采用测试\n\n已覆盖真实 PostgreSQL 派生版本。",
+                derivedContent,
                 new string('a', 64),
                 new string('b', 64),
                 "plan-v1",
@@ -1976,7 +1963,20 @@ public sealed class NativeNoteMcpRealDbTests
             artifactId = artifact.ArtifactId.ToString("D"),
             versionId = derivedVersionId.ToString("D"),
             expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+            expectedContentSha256 = Sha256(Encoding.UTF8.GetBytes(derivedContent)),
         };
+        var staleContentHash = await host.CallAsync(host.McpAWrite,
+            "adopt_native_note_result", new
+            {
+                noteId,
+                requestId = Guid.NewGuid().ToString("D"),
+                artifactId = artifact.ArtifactId.ToString("D"),
+                versionId = derivedVersionId.ToString("D"),
+                expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+                expectedContentSha256 = new string('0', 64),
+            });
+        Assert.True(staleContentHash.IsError);
+        Assert.Equal(409, staleContentHash.Payload.GetProperty("code").GetInt32());
         var adopted = await host.CallAsync(host.McpAWrite, "adopt_native_note_result", adoptArgs);
         Assert.False(adopted.IsError, adopted.Payload.GetRawText());
         var adoptedData = adopted.Payload.GetProperty("data");
@@ -2005,6 +2005,7 @@ public sealed class NativeNoteMcpRealDbTests
                 artifactId = artifact.ArtifactId.ToString("D"),
                 versionId = Guid.NewGuid().ToString("D"),
                 expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+                expectedContentSha256 = new string('0', 64),
             });
         Assert.True(adoptConflict.IsError);
         Assert.Equal(409, adoptConflict.Payload.GetProperty("code").GetInt32());
@@ -2270,6 +2271,7 @@ public sealed class NativeNoteMcpRealDbTests
                 requestId = Guid.NewGuid().ToString("D"),
                 versionId = fixture.Request.VersionId.ToString("D"),
                 expectedRevision = revision.ToString("D"),
+                recordingScope = "all_recordings",
             });
         Assert.True(blockedStart.IsError, blockedStart.Payload.GetRawText());
         Assert.Equal(409, blockedStart.Payload.GetProperty("code").GetInt32());
@@ -2282,6 +2284,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = Guid.NewGuid().ToString("D"),
             versionId = fixture.Request.VersionId.ToString("D"),
             expectedRevision = revision.ToString("D"),
+            recordingScope = "all_recordings",
         };
         var started = await host.CallAsync(host.McpAWrite, "start_native_note_processing",
             startArgs);

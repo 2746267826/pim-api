@@ -170,6 +170,42 @@ internal sealed class NoteTaskSuggestionService(
         return new(items.Count, items.Select(Map).ToArray());
     }
 
+    /// <summary>
+    /// Reads suggestions for the native-note MCP aggregate, including a recycled note whose
+    /// retained suggestions are still part of the deletion preview and restore view.
+    /// </summary>
+    public async Task<NoteTaskSuggestionListDto> ListForMcpAsync(
+        Guid noteId, NoteTaskSuggestionStatusDto? status, CancellationToken ct)
+    {
+        var owner = Owner;
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
+        var query = db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == noteId);
+        if (status is { } wanted)
+            query = query.Where(x => x.Status == wanted.ToString());
+
+        var items = await query
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenBy(x => x.Ordinal)
+            .Take(200)
+            .ToListAsync(ct);
+        return new(items.Count, items.Select(Map).ToArray());
+    }
+
+    public async Task<IReadOnlyList<NoteTaskSuggestionExtractionDto>> ListExtractionsAsync(
+        Guid noteId, CancellationToken ct)
+    {
+        var owner = Owner;
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, noteId, ct);
+        var items = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == noteId)
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenBy(x => x.Id)
+            .Take(100)
+            .ToListAsync(ct);
+        return items.Select(Map).ToArray();
+    }
+
     public async Task<NoteTaskSuggestionDto> GetAsync(Guid id, CancellationToken ct)
     {
         var owner = Owner;

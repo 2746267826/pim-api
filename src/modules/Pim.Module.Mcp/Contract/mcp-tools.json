@@ -5107,7 +5107,7 @@
   },
   {
     "name": "upload_native_note_package",
-    "description": "Requires write permission upload_native_note_package. Upload a complete native-note material package (base64 ZIP) and optionally promote it to current. Requires requestId; CAS via expectedCurrentVersionId/expectedRevision.",
+    "description": "Requires write permission upload_native_note_package. Upload a complete native-note material package (base64 ZIP). New notes become current. Existing notes require expectedCurrentVersionId and expectedRevision, then become current if both still match at commit; a concurrent change preserves the full package as a conflict candidate.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5145,11 +5145,6 @@
           ],
           "default": null,
           "title": "Expected Revision"
-        },
-        "promote": {
-          "title": "Promote",
-          "type": "boolean",
-          "default": true
         }
       },
       "title": "upload_native_note_packageArguments",
@@ -5321,46 +5316,7 @@
   },
   {
     "name": "start_native_note_processing",
-    "description": "Requires write permission start_native_note_processing. Start the server-side high-level processing chain for one complete native-note version. Returns an explicit error when AI runtime is unavailable instead of faking success.",
-    "inputSchema": {
-      "properties": {
-        "noteId": {
-          "title": "Note Id",
-          "type": "string"
-        },
-        "requestId": {
-          "title": "Request Id",
-          "type": "string"
-        },
-        "versionId": {
-          "title": "Version Id",
-          "type": "string"
-        },
-        "expectedRevision": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Expected Revision"
-        }
-      },
-      "title": "start_native_note_processingArguments",
-      "type": "object",
-      "required": [
-        "noteId",
-        "requestId",
-        "versionId"
-      ]
-    }
-  },
-  {
-    "name": "retry_native_note_processing",
-    "description": "Requires write permission retry_native_note_processing. Retry selected failed native-note processing steps with duplicate-charge acknowledgement. Optional expectedRevision must match the current note snapshot revision or the organization task revision; a stale value returns 409 without changing the task.",
+    "description": "Start native-note organization and ASR for one complete version. Defaults to new_recordings. For notes with recordings, this currently returns 409 because incremental ASR is not supported. Notes without recordings can still start organization. Explicitly choose all_recordings to process the complete fixed version.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5395,45 +5351,191 @@
           "default": null,
           "title": "Expected Revision"
         },
+        "recordingScope": {
+          "title": "Recording Scope",
+          "type": "string",
+          "enum": [
+            "new_recordings",
+            "all_recordings"
+          ],
+          "default": "new_recordings"
+        }
+      },
+      "title": "start_native_note_processingArguments",
+      "type": "object",
+      "required": [
+        "noteId",
+        "requestId"
+      ]
+    }
+  },
+  {
+    "name": "retry_native_note_processing",
+    "description": "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent, while organization accepts stepKeys and consent.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string"
+        },
+        "versionId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Version Id"
+        },
+        "expectedRevision": {
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
+        },
         "stepKeys": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Step Keys",
-          "type": "array"
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Step Keys"
         },
         "consent": {
-          "properties": {
-            "modelId": {
-              "title": "Model Id",
-              "type": "string"
+          "anyOf": [
+            {
+              "properties": {
+                "modelId": {
+                  "title": "Model Id",
+                  "type": "string"
+                },
+                "modelRevision": {
+                  "title": "Model Revision",
+                  "type": "string"
+                },
+                "endpoint": {
+                  "title": "Endpoint",
+                  "type": "string"
+                },
+                "confirmed": {
+                  "title": "Confirmed",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "modelId",
+                "modelRevision",
+                "endpoint",
+                "confirmed"
+              ],
+              "title": "Consent",
+              "type": "object"
             },
-            "modelRevision": {
-              "title": "Model Revision",
-              "type": "string"
-            },
-            "endpoint": {
-              "title": "Endpoint",
-              "type": "string"
-            },
-            "confirmed": {
-              "title": "Confirmed",
-              "type": "boolean"
+            {
+              "type": "null"
             }
-          },
-          "required": [
-            "modelId",
-            "modelRevision",
-            "endpoint",
-            "confirmed"
           ],
-          "title": "Consent",
-          "type": "object"
+          "default": null,
+          "title": "Consent"
         },
         "acknowledgePossibleDuplicateCharge": {
+          "default": false,
           "title": "Acknowledge Possible Duplicate Charge",
-          "type": "boolean",
-          "default": false
+          "type": "boolean"
+        },
+        "domains": {
+          "anyOf": [
+            {
+              "items": {
+                "enum": [
+                  "asr",
+                  "organization"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Domains"
+        },
+        "segmentIndexes": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Segment Indexes"
+        },
+        "asrConsent": {
+          "anyOf": [
+            {
+              "properties": {
+                "modelId": {
+                  "title": "Model Id",
+                  "type": "string"
+                },
+                "modelRevision": {
+                  "title": "Model Revision",
+                  "type": "string"
+                },
+                "endpoint": {
+                  "title": "Endpoint",
+                  "type": "string"
+                },
+                "presetId": {
+                  "title": "Preset Id",
+                  "type": "string"
+                },
+                "presetVersion": {
+                  "title": "Preset Version",
+                  "type": "string"
+                },
+                "confirmed": {
+                  "title": "Confirmed",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "modelId",
+                "modelRevision",
+                "endpoint",
+                "presetId",
+                "presetVersion",
+                "confirmed"
+              ],
+              "title": "Asr Consent",
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asr Consent"
         }
       },
       "title": "retry_native_note_processingArguments",
@@ -5441,14 +5543,13 @@
       "required": [
         "noteId",
         "requestId",
-        "stepKeys",
-        "consent"
+        "expectedRevision"
       ]
     }
   },
   {
     "name": "adopt_native_note_result",
-    "description": "Requires write permission adopt_native_note_result. Adopt one derived result version as the artifact head with expected-head-revision CAS.",
+    "description": "Requires write permission adopt_native_note_result. Adopt one derived result version as the artifact head using expected-head-revision and the content SHA-256 returned by get_native_note_results.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5470,6 +5571,12 @@
         "expectedHeadRevision": {
           "title": "Expected Head Revision",
           "type": "string"
+        },
+        "expectedContentSha256": {
+          "title": "Expected Content SHA-256",
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
         }
       },
       "title": "adopt_native_note_resultArguments",
@@ -5479,7 +5586,8 @@
         "requestId",
         "artifactId",
         "versionId",
-        "expectedHeadRevision"
+        "expectedHeadRevision",
+        "expectedContentSha256"
       ]
     }
   },
@@ -5908,6 +6016,837 @@
       ],
       "title": "delete_mobile_goalArguments",
       "type": "object"
+    }
+  },
+  {
+    "name": "get_native_note_folders",
+    "description": "List the current user's native-note folders with hierarchy and delete previews. Requires notes.read permission for this tool.",
+    "inputSchema": {
+      "properties": {},
+      "title": "get_native_note_foldersArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_native_note_tags",
+    "description": "List the current user's active native-note tags and their note counts. Requires notes.read permission for this tool.",
+    "inputSchema": {
+      "properties": {},
+      "title": "get_native_note_tagsArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_native_note_organization_recycle",
+    "description": "List deleted native-note folders and tags with restore previews. Requires notes.read permission for this tool.",
+    "inputSchema": {
+      "properties": {},
+      "title": "get_native_note_organization_recycleArguments",
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_native_note_tag_rename_preview",
+    "description": "Preview native-note tag rename or merge impacts before confirming the mutation.",
+    "inputSchema": {
+      "properties": {
+        "tagId": {
+          "title": "Tag Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        }
+      },
+      "title": "get_native_note_tag_rename_previewArguments",
+      "type": "object",
+      "required": [
+        "tagId",
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "get_native_note_permanent_delete_preview",
+    "description": "Preview retained native-note materials, processing records and suggestions before permanent deletion.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "title": "get_native_note_permanent_delete_previewArguments",
+      "type": "object",
+      "required": [
+        "noteId"
+      ]
+    }
+  },
+  {
+    "name": "create_native_note",
+    "description": "Create a native note with a title, Markdown body, optional folder and tags. Processing is not started automatically. Requires write permission create_native_note.",
+    "inputSchema": {
+      "properties": {
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "markdown": {
+          "title": "Markdown",
+          "type": "string",
+          "maxLength": 8388608
+        },
+        "folderId": {
+          "anyOf": [
+            {
+              "title": "Folder Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Folder Id"
+        },
+        "tags": {
+          "title": "Tags",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50
+        }
+      },
+      "title": "create_native_noteArguments",
+      "type": "object",
+      "required": [
+        "requestId",
+        "title",
+        "markdown"
+      ]
+    }
+  },
+  {
+    "name": "update_native_note",
+    "description": "Patch a native note title, Markdown body, folder or tags with material-version and note-revision CAS. Omitted fields and original photos, handwriting and recordings stay intact. Processing is not started automatically.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedCurrentVersionId": {
+          "title": "Expected Current Version Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedRevision": {
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "title": "Title",
+              "type": "string",
+              "maxLength": 500
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "markdown": {
+          "anyOf": [
+            {
+              "title": "Markdown",
+              "type": "string",
+              "maxLength": 8388608
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Markdown"
+        },
+        "folderId": {
+          "anyOf": [
+            {
+              "title": "Folder Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Folder Id"
+        },
+        "clearFolder": {
+          "title": "Clear Folder",
+          "type": "boolean",
+          "default": false
+        },
+        "tags": {
+          "title": "Tags",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50
+        }
+      },
+      "title": "update_native_noteArguments",
+      "type": "object",
+      "required": [
+        "noteId",
+        "requestId",
+        "expectedCurrentVersionId",
+        "expectedRevision"
+      ]
+    }
+  },
+  {
+    "name": "discard_native_note_version",
+    "description": "Discard an explicitly selected conflict candidate after checking the current note revision and version. The current version cannot be discarded.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "versionId": {
+          "title": "Version Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedRevision": {
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedCurrentVersionId": {
+          "title": "Expected Current Version Id",
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "title": "discard_native_note_versionArguments",
+      "type": "object",
+      "required": [
+        "noteId",
+        "versionId",
+        "requestId",
+        "expectedRevision",
+        "expectedCurrentVersionId"
+      ]
+    }
+  },
+  {
+    "name": "permanently_delete_native_note",
+    "description": "Permanently delete a recycled native note after a fresh preview, delete-generation check and explicit confirmation. This operation is idempotent by requestId.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedRevision": {
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedDeletedAt": {
+          "title": "Expected Deleted At",
+          "type": "string",
+          "format": "date-time"
+        },
+        "confirm": {
+          "title": "Confirm",
+          "type": "boolean"
+        }
+      },
+      "title": "permanently_delete_native_noteArguments",
+      "type": "object",
+      "required": [
+        "noteId",
+        "requestId",
+        "expectedRevision",
+        "expectedDeletedAt",
+        "confirm"
+      ]
+    }
+  },
+  {
+    "name": "create_native_note_folder",
+    "description": "Create a native-note folder, optionally under a parent folder. The current user owns the folder.",
+    "inputSchema": {
+      "properties": {
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "parentFolderId": {
+          "anyOf": [
+            {
+              "title": "Parent Folder Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Folder Id"
+        }
+      },
+      "title": "create_native_note_folderArguments",
+      "type": "object",
+      "required": [
+        "requestId",
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "rename_native_note_folder",
+    "description": "Rename a native-note folder using its last-read updatedAt value as a compare-and-swap check.",
+    "inputSchema": {
+      "properties": {
+        "folderId": {
+          "title": "Folder Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "expectedUpdatedAt": {
+          "title": "Expected Updated At",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "title": "rename_native_note_folderArguments",
+      "type": "object",
+      "required": [
+        "folderId",
+        "requestId",
+        "name",
+        "expectedUpdatedAt"
+      ]
+    }
+  },
+  {
+    "name": "move_native_note_folder",
+    "description": "Move a native-note folder in the hierarchy using its last-read updatedAt value as a compare-and-swap check. Omit parentFolderId to move it to the root.",
+    "inputSchema": {
+      "properties": {
+        "folderId": {
+          "title": "Folder Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "parentFolderId": {
+          "anyOf": [
+            {
+              "title": "Parent Folder Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parent Folder Id"
+        },
+        "expectedUpdatedAt": {
+          "title": "Expected Updated At",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "title": "move_native_note_folderArguments",
+      "type": "object",
+      "required": [
+        "folderId",
+        "requestId",
+        "expectedUpdatedAt"
+      ]
+    }
+  },
+  {
+    "name": "delete_native_note_folder",
+    "description": "Recycle a native-note folder, its descendants and assigned notes using a fresh impact-preview token.",
+    "inputSchema": {
+      "properties": {
+        "folderId": {
+          "title": "Folder Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedPreviewToken": {
+          "title": "Expected Preview Token",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "title": "delete_native_note_folderArguments",
+      "type": "object",
+      "required": [
+        "folderId",
+        "requestId",
+        "expectedPreviewToken"
+      ]
+    }
+  },
+  {
+    "name": "restore_native_note_folder",
+    "description": "Restore a recycled native-note folder using its delete generation and explicit conflict resolution from the restore preview.",
+    "inputSchema": {
+      "properties": {
+        "folderId": {
+          "title": "Folder Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedDeletedAt": {
+          "title": "Expected Deleted At",
+          "type": "string",
+          "format": "date-time"
+        },
+        "confirmRootFallback": {
+          "title": "Confirm Root Fallback",
+          "type": "boolean",
+          "default": false
+        },
+        "expectedRestoredName": {
+          "anyOf": [
+            {
+              "title": "Expected Restored Name",
+              "type": "string",
+              "maxLength": 200
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Restored Name"
+        }
+      },
+      "title": "restore_native_note_folderArguments",
+      "type": "object",
+      "required": [
+        "folderId",
+        "requestId",
+        "expectedDeletedAt"
+      ]
+    }
+  },
+  {
+    "name": "set_native_note_tags",
+    "description": "Replace the active tags assigned to a native note using the note revision as a compare-and-swap check.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedRevision": {
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
+        },
+        "names": {
+          "title": "Names",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50
+        }
+      },
+      "title": "set_native_note_tagsArguments",
+      "type": "object",
+      "required": [
+        "noteId",
+        "requestId",
+        "expectedRevision",
+        "names"
+      ]
+    }
+  },
+  {
+    "name": "rename_native_note_tag",
+    "description": "Rename a native-note tag or merge it into an explicitly previewed existing tag using updatedAt and preview-token checks.",
+    "inputSchema": {
+      "properties": {
+        "tagId": {
+          "title": "Tag Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "expectedUpdatedAt": {
+          "title": "Expected Updated At",
+          "type": "string",
+          "format": "date-time"
+        },
+        "mergeExisting": {
+          "title": "Merge Existing",
+          "type": "boolean",
+          "default": false
+        },
+        "expectedTargetTagId": {
+          "anyOf": [
+            {
+              "title": "Expected Target Tag Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Target Tag Id"
+        },
+        "expectedPreviewToken": {
+          "anyOf": [
+            {
+              "title": "Expected Preview Token",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Preview Token"
+        }
+      },
+      "title": "rename_native_note_tagArguments",
+      "type": "object",
+      "required": [
+        "tagId",
+        "requestId",
+        "name",
+        "expectedUpdatedAt"
+      ]
+    }
+  },
+  {
+    "name": "delete_native_note_tag",
+    "description": "Recycle a native-note tag and its note associations using its last-read updatedAt value as a compare-and-swap check.",
+    "inputSchema": {
+      "properties": {
+        "tagId": {
+          "title": "Tag Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedUpdatedAt": {
+          "title": "Expected Updated At",
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "title": "delete_native_note_tagArguments",
+      "type": "object",
+      "required": [
+        "tagId",
+        "requestId",
+        "expectedUpdatedAt"
+      ]
+    }
+  },
+  {
+    "name": "restore_native_note_tag",
+    "description": "Restore a recycled native-note tag and its associations using its delete generation. A same-name collision requires explicit target confirmation.",
+    "inputSchema": {
+      "properties": {
+        "tagId": {
+          "title": "Tag Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedDeletedAt": {
+          "title": "Expected Deleted At",
+          "type": "string",
+          "format": "date-time"
+        },
+        "confirmExistingTag": {
+          "title": "Confirm Existing Tag",
+          "type": "boolean",
+          "default": false
+        },
+        "expectedTargetTagId": {
+          "anyOf": [
+            {
+              "title": "Expected Target Tag Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Target Tag Id"
+        }
+      },
+      "title": "restore_native_note_tagArguments",
+      "type": "object",
+      "required": [
+        "tagId",
+        "requestId",
+        "expectedDeletedAt"
+      ]
+    }
+  },
+  {
+    "name": "update_native_note_suggestion",
+    "description": "Replace task or calendar-event suggestion draft fields using its current revision. Send all fields, using null to clear optional values.",
+    "inputSchema": {
+      "properties": {
+        "noteId": {
+          "title": "Note Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "suggestionId": {
+          "title": "Suggestion Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "requestId": {
+          "title": "Request Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedRevision": {
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "description": {
+          "anyOf": [
+            {
+              "title": "Description",
+              "type": "string",
+              "maxLength": 20000
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "priority": {
+          "title": "Priority",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9
+        },
+        "due": {
+          "anyOf": [
+            {
+              "title": "Due",
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Due"
+        },
+        "taskBookId": {
+          "anyOf": [
+            {
+              "title": "Task Book Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Task Book Id"
+        },
+        "calendarId": {
+          "anyOf": [
+            {
+              "title": "Calendar Id",
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Calendar Id"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "title": "Start",
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Start"
+        },
+        "end": {
+          "anyOf": [
+            {
+              "title": "End",
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "End"
+        },
+        "timeZoneId": {
+          "anyOf": [
+            {
+              "title": "Time Zone Id",
+              "type": "string",
+              "maxLength": 100
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Time Zone Id"
+        }
+      },
+      "title": "update_native_note_suggestionArguments",
+      "type": "object",
+      "required": [
+        "noteId",
+        "suggestionId",
+        "requestId",
+        "expectedRevision",
+        "title",
+        "priority"
+      ]
     }
   }
 ]

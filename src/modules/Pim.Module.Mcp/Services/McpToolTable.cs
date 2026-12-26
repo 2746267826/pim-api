@@ -57,7 +57,7 @@ public enum McpToolKind
 }
 
 /// <summary>
-/// HTTP mapping for one of the 167 MCP tools. This table is the in-process twin of the
+/// HTTP mapping for one of the 186 MCP tools. This table is the in-process twin of the
 /// Python tool bodies: it decides which arguments go to the query string, which go to the
 /// JSON body, which are path segments, and which extra behaviors apply.
 /// </summary>
@@ -104,7 +104,7 @@ public sealed record McpToolSpec
 }
 
 /// <summary>
-/// Static table of all 167 MCP tools (107 read + 60 write). Source of truth for the
+/// Static table of all 186 MCP tools (112 read + 74 write). Source of truth for the
 /// executor's HTTP mapping; the wire contract (name/description/inputSchema) lives in
 /// the embedded <c>mcp-tools.json</c> dumped from the Python reference.
 /// </summary>
@@ -213,15 +213,20 @@ public static class McpToolTable
             S("get_quick_note", "GET", "/api/v1/quick-notes/{noteId}", req: R("noteId")),
             S("get_quick_note_attachment_meta", "GET", "/api/v1/quick-notes/attachments/{attachmentId}/download", req: R("attachmentId"), kind: McpToolKind.AttachmentMeta),
 
-            // ===================== NativeNotes reads (8) =====================
+            // ===================== NativeNotes reads (13) =====================
             S("get_native_notes", "GET", "/api/v1/native-notes/mcp/notes", Q("status", "offset", "limit")),
-            S("get_native_note", "GET", "/api/v1/native-notes/mcp/notes/{noteId}", Q("includeResults", "versionLimit"), req: R("noteId")),
+            S("get_native_note", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}", Q("includeResults", "versionLimit"), req: R("noteId")),
             S("get_native_note_versions", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/versions", Q("limit"), req: R("noteId")),
-            S("get_native_note_results", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/results", req: R("noteId")),
-            S("get_native_note_processing", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/processing", Q("versionId"), req: R("noteId")),
+            S("get_native_note_results", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/results", req: R("noteId")),
+            S("get_native_note_processing", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing", Q("versionId"), req: R("noteId")),
             S("get_native_note_operation", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/operations/{requestId}", req: R("noteId", "requestId")),
             S("get_native_note_package", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/package", Q("versionId"), req: R("noteId"), kind: McpToolKind.NativeNotePackage),
-            S("get_native_note_suggestions", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions", Q("status"), req: R("noteId")),
+            S("get_native_note_suggestions", "GET", "/api/v1/native-notes/mcp/tool/notes/{noteId}/suggestions", Q("status"), req: R("noteId")),
+            S("get_native_note_folders", "GET", "/api/v1/native-notes/mcp/folders"),
+            S("get_native_note_tags", "GET", "/api/v1/native-notes/mcp/tags"),
+            S("get_native_note_organization_recycle", "GET", "/api/v1/native-notes/mcp/organization-recycle"),
+            S("get_native_note_tag_rename_preview", "GET", "/api/v1/native-notes/mcp/tags/{tagId}/rename-preview", Q("name"), req: R("tagId", "name")),
+            S("get_native_note_permanent_delete_preview", "GET", "/api/v1/native-notes/mcp/notes/{noteId}/permanent-delete-preview", req: R("noteId")),
 
             // ===================== Files reads (7) =====================
             S("get_file_providers", "GET", "/api/v1/files/providers"),
@@ -293,20 +298,32 @@ public static class McpToolTable
             W("upload_quick_note_attachment", "POST", "/api/v1/quick-notes/attachments", req: R("fileContentBase64", "fileName"), multipart: true),
             W("delete_quick_note_attachment", "DELETE", "/api/v1/quick-notes/attachments/{attachmentId}", req: R("attachmentId")),
 
-            // ===================== NativeNotes writes (11) =====================
+            // ===================== NativeNotes writes (25) =====================
             W("upload_native_note_package", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/package", req: R("noteId", "requestId", "packageBase64")),
             W("promote_native_note_version", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/promote", req: R("noteId", "requestId", "versionId")),
             W("cancel_native_note_upload", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/cancel-upload", req: R("noteId", "requestId", "versionId")),
-            W("restore_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/restore", req: R("noteId", "requestId")),
-            W("delete_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/recycle", req: R("noteId", "requestId")),
-            W("start_native_note_processing", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/processing/start", req: R("noteId", "requestId", "versionId")),
-            // expectedRevision is optional (note snapshot or organization task revision CAS),
-            // so it stays out of the Required list and is forwarded as a body argument.
-            W("retry_native_note_processing", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/processing/retry", req: R("noteId", "requestId", "stepKeys", "consent")),
-            W("adopt_native_note_result", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/results/{artifactId}/adopt", req: R("noteId", "artifactId", "requestId", "versionId", "expectedHeadRevision")),
+            W("restore_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/restore", req: R("noteId", "requestId", "expectedRevision")),
+            W("delete_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/recycle", req: R("noteId", "requestId", "expectedRevision")),
+            W("start_native_note_processing", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/start", req: R("noteId", "requestId")),
+            W("retry_native_note_processing", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/retry", req: R("noteId", "requestId", "expectedRevision")),
+            W("adopt_native_note_result", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/results/{artifactId}/adopt", req: R("noteId", "artifactId", "requestId", "versionId", "expectedHeadRevision", "expectedContentSha256")),
             W("extract_native_note_suggestions", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/extractions", req: R("noteId", "requestId", "artifactId", "versionId", "expectedContentSha256", "consent")),
             W("confirm_native_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}/confirm", req: R("noteId", "suggestionId", "requestId", "expectedRevision")),
             W("dismiss_native_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}/dismiss", req: R("noteId", "suggestionId", "requestId", "expectedRevision")),
+            W("create_native_note", "POST", "/api/v1/native-notes/mcp/notes", req: R("requestId", "title", "markdown")),
+            W("update_native_note", "PATCH", "/api/v1/native-notes/mcp/notes/{noteId}/content", req: R("noteId", "requestId", "expectedCurrentVersionId", "expectedRevision")),
+            W("discard_native_note_version", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/versions/{versionId}/discard", req: R("noteId", "versionId", "requestId", "expectedRevision", "expectedCurrentVersionId")),
+            W("permanently_delete_native_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/purge", req: R("noteId", "requestId", "expectedRevision", "expectedDeletedAt", "confirm")),
+            W("create_native_note_folder", "POST", "/api/v1/native-notes/mcp/folders", req: R("requestId", "name")),
+            W("rename_native_note_folder", "PATCH", "/api/v1/native-notes/mcp/folders/{folderId}", req: R("folderId", "requestId", "name", "expectedUpdatedAt")),
+            W("move_native_note_folder", "POST", "/api/v1/native-notes/mcp/folders/{folderId}/move", req: R("folderId", "requestId", "expectedUpdatedAt")),
+            W("delete_native_note_folder", "POST", "/api/v1/native-notes/mcp/folders/{folderId}/recycle", req: R("folderId", "requestId", "expectedPreviewToken")),
+            W("restore_native_note_folder", "POST", "/api/v1/native-notes/mcp/folders/{folderId}/restore", req: R("folderId", "requestId", "expectedDeletedAt")),
+            W("set_native_note_tags", "PUT", "/api/v1/native-notes/mcp/notes/{noteId}/tags", req: R("noteId", "requestId", "expectedRevision", "names")),
+            W("rename_native_note_tag", "PATCH", "/api/v1/native-notes/mcp/tags/{tagId}", req: R("tagId", "requestId", "name", "expectedUpdatedAt")),
+            W("delete_native_note_tag", "POST", "/api/v1/native-notes/mcp/tags/{tagId}/recycle", req: R("tagId", "requestId", "expectedUpdatedAt")),
+            W("restore_native_note_tag", "POST", "/api/v1/native-notes/mcp/tags/{tagId}/restore", req: R("tagId", "requestId", "expectedDeletedAt")),
+            W("update_native_note_suggestion", "PATCH", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}", req: R("noteId", "suggestionId", "requestId", "expectedRevision", "title", "priority")),
 
             // ===================== Files writes (5) =====================
             W("upload_file", "POST", "/api/v1/files/items/upload", req: R("providerId", "path", "fileContentBase64", "fileName"), multipart: true),
@@ -383,7 +400,7 @@ public static class McpToolTable
             Method = method,
             Route = route,
             QueryParams = query ?? Array.Empty<string>(),
-            HasBody = !multipart && !noBody && method is "POST" or "PUT",
+            HasBody = !multipart && !noBody && method is "POST" or "PUT" or "PATCH",
             Required = req ?? Array.Empty<string>(),
             Multipart = multipart,
             FileName = fileName,

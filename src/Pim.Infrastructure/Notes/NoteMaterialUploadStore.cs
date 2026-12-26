@@ -1129,12 +1129,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         => CompleteAsync(userId, versionId, makeCurrent: true, ct);
 
     /// <summary>
-    /// Verifies and publishes a version. <paramref name="makeCurrent"/> lets the MCP package
-    /// upload keep a verified version off the head (promote=false) without inventing a conflict.
-    /// A real concurrent head change is still recorded as a conflict candidate.
+    /// Verifies and publishes a version. <paramref name="makeCurrent"/> controls whether a
+    /// verified version becomes the current head. A real concurrent head change is still
+    /// recorded as a conflict candidate.
     /// </summary>
-    public async Task<NoteMaterialUploadDto> CompleteAsync(Guid userId, Guid versionId,
+    public Task<NoteMaterialUploadDto> CompleteAsync(Guid userId, Guid versionId,
         bool makeCurrent, CancellationToken ct = default)
+        => CompleteCoreAsync(userId, versionId, makeCurrent, null, ct);
+
+    internal async Task<NoteMaterialUploadDto> CompleteCoreAsync(Guid userId, Guid versionId,
+        bool makeCurrent, NativeNoteMcpPublication? edit, CancellationToken ct)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
@@ -1150,15 +1154,19 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (entry.Phase == "Uploading")
         {
             var current = Current(ledger, entry.NoteId);
-            var conflict = current != entry.BaseVersionId;
+            var conflict = current != entry.BaseVersionId ||
+                (edit is not null && !CanPublishMcpEdit(ledger, entry.NoteId, versionId, edit));
             var firstCurrent = current is null && !conflict;
             entry = entry with { Phase = conflict ? "Conflict" : "Uploaded", HasConflict = conflict };
             ledger.Versions[Key(versionId)] = entry;
             if (!conflict && makeCurrent)
             {
                 ledger.Heads[Key(entry.NoteId)] = versionId;
-                ApplyGeneratedTags(ledger, entry.NoteId, request.InputJson);
-                if (firstCurrent)
+                if (edit is not null)
+                    ApplyMcpEdit(ledger, request, edit);
+                else
+                    ApplyGeneratedTags(ledger, entry.NoteId, request.InputJson);
+                if (firstCurrent && (edit is null || !edit.SetFolder))
                     AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
             }
             // Publication and head comparison share one atomic ledger write.
@@ -2142,7 +2150,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return latest;
     }
 
-    private static Guid RevisionOf(Ledger ledger, Guid noteId)
+    private static Guid RevisionOf(Ledger ledger, Guid noteId, Guid? exceptUpload = null)
     {
         var builder = new StringBuilder(256);
         builder.Append(Key(noteId)).Append('|').Append(NoteStatus(ledger, noteId))
@@ -2153,8 +2161,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             .Append("|head:").Append(Current(ledger, noteId)?.ToString("D") ?? "-");
         if (noteState is { Status: "Active" })
             builder.Append("|restored:").Append(noteState.UpdatedAt.UtcTicks);
+        if (NoteFolderId(ledger, noteId) is { } folderId)
+            builder.Append("|folder:").Append(Key(folderId));
+        foreach (var tag in TagSummaries(ledger, noteId))
+            builder.Append("|tag:").Append(Key(tag.TagId)).Append(':').Append(tag.Name.Length).Append(':').Append(tag.Name);
         foreach (var (key, entry) in ledger.Versions
-                     .Where(item => item.Value.NoteId == noteId)
+                     .Where(item => item.Value.NoteId == noteId &&
+                         (!exceptUpload.HasValue || item.Key != Key(exceptUpload.Value)))
                      .OrderBy(item => item.Key, StringComparer.Ordinal))
         {
             builder.Append('|').Append(key).Append(':').Append(entry.Phase).Append(':')

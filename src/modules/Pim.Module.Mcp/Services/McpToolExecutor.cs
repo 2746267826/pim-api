@@ -55,7 +55,7 @@ public sealed class McpToolExecutor
         _httpContext = httpContext;
     }
 
-    /// <summary>Loaded 167-tool contract (name/description/inputSchema) from the embedded JSON.</summary>
+    /// <summary>Loaded MCP contract (name/description/inputSchema) from the embedded JSON.</summary>
     public static IReadOnlyList<McpToolContract> ToolContract => Contract.Value;
 
     /// <summary>Read-only snapshot of recent tool calls, newest first.</summary>
@@ -113,7 +113,7 @@ public sealed class McpToolExecutor
 
     private void RecordActivity(long startedAt, string toolName, int statusCode, JsonObject? args)
     {
-        var auditableArgs = args is null ? null : SanitizeForAudit(args);
+        var auditableArgs = args is null ? null : SanitizeForAudit(args, toolName);
         var summary = auditableArgs is null || auditableArgs.Count == 0
             ? string.Empty
             : SummarizeForActivity(auditableArgs);
@@ -310,7 +310,7 @@ public sealed class McpToolExecutor
         if (string.IsNullOrWhiteSpace(rawToken))
             return null;
 
-        var summary = SummarizeParams(args);
+        var summary = SummarizeParams(toolName, args);
         var outcome = await _verifyService.VerifyAsync(rawToken!, toolName, summary, ct);
         if (outcome.HttpStatus != 0)
             throw new McpToolAuthException(outcome.HttpStatus, outcome.Error ?? "unauthorized");
@@ -327,11 +327,11 @@ public sealed class McpToolExecutor
         return auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth[7..].Trim() : null;
     }
 
-    private static string? SummarizeParams(JsonObject args)
+    private static string? SummarizeParams(string toolName, JsonObject args)
     {
         if (args is null || args.Count == 0)
             return null;
-        var text = JsonSerializer.Serialize(SanitizeForAudit(args), SerializerOptions);
+        var text = JsonSerializer.Serialize(SanitizeForAudit(args, toolName), SerializerOptions);
         return text.Length <= ParamsSummaryMaxChars ? text : text[..ParamsSummaryMaxChars];
     }
 
@@ -340,11 +340,35 @@ public sealed class McpToolExecutor
     /// The native-note/quick-note write tools accept base64 ZIPs and attachments; only a
     /// length marker is needed for support, the content itself must never be audited.
     /// </summary>
-    private static JsonObject SanitizeForAudit(JsonObject args)
+    private static JsonObject SanitizeForAudit(JsonObject args, string toolName)
     {
         var result = new JsonObject();
         foreach (var (key, value) in args)
         {
+            if (key.EndsWith("Token", StringComparison.OrdinalIgnoreCase))
+            {
+                result[key] = "[redacted token]";
+                continue;
+            }
+            if (IsNativeNoteConsentField(toolName, key) && value is JsonObject consent)
+            {
+                var sanitizedConsent = consent.DeepClone().AsObject();
+                foreach (var endpointKey in sanitizedConsent.Select(property => property.Key)
+                             .Where(name => name.Equals("endpoint", StringComparison.OrdinalIgnoreCase))
+                             .ToArray())
+                    sanitizedConsent[endpointKey] = "[redacted endpoint]";
+                result[key] = sanitizedConsent;
+                continue;
+            }
+            if (IsNativeNoteTextField(toolName, key))
+            {
+                var length = value is JsonValue textValue &&
+                    textValue.TryGetValue<string>(out var text)
+                    ? text.Length
+                    : 0;
+                result[key] = $"[redacted note text, {length} chars]";
+                continue;
+            }
             if (key.EndsWith("Base64", StringComparison.OrdinalIgnoreCase))
             {
                 var length = value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text)
@@ -356,6 +380,27 @@ public sealed class McpToolExecutor
             result[key] = value?.DeepClone();
         }
         return result;
+    }
+
+    private static bool IsNativeNoteConsentField(string toolName, string key)
+        => (toolName is "retry_native_note_processing" or "extract_native_note_suggestions") &&
+           (key.Equals("consent", StringComparison.OrdinalIgnoreCase) ||
+            key.Equals("asrConsent", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsNativeNoteTextField(string toolName, string key)
+    {
+        if (toolName is "create_native_note" or "update_native_note")
+            return key.Equals("title", StringComparison.OrdinalIgnoreCase) ||
+                   key.Equals("markdown", StringComparison.OrdinalIgnoreCase) ||
+                   key.Equals("tags", StringComparison.OrdinalIgnoreCase);
+        if (toolName is "create_native_note_folder" or "rename_native_note_folder" or
+            "rename_native_note_tag")
+            return key.Equals("name", StringComparison.OrdinalIgnoreCase);
+        if (toolName == "set_native_note_tags")
+            return key.Equals("names", StringComparison.OrdinalIgnoreCase);
+        return toolName == "update_native_note_suggestion" &&
+               (key.Equals("title", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("description", StringComparison.OrdinalIgnoreCase));
     }
 
     private static string SummarizeForActivity(JsonObject sanitizedArgs)
@@ -383,7 +428,7 @@ public sealed class McpToolExecutor
 
     private static bool IsRedacted(JsonNode? value)
         => value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text) &&
-           text.StartsWith("[redacted base64", StringComparison.Ordinal);
+           text.StartsWith("[redacted", StringComparison.Ordinal);
 
     // ===================== dispatch =====================
 
