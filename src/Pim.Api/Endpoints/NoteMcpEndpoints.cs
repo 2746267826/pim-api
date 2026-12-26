@@ -59,7 +59,7 @@ public static partial class NoteMcpEndpoints
         group.MapGet("/notes/{noteId:guid}/processing", async (Guid noteId, Guid? versionId,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>.Ok(
-                await service.GetProcessingAsync(noteId, versionId, ct)))
+                await service.GetProcessingAsync(noteId, versionId, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>>()
             .Produces(401).Produces<ApiResponse<string>>(404);
 
