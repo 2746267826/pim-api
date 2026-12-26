@@ -51,7 +51,7 @@ public sealed class NoteAsrTranscriptProjectionTests
             out var issue, out _, out _, requireAdaptiveCoverage: true);
 
         Assert.Empty(sentences);
-        Assert.Contains("范围", issue, StringComparison.Ordinal);
+        Assert.Contains("覆盖缺失或无效", issue, StringComparison.Ordinal);
     }
 
     [Fact]

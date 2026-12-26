@@ -205,6 +205,11 @@ internal static class NoteAsrTranscriptProjection
         step.SpeakerManuallyModified = false;
         step.TranscriptEditSessionId = null;
         step.TranscriptEditSessionExpiresAt = null;
+        ClearPendingTranscript(step);
+    }
+
+    internal static void ClearPendingTranscript(NoteAsrStep step)
+    {
         step.PendingTranscript = null;
         step.PendingTranscriptCoverageJson = null;
         step.PendingTranscriptSentences = [];
@@ -232,6 +237,12 @@ internal static class NoteAsrTranscriptProjection
         if (step.TranscriptManuallyModified || step.TranscriptManuallyCleared ||
             step.SpeakerManuallyModified || editInProgress)
         {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                ClearPendingTranscript(step);
+                return;
+            }
+
             step.PendingTranscript = text;
             step.PendingTranscriptCoverageJson = coverageJson;
             step.PendingTranscriptSentences = Clone(Build(step, text, coverageJson, resultIdentity,

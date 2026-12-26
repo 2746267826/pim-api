@@ -1361,9 +1361,10 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
         Assert.Equal("Succeeded", segment.Status);
         Assert.Equal("adaptive", segment.ReceiptKind);
-        Assert.Contains("合成分片转写", segment.Transcript);
+        Assert.Equal("合成分片转写 2\n合成分片转写 3", segment.Transcript);
         Assert.DoesNotContain("丢弃的截断尾段", segment.Transcript);
-        Assert.Contains("30-31 | A: 合成分片转写", segment.Transcript);
+        Assert.Empty(segment.Sentences ?? []);
+        Assert.NotNull(segment.SentenceTimelineIssue);
         Assert.Equal(3, segment.Attempts.Count);
         Assert.Equal(3, segment.Attempts.Select(x => x.LogId).Distinct().Count(x => x.HasValue));
         await Run(task.TaskId);

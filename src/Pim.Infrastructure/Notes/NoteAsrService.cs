@@ -1350,7 +1350,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             if (step.NoContentMarked ||
                 step.Current.Status != "Succeeded" && step.DisplayedTranscript is null)
                 throw new DomainException(40901, "当前片段没有可设置说话人的转写");
-            NoteAsrTranscriptProjection.EnsureCurrent(step);
+            await EnsureCurrentTranscriptAsync(owner, current, step, lockedCt);
             var sentence = step.TranscriptSentences.SingleOrDefault(x => x.Id == sentenceId)
                 ?? throw new DomainException(40401, "转写句子不存在");
             if (request.RestoreModelSpeaker &&
@@ -1623,16 +1623,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             }
             else
             {
-                step.PendingTranscript = null;
-                step.PendingTranscriptCoverageJson = null;
-                step.PendingTranscriptSentences = [];
-                step.PendingTranscriptSentenceIssue = null;
-                step.PendingTranscriptResultId = null;
-                step.PendingTranscriptSourceRequestId = null;
-                step.PendingTranscriptEvidenceId = null;
-                step.PendingTranscriptLogId = null;
-                step.PendingTranscriptReceiptKind = null;
-                step.PendingTranscriptProviderHandle = null;
+                NoteAsrTranscriptProjection.ClearPendingTranscript(step);
             }
             step.LastDispositionOperationId = request.OperationId;
             current.SegmentOperations[request.OperationId] = fingerprint;
