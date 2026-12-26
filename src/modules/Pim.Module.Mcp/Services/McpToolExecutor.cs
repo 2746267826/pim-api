@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -503,6 +504,44 @@ public sealed class McpToolExecutor
                 accessToken,
                 redact: false,
                 ct);
+
+            if (currentResponse is JsonObject masterEnvelope
+                && masterEnvelope["code"] is JsonValue masterCodeValue
+                && masterCodeValue.TryGetValue<int>(out var masterCode)
+                && masterCode == 0
+                && masterEnvelope["data"] is JsonObject master
+                && DateTimeOffset.TryParse(
+                    GetString(args, "recurrenceId"),
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AllowWhiteSpaces
+                    | DateTimeStyles.AssumeUniversal
+                    | DateTimeStyles.AdjustToUniversal,
+                    out var occurrenceStart)
+                && occurrenceStart < DateTimeOffset.MaxValue)
+            {
+                var occurrenceReadSpec = new McpToolSpec
+                {
+                    Name = "get_event_occurrence_for_update",
+                    Method = "GET",
+                    Route = "/api/v1/calendar/events",
+                    QueryParams = ["start", "end", "calendarId", "page", "pageSize"],
+                };
+                var occurrenceResponse = await CallAsync(
+                    occurrenceReadSpec,
+                    new JsonObject
+                    {
+                        ["start"] = occurrenceStart.ToString("O", CultureInfo.InvariantCulture),
+                        ["end"] = occurrenceStart.AddTicks(1).ToString("O", CultureInfo.InvariantCulture),
+                        ["calendarId"] = GetString(master, "calendarId"),
+                        ["page"] = 1,
+                        ["pageSize"] = 100,
+                    },
+                    accessToken,
+                    redact: false,
+                    ct);
+                if (FindById(occurrenceResponse, eventId) is { } occurrence)
+                    currentResponse = new JsonObject { ["code"] = 0, ["data"] = occurrence };
+            }
         }
         if (currentResponse is not JsonObject envelope
             || envelope["code"] is not JsonValue codeValue

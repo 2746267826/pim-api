@@ -1036,13 +1036,15 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
-    public async Task UpdateEvent_ScopeThisFallsBackToMasterForSyntheticOccurrence()
+    public async Task UpdateEvent_ScopeThisSyntheticOccurrenceUsesExpandedSnapshot()
     {
         CreateExecutor(withWritePermission: true);
         _routes["GET /api/v1/calendar/events/occurrence-1"] = new(404,
             "{\"code\":404,\"message\":\"not found\"}");
         _routes["GET /api/v1/calendar/events/master-1"] = new(200,
             "{\"code\":0,\"data\":{\"id\":\"master-1\",\"calendarId\":\"cal-master\",\"title\":\"Master title\",\"dtStart\":\"2026-09-01T09:00:00Z\",\"dtEnd\":\"2026-09-01T10:00:00Z\",\"updatedAt\":\"2026-09-01T08:00:00Z\"}}");
+        _routes["GET /api/v1/calendar/events"] = new(200,
+            "{\"code\":0,\"data\":{\"items\":[{\"id\":\"occurrence-1\",\"calendarId\":\"cal-master\",\"title\":\"Master title\",\"dtStart\":\"2026-09-08T09:00:00Z\",\"dtEnd\":\"2026-09-08T10:00:00Z\",\"updatedAt\":\"2026-09-01T08:00:00Z\"}],\"page\":1,\"pageSize\":100,\"totalCount\":1,\"totalPages\":1}}");
         _routes["PUT /api/v1/calendar/events/occurrence-1"] = new(200, "{\"code\":0,\"data\":{}}");
 
         await CallTool("update_event", new Dictionary<string, JsonElement>
@@ -1054,10 +1056,15 @@ public sealed class McpToolExecutorTests : IDisposable
             ["title"] = Json("\"Edited occurrence\""),
         });
 
-        Assert.Equal(2, _requests.Count(request => request.Method == "GET"));
+        Assert.Equal(3, _requests.Count(request => request.Method == "GET"));
         var masterRead = Assert.Single(_requests.Where(request => request.Method == "GET"
             && request.Path == "/api/v1/calendar/events/master-1"));
         Assert.Equal("GET", masterRead.Method);
+        var occurrenceRead = Assert.Single(_requests.Where(request => request.Method == "GET"
+            && request.Path == "/api/v1/calendar/events"));
+        Assert.Contains("start=2026-09-08T09%3A00%3A00.0000000%2B00%3A00", occurrenceRead.Query);
+        Assert.Contains("end=2026-09-08T09%3A00%3A00.0000001%2B00%3A00", occurrenceRead.Query);
+        Assert.Contains("calendarId=cal-master", occurrenceRead.Query);
         var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
         Assert.Equal("/api/v1/calendar/events/occurrence-1", write.Path);
         Assert.Contains("originalEventId=master-1", write.Query);
@@ -1065,8 +1072,8 @@ public sealed class McpToolExecutorTests : IDisposable
         var body = JsonNode.Parse(write.Body!)!.AsObject();
         Assert.Equal("cal-master", (string?)body["calendarId"]);
         Assert.Equal("Edited occurrence", (string?)body["title"]);
-        Assert.Equal("2026-09-01T09:00:00Z", (string?)body["dtStart"]);
-        Assert.Equal("2026-09-01T10:00:00Z", (string?)body["dtEnd"]);
+        Assert.Equal("2026-09-08T09:00:00Z", (string?)body["dtStart"]);
+        Assert.Equal("2026-09-08T10:00:00Z", (string?)body["dtEnd"]);
         Assert.Equal("2026-09-08T09:00:00Z", ParseQuery(write.Query)["recurrenceId"]);
     }
 

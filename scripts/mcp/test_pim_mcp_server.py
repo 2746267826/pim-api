@@ -424,19 +424,25 @@ def test_update_event_series_uses_master_snapshot_and_target(monkeypatch):
     assert params["originalEventId"] == "master-1"
 
 
-def test_update_event_this_synthetic_occurrence_falls_back_to_master(monkeypatch):
+def test_update_event_this_synthetic_occurrence_uses_expanded_snapshot(monkeypatch):
     calls = []
 
     async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
         calls.append((method, path, params or {}, json_body or {}))
         if method == "GET" and path.endswith("occurrence-1"):
             return {"code": 404, "message": "not found"}
-        if method == "GET":
+        if method == "GET" and path.endswith("master-1"):
             return {"code": 0, "data": {
                 "id": "master-1", "calendarId": "cal-master", "title": "Master title",
                 "dtStart": "2026-09-01T09:00:00Z", "dtEnd": "2026-09-01T10:00:00Z",
                 "updatedAt": "2026-09-01T08:00:00Z",
             }}
+        if method == "GET":
+            return {"code": 0, "data": {"items": [{
+                "id": "occurrence-1", "calendarId": "cal-master", "title": "Master title",
+                "dtStart": "2026-09-08T09:00:00Z", "dtEnd": "2026-09-08T10:00:00Z",
+                "updatedAt": "2026-09-01T08:00:00Z",
+            }]}}
         return {"code": 0, "data": {}}
 
     monkeypatch.setattr(s, "_call_api", fake_call_api)
@@ -446,15 +452,18 @@ def test_update_event_this_synthetic_occurrence_falls_back_to_master(monkeypatch
 
     assert calls[0][1] == "/api/v1/calendar/events/occurrence-1"
     assert calls[1][1] == "/api/v1/calendar/events/master-1"
-    method, path, params, body = calls[2]
+    assert calls[2][1] == "/api/v1/calendar/events"
+    assert calls[2][2]["start"] == "2026-09-08T09:00:00Z"
+    assert calls[2][2]["calendarId"] == "cal-master"
+    method, path, params, body = calls[3]
     assert method == "PUT"
     assert path == "/api/v1/calendar/events/occurrence-1"
     assert params["originalEventId"] == "master-1"
     assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
     assert body["title"] == "Edited occurrence"
     assert body["calendarId"] == "cal-master"
-    assert body["dtStart"] == "2026-09-01T09:00:00Z"
-    assert body["dtEnd"] == "2026-09-01T10:00:00Z"
+    assert body["dtStart"] == "2026-09-08T09:00:00Z"
+    assert body["dtEnd"] == "2026-09-08T10:00:00Z"
     assert body["recurrenceId"] == "2026-09-08T09:00:00Z"
 
 

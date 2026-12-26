@@ -61,11 +61,11 @@ public sealed class McpWriteEndpointMapTests
     }
 
     [Fact]
-    public void UpdateEventScope_AllowsOnlyItsCurrentEventReadPreflight()
+    public void UpdateEventScope_AllowsCurrentEventAndOccurrenceSnapshotReads()
     {
         Assert.True(McpReadEndpointMap.IsAllowedForTool(
             "update_event", "GET", "/api/v1/calendar/events/event-id"));
-        Assert.False(McpReadEndpointMap.IsAllowedForTool(
+        Assert.True(McpReadEndpointMap.IsAllowedForTool(
             "update_event", "GET", "/api/v1/calendar/events"));
         Assert.False(McpReadEndpointMap.IsAllowedForTool(
             "update_event", "GET", "/api/v1/calendar/tasks/task-id"));

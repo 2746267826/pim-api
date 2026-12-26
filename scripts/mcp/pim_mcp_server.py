@@ -2829,6 +2829,32 @@ async def update_event(
     if (scope and scope.casefold() == "this" and originalEventId
             and isinstance(existing, dict) and existing.get("code") == 404):
         existing = await _call_api("GET", f"/api/v1/calendar/events/{originalEventId}")
+        master = existing.get("data") if isinstance(existing, dict) and existing.get("code") == 0 else None
+        if isinstance(master, dict) and recurrenceId:
+            try:
+                occurrence_start = _parse_iso8601(recurrenceId)
+            except ValueError:
+                occurrence_start = None
+            if occurrence_start is not None:
+                occurrence_end = occurrence_start + timedelta(microseconds=1)
+                query = _clean_params(
+                    start=occurrence_start.isoformat().replace("+00:00", "Z"),
+                    end=occurrence_end.isoformat().replace("+00:00", "Z"),
+                    calendarId=master.get("calendarId"),
+                    page=1,
+                    pageSize=100,
+                )
+                occurrence_response = await _call_api(
+                    "GET", "/api/v1/calendar/events", params=query)
+                page = occurrence_response.get("data") if isinstance(occurrence_response, dict) else None
+                items = page.get("items") if isinstance(page, dict) else None
+                if isinstance(items, list):
+                    occurrence = next((
+                        item for item in items
+                        if isinstance(item, dict) and str(item.get("id")) == eventId
+                    ), None)
+                    if occurrence is not None:
+                        existing = {"code": 0, "data": occurrence}
     if not isinstance(existing, dict) or existing.get("code") != 0 or not isinstance(existing.get("data"), dict):
         return existing
 

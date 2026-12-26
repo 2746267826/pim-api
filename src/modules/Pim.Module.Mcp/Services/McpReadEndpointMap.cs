@@ -37,9 +37,10 @@ public static class McpReadEndpointMap
         Add(map, "get_native_note_suggestions",
             "/api/v1/native-notes/mcp/notes/{id}/suggestions");
 
-        // update_event reads its current resource before issuing a full PUT so omitted fields
-        // remain unchanged. The write-token middleware accepts only this exact GET route.
+        // update_event reads the addressed event before a full PUT. Synthetic recurrence ids
+        // use a one-instant events query so omitted fields come from the expanded occurrence.
         Add(map, "update_event", "/api/v1/calendar/events/{id}");
+        Add(map, "update_event", "/api/v1/calendar/events");
         return map;
     }
 
@@ -52,10 +53,11 @@ public static class McpReadEndpointMap
             segment.StartsWith('{') && segment.EndsWith('}')
                 ? "[^/]+"
                 : Regex.Escape(segment))) + "$";
-        map[tool] =
-        [
-            new Regex(pattern, RegexOptions.Compiled | RegexOptions.IgnoreCase |
-                               RegexOptions.CultureInvariant)
-        ];
+        var route = new Regex(
+            pattern,
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        map[tool] = map.TryGetValue(tool, out var routes)
+            ? [.. routes, route]
+            : [route];
     }
 }
