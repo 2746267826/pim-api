@@ -329,6 +329,7 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         Assert.False(folderCall.IsError, folderCall.Payload.GetRawText());
         var folder = folderCall.Payload.GetProperty("data").GetProperty("result");
         var folderId = folder.GetProperty("folderId").GetGuid();
+        Assert.Equal(parentFolderId, folder.GetProperty("parentFolderId").GetGuid());
 
         var createRequest = new
         {
@@ -361,6 +362,9 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         Assert.Equal("# 原始正文\n\n先创建再编辑。",
             initialDetail.GetProperty("content").GetProperty("markdown").GetString());
         Assert.Equal(folderId, initialDetail.GetProperty("folder").GetProperty("folderId").GetGuid());
+        Assert.Equal(new[] { "学习资料", "课程笔记" }, initialDetail.GetProperty("folder")
+            .GetProperty("path").EnumerateArray()
+            .Select(item => item.GetProperty("name").GetString()).ToArray());
         Assert.Equal(new[] { "R05", "课堂" }, initialDetail.GetProperty("tags")
             .EnumerateArray().Select(item => item.GetProperty("name").GetString()).ToArray());
         Assert.Equal(initialVersionId, initialDetail.GetProperty("currentVersionId").GetGuid());
