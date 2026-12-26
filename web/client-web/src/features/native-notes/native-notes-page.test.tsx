@@ -12,7 +12,7 @@ import type { NativeNoteSummary, NativeNoteUploadSource } from './api'
 import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { exportAndroidNotePackage } from './material-package'
 import { readLocalNoteCache } from '@/features/search/local-note-search'
-import { listNoteDrafts, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { listNoteDrafts, loadNoteDraft, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
 
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(),
@@ -3368,11 +3368,26 @@ describe('NativeNotesPage', () => {
       noteId,
     })!
     await waitFor(() => expect(localStorage.getItem(key)).toContain('上传失败也不能丢'))
+    const storedDraft = loadNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    })
+    expect(storedDraft.status).toBe('ok')
+    if (storedDraft.status !== 'ok') throw new Error('未找到应恢复的本机提交')
+    const pendingVersionId = storedDraft.draft.pendingUpload?.versionId
+    expect(pendingVersionId).toBeTruthy()
     view.unmount()
 
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     page(`/native-notes?note=${noteId}`)
     expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('上传失败也不能丢')
+    await waitFor(() => expect(nativeApi.clone).toHaveBeenCalledOnce())
+    const retry = nativeApi.clone.mock.calls[0]![1] as { material: { versionId: string } }
+    expect(retry.material.versionId).toBe(pendingVersionId)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    await waitFor(() => expect(localStorage.getItem(key)).toBeNull())
   })
 
   it('does not automatically resume a draft paused after nine temporary failures', async () => {
@@ -3394,6 +3409,7 @@ describe('NativeNotesPage', () => {
       },
     })
 
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     page(`/native-notes?note=${noteId}`)
     expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
     expect(nativeApi.begin).not.toHaveBeenCalled()
@@ -3402,6 +3418,13 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(nativeApi.clone).toHaveBeenCalledOnce())
     const cloneBody = nativeApi.clone.mock.calls[0]![1] as { material: { versionId: string } }
     expect(cloneBody.material.versionId).toBe(pendingVersionId)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    const draftKey = noteDraftStorageKey({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    })!
+    await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
   })
 
   it('keeps the loaded editor and local draft when a version refresh fails', async () => {

@@ -670,6 +670,7 @@ function LoadedEditor({
   const [frozen, setFrozen] = useState<MaterialBundle | null>(null)
   const [progress, setProgress] = useState<MaterialUploadProgress | null>(null)
   const [busy, setBusy] = useState(false)
+  const saveInProgressRef = useRef(false)
   const [exporting, setExporting] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [error, setError] = useState('')
@@ -1499,7 +1500,7 @@ function LoadedEditor({
       : ''
 
   async function save(outcome: 'save' | 'end' = 'save', allowManualRetry = false): Promise<boolean> {
-    if (busy || continuousInkOpen || inkPending || !isCurrent) return false
+    if (busy || saveInProgressRef.current || continuousInkOpen || inkPending || !isCurrent) return false
     if (pendingUploadRef.current?.manualRetryRequired && !allowManualRetry) return false
     let saveBlocks: MaterialDraftBlock[]
     try {
@@ -1517,6 +1518,7 @@ function LoadedEditor({
     } catch {
       return false
     }
+    saveInProgressRef.current = true
     setBusy(true)
     autoSaveBlockedGenerationRef.current = null
     setError('')
@@ -1704,6 +1706,7 @@ function LoadedEditor({
       }
       return false
     } finally {
+      saveInProgressRef.current = false
       if (editorMountedRef.current && isUploadSessionActive(session)) setBusy(false)
     }
   }
