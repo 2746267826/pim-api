@@ -158,6 +158,25 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     expect(within(dialog).queryByRole('progressbar', { name: '来源容量使用比例' })).toBeNull()
   })
 
+  it('旧材料待核对时保留已用量但不报告完整余额或使用比例', async () => {
+    api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    api.storage.mockResolvedValue(storageSnapshot('builtin', {
+      usedBytes: 3 * 1024 ** 3, quotaBytes: 20 * 1024 ** 3, remainingBytes: 17 * 1024 ** 3,
+      reservedBytes: 1024, allocatableBytes: 16 * 1024 ** 3, state: 'stale',
+      verificationIssue: '旧笔记材料尚未核对',
+    }))
+
+    await openPage()
+    expect(await screen.findByText('3.00 GiB / 20.00 GiB')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
+    const dialog = screen.getByRole('dialog')
+    await userEvent.click(within(dialog).getByRole('button', { name: /内置存储/ }))
+
+    expect(within(dialog).getByText('剩余').parentElement?.textContent).toContain('待核对')
+    expect(within(dialog).getByText('可分配').parentElement?.textContent).toContain('待核对')
+    expect(within(dialog).queryByRole('progressbar', { name: '来源容量使用比例' })).toBeNull()
+  })
+
   it('容量读取失败时目录仍然可浏览', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
     api.storage.mockRejectedValue(new Error('fixture: 容量暂时不可用'))
@@ -165,13 +184,13 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     api.listItems.mockResolvedValue({ result: { items: [visible], totalCount: 1, totalPages: 1, page: 1, pageSize: 100 } })
 
     await openPage()
+    const fileList = await screen.findByRole('region', { name: '文件列表，可拖放或粘贴文件上传' })
+    expect(within(within(fileList).getByRole('table')).getByRole('button', { name: 'readme.txt' })).toBeTruthy()
 
     expect(await screen.findByText('暂无已确认数据')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
     await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
     expect(await screen.findByText(/fixture: 容量暂时不可用/)).toBeTruthy()
-    const fileList = screen.getByRole('region', { name: '文件列表，可拖放或粘贴文件上传' })
-    expect(within(within(fileList).getByRole('table')).getByRole('button', { name: 'readme.txt' })).toBeTruthy()
     expect(api.listItems).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'builtin', path: '/' }))
   })
 

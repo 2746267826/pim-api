@@ -603,9 +603,10 @@ function capacityQuota(data: Pick<StorageSnapshot, 'provider' | 'usedBytes' | 'q
     : capacityMetric(data.quotaBytes)
 }
 
-function capacityBalance(data: Pick<StorageSnapshot, 'provider' | 'usedBytes' | 'quotaBytes' | 'remainingBytes' | 'allocatableBytes' | 'verificationIssue'>, field: 'remainingBytes' | 'allocatableBytes'): string {
+function capacityBalance(data: Pick<StorageSnapshot, 'provider' | 'usedBytes' | 'quotaBytes' | 'remainingBytes' | 'allocatableBytes' | 'verificationIssue' | 'state'>, field: 'remainingBytes' | 'allocatableBytes'): string {
+  if (data.verificationIssue || data.state === 'stale' || data.state === 'incomplete' || data.state === 'error') return '待核对'
   if (data.provider === 'local' && data.usedBytes != null && data.quotaBytes == null) {
-    return data.verificationIssue ? '待核对' : '不限制'
+    return '不限制'
   }
   return capacityMetric(data[field])
 }
@@ -614,7 +615,8 @@ function capacityCount(value: number | null | undefined): string {
   return value == null ? '未知' : new Intl.NumberFormat('zh-CN').format(value)
 }
 
-function capacityPercent(used: number | null | undefined, quota: number | null | undefined): number | null {
+function capacityPercent(used: number | null | undefined, quota: number | null | undefined, verified: boolean): number | null {
+  if (!verified) return null
   if (used == null || quota == null || !Number.isFinite(used) || !Number.isFinite(quota) || quota <= 0) return null
   return Math.min(100, Math.max(0, (used / quota) * 100))
 }
@@ -637,7 +639,11 @@ function ProviderStorageSummary({ providers, currentProviderId, server, userId }
   const currentProvider = currentIndex < 0 ? undefined : providers[currentIndex]
   const currentQuery = currentIndex < 0 ? undefined : results[currentIndex]
   const currentData = currentQuery?.data
-  const currentPercent = capacityPercent(currentData?.usedBytes, currentData?.quotaBytes)
+  const currentPercent = capacityPercent(
+    currentData?.usedBytes,
+    currentData?.quotaBytes,
+    currentData?.state === 'connected' && currentData.verificationIssue == null,
+  )
   const detailIndex = providers.findIndex((source) => source.id === detailProviderId)
   const detailProvider = detailIndex < 0 ? undefined : providers[detailIndex]
   const detailQuery = detailIndex < 0 ? undefined : results[detailIndex]
@@ -732,7 +738,10 @@ function ProviderStorageSummary({ providers, currentProviderId, server, userId }
 }
 
 function StorageSnapshotDetails({ data, queryError }: { data: StorageSnapshot; queryError: unknown }) {
-  const percent = capacityPercent(data.usedBytes, data.quotaBytes)
+  const percent = capacityPercent(
+    data.usedBytes, data.quotaBytes,
+    data.state === 'connected' && data.verificationIssue == null,
+  )
   return (
     <div className="mt-3 space-y-2 text-sm">
       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -748,7 +757,7 @@ function StorageSnapshotDetails({ data, queryError }: { data: StorageSnapshot; q
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-text-3 sm:grid-cols-3">
         <div><dt>剩余</dt><dd className="tnum text-text-2">{capacityBalance(data, 'remainingBytes')}</dd></div>
         {data.reservedBytes != null && <div><dt>未收预留</dt><dd className="tnum text-text-2">{capacityMetric(data.reservedBytes)}</dd></div>}
-        {(data.allocatableBytes != null || data.provider === 'local' && data.quotaBytes == null) && <div><dt>可分配</dt><dd className="tnum text-text-2">{capacityBalance(data, 'allocatableBytes')}</dd></div>}
+        {(data.allocatableBytes != null || data.provider === 'local') && <div><dt>可分配</dt><dd className="tnum text-text-2">{capacityBalance(data, 'allocatableBytes')}</dd></div>}
         <div><dt>计量范围</dt><dd className="text-text-2">{storageScopeLabel(data.measurementScope)}</dd></div>
         <div><dt>最后成功刷新</dt><dd className="text-text-2">{data.refreshedAt ? new Date(data.refreshedAt).toLocaleString('zh-CN') : '未知'}</dd></div>
       </dl>
