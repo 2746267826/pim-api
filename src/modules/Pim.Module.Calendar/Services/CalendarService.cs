@@ -1191,13 +1191,22 @@ public class CalendarService
 
     public async Task DeleteEventAsync(Guid id, string? scope, string? recurrenceId, Guid? originalEventId, CancellationToken ct)
     {
+        var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
+        var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
         EventEntity? entity = null;
         var originalEventIdValue = originalEventId.GetValueOrDefault();
         var hasOriginal = originalEventIdValue != Guid.Empty;
-        if (hasOriginal && (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase) || string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)))
+        var syntheticScopeThis = false;
+        if (isScopeThis)
+        {
+            entity = await _db.Set<EventEntity>().IgnoreQueryFilters()
+                .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct);
+        }
+        if (entity is null && hasOriginal && (isScopeThis || isScopeSeries))
         {
             entity = await _db.Set<EventEntity>().IgnoreQueryFilters()
                 .FirstOrDefaultAsync(e => e.Id == originalEventIdValue && e.Calendar.UserId == UserId, ct);
+            syntheticScopeThis = isScopeThis && entity is not null && id != entity.Id;
         }
         entity ??= await _db.Set<EventEntity>().IgnoreQueryFilters()
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
@@ -1207,8 +1216,6 @@ public class CalendarService
 
         var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
 
-        var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
-        var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
         var operationId = Guid.NewGuid();
         var now = _timeProvider.GetUtcNow();
 
@@ -1242,18 +1249,50 @@ public class CalendarService
                 await EnsureCalendarNotOutlookBound(resolvedMaster.CalendarId);
             }
         }
-        if (entity.IsSeriesMaster && !string.IsNullOrEmpty(normalizedRecurrenceId))
-        {
-            // scope=this path will check master already, but also ensure normalized
-        }
-
         if (isScopeThis)
         {
             var recId = normalizedRecurrenceId;
-            if (string.IsNullOrEmpty(recId) && entity.IsException)
-                recId = entity.RecurrenceId;
+            if (entity.IsException)
+            {
+                if (!entity.SeriesMasterId.HasValue)
+                    throw new DomainException(02009, "例外缺少系列主事件");
 
-            if (entity.IsSeriesMaster)
+                var exceptionMaster = await _db.Set<EventEntity>()
+                    .FirstOrDefaultAsync(master => master.Id == entity.SeriesMasterId.Value
+                        && master.Calendar.UserId == UserId, ct);
+                if (exceptionMaster is null
+                    || (!exceptionMaster.IsSeriesMaster && string.IsNullOrWhiteSpace(exceptionMaster.RRule)))
+                    throw new DomainException(02009, "例外所属的系列主事件不存在或已无重复规则");
+                if (hasOriginal && originalEventIdValue != exceptionMaster.Id)
+                    throw new DomainException(02009, "发生项与指定系列主事件不匹配");
+                if (!string.IsNullOrWhiteSpace(recId)
+                    && !string.Equals(
+                        RecurrenceService.StoredRecurrenceKey(recId),
+                        RecurrenceService.StoredRecurrenceKey(entity.RecurrenceId),
+                        StringComparison.Ordinal))
+                    throw new DomainException(02009, "例外 RecurrenceId 与目标不一致");
+
+                recId = entity.RecurrenceId;
+                if (ResolveSeriesOccurrence(exceptionMaster, recId) is null)
+                    throw new DomainException(02009, "例外不属于当前有效的重复系列");
+            }
+            else if (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule))
+            {
+                if (hasOriginal && originalEventIdValue != entity.Id)
+                    throw new DomainException(02009, "发生项与指定系列主事件不匹配");
+                if (string.IsNullOrWhiteSpace(recId))
+                    throw new DomainException(02009, "删除单次需指定 RecurrenceId");
+
+                var occurrence = ResolveSeriesOccurrence(entity, recId);
+                if (occurrence is null || (syntheticScopeThis && occurrence.OccurrenceId != id))
+                    throw new DomainException(02009, "单次删除目标不属于指定系列或重复时间无效");
+            }
+            else if (hasOriginal)
+            {
+                throw new DomainException(02009, "originalEventId 必须指向匹配的重复系列主事件");
+            }
+
+            if (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule))
             {
                 if (string.IsNullOrEmpty(recId))
                     throw new DomainException(02009, "删除单次需指定 RecurrenceId");

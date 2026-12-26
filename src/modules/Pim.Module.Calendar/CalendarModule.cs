@@ -814,6 +814,10 @@ public class CalendarModule : IModule
                     UserMessage: "已删除。",
                     NoChangesApplied: false)));
             }
+            catch (DbUpdateConcurrencyException)
+            {
+                return Results.Conflict(ApiResponse<OutlookWriteResult>.Error(02098, "日程已在读取后发生变化，请刷新后重试。"));
+            }
             catch (DomainException ex)
             {
                 return MapOutlookValidationError(ex, operationId);

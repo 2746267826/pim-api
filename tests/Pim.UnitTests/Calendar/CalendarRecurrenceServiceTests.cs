@@ -284,14 +284,143 @@ public class CalendarRecurrenceServiceTests
         var ex = await svc.CreateEventAsync(new CreateEventRequest(
             cal.Id, "Ex", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
             IsException: true, SeriesMasterId: master.Id, RecurrenceId: recId), default);
-        var masterVersionBeforeCancel = master.UpdatedAt;
+        var masterVersionBeforeCancel = await db.Set<EventEntity>()
+            .Where(item => item.Id == master.Id).Select(item => item.UpdatedAt).SingleAsync();
 
-        await svc.DeleteEventAsync(master.Id, "this", recId, default);
+        await svc.DeleteEventAsync(ex.Id, "this", recId, master.Id, default);
         var updatedEx = await db.Set<EventEntity>().FirstAsync(e => e.Id == ex.Id);
         Assert.Equal("CANCELLED", updatedEx.Status);
         var masterVersionAfterCancel = await db.Set<EventEntity>()
             .Where(e => e.Id == master.Id).Select(e => e.UpdatedAt).SingleAsync();
         Assert.True(masterVersionAfterCancel > masterVersionBeforeCancel);
+    }
+
+    [Fact]
+    public async Task DeleteScopeThis_StoredException_RejectsDifferentOriginalMaster()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var firstMaster = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "First weekly series", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var secondMaster = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Second weekly series", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var recurrenceId = D(2026, 1, 12).ToString("O");
+        var exception = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Stored exception", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: firstMaster.Id, RecurrenceId: recurrenceId), default);
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.DeleteEventAsync(
+            exception.Id, "this", recurrenceId, secondMaster.Id, default));
+        await Assert.ThrowsAsync<DomainException>(() => svc.DeleteEventAsync(
+            exception.Id, "this", D(2026, 1, 19).ToString("O"), firstMaster.Id, default));
+
+        Assert.Equal("CONFIRMED", (await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id)).Status);
+        Assert.Empty(await db.Set<EventEntity>().Where(item => item.IsException && item.SeriesMasterId == secondMaster.Id).ToListAsync());
+    }
+
+    [Fact]
+    public async Task DeleteScopeThis_StoredException_RejectsRecurrenceOutsideCurrentRule()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly series", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
+        var outsideRuleOccurrence = D(2026, 1, 19);
+        var recurrenceId = outsideRuleOccurrence.ToString("O");
+        var exception = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Stale exception", null, null, outsideRuleOccurrence.AddHours(1), outsideRuleOccurrence.AddHours(2), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recurrenceId), default);
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.DeleteEventAsync(
+            exception.Id, "this", recurrenceId, master.Id, default));
+
+        Assert.Equal("CONFIRMED", (await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id)).Status);
+    }
+
+    [Fact]
+    public async Task DeleteScopeThis_SyntheticOccurrence_RejectsWrongMasterAndOutOfRuleRecurrence()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var firstMaster = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "First weekly series", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
+        var secondMaster = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Second weekly series", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
+        var inRuleOccurrence = D(2026, 1, 12);
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(firstMaster.Id, inRuleOccurrence);
+        var inRuleRecurrenceId = inRuleOccurrence.ToString("O");
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.DeleteEventAsync(
+            syntheticId, "this", inRuleRecurrenceId, secondMaster.Id, default));
+
+        var outsideRuleOccurrence = D(2026, 1, 19);
+        await Assert.ThrowsAsync<DomainException>(() => svc.DeleteEventAsync(
+            firstMaster.Id, "this", outsideRuleOccurrence.ToString("O"), firstMaster.Id, default));
+
+        Assert.Empty(await db.Set<EventEntity>().Where(item => item.IsException).ToListAsync());
+        Assert.Null((await db.Set<EventEntity>().SingleAsync(item => item.Id == firstMaster.Id)).DeletedAt);
+    }
+
+    [Fact]
+    public async Task DeleteException_ConcurrentSeriesVersionChangeRejectsStaleSave()
+    {
+        var databaseName = $"cal-rec-{Guid.NewGuid()}";
+        Guid masterId;
+        Guid exceptionId;
+        Guid calendarId;
+        string recurrenceId;
+        DateTimeOffset seriesVersion;
+
+        await using (var setupDb = CreateDb(databaseName))
+        {
+            var calendar = SeedCal(setupDb);
+            await setupDb.SaveChangesAsync();
+            var setupService = Svc(setupDb);
+            var master = await setupService.CreateEventAsync(new CreateEventRequest(
+                calendar.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+            var occurrence = D(2026, 1, 12);
+            recurrenceId = occurrence.ToString("O");
+            var exception = await setupService.CreateEventAsync(new CreateEventRequest(
+                calendar.Id, "Occurrence", null, null, occurrence.AddHours(1), occurrence.AddHours(2), null,
+                IsException: true, SeriesMasterId: master.Id, RecurrenceId: recurrenceId), default);
+            masterId = master.Id;
+            exceptionId = exception.Id;
+            calendarId = calendar.Id;
+            seriesVersion = await setupDb.Set<EventEntity>()
+                .Where(item => item.Id == masterId)
+                .Select(item => item.UpdatedAt)
+                .SingleAsync();
+        }
+
+        await using var deleteDb = CreateDb(databaseName);
+        await deleteDb.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
+        var staleException = await deleteDb.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId);
+        var deleteService = Svc(deleteDb);
+
+        await using (var updateDb = CreateDb(databaseName))
+        {
+            var currentException = await updateDb.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId);
+            await Svc(updateDb).UpdateEventAsync(
+                exceptionId,
+                new UpdateEventRequest(
+                    calendarId, "Updated before stale delete", currentException.Description, currentException.Location,
+                    currentException.DtStart, currentException.DtEnd, null, RecurrenceId: recurrenceId),
+                "this", masterId, seriesVersion, default);
+        }
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => deleteService.DeleteEventAsync(
+            staleException.Id, "this", recurrenceId, masterId, default));
+
+        await using var verifyDb = CreateDb(databaseName);
+        var persisted = await verifyDb.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId);
+        Assert.Equal("Updated before stale delete", persisted.Title);
+        Assert.Equal("CONFIRMED", persisted.Status);
     }
 
     [Fact]
@@ -308,7 +437,8 @@ public class CalendarRecurrenceServiceTests
         var exception = await svc.CreateEventAsync(new CreateEventRequest(
             cal.Id, "Ex", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
             IsException: true, SeriesMasterId: master.Id, RecurrenceId: recId), default);
-        var masterVersionBeforeDelete = master.UpdatedAt;
+        var masterVersionBeforeDelete = await db.Set<EventEntity>()
+            .Where(item => item.Id == master.Id).Select(item => item.UpdatedAt).SingleAsync();
 
         await svc.DeleteEventAsync(exception.Id, default);
 
