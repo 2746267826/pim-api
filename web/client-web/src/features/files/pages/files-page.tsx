@@ -32,7 +32,6 @@ import {
   useFileItems,
   useFileMutations,
   useFileSearch,
-  filesKeys,
   storageSnapshotQuery,
   useProviders,
   useSyncStatus,
@@ -765,7 +764,7 @@ function StorageSnapshotDetails({ data, queryError }: { data: StorageSnapshot; q
       {data.trashBytes != null && <p className="text-xs text-text-3">回收站 {capacityMetric(data.trashBytes)}</p>}
       {data.overLimitBytes != null && data.overLimitBytes > 0 &&
         <p role="status" className="text-xs text-crit">已超出 {capacityMetric(data.overLimitBytes)}</p>}
-      {(data.verificationIssue || queryError) && (
+      {(data.verificationIssue != null || queryError != null) && (
         <p role="status" className="text-xs text-warn">
           {data.verificationIssue ?? (queryError instanceof Error ? queryError.message : '容量刷新失败，保留本机上次确认数据。')}
         </p>
