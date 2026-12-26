@@ -22,6 +22,7 @@ import { extractJsonValue } from './raw-json'
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(), notes: vi.fn(), directory: vi.fn(), folders: vi.fn(), tags: vi.fn(),
   current: vi.fn(), versions: vi.fn(), version: vi.fn(),
+  recordingMarkers: vi.fn(),
   begin: vi.fn(), clone: vi.fn(), uploadPart: vi.fn(), complete: vi.fn(), promote: vi.fn(),
   fileBytes: vi.fn(), downloadBundle: vi.fn(),
 }))
@@ -177,6 +178,9 @@ describe('Android golden consumer canonical native-note reading', () => {
     nativeApi.current.mockResolvedValue(material)
     nativeApi.versions.mockResolvedValue([material.upload])
     nativeApi.version.mockResolvedValue(material)
+    nativeApi.recordingMarkers.mockResolvedValue({
+      noteId, recordingId: '', sampleRateHz: 16_000, items: [],
+    })
     nativeApi.fileBytes.mockImplementation(async (_sourceVersionId: string, index: number) => {
       const file = files[index]
       if (!file || (file.kind !== 'Photo' && file.kind !== 'InkPreview')) throw new Error(`unexpected canonical material read ${file?.path ?? index}`)
@@ -255,7 +259,10 @@ describe('Android golden consumer canonical native-note reading', () => {
     expect(request.expectedCurrentVersionId).toBe(versionId)
     expect(request.material.baseVersionId).toBe(versionId)
     const nextInput = JSON.parse(request.material.inputJson) as GoldenInput
-    expect(nextInput.recordings).toEqual(fixture.input.recordings)
+    expect(nextInput.recordings).toEqual(fixture.input.recordings.map((recording) => ({
+      ...(recording as Record<string, unknown>),
+      markers: [],
+    })))
     expect(nextInput.note.blocks.map((block) => block.id)).toEqual(fixture.input.note.blocks.map((block) => block.id))
     const expectedPhoto = fixture.input.note.blocks.find((block) => block.kind === 'photo')!
     expect(nextInput.note.blocks.find((block) => block.kind === 'photo')).toMatchObject({

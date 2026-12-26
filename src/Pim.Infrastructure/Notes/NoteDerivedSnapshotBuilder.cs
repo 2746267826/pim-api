@@ -121,6 +121,18 @@ public sealed class NoteDerivedSnapshotBuilder(
                 imageBlocks[path]));
 
         var recordings = input.GetProperty("recordings").GetArrayLength();
+        var recordingMarkers = new List<NoteDerivedRecordingMarkerInput>();
+        foreach (var recording in input.GetProperty("recordings").EnumerateArray())
+        {
+            if (!recording.TryGetProperty("markers", out var markers) ||
+                markers.ValueKind != JsonValueKind.Array)
+                continue;
+
+            var recordingId = recording.GetProperty("id").GetGuid();
+            foreach (var marker in markers.EnumerateArray())
+                recordingMarkers.Add(new(recordingId, marker.GetProperty("offsetSamples").GetInt64(),
+                    marker.GetProperty("text").GetString() ?? string.Empty));
+        }
         var audio = new List<NoteDerivedAudioInput>();
         NoteAsrState? persistedAsr = null;
         if (allowAudioContext && recordings > 0 && asrTaskId is { } audioTaskId)
@@ -324,7 +336,7 @@ public sealed class NoteDerivedSnapshotBuilder(
         var snapshot = new NoteDerivedInputSnapshot(owner, version.Upload.NoteId,
             version.Upload.VersionId, asrTaskId,
             asrRevision, inputSha, manifestSha, noteTitle, noteMarkdown, textBlocks, transcripts,
-            images, issues) { Audio = audio };
+            images, issues) { Audio = audio, RecordingMarkers = recordingMarkers };
         return new(snapshot, awaitingAsr);
     }
 

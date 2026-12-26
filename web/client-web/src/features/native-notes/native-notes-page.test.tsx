@@ -49,6 +49,10 @@ const nativeApi = vi.hoisted(() => ({
   resolveConflict: vi.fn(),
   fileBytes: vi.fn(),
   downloadBundle: vi.fn(),
+  recordingMarkers: vi.fn(),
+  createRecordingMarker: vi.fn(),
+  updateRecordingMarker: vi.fn(),
+  deleteRecordingMarker: vi.fn(),
 }))
 const quickApi = vi.hoisted(() => ({
   list: vi.fn(),
@@ -478,6 +482,15 @@ beforeEach(() => {
     folderPath: folderId ? [{ folderId, name: '目标' }] : [],
   }))
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
+  nativeApi.recordingMarkers.mockImplementation(async (id: string, recordingId: string) => ({
+    noteId: id,
+    recordingId,
+    sampleRateHz: 16_000,
+    items: [],
+  }))
+  nativeApi.createRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记'))
+  nativeApi.updateRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记'))
+  nativeApi.deleteRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记'))
   nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
   nativeApi.asrTasks.mockResolvedValue([])
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))

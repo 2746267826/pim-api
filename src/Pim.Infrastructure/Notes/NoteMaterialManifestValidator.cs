@@ -67,6 +67,26 @@ internal static partial class NoteMaterialManifestValidator
                     var path = $"assets/{assetId:D}.{extension}";
                     Require(expected.TryAdd(path, new("Photo", String(block, "sha256"), BlockId: blockId.ToString("D"))),
                         "原稿包含重复附件路径");
+                    var hasOriginalAssetId = block.TryGetProperty("originalAssetId", out _);
+                    var hasOriginalMimeType = block.TryGetProperty("originalMimeType", out _);
+                    var hasOriginalSha256 = block.TryGetProperty("originalSha256", out _);
+                    var hasPhotoOriginal = hasOriginalAssetId || hasOriginalMimeType || hasOriginalSha256;
+                    Require(!hasPhotoOriginal || hasOriginalAssetId && hasOriginalMimeType && hasOriginalSha256,
+                        "照片原图元数据必须完整");
+                    if (hasPhotoOriginal)
+                    {
+                        var originalAssetId = Id(block, "originalAssetId");
+                        var originalExtension = String(block, "originalMimeType") switch
+                        {
+                            "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                            _ => throw Invalid("照片原图格式不受支持")
+                        };
+                        var originalSha256 = String(block, "originalSha256");
+                        Require(IsDigest(originalSha256), "照片原图摘要无效");
+                        var originalPath = $"originals/{originalAssetId:D}.{originalExtension}";
+                        Require(expected.TryAdd(originalPath, new("PhotoOriginal", originalSha256,
+                            BlockId: blockId.ToString("D"))), "原稿包含重复原图路径");
+                    }
                     if (placement == "inline") markdown.Add($"![照片]({path})");
                     continue;
                 }
@@ -87,6 +107,7 @@ internal static partial class NoteMaterialManifestValidator
             var exportedMarkdown = string.Join("\n\n", markdown);
             expected["document.md"] = new("Markdown", Hash(exportedMarkdown), SizeBytes: Encoding.UTF8.GetByteCount(exportedMarkdown));
             var recordings = new HashSet<Guid>();
+            var markerIds = new HashSet<Guid>();
             foreach (var recording in input.GetProperty("recordings").EnumerateArray())
             {
                 var recordingId = Id(recording, "id");
@@ -140,6 +161,7 @@ internal static partial class NoteMaterialManifestValidator
                     recordingSampleOffset = checked(recordingSampleOffset + count);
                 }
                 Require(samples > 0, "录音没有有效音频");
+                ValidateRecordingMarkers(recording, samples, markerIds);
             }
             Require(audioBlockRecordings.All(reference => recordings.Contains(reference.RecordingId)),
                 "录音块引用的录音不存在");
@@ -164,7 +186,8 @@ internal static partial class NoteMaterialManifestValidator
                         audioFormat == NoteAudioFormat.Wav
                             ? "录音 WAV 大小与样本数不一致"
                             : "录音 Opus 文件大小无效或超过 64 MiB");
-                if (source.Kind == "Photo") Require(size is > 0 and <= 32 * 1024 * 1024, "照片大小无效或超过 32 MB");
+                if (source.Kind is "Photo" or "PhotoOriginal")
+                    Require(size is > 0 and <= 32 * 1024 * 1024, "照片大小无效或超过 32 MB");
                 if (source.Kind == "InkPreview") Require(size is > 0 and <= 40 * 1024 * 1024, "手写预览图大小无效或超过 40 MB");
                 total = checked(total + size);
                 Require(total <= options.MaxVersionBytes, "本次材料超过服务器单版本容量上限");
@@ -192,6 +215,29 @@ internal static partial class NoteMaterialManifestValidator
         return value;
     }
     private static string? OptionalString(JsonElement node, string key) => node.TryGetProperty(key, out var item) && item.ValueKind != JsonValueKind.Null ? item.GetString() : null;
+    private static void ValidateRecordingMarkers(JsonElement recording, long totalSamples,
+        HashSet<Guid> markerIds)
+    {
+        if (!recording.TryGetProperty("markers", out var markers) ||
+            markers.ValueKind == JsonValueKind.Null) return;
+        Require(markers.ValueKind == JsonValueKind.Array && markers.GetArrayLength() <= 10_000,
+            "录音标记列表无效或超过上限");
+        foreach (var marker in markers.EnumerateArray())
+        {
+            Require(marker.ValueKind == JsonValueKind.Object, "录音标记结构无效");
+            var id = Id(marker, "id");
+            var offset = Long(marker, "offsetSamples");
+            var text = String(marker, "text");
+            Require(markerIds.Add(id) && offset >= 0 && offset <= totalSamples,
+                "录音标记位置或标识无效");
+            Require(text.Length is > 0 and <= 2_000 &&
+                !text.Any(character => char.IsControl(character) && character is not '\r' and not '\n' and not '\t'),
+                "录音标记文字无效");
+            Require(Long(marker, "createdAtMillis") is >= 0 and <= 253_402_300_799_999L &&
+                Long(marker, "updatedAtMillis") is >= 0 and <= 253_402_300_799_999L,
+                "录音标记时间无效");
+        }
+    }
     private static NoteRecordingAudioMetadata ReadAudioMetadata(JsonElement chunk, NoteAudioFormat format,
         long expectedSampleOffset, long samples)
     {

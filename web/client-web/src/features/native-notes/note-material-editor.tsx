@@ -22,6 +22,7 @@ import { cacheNoteContent, cacheNoteTranscript } from '@/features/search/local-n
 import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
 import { ContinuousMaterialEditor, type ContinuousMaterialEditorHandle } from './continuous-material-editor'
+import { RecordingMarkersPanel } from './recording-markers-panel'
 import { exportAndroidNotePackage } from './material-package'
 import { NoteExportDialog } from './note-export-dialog'
 import {
@@ -603,6 +604,11 @@ function LoadedEditor({
   const recordEdit = useCallback(() => {
     editGenerationRef.current += 1
   }, [])
+  const onRecordingMarkersChange = useCallback(() => {
+    recordEdit()
+    setDirty(true)
+    setTextDirty(true)
+  }, [recordEdit])
   const editable = !exporting && isCurrent && (!frozen || busy)
   const titleRef = useRef<HTMLInputElement>(null)
   const editorSurfaceRef = useRef<HTMLDivElement>(null)
@@ -1400,6 +1406,24 @@ function LoadedEditor({
     try {
       let batch = frozen
       if (!batch) {
+        const recordingsWithMarkers = await Promise.all(preservedRecordings.map(async (value) => {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+          const recording = value as Record<string, unknown>
+          const recordingId = typeof recording.id === 'string' ? recording.id : ''
+          if (!recordingId) return value
+          const response = await api.recordingMarkers(noteId, recordingId, session.controller.signal)
+          assertUploadSessionActive(session)
+          return {
+            ...recording,
+            markers: response.items.map((marker) => ({
+              id: marker.id,
+              offsetSamples: marker.offsetSamples,
+              text: marker.text,
+              createdAtMillis: marker.createdAtMillis,
+              updatedAtMillis: marker.updatedAtMillis,
+            })),
+          }
+        }))
         batch = await buildMaterialBundle({
           versionId,
           noteId,
@@ -1410,8 +1434,8 @@ function LoadedEditor({
           noteUpdatedAtMillis: savedAt,
           createdAtMillis: savedAt,
           blocks: saveBlocks,
-          recordings: preservedRecordings,
-          preservedRecordings,
+          recordings: recordingsWithMarkers,
+          preservedRecordings: recordingsWithMarkers,
           preservedFiles,
           preserveSourceFiles: Boolean(baseVersionId),
           sourceInputJson,
@@ -1855,6 +1879,15 @@ function LoadedEditor({
           }}
           onError={setError}
         />
+        {baseVersionId && <RecordingMarkersPanel
+          noteId={noteId}
+          versionId={baseVersionId}
+          recordings={preservedRecordings}
+          api={api}
+          serverBinding={serverBinding}
+          editable={editable && !busy}
+          onMarkersChange={onRecordingMarkersChange}
+        />}
       </div>
 
       <section className="space-y-3 rounded-card border border-border bg-surface p-4" aria-labelledby="note-save-heading">

@@ -5,7 +5,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v3";
+    internal const string PlanVersion = "note-derived-v4";
     internal const int MaxImages = 32;
     internal const int MaxImagesPerVisionCall = 4;
     internal const int MaxImageBytes = 4 * 1024 * 1024;
@@ -44,6 +44,11 @@ internal sealed record NoteDerivedTranscriptInput(
     long RecordingOffsetSamples = 0,
     long TimelineOffsetSamples = 0,
     IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null);
+
+internal sealed record NoteDerivedRecordingMarkerInput(
+    Guid RecordingId,
+    long OffsetSamples,
+    string Text);
 
 internal sealed record NoteDerivedImageInput(
     int Ordinal,
@@ -88,6 +93,7 @@ internal sealed record NoteDerivedInputSnapshot(
     IReadOnlyList<NoteDerivedIssueDto> Issues)
 {
     public IReadOnlyList<NoteDerivedAudioInput> Audio { get; init; } = [];
+    public IReadOnlyList<NoteDerivedRecordingMarkerInput> RecordingMarkers { get; init; } = [];
 }
 
 internal sealed record NoteDerivedPlanStep(

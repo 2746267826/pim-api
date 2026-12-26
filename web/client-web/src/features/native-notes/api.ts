@@ -88,6 +88,27 @@ export type NoteAsrSegments = components['schemas']['NoteAsrSegmentsDto']
 export type NoteLibrarySource = NativeNoteSummary
 export type NoteLibrarySources = NativeNotePage
 export type NoteMaterialLimits = components['schemas']['NoteMaterialUploadLimitsDto']
+export interface NativeNoteRecordingLease {
+  noteId: string
+  sessionId: string
+  active: boolean
+  deviceName: string | null
+}
+export interface NativeNoteRecordingMarker {
+  id: string
+  noteId: string
+  recordingId: string
+  offsetSamples: number
+  text: string
+  createdAtMillis: number
+  updatedAtMillis: number
+}
+export interface NativeNoteRecordingMarkers {
+  noteId: string
+  recordingId: string
+  sampleRateHz: number
+  items: NativeNoteRecordingMarker[]
+}
 type BundlePath = paths['/api/v1/native-notes/versions/{versionId}/bundle']['get']['parameters']['path']
 type BundleContentType = keyof paths['/api/v1/native-notes/versions/{versionId}/bundle']['get']['responses'][200]['content']
 
@@ -325,6 +346,44 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           `/api/v1/native-notes/${encodeURIComponent(noteId)}/current`,
           options,
         )),
+
+    recordingLease: (
+      noteId: string,
+      body: { sessionId: string; active: boolean; deviceName?: string },
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPut<NativeNoteRecordingLease>(
+      '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/recording-lease', body, options,
+    )),
+
+    recordingMarkers: (noteId: string, recordingId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteRecordingMarkers>(
+        '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/recordings/' +
+          encodeURIComponent(recordingId) + '/markers', options,
+      )),
+
+    createRecordingMarker: (
+      noteId: string, recordingId: string,
+      body: { sessionId: string; offsetSamples: number; text: string },
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPost<NativeNoteRecordingMarker>(
+      '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/recordings/' +
+        encodeURIComponent(recordingId) + '/markers', body, options,
+    )),
+
+    updateRecordingMarker: (
+      noteId: string, recordingId: string, markerId: string, text: string, signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPut<NativeNoteRecordingMarker>(
+      '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/recordings/' +
+        encodeURIComponent(recordingId) + '/markers/' + encodeURIComponent(markerId),
+      { text }, options,
+    )),
+
+    deleteRecordingMarker: (
+      noteId: string, recordingId: string, markerId: string, signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiDelete<NativeNoteRecordingMarker>(
+      '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/recordings/' +
+        encodeURIComponent(recordingId) + '/markers/' + encodeURIComponent(markerId), options,
+    )),
 
     processingStatus: (noteId: string, versionId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>
