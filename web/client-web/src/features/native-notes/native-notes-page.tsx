@@ -917,7 +917,7 @@ function Workspace({
     const query = search.trim()
     if (searchScope && !query) return
     const request: NativeNoteBulkScopeRequest = searchScope
-      ? { scope: 'search', q: query, match: 'all' }
+      ? { scope: 'search', q: query, match: 'all', noteFields: DEFAULT_NATIVE_NOTE_SEARCH_FIELDS }
       : showingFavorites
         ? { scope: 'favorites' }
         : currentTagId
@@ -2735,6 +2735,8 @@ function favoriteSourceStorageKey(ownerId: string, serverBinding: string) {
 function bulkWorkspaceStorageKey(ownerId: string, serverBinding: string) {
   return 'pim:native-notes:bulk-workspace:' + ownerId + ':' + serverBinding
 }
+
+const DEFAULT_NATIVE_NOTE_SEARCH_FIELDS = 'title,body,transcript,summary,overview,tags'
 
 function readBulkWorkspaceState(key: string): {
   selection: BulkSelectionItem[]
