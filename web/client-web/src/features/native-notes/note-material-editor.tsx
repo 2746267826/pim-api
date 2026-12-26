@@ -1732,7 +1732,11 @@ function LoadedEditor({
     const generation = editGenerationRef.current
     const delayMs = restoredDraftSync ? 0 : 900
     const timer = window.setTimeout(() => {
-      if (generation === editGenerationRef.current) void saveRef.current?.()
+      // Re-check at execution time because an earlier auto-save may have finished since scheduling.
+      if (generation === editGenerationRef.current &&
+          autoSaveBlockedGenerationRef.current !== generation) {
+        void saveRef.current?.()
+      }
     }, delayMs)
     return () => window.clearTimeout(timer)
   }, [
