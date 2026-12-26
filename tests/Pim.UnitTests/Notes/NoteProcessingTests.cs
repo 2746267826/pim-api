@@ -64,7 +64,40 @@ public sealed class NoteProcessingFixture : IDisposable
             CancellationToken cancellationToken)
         {
             var call = Interlocked.Increment(ref _calls);
-            _ = await request.Content!.ReadAsStringAsync(cancellationToken);
+            var requestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+            using var document = JsonDocument.Parse(requestBody);
+            var messages = document.RootElement.GetProperty("messages");
+            var content = messages[messages.GetArrayLength() - 1].GetProperty("content");
+            var prompt = content.ValueKind == JsonValueKind.String
+                ? content.GetString() ?? string.Empty
+                : content.ValueKind == JsonValueKind.Array
+                    ? string.Join("\n", content.EnumerateArray()
+                        .Where(part => part.TryGetProperty("text", out _))
+                        .Select(part => part.GetProperty("text").GetString()))
+                    : string.Empty;
+            var output = prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal)
+                ? JsonSerializer.Serialize(new
+                {
+                    headline = "合成概览",
+                    introduction = "来自固定材料与合成 ASR 的完整结果。",
+                    modules = new[]
+                    {
+                        new
+                        {
+                            kind = "text",
+                            title = "来源核对",
+                            contentMarkdown = "固定材料和转写已整理。"
+                        }
+                    },
+                    recommendations = Array.Empty<object>()
+                })
+                : JsonSerializer.Serialize(new
+                {
+                    title = "合成整理",
+                    tags = Array.Empty<string>(),
+                    summaryMarkdown = "## 合成整理\n\n来自固定材料与合成 ASR 的完整结果。",
+                    recommendations = Array.Empty<object>()
+                });
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new
@@ -82,7 +115,7 @@ public sealed class NoteProcessingFixture : IDisposable
                             message = new
                             {
                                 role = "assistant",
-                                content = "## 合成整理\n\n来自固定材料与合成 ASR 的完整结果。"
+                                content = output
                             }
                         }
                     },

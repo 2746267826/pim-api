@@ -13,6 +13,8 @@ public sealed partial class NoteMaterialUploadStore
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         RequireActive(ledger, noteId, "读取整理方式");
+        _ = Current(ledger, noteId)
+            ?? throw new DomainException(40401, "当前完整笔记不存在");
         return ledger.OrganizationPreferences.TryGetValue(Key(noteId), out var stored)
             ? new(stored.Revision, stored.Mode, stored.Instruction)
             : new(Guid.Empty, NoteOrganizationMode.Auto, string.Empty);
@@ -32,6 +34,8 @@ public sealed partial class NoteMaterialUploadStore
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         RequireActive(ledger, noteId, "保存整理方式");
+        _ = Current(ledger, noteId)
+            ?? throw new DomainException(40401, "当前完整笔记不存在");
         if (IsInDeletedFolder(ledger, noteId))
             throw new DomainException(40901, "笔记所在文件夹正在回收，请稍后再保存整理方式");
         var noteKey = Key(noteId);

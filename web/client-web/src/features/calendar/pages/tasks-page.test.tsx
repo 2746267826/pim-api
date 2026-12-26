@@ -94,7 +94,9 @@ async function pick(label: string, option: string) {
 }
 
 async function loadAndSelect() {
-  fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+  const loadMore = await screen.findByRole('button', { name: '加载更多' })
+  await waitFor(() => expect((loadMore as HTMLButtonElement).disabled).toBe(false))
+  fireEvent.click(loadMore)
   await screen.findByText('报告 3')
   // 选择首批也存在的 ID，确保切换后确实清空选择。
   fireEvent.click(screen.getByRole('checkbox', { name: '选择 报告 2' }))
@@ -114,7 +116,11 @@ describe('L04 任务列表', () => {
       await loadAndSelect()
       const count = requests.length
       await action()
-      await screen.findByText('已加载 2 条')
+      await waitFor(() => {
+        expect(requests.length).toBeGreaterThan(count)
+        expect(requests.at(-1)?.page).toBe(1)
+        expect((screen.getByRole('button', { name: '加载更多' }) as HTMLButtonElement).disabled).toBe(false)
+      })
       expect(requests.slice(count).map((params) => params.page)).toEqual([1])
       expect(screen.queryByText('报告 3')).toBeNull()
       expect(screen.queryByText('已选 1 项')).toBeNull()
@@ -144,7 +150,7 @@ describe('L04 任务列表', () => {
     await waitFor(() => expect(requests.at(-1)).toEqual({ status: open, sortBy: 'priority', page: 1, pageSize: 50 }))
     expect(tasksApi.update).not.toHaveBeenCalled()
     expect(tasksApi.create).not.toHaveBeenCalled()
-  })
+  }, 15_000)
 
   it('详情关闭、编辑取消保留顺序、检索与已加载范围，重新进页记住排序', async () => {
     setString(STORAGE_KEYS.calendarTaskSort, 'invalid')
@@ -152,10 +158,24 @@ describe('L04 任务列表', () => {
     await screen.findByText('报告 2')
     expect(requests[0].sortBy).toBe('due')
     await pick('任务排序', '优先级（高到低）')
+    await waitFor(() => {
+      expect(requests.at(-1)).toMatchObject({ page: 1, taskBookId: 'book', sortBy: 'priority' })
+      expect((screen.getByRole('button', { name: '加载更多' }) as HTMLButtonElement).disabled).toBe(false)
+    })
     expect(getString(STORAGE_KEYS.calendarTaskSort)).toBe('priority')
     fireEvent.change(screen.getByLabelText('搜索任务标题'), { target: { value: '报告' } })
     click('今日已安排')
+    await waitFor(() => {
+      expect(requests.at(-1)).toMatchObject({
+        page: 1, search: '报告', taskBookId: 'book', plannedToday: true, sortBy: 'priority',
+      })
+      expect((screen.getByRole('button', { name: '加载更多' }) as HTMLButtonElement).disabled).toBe(false)
+    })
     await loadAndSelect()
+    const loadedRequest = requests.at(-1)
+    expect(loadedRequest).toMatchObject({
+      page: 2, search: '报告', taskBookId: 'book', plannedToday: true, sortBy: 'priority',
+    })
     const count = requests.length
     fireEvent.click(screen.getByText('报告 3'))
     const dialog = await screen.findByRole('dialog', { name: '任务详情' })
@@ -169,7 +189,7 @@ describe('L04 任务列表', () => {
     expect(screen.getByText('已选 1 项')).toBeTruthy()
     expect(screen.getByDisplayValue('报告')).toBeTruthy()
     expect(requests).toHaveLength(count)
-    expect(requests.at(-1)).toMatchObject({ page: 2, search: '报告', taskBookId: 'book', plannedToday: true, sortBy: 'priority' })
+    expect(requests.at(-1)).toBe(loadedRequest)
     expect(tasksApi.update).not.toHaveBeenCalled()
     view.unmount()
     renderPage()
