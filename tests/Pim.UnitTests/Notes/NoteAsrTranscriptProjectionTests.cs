@@ -14,7 +14,7 @@ public sealed class NoteAsrTranscriptProjectionTests
         const string transcript = "0-0.5 | A: first half\n0.5-1 | A: second half";
         var coverage = "{\"recordFormat\":\"adaptive-transcription-v1\",\"children\":[" +
             $"{{\"requestId\":\"{firstRequest:D}\",\"offsetSamples\":0,\"samples\":8000}}," +
-            $"{{\"requestId\":\"{secondRequest:D}\",\"offsetSamples\":8000,\"samples\":8000}}]}";
+            $"{{\"requestId\":\"{secondRequest:D}\",\"offsetSamples\":8000,\"samples\":8000}}]}}";
 
         var sentences = NoteAsrTranscriptProjection.Build(CreateStep(16_000), transcript, coverage,
             Guid.NewGuid(), null, out var issue, out _, out _, requireAdaptiveCoverage: true);
@@ -28,7 +28,7 @@ public sealed class NoteAsrTranscriptProjectionTests
     {
         var coverage = "{\"recordFormat\":\"adaptive-transcription-v1\",\"children\":[" +
             $"{{\"requestId\":\"{Guid.NewGuid():D}\",\"offsetSamples\":0,\"samples\":8000}}," +
-            $"{{\"requestId\":\"{Guid.NewGuid():D}\",\"offsetSamples\":8000,\"samples\":8000}}]}";
+            $"{{\"requestId\":\"{Guid.NewGuid():D}\",\"offsetSamples\":8000,\"samples\":8000}}]}}";
 
         var sentences = NoteAsrTranscriptProjection.Build(CreateStep(16_000),
             "0-0.75 | A: crosses boundary\n0.75-1 | B: second", coverage, Guid.NewGuid(), null,
