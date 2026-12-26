@@ -2088,7 +2088,7 @@ function LoadedEditor({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
-            <Save className="size-4" aria-hidden />{busy ? '正在保存…' : pendingUploadRef.current ? '继续同一提交' : frozen ? '重试同一提交' : '保存笔记'}
+            <Save className="size-4" aria-hidden />{busy ? '正在保存…' : frozen ? '重试同一提交' : pendingUploadRef.current ? '继续同一提交' : '保存笔记'}
           </Button>
           {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
           {!dirty && baseVersionId && (

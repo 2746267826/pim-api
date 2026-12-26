@@ -80,7 +80,9 @@ async function retryTransientRequest<T>(
     } catch (failure) {
       assertUploadActive(options)
       if (!isTransientNetworkFailure(failure)) throw failure
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const browserOffline = typeof window !== 'undefined' &&
+        typeof navigator !== 'undefined' && navigator.onLine === false
+      if (browserOffline) {
         await waitForNetwork(options.signal, options.onWaitingForNetwork)
         continue
       }

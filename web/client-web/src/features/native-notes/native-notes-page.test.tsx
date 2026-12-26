@@ -3327,9 +3327,8 @@ describe('NativeNotesPage', () => {
     const view = page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '上传失败也不能丢')
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    fireEvent.change(title, { target: { value: '上传失败也不能丢' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
 
     expect(await screen.findByText(/合成上传中断/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '重试同一提交' })).toBeTruthy()
@@ -3486,7 +3485,7 @@ describe('NativeNotesPage', () => {
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!) ?? ''
+    })!)
     expect(raw).toBeNull()
   })
 
@@ -3522,7 +3521,7 @@ describe('NativeNotesPage', () => {
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!) ?? ''
+    })!)
     expect(raw).toBeNull()
   })
 
@@ -3534,19 +3533,18 @@ describe('NativeNotesPage', () => {
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '保存成功后清理本机草稿')
+    fireEvent.change(title, { target: { value: '保存成功后清理本机草稿' } })
     window.dispatchEvent(new Event('pagehide'))
     const key = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
     })!
-    await waitFor(() => expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿'))
+    expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿')
 
     const saveButton = screen.getAllByRole('button', { name: '保存笔记' })[0] as HTMLButtonElement
     expect(saveButton.disabled).toBe(false)
-    await userEvent.click(saveButton)
+    fireEvent.click(saveButton)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     expect(localStorage.getItem(key)).toContain('保存成功后清理本机草稿')
     resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
@@ -3561,9 +3559,8 @@ describe('NativeNotesPage', () => {
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
     const title = await screen.findByLabelText('笔记标题') as HTMLInputElement
-    await userEvent.clear(title)
-    await userEvent.type(title, '上传前的标题')
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    fireEvent.change(title, { target: { value: '上传前的标题' } })
+    fireEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
     expect(title.disabled).toBe(false)
