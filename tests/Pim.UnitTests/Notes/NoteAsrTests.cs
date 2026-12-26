@@ -731,15 +731,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.NotNull(segment.Attempts[0].LogId);
         Assert.Equal("NoContent", segment.Attempts[1].Status);
         Assert.Equal("Incomplete", segment.Attempts[2].Status);
-        Assert.NotNull(task.AttemptId);
-        using (var scope = _factory.Services.CreateScope())
-        {
-            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-            var attempt = await db.NoteAsrAttempts.AsNoTracking()
-                .SingleAsync(x => x.Id == task.AttemptId && x.OwnerId == _owner);
-            Assert.Equal("Failed", attempt.State);
-        }
         var refreshed = await Get(task.TaskId);
+        Assert.Null(refreshed.AttemptId);
         var retry = new RetryNoteAsrRequest(Guid.NewGuid(), _owner, refreshed.Revision, [0], _consent, true);
         var retriedSegment = await _client.PostAsJsonAsync(
             $"{Route}/{task.TaskId}/segments/0/retranscribe", retry);

@@ -23,6 +23,7 @@ import type { PromoteVersionOutcome } from './note-version-panel'
 import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
 import { ContinuousMaterialEditor, type ContinuousMaterialEditorHandle } from './continuous-material-editor'
 import { exportAndroidNotePackage } from './material-package'
+import { NoteExportDialog } from './note-export-dialog'
 import {
   firstNoteSearchTermPosition,
   noteSearchFieldLabel,
@@ -1952,6 +1953,7 @@ function LoadedEditor({
       <details className="rounded-ctl border border-border px-3 py-2 text-xs leading-5 text-text-3">
         <summary className="cursor-pointer">{showVersionDetails ? '更多：历史材料、下载、导出与诊断' : '更多：下载、导出与诊断'}</summary>
         <div className="mt-3 flex flex-wrap items-center gap-2">
+          {baseVersionId && isCurrent && <NoteExportDialog noteId={noteId} defaultSection="original" />}
           {showVersionDetails && baseVersionId && !isCurrent && (
             <Button
               size="sm"
