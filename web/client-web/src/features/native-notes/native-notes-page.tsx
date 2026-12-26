@@ -1861,9 +1861,9 @@ function Workspace({
           </Button>
         </InlineAlert>}
         <div ref={editorAnchorRef} className="min-w-0">
-          {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
+          {selectedNoteId && !seed && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
             ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
-            : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
+            : selectedNoteId && !seed && !selectedVersionId && currentReadFailedBeforeLoad
               ? <Card className="space-y-3 p-5">
                 <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
                 <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>

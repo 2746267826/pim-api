@@ -697,6 +697,7 @@ function LoadedEditor({
     initialRestoredDraft && !initialRestoredDraft.pendingUpload?.manualRetryRequired,
   ))
   const autoSaveBlockedGenerationRef = useRef<number | null>(null)
+  const followUpAutoSaveRef = useRef(false)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
   const draftSnapshotRef = useRef<NoteDraftSnapshot>({
     title: initialTitle,
@@ -1503,6 +1504,7 @@ function LoadedEditor({
     if (busy || saveInProgressRef.current || continuousInkOpen || inkPending || !isCurrent) return false
     if (!allowManualRetry && autoSaveBlockedGenerationRef.current === editGenerationRef.current) return false
     if (pendingUploadRef.current?.manualRetryRequired && !allowManualRetry) return false
+    followUpAutoSaveRef.current = false
     let saveBlocks: MaterialDraftBlock[]
     try {
       saveBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
@@ -1649,6 +1651,7 @@ function LoadedEditor({
         })
       }
       if (changedDuringUpload) {
+        followUpAutoSaveRef.current = true
         const nextBaseVersionId = upload.isCurrent ? upload.versionId : baseVersionId
         pendingUploadRef.current = null
         const currentSnapshot = {
@@ -1731,11 +1734,12 @@ function LoadedEditor({
         draftGate.kind === 'stale' || draftGate.kind === 'corrupt' ||
         autoSaveBlockedGenerationRef.current === editGenerationRef.current) return
     const generation = editGenerationRef.current
-    const delayMs = restoredDraftSync ? 0 : 900
+    const delayMs = restoredDraftSync || followUpAutoSaveRef.current ? 0 : 900
     const timer = window.setTimeout(() => {
       // Re-check at execution time because an earlier auto-save may have finished since scheduling.
       if (generation === editGenerationRef.current &&
           autoSaveBlockedGenerationRef.current !== generation) {
+        followUpAutoSaveRef.current = false
         void saveRef.current?.()
       }
     }, delayMs)
