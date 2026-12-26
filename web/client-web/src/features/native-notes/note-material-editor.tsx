@@ -1457,7 +1457,7 @@ function LoadedEditor({
       if (!latestBlock || !isExistingInkBlock(latestBlock) || latestBlock.sha256 !== startingHash ||
           JSON.stringify(latestBlock.ink) !== startingInk) return undefined
       const diagnostic = inkRecoveryRetryRef.current.get(blockId)
-      if (diagnostic && !recovered.recoveryError) {
+      if (diagnostic && (!isExistingInkBlock(recovered) || !recovered.recoveryError)) {
         recordNativeNoteDiagnostic({
           materialId: blockId,
           operation: 'ink-recovery',
@@ -1470,6 +1470,9 @@ function LoadedEditor({
       }
       return recovered
     } catch (failure) {
+      if (!isUploadSessionActive(session) || (failure instanceof Error && failure.name === 'AbortError')) {
+        throw failure
+      }
       const previous = inkRecoveryRetryRef.current.get(blockId) ?? {
         correlationId: createNativeNoteDiagnosticCorrelationId(),
         attempt: 0,
