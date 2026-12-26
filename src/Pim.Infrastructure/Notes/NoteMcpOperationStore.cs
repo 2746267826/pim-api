@@ -59,7 +59,7 @@ public sealed class NoteMcpOperationStore
     public async Task<NativeNoteMcpOperationResultDto<T>> RunAsync<T>(Guid owner, Guid requestId,
         Guid noteId, string operation, object fingerprintInput,
         Func<CancellationToken, Task<NativeNoteMcpOperationResultDto<T>>> action,
-        CancellationToken ct)
+        CancellationToken ct, bool purgeNoteResponses = false)
     {
         if (owner == Guid.Empty) throw new DomainException(40101, "请先登录");
         if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
@@ -135,13 +135,16 @@ public sealed class NoteMcpOperationStore
         }
 
         var completedAt = _clock.GetUtcNow();
-        var responseJson = JsonSerializer.Serialize(result, Json);
         NoteMcpOperationCompletionResult completion;
         try
         {
-            completion = await _ledger.CompleteAsync(owner, requestId, responseJson,
-                result.Receipt.Status, result.Receipt.Revision,
-                Truncate(result.Receipt.Message, 500), completedAt, ct);
+            completion = purgeNoteResponses
+                ? await _ledger.CompleteAndPurgeNoteAsync(owner, requestId, noteId,
+                    result.Receipt.Status, completedAt, ct)
+                : await _ledger.CompleteAsync(owner, requestId,
+                    JsonSerializer.Serialize(result, Json), result.Receipt.Status,
+                    result.Receipt.Revision, Truncate(result.Receipt.Message, 500),
+                    completedAt, ct);
         }
         catch (Exception error) when (!ct.IsCancellationRequested)
         {
@@ -189,7 +192,7 @@ public sealed class NoteMcpOperationStore
         if (requestId == Guid.Empty) throw new DomainException(40001, "requestId 不能为空");
         var stored = await _ledger.FindAsync(owner, requestId, ct)
             ?? throw new DomainException(40401, "该 requestId 没有对应的 native-note 操作记录");
-        if (stored.NoteId != Guid.Empty && stored.NoteId != noteId)
+        if (stored.NoteId == Guid.Empty || stored.NoteId != noteId)
             throw new DomainException(40401, "该 requestId 没有对应当前笔记的操作记录");
 
         var now = _clock.GetUtcNow();
@@ -249,6 +252,17 @@ public sealed class NoteMcpOperationStore
         }
         return new NativeNoteMcpOperationStatusDto(operationId, stored.Operation, noteId,
             state, receipt);
+    }
+
+    public async Task PurgeNoteResponsesAsync(Guid owner, Guid noteId, Guid? exceptRequestId,
+        CancellationToken ct)
+    {
+        if (owner == Guid.Empty) throw new DomainException(40101, "请先登录");
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        var result = await _ledger.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId,
+            _clock.GetUtcNow(), ct);
+        if (result.FoldedResponses > 0)
+            await NoteMcpOperationUsagePublisher.PublishRetainedAsync(_ledger, owner, _logger);
     }
 
     public static string BuildOperationId(Guid owner, string operation, Guid requestId)

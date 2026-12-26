@@ -780,6 +780,88 @@ public sealed class NoteMcpOperationStoreTests
             }
         }
 
+        public async Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+        {
+            await Task.Yield();
+            lock (_gate)
+            {
+                var before = CountRetained(owner);
+                foreach (var (key, row) in _rows.ToArray())
+                {
+                    if (key.Owner != owner || row.NoteId != noteId || key.RequestId == requestId)
+                        continue;
+                    var pending = row.State == "pending";
+                    _rows[key] = row with
+                    {
+                        NoteId = Guid.Empty,
+                        ResponseJson = null,
+                        ResponsePurgedAt = completedAt,
+                        Message = null,
+                        ErrorMessage = null,
+                        Revision = null,
+                        State = pending ? "unknown" : row.State,
+                        ReceiptStatus = pending ? "unknown" : row.ReceiptStatus,
+                        ErrorCode = pending ? 40901 : row.ErrorCode,
+                        CompletedAt = pending ? completedAt : row.CompletedAt,
+                    };
+                }
+
+                var currentKey = (owner, requestId);
+                if (!_rows.TryGetValue(currentKey, out var current) ||
+                    current.NoteId != noteId || current.State != "pending")
+                    return new(false, before, CountRetained(owner));
+                _rows[currentKey] = current with
+                {
+                    NoteId = Guid.Empty,
+                    State = "completed",
+                    ResponseJson = null,
+                    ResponsePurgedAt = completedAt,
+                    ReceiptStatus = receiptStatus,
+                    Revision = null,
+                    Message = null,
+                    ErrorCode = null,
+                    ErrorMessage = null,
+                    CompletedAt = completedAt,
+                };
+                return new(true, before, CountRetained(owner));
+            }
+        }
+
+        public async Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+        {
+            await Task.Yield();
+            lock (_gate)
+            {
+                var before = CountRetained(owner);
+                foreach (var (key, row) in _rows.ToArray())
+                {
+                    if (key.Owner != owner || row.NoteId != noteId ||
+                        key.RequestId == exceptRequestId)
+                        continue;
+                    var pending = row.State == "pending";
+                    _rows[key] = row with
+                    {
+                        NoteId = Guid.Empty,
+                        ResponseJson = null,
+                        ResponsePurgedAt = now,
+                        Message = null,
+                        ErrorMessage = null,
+                        Revision = null,
+                        State = pending ? "unknown" : row.State,
+                        ReceiptStatus = pending ? "unknown" : row.ReceiptStatus,
+                        ErrorCode = pending ? 40901 : row.ErrorCode,
+                        CompletedAt = pending ? now : row.CompletedAt,
+                    };
+                }
+
+                var after = CountRetained(owner);
+                return new NoteMcpOperationPurgeResult(after, before - after);
+            }
+        }
+
         public async Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
         {

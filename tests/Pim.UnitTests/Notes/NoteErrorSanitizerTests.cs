@@ -54,6 +54,9 @@ public class NoteErrorSanitizerTests
     [InlineData("phase mismatch")]
     [InlineData("材料 private/secret.md 不存在")]
     [InlineData("任务 123456 已过期")]
+    [InlineData("Authorization: Bearer test-token-abcdef123")]
+    [InlineData("ChangeKey: CQAAABYAAAB2b2xhdGlsZQAAABYAAA==")]
+    [InlineData("GraphEventId: AAMkAGQ1YjM0LWV4YW1wbGU=")]
     public void ReplacesInternalDetailWithStatusFallback(string message)
     {
         Assert.Equal(NoteErrorSanitizer.FallbackMessage(409),

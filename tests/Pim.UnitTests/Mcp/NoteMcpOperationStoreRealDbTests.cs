@@ -168,6 +168,65 @@ public sealed class NoteMcpOperationStoreRealDbTests
     }
 
     [SkippableFact]
+    public async Task PermanentPurgeClearsNoteResponsesAndPreservesFailClosedIdentities()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_idempotency_note_purge");
+        await database.MigrateAsync();
+        var store = Store(Options(database.ConnectionString), TimeProvider.System);
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var priorRequestId = Guid.NewGuid();
+        var purgeRequestId = Guid.NewGuid();
+        const string privateBody = "Synthetic body that must leave the operation ledger";
+
+        await RunAsync(store, owner, noteId, priorRequestId, new { value = "create" }, _ =>
+            Task.FromResult(Result(owner, noteId, priorRequestId, TimeProvider.System,
+                privateBody)));
+
+        await store.RunAsync(owner, purgeRequestId, noteId, "permanently_delete_note",
+            new { noteId, confirmed = true }, _ =>
+            {
+                var result = new NativeNoteMcpOperationResultDto<string>(
+                    new NativeNoteMcpReceiptDto(
+                        NoteMcpOperationStore.BuildOperationId(owner,
+                            "permanently_delete_note", purgeRequestId),
+                        "permanently_delete_note", noteId, null, "applied", false,
+                        TimeProvider.System.GetUtcNow(), "permanent deletion completed"),
+                    "purged");
+                return Task.FromResult(result);
+            }, CancellationToken.None, purgeNoteResponses: true);
+
+        var prior = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(row => row.OwnerId == owner && row.RequestId == priorRequestId);
+        var purge = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(row => row.OwnerId == owner && row.RequestId == purgeRequestId);
+        Assert.Equal(Guid.Empty, prior.NoteId);
+        Assert.Null(prior.ResponseJson);
+        Assert.Null(prior.ErrorMessage);
+        Assert.False(string.IsNullOrWhiteSpace(prior.Fingerprint));
+        Assert.Equal(Guid.Empty, purge.NoteId);
+        Assert.Null(purge.ResponseJson);
+        Assert.Null(purge.ErrorMessage);
+        Assert.Equal("completed", purge.State);
+        Assert.Equal(2, await database.Db.NoteMcpOperations
+            .CountAsync(row => row.OwnerId == owner));
+
+        var replayCalls = 0;
+        var replay = await Assert.ThrowsAsync<NativeNoteMcpOperationException>(() =>
+            RunAsync(store, owner, noteId, priorRequestId, new { value = "create" }, _ =>
+            {
+                replayCalls++;
+                return Task.FromResult(Result(owner, noteId, priorRequestId,
+                    TimeProvider.System, "must not run"));
+            }));
+        Assert.Equal(40901, replay.ErrorCode);
+        Assert.Equal(0, replayCalls);
+        await Assert.ThrowsAsync<DomainException>(() =>
+            store.GetAsync(owner, noteId, priorRequestId, CancellationToken.None));
+    }
+
+    [SkippableFact]
     public async Task LegacyPolicyLedgerUpgradesInPlaceAndKeepsIdentityReplayAndFolding()
     {
         await using var database = await TempMigrationDatabase.CreateAsync(
@@ -1378,6 +1437,16 @@ public sealed class NoteMcpOperationStoreRealDbTests
             CancellationToken ct) => inner.CompleteAsync(owner, requestId, responseJson,
             receiptStatus, revision, message, completedAt, ct);
 
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
+
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
@@ -1416,6 +1485,16 @@ public sealed class NoteMcpOperationStoreRealDbTests
             string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
             CancellationToken ct) => inner.CompleteAsync(owner, requestId, responseJson,
             receiptStatus, revision, message, completedAt, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
 
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
@@ -1462,6 +1541,16 @@ public sealed class NoteMcpOperationStoreRealDbTests
             throw new InvalidOperationException("synthetic completion acknowledgement failure");
         }
 
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
+
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
@@ -1502,6 +1591,16 @@ public sealed class NoteMcpOperationStoreRealDbTests
             DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
 
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)

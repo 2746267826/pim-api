@@ -703,17 +703,15 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         Assert.Equal(404, suggestionsAfterPurge.Payload.GetProperty("code").GetInt32());
         var purgeReplay = await host.CallAsync(host.McpAWrite, "permanently_delete_note",
             purgeRequest);
-        Assert.False(purgeReplay.IsError, purgeReplay.Payload.GetRawText());
-        Assert.True(purgeReplay.Payload.GetProperty("data").GetProperty("receipt")
-            .GetProperty("replayed").GetBoolean());
+        Assert.True(purgeReplay.IsError, purgeReplay.Payload.GetRawText());
+        Assert.Equal(409, purgeReplay.Payload.GetProperty("code").GetInt32());
         var operationStatus = await host.CallAsync(host.McpARead, "get_native_note_operation", new
         {
             noteId,
             requestId = purgeRequest.requestId,
         });
-        Assert.False(operationStatus.IsError, operationStatus.Payload.GetRawText());
-        Assert.Equal("succeeded", operationStatus.Payload.GetProperty("data")
-            .GetProperty("state").GetString());
+        Assert.True(operationStatus.IsError, operationStatus.Payload.GetRawText());
+        Assert.Equal(404, operationStatus.Payload.GetProperty("code").GetInt32());
     }
 
     private static HashSet<(string Method, string Route)> RegisteredNativeNoteMcpRoutes()
