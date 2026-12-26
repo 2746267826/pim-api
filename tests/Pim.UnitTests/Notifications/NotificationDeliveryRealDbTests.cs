@@ -319,7 +319,7 @@ public sealed class NotificationDeliveryRealDbTests
                 db,
                 new FixedCurrentUser(user),
                 NotificationTestSupport.Secrets,
-                fake,
+                [fake],
                 Microsoft.Extensions.Options.Options.Create(new WebPushOptions
                 {
                     AllowedEndpointHosts = ["fcm.googleapis.com"]
@@ -373,7 +373,7 @@ public sealed class NotificationDeliveryRealDbTests
             revokeDb,
             new FixedCurrentUser(user),
             NotificationTestSupport.Secrets,
-            fake,
+            [fake],
             Microsoft.Extensions.Options.Options.Create(new WebPushOptions
             {
                 AllowedEndpointHosts = ["fcm.googleapis.com"]
@@ -554,7 +554,7 @@ public sealed class NotificationDeliveryRealDbTests
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
                     NotificationEventDrafts.NoteDerivedAttention(
-                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
         }
 
@@ -787,6 +787,9 @@ public sealed class NotificationDeliveryRealDbTests
                 new NoteDerivedStore(
                     Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage }),
                     clock),
+                NotificationTestSupport.DerivedReceiptVerifier(),
+                new NoteMaterialUploadStore(
+                    Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage })),
                 Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage }),
                 clock,
                 NullLogger<NotificationEventScanner>.Instance);

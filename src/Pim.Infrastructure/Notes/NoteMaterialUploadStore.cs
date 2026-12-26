@@ -160,6 +160,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         CancellationToken ct = default) =>
         GetCoreAsync(userId, versionId, allowRecycled: true, ct);
 
+    public async Task<string> GetTitleAsync(Guid userId, Guid versionId, CancellationToken ct = default)
+    {
+        var version = await GetForReadOnlyAsync(userId, versionId, ct);
+        return ReadTitle(version.InputJson);
+    }
+
     public Task<NoteMaterialVersionDto> GetForMcpAsync(Guid userId, Guid versionId,
         CancellationToken ct = default) =>
         GetForReadOnlyAsync(userId, versionId, ct);

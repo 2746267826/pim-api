@@ -53,13 +53,24 @@ const DEFAULT_PREFERENCES: Omit<NotificationPreferences, 'updatedAt'> = {
 
 type PreferenceToggleKey = 'inAppEnabled' | 'pushEnabled'
 
+export function notificationDetailHref(detailUrl: string, notificationId: string): string {
+  try {
+    const target = new URL(detailUrl, window.location.origin)
+    if (target.origin !== window.location.origin) return '/settings/notifications'
+    target.searchParams.set('notificationId', notificationId)
+    return `${target.pathname}${target.search}${target.hash}`
+  } catch {
+    return '/settings/notifications'
+  }
+}
+
 const PREFERENCE_ROWS: Array<{
   key: PreferenceToggleKey
   title: string
   description: string
 }> = [
-  { key: 'inAppEnabled', title: '站内通知', description: '账号级通知中心（所有设备共享）' },
-  { key: 'pushEnabled', title: '浏览器推送', description: '本设备通过浏览器接收系统通知' },
+  { key: 'inAppEnabled', title: '本设备通知中心', description: '只显示在当前浏览器的通知中心' },
+  { key: 'pushEnabled', title: '本设备系统通知', description: '允许当前浏览器接收系统通知' },
 ]
 
 const CATEGORY_ROWS = [
@@ -641,7 +652,7 @@ export function NotificationsSettingsPage() {
                       {item.detailUrl && (
                         <Link
                           className="text-primary hover:underline"
-                          to={item.detailUrl}
+                          to={notificationDetailHref(item.detailUrl, item.id)}
                           onClick={() => markClicked.mutate(item.id)}
                         >
                           查看详情

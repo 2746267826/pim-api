@@ -13,10 +13,28 @@ public sealed record PushNotificationMessage(
     string? DetailUrl,
     Guid NotificationId,
     string EventType,
-    string? DeviceId = null)
+    string? DeviceId = null,
+    Guid? SourceNoteId = null,
+    Guid? SourceRunId = null,
+    bool SilentUpdate = false)
 {
     /// <summary>Stable Q06 category key clients may filter on; never contains secrets.</summary>
     public string CategoryKey => NotificationCategories.ForEventType(EventType);
+}
+
+internal static class NotificationPushContent
+{
+    public static (string Title, string Body) For(NotificationEventEntity notification) =>
+        notification.EventType switch
+        {
+            NotificationEventTypes.TaskCompleted =>
+                ("任务已完成", "一项任务已完成，请打开 PIM 查看。"),
+            NotificationEventTypes.CalendarReminderDue =>
+                ("日历提醒", "有一条日历提醒已到期，请打开 PIM 查看。"),
+            NotificationEventTypes.UploadAttentionDigest =>
+                ("上传需要处理", "有笔记材料上传需要处理，请打开上传记录查看。"),
+            _ => (notification.Title, notification.Body)
+        };
 }
 
 public enum PushSendOutcome
@@ -39,14 +57,16 @@ public sealed record PushSendResult(
         new(PushSendOutcome.RetryableFailure, code, "推送服务暂时不可用，稍后自动重试");
 
     public static PushSendResult Gone(string code = "subscription_gone") =>
-        new(PushSendOutcome.SubscriptionGone, code, "推送订阅已失效，请重新启用浏览器推送");
+        new(PushSendOutcome.SubscriptionGone, code, "设备推送地址已失效，请在通知设置中重新启用");
 
     public static PushSendResult Permanent(string code) =>
         new(PushSendOutcome.PermanentFailure, code, "推送服务拒绝了该条通知");
 }
 
-public interface IWebPushTransport
+public interface INotificationPushTransport
 {
+    string Channel { get; }
+
     bool IsConfigured { get; }
 
     string? PublicKey { get; }
@@ -55,4 +75,9 @@ public interface IWebPushTransport
         PushSubscriptionSecret subscription,
         PushNotificationMessage message,
         CancellationToken ct);
+}
+
+public interface IWebPushTransport : INotificationPushTransport
+{
+    string INotificationPushTransport.Channel => NotificationChannels.WebPush;
 }

@@ -27,6 +27,8 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
 
     public bool IsConfigured { get; }
 
+    public string Channel => NotificationChannels.WebPush;
+
     public string? PublicKey => IsConfigured ? _options.PublicKey : null;
 
     public async Task<PushSendResult> SendAsync(
@@ -49,6 +51,7 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
                 title = message.Title,
                 body = message.Body,
                 tag = message.NotificationId.ToString("N"),
+                silentUpdate = message.SilentUpdate,
                 data = new
                 {
                     url = string.IsNullOrWhiteSpace(message.DetailUrl)
@@ -57,7 +60,9 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
                     eventId = message.NotificationId.ToString("D"),
                     eventType = message.EventType,
                     categoryKey = message.CategoryKey,
-                    deviceId = message.DeviceId
+                    deviceId = message.DeviceId,
+                    noteId = message.SourceNoteId,
+                    runId = message.SourceRunId
                 }
             }, Json);
             body = WebPushCrypto.Encrypt(

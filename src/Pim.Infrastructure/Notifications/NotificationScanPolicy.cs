@@ -11,16 +11,15 @@ internal static class NotificationScanPolicy
 {
     public static NotificationEventDraft? ForTranscription(
         NoteAsrState state,
-        DateTimeOffset watermark)
+        DateTimeOffset watermark,
+        string? noteTitle = null)
     {
         if (state.UpdatedAt <= watermark) return null;
         var phase = NoteAsrTaskStore.Describe(state).Phase;
         return phase switch
         {
-            "Succeeded" => NotificationEventDrafts.NoteTranscriptionCompleted(
-                state.Request.TaskId, state.NoteId, state.Request.VersionId),
             "NeedsAttention" => NotificationEventDrafts.NoteTranscriptionAttention(
-                state.Request.TaskId, state.NoteId, state.Revision),
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             _ => null
         };
     }
@@ -28,17 +27,19 @@ internal static class NotificationScanPolicy
     public static NotificationEventDraft? ForDerived(
         NoteDerivedTaskState state,
         DateTimeOffset watermark,
-        bool completeResultValidated = false)
+        NoteTranscriptionNotificationState transcriptionState = NoteTranscriptionNotificationState.NotPresent,
+        bool completeResultValidated = false,
+        string? noteTitle = null)
     {
         if (state.UpdatedAt <= watermark) return null;
         var phase = NoteDerivedStore.DescribePhase(state);
         return phase switch
         {
             "Succeeded" when completeResultValidated && state.Coverage.Complete => NotificationEventDrafts.NoteDerivedCompleted(
-                state.Request.TaskId, state.NoteId, state.Request.VersionId),
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, transcriptionState, noteTitle),
             "Succeeded" => null,
             "NeedsAttention" => NotificationEventDrafts.NoteDerivedAttention(
-                state.Request.TaskId, state.NoteId, state.Revision),
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             _ => null
         };
     }

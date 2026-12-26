@@ -7,6 +7,7 @@ using Microsoft.Extensions.Options;
 using Pim.Core.Notifications;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Notifications;
 using Pim.Infrastructure.Secrets;
 
@@ -29,9 +30,11 @@ internal sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
 
 internal sealed class FakePushTransport : IWebPushTransport
 {
+    public string Channel { get; set; } = NotificationChannels.WebPush;
     public bool IsConfigured { get; set; } = true;
     public string? PublicKey => "test-public-key";
     public ConcurrentQueue<PushSendResult> Results { get; } = new();
+    public ConcurrentQueue<PushNotificationMessage> Messages { get; } = new();
     public Func<PushSubscriptionSecret, PushNotificationMessage, CancellationToken, Task<PushSendResult>>? Handler { get; set; }
     public int Calls;
 
@@ -41,10 +44,18 @@ internal sealed class FakePushTransport : IWebPushTransport
         CancellationToken ct)
     {
         Interlocked.Increment(ref Calls);
+        Messages.Enqueue(message);
         if (Handler is not null) return Handler(subscription, message, ct);
         if (Results.TryDequeue(out var result)) return Task.FromResult(result);
         return Task.FromResult(PushSendResult.Delivered());
     }
+}
+
+internal sealed class FixedDerivedReceiptVerifier(bool complete = true)
+    : INoteDerivedNotificationReceiptVerifier
+{
+    public Task<bool> HasCompleteReceiptAsync(Guid owner, Guid taskId, CancellationToken ct) =>
+        Task.FromResult(complete);
 }
 
 internal static class NotificationTestSupport
@@ -58,6 +69,9 @@ internal static class NotificationTestSupport
             .Options);
 
     public static ISecretProtector Secrets => Protector;
+
+    public static INoteDerivedNotificationReceiptVerifier DerivedReceiptVerifier(bool complete = true) =>
+        new FixedDerivedReceiptVerifier(complete);
 
     public static NotificationDeliveryWorker NewWorker(
         PimDbContext db,
@@ -82,7 +96,7 @@ internal static class NotificationTestSupport
         });
         return new NotificationDeliveryWorker(
             db,
-            transport,
+            [transport],
             protector ?? Protector,
             options,
             clock,
@@ -107,7 +121,7 @@ internal static class NotificationTestSupport
             db,
             new FixedCurrentUser(userId),
             Protector,
-            transport,
+            [transport],
             Options.Create(new WebPushOptions
             {
                 AllowedEndpointHosts = [endpointHost ?? "fcm.googleapis.com"]
