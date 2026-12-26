@@ -16,6 +16,10 @@ import {
 } from './material-model'
 import { configureDiagnosticQueue, diagnosticQueue } from '@/features/diagnostics/queue'
 import { extractJsonValue } from './raw-json'
+import {
+  recordNativeNoteRecoveryFailure,
+  recordNativeNoteRecoveryRetrySuccess,
+} from './native-note-diagnostics'
 
 const noteId = '11111111-1111-4111-8111-111111111111'
 const versionId = '22222222-2222-4222-8222-222222222222'
@@ -87,6 +91,34 @@ describe('native note material model', () => {
         operation: 'ink-recovery',
         outcome: 'retry-succeeded',
         correlationId: failed.attributes?.correlationId,
+      })
+    } finally {
+      diagnosticQueue.detach()
+    }
+  })
+
+  it('shares handwriting recovery diagnostics with a later editor save failure', () => {
+    const diagnosticScope = 'material-model-ink-recovery-shared-test'
+    configureDiagnosticQueue({ ownerScope: diagnosticScope, appVersion: 'test', autoFlush: false })
+    try {
+      const materialId = '99999999-9999-4999-8999-999999999999'
+      const restoreFailure = recordNativeNoteRecoveryFailure(materialId, 'preview-read', new Error('预览缺失'))
+      const saveFailure = recordNativeNoteRecoveryFailure(materialId, 'preview-save', new Error('预览生成失败'))
+
+      expect(saveFailure).toEqual({
+        correlationId: restoreFailure.correlationId,
+        attempt: restoreFailure.attempt + 1,
+      })
+      expect(diagnosticQueue.getLocalEvents().map((event) => event.attributes?.correlationId)).toEqual([
+        restoreFailure.correlationId,
+        restoreFailure.correlationId,
+      ])
+
+      recordNativeNoteRecoveryRetrySuccess(materialId, 'preview-save')
+      expect(diagnosticQueue.getLocalEvents()[2]!.attributes).toMatchObject({
+        outcome: 'retry-succeeded',
+        correlationId: restoreFailure.correlationId,
+        attempt: saveFailure.attempt + 1,
       })
     } finally {
       diagnosticQueue.detach()

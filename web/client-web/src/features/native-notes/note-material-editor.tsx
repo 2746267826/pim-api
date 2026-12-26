@@ -42,8 +42,8 @@ import {
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
 import {
-  createNativeNoteDiagnosticCorrelationId,
-  recordNativeNoteDiagnostic,
+  recordNativeNoteRecoveryFailure,
+  recordNativeNoteRecoveryRetrySuccess,
 } from './native-note-diagnostics'
 import {
   clearNoteDraft,
@@ -623,7 +623,6 @@ function LoadedEditor({
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft) || previewRepairPending)
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
-  const inkRecoveryRetryRef = useRef(new Map<string, { correlationId: string; attempt: number }>())
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
   const onLocalDraftChangeRef = useRef(onLocalDraftChange)
   const editGenerationRef = useRef(0)
@@ -1456,38 +1455,17 @@ function LoadedEditor({
       const latestBlock = latestBlocks.find((block) => block.id === blockId)
       if (!latestBlock || !isExistingInkBlock(latestBlock) || latestBlock.sha256 !== startingHash ||
           JSON.stringify(latestBlock.ink) !== startingInk) return undefined
-      const diagnostic = inkRecoveryRetryRef.current.get(blockId)
-      if (diagnostic && (!isExistingInkBlock(recovered) || !recovered.recoveryError)) {
-        recordNativeNoteDiagnostic({
-          materialId: blockId,
-          operation: 'ink-recovery',
-          stage: 'restore-read',
-          outcome: 'retry-succeeded',
-          attempt: diagnostic.attempt + 1,
-          correlationId: diagnostic.correlationId,
-        })
-        inkRecoveryRetryRef.current.delete(blockId)
+      if (!isExistingInkBlock(recovered) || !recovered.recoveryError) {
+        recordNativeNoteRecoveryRetrySuccess(blockId, 'restore-read')
       }
       return recovered
     } catch (failure) {
       if (!isUploadSessionActive(session) || (failure instanceof Error && failure.name === 'AbortError')) {
         throw failure
       }
-      const previous = inkRecoveryRetryRef.current.get(blockId) ?? {
-        correlationId: createNativeNoteDiagnosticCorrelationId(),
-        attempt: 0,
-      }
-      const diagnostic = { ...previous, attempt: previous.attempt + 1 }
-      inkRecoveryRetryRef.current.set(blockId, diagnostic)
-      recordNativeNoteDiagnostic({
-        materialId: blockId,
-        operation: 'ink-recovery',
-        stage: 'restore-read',
-        outcome: 'failed',
-        attempt: diagnostic.attempt,
-        correlationId: diagnostic.correlationId,
-        error: failure instanceof Error ? failure.message : '手写原稿恢复失败',
-      })
+      recordNativeNoteRecoveryFailure(blockId, 'restore-read', failure instanceof Error
+        ? failure
+        : new Error('手写原稿恢复失败'))
       throw failure
     }
   }

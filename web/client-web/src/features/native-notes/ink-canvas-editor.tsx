@@ -31,8 +31,8 @@ import {
 } from './ink-document'
 import { renderInkPreview } from './ink-preview'
 import {
-  createNativeNoteDiagnosticCorrelationId,
-  recordNativeNoteDiagnostic,
+  recordNativeNoteRecoveryFailure,
+  recordNativeNoteRecoveryRetrySuccess,
 } from './native-note-diagnostics'
 
 export type { InkDocument, InkPoint, InkStroke } from './ink-document'
@@ -177,8 +177,6 @@ export function InkCanvasEditor({
   const touchPointsRef = useRef(new Map<number, { clientX: number; clientY: number }>())
   const [error, setError] = useState(parsed.error)
   const [saving, setSaving] = useState(false)
-  const inkDiagnosticAttemptRef = useRef(0)
-  const inkDiagnosticCorrelationIdRef = useRef<string | null>(null)
   const svgRef = useRef<SVGSVGElement | null>(null)
   const mountedRef = useRef(true)
   const disabledRef = useRef(disabled)
@@ -807,33 +805,10 @@ export function InkCanvasEditor({
       const preview = await renderInkPreview(validated)
       if (!sessionIsActive()) return
       onSave(validated, preview)
-      if (materialId && inkDiagnosticCorrelationIdRef.current) {
-        recordNativeNoteDiagnostic({
-          materialId,
-          operation: 'ink-recovery',
-          stage: 'preview-save',
-          outcome: 'retry-succeeded',
-          attempt: inkDiagnosticAttemptRef.current + 1,
-          correlationId: inkDiagnosticCorrelationIdRef.current,
-        })
-        inkDiagnosticCorrelationIdRef.current = null
-      }
+      if (materialId) recordNativeNoteRecoveryRetrySuccess(materialId, 'preview-save')
     } catch (failure) {
       const reason = failure instanceof Error ? failure.message : '手写预览生成失败'
-      if (materialId) {
-        const attempt = inkDiagnosticAttemptRef.current + 1
-        inkDiagnosticAttemptRef.current = attempt
-        inkDiagnosticCorrelationIdRef.current ??= createNativeNoteDiagnosticCorrelationId()
-        recordNativeNoteDiagnostic({
-          materialId,
-          operation: 'ink-recovery',
-          stage: 'preview-save',
-          outcome: 'failed',
-          attempt,
-          correlationId: inkDiagnosticCorrelationIdRef.current,
-          error: reason,
-        })
-      }
+      if (materialId) recordNativeNoteRecoveryFailure(materialId, 'preview-save', failure)
       if (sessionIsActive()) setError(reason)
     } finally {
       if (mountedRef.current) setSaving(false)
