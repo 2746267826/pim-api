@@ -362,6 +362,7 @@ public class CalendarService
             entity.IsSeriesMaster = false;
             // Exceptions do not carry RRule
             entity.RRule = null;
+            master.UpdatedAt = NextEventUpdatedAt(master);
         }
         else if (!string.IsNullOrEmpty(request.RRule))
         {
@@ -621,11 +622,28 @@ public class CalendarService
     {
         request = EventFieldValidator.ValidateAndNormalize(request);
 
-        // If originalEventId provided (synthetic occurrence case), prefer master via originalEventId for scope=this/series
+        var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
+        var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
+
+        // A This update addressed to a stored exception must use that exception as its
+        // concurrency and merge snapshot. Synthetic occurrence ids fall back to the
+        // supplied series master when no row exists for the requested occurrence.
         EventEntity? entity = null;
+        var syntheticScopeThis = false;
         var originalEventIdValue = originalEventId.GetValueOrDefault();
         var hasOriginal = originalEventIdValue != Guid.Empty && !string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase);
-        if (hasOriginal && (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase) || string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)))
+        if (isScopeThis)
+        {
+            entity = await _db.Set<EventEntity>()
+                .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct);
+            if (entity is null && hasOriginal)
+            {
+                entity = await _db.Set<EventEntity>()
+                    .FirstOrDefaultAsync(e => e.Id == originalEventIdValue && e.Calendar.UserId == UserId, ct);
+                syntheticScopeThis = entity is not null && id != originalEventIdValue;
+            }
+        }
+        else if (hasOriginal && isScopeSeries)
         {
             entity = await _db.Set<EventEntity>()
                 .FirstOrDefaultAsync(e => e.Id == originalEventIdValue && e.Calendar.UserId == UserId, ct);
@@ -633,6 +651,26 @@ public class CalendarService
         entity ??= await _db.Set<EventEntity>()
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
+        if (isScopeThis && hasOriginal)
+        {
+            var master = await _db.Set<EventEntity>()
+                .FirstOrDefaultAsync(e => e.Id == originalEventIdValue && e.Calendar.UserId == UserId, ct);
+            if (master is null || (!master.IsSeriesMaster && string.IsNullOrWhiteSpace(master.RRule)))
+                throw new DomainException(02009, "例外所属的系列主事件不存在或已无重复规则");
+            if (entity.Id != master.Id && (!entity.IsException || entity.SeriesMasterId != master.Id))
+                throw new DomainException(02009, "发生项与指定系列主事件不匹配");
+        }
+        var masterAddressedScopeThis = isScopeThis
+            && entity.Id == id
+            && (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule));
+        if (syntheticScopeThis || masterAddressedScopeThis)
+        {
+            if (!entity.IsSeriesMaster && string.IsNullOrWhiteSpace(entity.RRule))
+                throw new DomainException(02009, "单次修改目标不是有效的重复系列主事件");
+            var occurrence = ResolveSeriesOccurrence(entity, request.RecurrenceId);
+            if (occurrence is null || (syntheticScopeThis && occurrence.OccurrenceId != id))
+                throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
+        }
         if (expectedUpdatedAt is { } expected && entity.UpdatedAt != expected)
             throw new DbUpdateConcurrencyException("The event changed after it was read. Refresh and retry the update.");
         // Fallback: if requested id is synthetic (not found) but originalEventId is master, entity already resolved
@@ -702,8 +740,6 @@ public class CalendarService
 
         ValidateNativeAttachmentKinds(request.AttachmentReferences);
 
-        var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
-
         // Scope=this : edit single occurrence -> create/update exception
         if (isScopeThis)
         {
@@ -735,6 +771,7 @@ public class CalendarService
                 // Preserve CANCELLED status — do not auto-revert to CONFIRMED
                 if (string.Equals(prevStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase))
                     entity.Status = prevStatus;
+                await TouchSeriesMasterAsync(entity, ct);
                 return await SaveEventAsync(entity, ct);
             }
 
@@ -763,22 +800,8 @@ public class CalendarService
 
                 if (existingException != null)
                 {
-                    var prevStatus = existingException.Status;
-                    existingException.Title = request.Title;
-                    existingException.Description = request.Description;
-                    existingException.Location = request.Location;
-                    existingException.DtStart = normalizedStart;
-                    existingException.DtEnd = normalizedEnd;
-                    ApplyAllDayFields(existingException, requestedIsAllDay, allDayStart, allDayEnd);
-                    ApplyTimeZoneFields(existingException, normalizedTimeZone.Id, normalizedTimeZone.SourceId);
-                    existingException.UpdatedAt = NextEventUpdatedAt(existingException);
-                    ApplyUnifiedFields(existingException, request);
-                    existingException.RecurrenceId = request.RecurrenceId;
-                    existingException.RRule = null;
-                    // Preserve CANCELLED — do not auto-revert
-                    if (string.Equals(prevStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase))
-                        existingException.Status = prevStatus;
-                    return await SaveEventAsync(existingException, ct);
+                    throw new DbUpdateConcurrencyException(
+                        "The occurrence is stored as an exception. Refresh and update the exception directly.");
                 }
 
                 var exceptionEntity = new EventEntity
@@ -810,12 +833,14 @@ public class CalendarService
                 exceptionEntity.SeriesMasterId = entity.Id;
                 exceptionEntity.RecurrenceId = request.RecurrenceId;
                 exceptionEntity.RRule = null;
+                // Creating an exception changes the series' occurrence state. Bump the
+                // master concurrency token in the same SaveChanges so two stale synthetic
+                // occurrence edits cannot both create/update state from one snapshot.
+                entity.UpdatedAt = NextEventUpdatedAt(entity);
                 _db.Set<EventEntity>().Add(exceptionEntity);
                 return await SaveEventAsync(exceptionEntity, ct);
             }
         }
-
-        var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
 
         // scope=series from exception: resolve master and update master, not exception.
         // The exception row may be a moved occurrence, so its dates/instants are not the
@@ -1037,6 +1062,7 @@ public class CalendarService
         if (request.IsException == true && !string.IsNullOrEmpty(request.RecurrenceId))
             entity.RecurrenceId = request.RecurrenceId;
 
+        await TouchSeriesMasterAsync(entity, ct);
         return await SaveEventAsync(entity, ct);
     }
 
@@ -1175,7 +1201,8 @@ public class CalendarService
                 if (existing != null)
                 {
                     existing.Status = "CANCELLED";
-                    existing.UpdatedAt = now;
+                    existing.UpdatedAt = NextEventUpdatedAt(existing);
+                    entity.UpdatedAt = NextEventUpdatedAt(entity);
                     await _db.SaveChangesAsync(ct);
                     if (_audit != null)
                         await _audit.RecordSuccessAsync(UserId, "calendar.events.delete", "calendar_event", existing.Id,
@@ -1203,6 +1230,7 @@ public class CalendarService
                     Status = "CANCELLED",
                     Source = entity.Source,
                 };
+                entity.UpdatedAt = NextEventUpdatedAt(entity);
                 _db.Set<EventEntity>().Add(cancelled);
                 await _db.SaveChangesAsync(ct);
                 if (_audit != null)
@@ -1214,7 +1242,8 @@ public class CalendarService
             if (entity.IsException)
             {
                 entity.Status = "CANCELLED";
-                entity.UpdatedAt = now;
+                entity.UpdatedAt = NextEventUpdatedAt(entity);
+                await TouchSeriesMasterAsync(entity, ct);
                 await _db.SaveChangesAsync(ct);
                 if (_audit != null)
                     await _audit.RecordSuccessAsync(UserId, "calendar.events.delete", "calendar_event", entity.Id,
@@ -1226,7 +1255,7 @@ public class CalendarService
             entity.DeletedAt = now;
             entity.DeletedByOperationId = operationId;
             entity.DeletedByOperationKind = "single-event";
-            entity.UpdatedAt = now;
+            entity.UpdatedAt = NextEventUpdatedAt(entity);
             await _db.SaveChangesAsync(ct);
             if (_audit != null)
                 await _audit.RecordSuccessAsync(UserId, "calendar.events.delete", "calendar_event", entity.Id,
@@ -1240,7 +1269,7 @@ public class CalendarService
             e.DeletedAt = now;
             e.DeletedByOperationId = operationId;
             e.DeletedByOperationKind = isScopeSeries ? "series" : (e.IsSeriesMaster ? "series" : "single-event");
-            e.UpdatedAt = now;
+            e.UpdatedAt = NextEventUpdatedAt(e);
         }
 
         if (entity.IsException && isScopeSeries)
@@ -1274,6 +1303,8 @@ public class CalendarService
         }
 
         MarkDeleted(entity);
+        if (entity.IsException)
+            await TouchSeriesMasterAsync(entity, ct);
         if (entity.IsSeriesMaster)
         {
             var exceptions = await _db.Set<EventEntity>()
@@ -1301,7 +1332,12 @@ public class CalendarService
             .ToListAsync(ct);
 
         foreach (var entity in entities)
+        {
             entity.DeletedAt = _timeProvider.GetUtcNow();
+            entity.UpdatedAt = NextEventUpdatedAt(entity);
+            if (entity.IsException)
+                await TouchSeriesMasterAsync(entity, ct);
+        }
 
         if (entities.Count > 0)
             await _db.SaveChangesAsync(ct);
@@ -2030,6 +2066,17 @@ public class CalendarService
         {
             // 校验针对实际落库的主项或例外。失败的草稿不能随同一上下文的下一次保存写入。
             _db.Entry(target).State = EntityState.Detached;
+            if (target.IsException && target.SeriesMasterId is { } seriesMasterId)
+            {
+                var masterEntry = _db.ChangeTracker.Entries<EventEntity>()
+                    .FirstOrDefault(entry => entry.Entity.Id == seriesMasterId);
+                if (masterEntry is not null)
+                {
+                    var updatedAt = masterEntry.Property(entity => entity.UpdatedAt);
+                    updatedAt.CurrentValue = updatedAt.OriginalValue;
+                    updatedAt.IsModified = false;
+                }
+            }
             throw;
         }
         return EventResponseMapper.Map(target);
@@ -2039,6 +2086,18 @@ public class CalendarService
     {
         var now = _timeProvider.GetUtcNow();
         return now > entity.UpdatedAt ? now : entity.UpdatedAt.AddMilliseconds(1);
+    }
+
+    private async Task TouchSeriesMasterAsync(EventEntity entity, CancellationToken ct)
+    {
+        if (!entity.IsException || entity.SeriesMasterId is not { } seriesMasterId)
+            return;
+
+        var master = await _db.Set<EventEntity>()
+            .FirstOrDefaultAsync(candidate => candidate.Id == seriesMasterId
+                && candidate.Calendar.UserId == UserId, ct);
+        if (master is not null)
+            master.UpdatedAt = NextEventUpdatedAt(master);
     }
 
     private static void ApplyUnifiedFields(EventEntity entity, CreateEventRequest request)

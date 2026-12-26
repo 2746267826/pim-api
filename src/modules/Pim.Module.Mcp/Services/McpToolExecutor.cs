@@ -481,12 +481,29 @@ public sealed class McpToolExecutor
             Method = "GET",
             Route = "/api/v1/calendar/events/{eventId}",
         };
+        var scope = GetString(args, "scope");
+        var originalEventId = GetString(args, "originalEventId");
+        var readEventId = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(originalEventId)
+            ? originalEventId
+            : eventId;
         var currentResponse = await CallAsync(
             readSpec,
-            new JsonObject { ["eventId"] = eventId },
+            new JsonObject { ["eventId"] = readEventId },
             accessToken,
             redact: false,
             ct);
+        if (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(originalEventId)
+            && IsNotFoundResponse(currentResponse))
+        {
+            currentResponse = await CallAsync(
+                readSpec,
+                new JsonObject { ["eventId"] = originalEventId },
+                accessToken,
+                redact: false,
+                ct);
+        }
         if (currentResponse is not JsonObject envelope
             || envelope["code"] is not JsonValue codeValue
             || !codeValue.TryGetValue<int>(out var code)
@@ -497,6 +514,11 @@ public sealed class McpToolExecutor
         }
 
         var mergedArgs = args.DeepClone().AsObject();
+        if (string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(originalEventId))
+        {
+            mergedArgs["eventId"] = originalEventId;
+        }
         string[] bodyFields =
         [
             "calendarId", "title", "description", "location", "dtStart", "dtEnd",
@@ -534,6 +556,12 @@ public sealed class McpToolExecutor
 
         return await CallAsync(spec, mergedArgs, accessToken, redact: false, ct);
     }
+
+    private static bool IsNotFoundResponse(JsonNode? response) =>
+        response is JsonObject envelope
+        && envelope["code"] is JsonValue codeValue
+        && codeValue.TryGetValue<int>(out var code)
+        && code == 404;
 
     private async Task<JsonNode?> CallAsync(
         McpToolSpec spec,

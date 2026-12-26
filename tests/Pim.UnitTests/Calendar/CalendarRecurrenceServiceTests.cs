@@ -132,9 +132,10 @@ public class CalendarRecurrenceServiceTests
             cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
 
         var recId = D(2026, 1, 12).ToString("O");
-        var updated = await svc.UpdateEventAsync(master.Id, new UpdateEventRequest(
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(master.Id, D(2026, 1, 12));
+        var updated = await svc.UpdateEventAsync(syntheticId, new UpdateEventRequest(
             cal.Id, "Rescheduled", null, null, D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
-            RecurrenceId: recId), "this", default);
+            RecurrenceId: recId), "this", master.Id, master.UpdatedAt, default);
 
         Assert.True(updated.IsException);
         Assert.Equal(master.Id, updated.SeriesMasterId);
@@ -477,6 +478,211 @@ public class CalendarRecurrenceServiceTests
     }
 
     [Fact]
+    public async Task UpdateScopeThis_ExistingException_UsesExceptionVersionWhenOriginalMasterIsProvided()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var recId = D(2026, 1, 12).ToString("O");
+        var exception = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Occurrence title", "Occurrence description", null,
+            D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recId), default);
+
+        var masterEntity = await db.Set<EventEntity>().SingleAsync(e => e.Id == master.Id);
+        var exceptionEntity = await db.Set<EventEntity>().SingleAsync(e => e.Id == exception.Id);
+        masterEntity.UpdatedAt = D(2026, 1, 1, 8);
+        exceptionEntity.UpdatedAt = D(2026, 1, 1, 9);
+        await db.SaveChangesAsync();
+
+        var request = new UpdateEventRequest(
+            cal.Id, "Edited occurrence", "Occurrence description", null,
+            D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            RecurrenceId: recId);
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => svc.UpdateEventAsync(
+            exception.Id, request, "this", master.Id, masterEntity.UpdatedAt, default));
+        Assert.Equal("Occurrence title", exceptionEntity.Title);
+
+        var updated = await svc.UpdateEventAsync(
+            exception.Id, request, "this", master.Id, exceptionEntity.UpdatedAt, default);
+
+        Assert.Equal(exception.Id, updated.Id);
+        Assert.Equal("Edited occurrence", updated.Title);
+        Assert.Equal("Weekly", masterEntity.Title);
+    }
+
+    [Fact]
+    public async Task UpdateScopeThis_SyntheticOccurrence_RejectsNonSeriesOriginalEvent()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var single = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Single event", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1)), default);
+        var occurrenceStart = D(2026, 1, 12);
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(single.Id, occurrenceStart);
+        var request = new UpdateEventRequest(
+            cal.Id, "Must not change", null, null,
+            occurrenceStart, occurrenceStart.AddHours(1), null,
+            RecurrenceId: occurrenceStart.ToString("O"));
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.UpdateEventAsync(
+            syntheticId, request, "this", single.Id, single.UpdatedAt, default));
+
+        Assert.Equal("Single event", (await db.Set<EventEntity>().SingleAsync(e => e.Id == single.Id)).Title);
+        Assert.Empty(await db.Set<EventEntity>().Where(e => e.IsException).ToListAsync());
+    }
+
+    [Fact]
+    public async Task UpdateScopeThis_StoredNonSeriesEvent_RejectsUnrelatedOriginalEvent()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var single = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Single event", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1)), default);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
+        var request = new UpdateEventRequest(
+            cal.Id, "Must not change", null, null,
+            D(2026, 1, 5), D(2026, 1, 5).AddHours(1), null,
+            RecurrenceId: D(2026, 1, 12).ToString("O"));
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.UpdateEventAsync(
+            single.Id, request, "this", master.Id, single.UpdatedAt, default));
+
+        Assert.Equal("Single event", (await db.Set<EventEntity>().SingleAsync(e => e.Id == single.Id)).Title);
+        Assert.Empty(await db.Set<EventEntity>().Where(e => e.IsException).ToListAsync());
+    }
+
+    [Fact]
+    public async Task UpdateScopeThis_SyntheticOccurrence_RejectsOccurrenceOutsideSeries()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
+        var outsideOccurrence = D(2026, 1, 19);
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(master.Id, outsideOccurrence);
+        var request = new UpdateEventRequest(
+            cal.Id, "Must not create", null, null,
+            outsideOccurrence, outsideOccurrence.AddHours(1), null,
+            RecurrenceId: outsideOccurrence.ToString("O"));
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.UpdateEventAsync(
+            syntheticId, request, "this", master.Id, master.UpdatedAt, default));
+
+        Assert.Empty(await db.Set<EventEntity>().Where(e => e.IsException).ToListAsync());
+    }
+
+    [Fact]
+    public async Task UpdateScopeThis_MasterId_RejectsOccurrenceOutsideSeries()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
+        var outsideOccurrence = D(2026, 1, 19);
+        var request = new UpdateEventRequest(
+            cal.Id, "Must not create", null, null,
+            outsideOccurrence, outsideOccurrence.AddHours(1), null,
+            RecurrenceId: outsideOccurrence.ToString("O"));
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.UpdateEventAsync(
+            master.Id, request, "this", master.Id, master.UpdatedAt, default));
+
+        Assert.Empty(await db.Set<EventEntity>().Where(e => e.IsException).ToListAsync());
+    }
+
+    [Fact]
+    public async Task ExceptionChangesAdvanceMasterVersionAndMasterSnapshotCannotReplaceException()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var recurrenceId = D(2026, 1, 12).ToString("O");
+        var originalMasterVersion = master.UpdatedAt;
+        var exception = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Occurrence", "keep occurrence description", null,
+            D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recurrenceId), default);
+        var currentMasterVersion = await db.Set<EventEntity>()
+            .Where(item => item.Id == master.Id).Select(item => item.UpdatedAt).SingleAsync();
+
+        Assert.True(currentMasterVersion > originalMasterVersion);
+
+        var staleMasterRequest = new UpdateEventRequest(
+            cal.Id, "Stale title", "master description", null,
+            D(2026, 1, 12, 9), D(2026, 1, 12, 10), null,
+            RecurrenceId: recurrenceId);
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => svc.UpdateEventAsync(
+            master.Id, staleMasterRequest, "this", master.Id, originalMasterVersion, default));
+
+        var exceptionEntity = await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id);
+        Assert.Equal("Occurrence", exceptionEntity.Title);
+        Assert.Equal("keep occurrence description", exceptionEntity.Description);
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => svc.UpdateEventAsync(
+            master.Id, staleMasterRequest, "this", master.Id, currentMasterVersion, default));
+
+        exceptionEntity = await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id);
+        Assert.Equal("Occurrence", exceptionEntity.Title);
+        Assert.Equal("keep occurrence description", exceptionEntity.Description);
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => svc.UpdateEventAsync(
+            master.Id, staleMasterRequest, "this", master.Id, expectedUpdatedAt: null, ct: default));
+
+        exceptionEntity = await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id);
+        Assert.Equal("Occurrence", exceptionEntity.Title);
+        Assert.Equal("keep occurrence description", exceptionEntity.Description);
+    }
+
+    [Fact]
+    public async Task UpdateScopeThis_SyntheticOccurrence_RejectsExceptionCreatedAfterSnapshot()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var occurrenceStart = D(2026, 1, 12);
+        var recurrenceId = occurrenceStart.ToString("O");
+        var syntheticId = RecurrenceService.DeriveOccurrenceId(master.Id, occurrenceStart);
+        var masterSnapshot = master.UpdatedAt;
+
+        await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Concurrent exception", "keep concurrent state", null,
+            occurrenceStart.AddHours(2), occurrenceStart.AddHours(3), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recurrenceId), default);
+
+        var request = new UpdateEventRequest(
+            cal.Id, "Stale synthetic update", null, null,
+            occurrenceStart, occurrenceStart.AddHours(1), null,
+            RecurrenceId: recurrenceId);
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => svc.UpdateEventAsync(
+            syntheticId, request, "this", master.Id, masterSnapshot, default));
+
+        var persisted = await db.Set<EventEntity>().SingleAsync(e => e.IsException && e.SeriesMasterId == master.Id);
+        Assert.Equal("Concurrent exception", persisted.Title);
+        Assert.Equal("keep concurrent state", persisted.Description);
+    }
+
+    [Fact]
     public async Task UpdateScopeThis_CancelledException_PreservesCancelledStatus()
     {
         await using var db = CreateDb();
@@ -554,7 +760,7 @@ public class CalendarRecurrenceServiceTests
         await using var db = CreateDb();
         var cal = SeedCal(db);
         await db.SaveChangesAsync();
-        var fixedTime = new DateTimeOffset(2026, 8, 15, 12, 0, 0, TimeSpan.Zero);
+        var fixedTime = new DateTimeOffset(2090, 8, 15, 12, 0, 0, TimeSpan.Zero);
         var fakeProvider = new FakeTimeProvider(fixedTime);
         var svc = new CalendarService(db, new FixedUser(UserId), new RecurrenceService(NullLogger<RecurrenceService>.Instance), new EventAttachmentService(db), fakeProvider);
         var master = await svc.CreateEventAsync(new CreateEventRequest(

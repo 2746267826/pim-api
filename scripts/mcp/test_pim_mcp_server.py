@@ -334,6 +334,47 @@ def test_update_event_preserves_explicit_null_field(monkeypatch):
     assert calls[1][1]["description"] is None
 
 
+@pytest.mark.parametrize("field", ["dtStart", "dtEnd"])
+def test_update_event_rejects_explicit_null_datetime_before_read(monkeypatch, field):
+    async def unexpected_call(*args, **kwargs):
+        pytest.fail("an explicit null datetime must be rejected before reading the event")
+
+    monkeypatch.setattr(s, "_call_api", unexpected_call)
+    context_token = s._current_tool_arguments.set({"eventId": "e1", field: None})
+    try:
+        result = asyncio.run(s.update_event(eventId="e1", **{field: None}))
+    finally:
+        s._current_tool_arguments.reset(context_token)
+
+    assert result["code"] == 400
+    assert field in result["error"]
+
+
+def test_update_event_changing_only_start_preserves_current_end(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params or {}, json_body or {}))
+        if method == "GET":
+            return {"code": 0, "data": {
+                "calendarId": "cal-1", "title": "Before",
+                "dtStart": "2026-09-01T09:00:00Z", "dtEnd": "2026-09-01T10:00:00Z",
+                "updatedAt": "2026-09-01T08:00:00Z",
+            }}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+
+    asyncio.run(s.update_event(eventId="e1", dtStart="2026-09-01T09:30:00Z"))
+
+    method, path, params, body = calls[1]
+    assert method == "PUT"
+    assert path == "/api/v1/calendar/events/e1"
+    assert body["dtStart"] == "2026-09-01T09:30:00Z"
+    assert body["dtEnd"] == "2026-09-01T10:00:00Z"
+    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
+
+
 def test_update_event_does_not_write_when_current_event_cannot_be_read(monkeypatch):
     calls = []
 
@@ -349,6 +390,106 @@ def test_update_event_does_not_write_when_current_event_cannot_be_read(monkeypat
     assert result["code"] == 503
     assert len(calls) == 1
     assert calls[0][0] == "GET"
+
+
+def test_update_event_series_uses_master_snapshot_and_target(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params or {}, json_body or {}))
+        if method == "GET":
+            assert path == "/api/v1/calendar/events/master-1"
+            return {"code": 0, "data": {
+                "id": "master-1", "calendarId": "cal-master", "title": "Master title",
+                "description": "Master description", "dtStart": "2026-09-01T09:00:00Z",
+                "dtEnd": "2026-09-01T10:00:00Z", "updatedAt": "2026-09-01T08:00:00Z",
+            }}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    asyncio.run(s.update_event(
+        eventId="occurrence-1", originalEventId="master-1", scope="series", title="Renamed series"))
+
+    assert calls[0][1] == "/api/v1/calendar/events/master-1"
+    method, path, params, body = calls[1]
+    assert method == "PUT"
+    assert path == "/api/v1/calendar/events/master-1"
+    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
+    assert body["description"] == "Master description"
+    assert body["title"] == "Renamed series"
+    assert body["calendarId"] == "cal-master"
+    assert body["dtStart"] == "2026-09-01T09:00:00Z"
+    assert body["dtEnd"] == "2026-09-01T10:00:00Z"
+    assert params["scope"] == "series"
+    assert params["originalEventId"] == "master-1"
+
+
+def test_update_event_this_synthetic_occurrence_falls_back_to_master(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params or {}, json_body or {}))
+        if method == "GET" and path.endswith("occurrence-1"):
+            return {"code": 404, "message": "not found"}
+        if method == "GET":
+            return {"code": 0, "data": {
+                "id": "master-1", "calendarId": "cal-master", "title": "Master title",
+                "dtStart": "2026-09-01T09:00:00Z", "dtEnd": "2026-09-01T10:00:00Z",
+                "updatedAt": "2026-09-01T08:00:00Z",
+            }}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    asyncio.run(s.update_event(
+        eventId="occurrence-1", originalEventId="master-1", scope="this",
+        recurrenceId="2026-09-08T09:00:00Z", title="Edited occurrence"))
+
+    assert calls[0][1] == "/api/v1/calendar/events/occurrence-1"
+    assert calls[1][1] == "/api/v1/calendar/events/master-1"
+    method, path, params, body = calls[2]
+    assert method == "PUT"
+    assert path == "/api/v1/calendar/events/occurrence-1"
+    assert params["originalEventId"] == "master-1"
+    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
+    assert body["title"] == "Edited occurrence"
+    assert body["calendarId"] == "cal-master"
+    assert body["dtStart"] == "2026-09-01T09:00:00Z"
+    assert body["dtEnd"] == "2026-09-01T10:00:00Z"
+    assert body["recurrenceId"] == "2026-09-08T09:00:00Z"
+
+
+def test_update_event_this_existing_exception_uses_exception_snapshot(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params or {}, json_body or {}))
+        if method == "GET":
+            return {"code": 0, "data": {
+                "id": "exception-1", "calendarId": "cal-exception",
+                "title": "Occurrence title", "description": "Occurrence description",
+                "dtStart": "2026-09-08T11:00:00Z", "dtEnd": "2026-09-08T12:00:00Z",
+                "isException": True, "seriesMasterId": "master-1",
+                "recurrenceId": "2026-09-08T09:00:00Z",
+                "updatedAt": "2026-09-08T10:00:00Z",
+            }}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    asyncio.run(s.update_event(
+        eventId="exception-1", originalEventId="master-1", scope="this",
+        title="Edited occurrence"))
+
+    assert calls[0][1] == "/api/v1/calendar/events/exception-1"
+    method, path, params, body = calls[1]
+    assert method == "PUT"
+    assert path == "/api/v1/calendar/events/exception-1"
+    assert params["originalEventId"] == "master-1"
+    assert params["expectedUpdatedAt"] == "2026-09-08T10:00:00Z"
+    assert body["calendarId"] == "cal-exception"
+    assert body["description"] == "Occurrence description"
+    assert body["dtStart"] == "2026-09-08T11:00:00Z"
+    assert body["dtEnd"] == "2026-09-08T12:00:00Z"
+    assert body["recurrenceId"] == "2026-09-08T09:00:00Z"
 
 
 def test_update_event_requires_an_event_field_before_reading(monkeypatch):

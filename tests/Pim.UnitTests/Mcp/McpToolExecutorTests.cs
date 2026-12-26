@@ -526,19 +526,42 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
-    public async Task UpdateEvent_MissingCanonicalRequired_Returns400BeforeDispatch()
+    public async Task UpdateEvent_AllowsSparseFieldsAndMergesCurrentSnapshot()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["GET /api/v1/calendar/events/e1"] = new(200,
+            "{\"code\":0,\"data\":{\"id\":\"e1\",\"calendarId\":\"cal-1\",\"title\":\"Before\",\"description\":\"keep this\",\"dtStart\":\"2026-09-01T09:00:00Z\",\"dtEnd\":\"2026-09-01T10:00:00Z\",\"updatedAt\":\"2026-09-01T08:00:00Z\"}}");
+        _routes["PUT /api/v1/calendar/events/e1"] = new(200, "{\"code\":0,\"data\":{}}");
+
+        await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Renamed\""),
+        });
+
+        var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
+        var body = JsonNode.Parse(write.Body!)!.AsObject();
+        Assert.Equal("cal-1", (string?)body["calendarId"]);
+        Assert.Equal("Renamed", (string?)body["title"]);
+        Assert.Equal("keep this", (string?)body["description"]);
+        Assert.Equal("2026-09-01T09:00:00Z", (string?)body["dtStart"]);
+        Assert.Equal("2026-09-01T10:00:00Z", (string?)body["dtEnd"]);
+        Assert.Contains("expectedUpdatedAt=2026-09-01T08%3A00%3A00Z", write.Query);
+    }
+
+    [Theory]
+    [InlineData("dtStart")]
+    [InlineData("dtEnd")]
+    public async Task UpdateEvent_ExplicitNullDatetimeIsRejectedBeforeRead(string field)
     {
         CreateExecutor(withWritePermission: true);
         var result = await CallTool("update_event", new Dictionary<string, JsonElement>
         {
             ["eventId"] = Json("\"e1\""),
-            ["calendarId"] = Json("\"cal-1\""),
-            ["title"] = Json("\"Renamed\""),
-            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            [field] = Json("null"),
         });
 
         Assert.Equal(400, result!["code"]!.GetValue<int>());
-        Assert.Equal("dtEnd is required", result["error"]!.GetValue<string>());
         Assert.Empty(_requests);
     }
 
@@ -960,6 +983,120 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Contains("expectedEtag=", request.Query);
         Assert.Contains("etag-current", request.Query);
         Assert.Contains("expectedUpdatedAt=2026-09-01T08%3A00%3A00Z", request.Query);
+    }
+
+    [Fact]
+    public async Task UpdateEvent_ChangingOnlyStartPreservesCurrentEnd()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["GET /api/v1/calendar/events/e1"] = new(200,
+            """{"code":0,"data":{"id":"e1","calendarId":"cal-1","title":"Before","dtStart":"2026-09-01T09:00:00Z","dtEnd":"2026-09-01T10:00:00Z","updatedAt":"2026-09-01T08:00:00Z"}}""");
+        _routes["PUT /api/v1/calendar/events/e1"] = new(200, """{"code":0,"data":{}}""");
+
+        await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["dtStart"] = Json("\"2026-09-01T09:30:00Z\""),
+        });
+
+        var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
+        var body = JsonNode.Parse(write.Body!)!.AsObject();
+        Assert.Equal("2026-09-01T09:30:00Z", (string?)body["dtStart"]);
+        Assert.Equal("2026-09-01T10:00:00Z", (string?)body["dtEnd"]);
+    }
+
+    [Fact]
+    public async Task UpdateEvent_ScopeSeriesReadsAndWritesMasterSnapshot()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["GET /api/v1/calendar/events/master-1"] = new(200,
+            "{\"code\":0,\"data\":{\"id\":\"master-1\",\"calendarId\":\"cal-master\",\"title\":\"Master title\",\"description\":\"Master description\",\"dtStart\":\"2026-09-01T09:00:00Z\",\"dtEnd\":\"2026-09-01T10:00:00Z\",\"updatedAt\":\"2026-09-01T08:00:00Z\"}}");
+        _routes["PUT /api/v1/calendar/events/master-1"] = new(200, "{\"code\":0,\"data\":{\"id\":\"master-1\"}}");
+
+        await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"occurrence-1\""),
+            ["originalEventId"] = Json("\"master-1\""),
+            ["scope"] = Json("\"series\""),
+            ["title"] = Json("\"Renamed series\""),
+        });
+
+        Assert.Contains(_requests, request => request.Method == "GET"
+            && request.Path == "/api/v1/calendar/events/master-1");
+        Assert.DoesNotContain(_requests, request => request.Method == "GET"
+            && request.Path == "/api/v1/calendar/events/occurrence-1");
+        var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
+        Assert.Equal("/api/v1/calendar/events/master-1", write.Path);
+        Assert.Contains("expectedUpdatedAt=2026-09-01T08%3A00%3A00Z", write.Query);
+        Assert.Contains("scope=series", write.Query);
+        Assert.Contains("originalEventId=master-1", write.Query);
+        var body = JsonNode.Parse(write.Body!)!.AsObject();
+        Assert.Equal("Master description", (string?)body["description"]);
+        Assert.Equal("Renamed series", (string?)body["title"]);
+    }
+
+    [Fact]
+    public async Task UpdateEvent_ScopeThisFallsBackToMasterForSyntheticOccurrence()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["GET /api/v1/calendar/events/occurrence-1"] = new(404,
+            "{\"code\":404,\"message\":\"not found\"}");
+        _routes["GET /api/v1/calendar/events/master-1"] = new(200,
+            "{\"code\":0,\"data\":{\"id\":\"master-1\",\"calendarId\":\"cal-master\",\"title\":\"Master title\",\"dtStart\":\"2026-09-01T09:00:00Z\",\"dtEnd\":\"2026-09-01T10:00:00Z\",\"updatedAt\":\"2026-09-01T08:00:00Z\"}}");
+        _routes["PUT /api/v1/calendar/events/occurrence-1"] = new(200, "{\"code\":0,\"data\":{}}");
+
+        await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"occurrence-1\""),
+            ["originalEventId"] = Json("\"master-1\""),
+            ["scope"] = Json("\"this\""),
+            ["recurrenceId"] = Json("\"2026-09-08T09:00:00Z\""),
+            ["title"] = Json("\"Edited occurrence\""),
+        });
+
+        Assert.Equal(2, _requests.Count(request => request.Method == "GET"));
+        var masterRead = Assert.Single(_requests.Where(request => request.Method == "GET"
+            && request.Path == "/api/v1/calendar/events/master-1"));
+        Assert.Equal("GET", masterRead.Method);
+        var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
+        Assert.Equal("/api/v1/calendar/events/occurrence-1", write.Path);
+        Assert.Contains("originalEventId=master-1", write.Query);
+        Assert.Contains("expectedUpdatedAt=2026-09-01T08%3A00%3A00Z", write.Query);
+        var body = JsonNode.Parse(write.Body!)!.AsObject();
+        Assert.Equal("cal-master", (string?)body["calendarId"]);
+        Assert.Equal("Master title", (string?)body["title"]);
+        Assert.Equal("2026-09-01T09:00:00Z", (string?)body["dtStart"]);
+        Assert.Equal("2026-09-01T10:00:00Z", (string?)body["dtEnd"]);
+        Assert.Equal("2026-09-08T09:00:00Z", (string?)body["recurrenceId"]);
+    }
+
+    [Fact]
+    public async Task UpdateEvent_ScopeThisExistingExceptionUsesExceptionSnapshot()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["GET /api/v1/calendar/events/exception-1"] = new(200,
+            "{\"code\":0,\"data\":{\"id\":\"exception-1\",\"calendarId\":\"cal-exception\",\"title\":\"Occurrence title\",\"description\":\"Occurrence description\",\"dtStart\":\"2026-09-08T11:00:00Z\",\"dtEnd\":\"2026-09-08T12:00:00Z\",\"isException\":true,\"seriesMasterId\":\"master-1\",\"recurrenceId\":\"2026-09-08T09:00:00Z\",\"updatedAt\":\"2026-09-08T10:00:00Z\"}}");
+        _routes["PUT /api/v1/calendar/events/exception-1"] = new(200, "{\"code\":0,\"data\":{}}");
+
+        await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"exception-1\""),
+            ["originalEventId"] = Json("\"master-1\""),
+            ["scope"] = Json("\"this\""),
+            ["title"] = Json("\"Edited occurrence\""),
+        });
+
+        var read = Assert.Single(_requests.Where(request => request.Method == "GET"));
+        Assert.Equal("/api/v1/calendar/events/exception-1", read.Path);
+        var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
+        Assert.Equal("/api/v1/calendar/events/exception-1", write.Path);
+        Assert.Contains("expectedUpdatedAt=2026-09-08T10%3A00%3A00Z", write.Query);
+        var body = JsonNode.Parse(write.Body!)!.AsObject();
+        Assert.Equal("cal-exception", (string?)body["calendarId"]);
+        Assert.Equal("Occurrence description", (string?)body["description"]);
+        Assert.Equal("2026-09-08T11:00:00Z", (string?)body["dtStart"]);
+        Assert.Equal("2026-09-08T12:00:00Z", (string?)body["dtEnd"]);
+        Assert.Equal("2026-09-08T09:00:00Z", (string?)body["recurrenceId"]);
     }
 
     [Fact]

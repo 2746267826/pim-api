@@ -2808,6 +2808,12 @@ async def update_event(
     raw_arguments = _current_tool_arguments.get() or {}
     if raw_arguments:
         has_event_fields = any(name in raw_arguments for name in updateable_fields)
+        for name in ("dtStart", "dtEnd"):
+            if name in raw_arguments and raw_arguments[name] is None:
+                return {
+                    "error": f"{name} must be an ISO 8601 string with an explicit UTC offset",
+                    "code": 400,
+                }
     else:
         has_event_fields = any(value is not None for value in (
             calendarId, title, dtStart, dtEnd, description, location, rRule, isAllDay,
@@ -2816,7 +2822,13 @@ async def update_event(
         ))
     if not has_event_fields:
         return {"error": "update_event requires at least one event field to update", "code": 400}
-    existing = await _call_api("GET", f"/api/v1/calendar/events/{eventId}")
+    read_event_id = (originalEventId
+                     if scope and scope.casefold() == "series" and originalEventId
+                     else eventId)
+    existing = await _call_api("GET", f"/api/v1/calendar/events/{read_event_id}")
+    if (scope and scope.casefold() == "this" and originalEventId
+            and isinstance(existing, dict) and existing.get("code") == 404):
+        existing = await _call_api("GET", f"/api/v1/calendar/events/{originalEventId}")
     if not isinstance(existing, dict) or existing.get("code") != 0 or not isinstance(existing.get("data"), dict):
         return existing
 
@@ -2842,6 +2854,7 @@ async def update_event(
                 ("categories", categories), ("isReminderOn", isReminderOn),
                 ("reminderMinutesBeforeStart", reminderMinutesBeforeStart),
                 ("clientOperationId", clientOperationId), ("expectedEtag", expectedEtag),
+                ("expectedUpdatedAt", expectedUpdatedAt),
             ) if value is not None
         }
     current = existing["data"]
@@ -2861,7 +2874,10 @@ async def update_event(
         clientOperationId=clientOperationId,
         expectedEtag=expectedEtag if expectedEtag is not None else current.get("outlookEtag"),
         expectedUpdatedAt=(expectedUpdatedAt if expectedUpdatedAt is not None else current.get("updatedAt")))
-    return await _call_api("PUT", f"/api/v1/calendar/events/{eventId}", params=params, json_body=body)
+    write_event_id = (originalEventId
+                      if scope and scope.casefold() == "series" and originalEventId
+                      else eventId)
+    return await _call_api("PUT", f"/api/v1/calendar/events/{write_event_id}", params=params, json_body=body)
 
 
 @mcp.tool()
