@@ -269,7 +269,7 @@ public sealed class McpToolContractTests
     public void Contract_NativeNoteRetryRequiresExpectedRevisionCas()
     {
         var retry = McpToolExecutor.ToolContract.Single(
-            t => t.Name == "retry_native_note_processing");
+            t => t.Name == "retry_note_processing");
         var properties = retry.InputSchema.GetProperty("properties");
         Assert.True(properties.TryGetProperty("expectedRevision", out var expectedRevision));
         Assert.Equal("string", expectedRevision.GetProperty("type").GetString());
@@ -280,7 +280,7 @@ public sealed class McpToolContractTests
             retry.InputSchema.GetProperty("required").EnumerateArray()
                 .Select(item => item.GetString()));
         Assert.Contains("expectedRevision",
-            McpToolTable.TryGet("retry_native_note_processing")!.Required);
+            McpToolTable.TryGet("retry_note_processing")!.Required);
         var stepKeys = properties.GetProperty("stepKeys").GetProperty("items");
         Assert.Contains("photo_material_", stepKeys.GetProperty("pattern").GetString(),
             StringComparison.Ordinal);
@@ -292,12 +292,12 @@ public sealed class McpToolContractTests
     public void Contract_NativeNoteProcessingExposesRecordingScope()
     {
         var start = McpToolExecutor.ToolContract.Single(
-            tool => tool.Name == "start_native_note_processing");
+            tool => tool.Name == "process_note");
         var properties = start.InputSchema.GetProperty("properties");
         var scope = properties.GetProperty("recordingScope");
-        Assert.Equal(new[] { "new_recordings", "all_recordings" },
+        Assert.Equal(new[] { "all_recordings" },
             scope.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
-        Assert.Contains("currently returns 409", start.Description, StringComparison.Ordinal);
+        Assert.Contains("only all_recordings is supported", start.Description, StringComparison.Ordinal);
         Assert.False(scope.TryGetProperty("default", out _));
         Assert.Equal(new[] { "noteId", "recordingScope", "requestId" },
             start.InputSchema.GetProperty("required").EnumerateArray()
@@ -309,7 +309,7 @@ public sealed class McpToolContractTests
     [Fact]
     public void Contract_NativeNoteLifecycleRequiresRevisionCas()
     {
-        foreach (var name in new[] { "delete_native_note", "restore_native_note" })
+        foreach (var name in new[] { "delete_note", "restore_note" })
         {
             var tool = McpToolExecutor.ToolContract.Single(item => item.Name == name);
             var properties = tool.InputSchema.GetProperty("properties");
@@ -323,7 +323,7 @@ public sealed class McpToolContractTests
     [Fact]
     public void Contract_NativeNoteResultsBoundContentAndAllowVersionPaging()
     {
-        var tool = McpToolExecutor.ToolContract.Single(item => item.Name == "get_native_note_results");
+        var tool = McpToolExecutor.ToolContract.Single(item => item.Name == "get_note_result");
         var properties = tool.InputSchema.GetProperty("properties");
         Assert.Equal(50_000, properties.GetProperty("contentLimit")
             .GetProperty("maximum").GetInt32());
@@ -335,14 +335,14 @@ public sealed class McpToolContractTests
         Assert.Contains("contentLimit", tool.Description, StringComparison.Ordinal);
         Assert.Contains("nextContentOffset", tool.Description, StringComparison.Ordinal);
         Assert.Equal(new[] { "artifactId", "versionId", "contentOffset", "contentLimit" },
-            McpToolTable.TryGet("get_native_note_results")!.QueryParams);
+            McpToolTable.TryGet("get_note_result")!.QueryParams);
     }
 
     [Fact]
     public void Contract_NativeNoteBundleUploadUsesConditionalCasAndAlwaysPromotes()
     {
         var upload = McpToolExecutor.ToolContract.Single(
-            tool => tool.Name == "upload_native_note_package");
+            tool => tool.Name == "upload_note_bundle");
         var properties = upload.InputSchema.GetProperty("properties");
 
         Assert.False(properties.TryGetProperty("promote", out _));
@@ -376,7 +376,7 @@ public sealed class McpToolContractTests
     public void Contract_NativeNoteRetryExposesOptionalDomainSpecificSelectors()
     {
         var retry = McpToolExecutor.ToolContract.Single(
-            tool => tool.Name == "retry_native_note_processing");
+            tool => tool.Name == "retry_note_processing");
         var properties = retry.InputSchema.GetProperty("properties");
         Assert.Equal(new[] { "expectedRevision", "noteId", "requestId" },
             retry.InputSchema.GetProperty("required").EnumerateArray()
@@ -390,5 +390,21 @@ public sealed class McpToolContractTests
         Assert.False(retry.InputSchema.GetProperty("required").EnumerateArray()
             .Any(value => value.GetString() is "segmentIndexes" or "stepKeys" or "consent" or "asrConsent"));
         Assert.Contains("failed or pending work", retry.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Contract_NativeNoteSuggestionUsesCanonicalToolNameAndSupportedPriorities()
+    {
+        var update = McpToolExecutor.ToolContract.Single(
+            tool => tool.Name == "update_note_suggestion");
+        var priority = update.InputSchema.GetProperty("properties").GetProperty("priority");
+
+        Assert.Equal(new[] { 1, 5, 9 }, priority.GetProperty("enum")
+            .EnumerateArray().Select(value => value.GetInt32()));
+        Assert.Contains("update_note_suggestion", McpToolCatalog.WriteTools
+            .Select(tool => tool.Name));
+        Assert.Contains("priority", McpToolTable.TryGet("update_note_suggestion")!.Required);
+        Assert.True(McpWriteEndpointMap.IsAllowedForTool("update_note_suggestion", "PATCH",
+            "/api/v1/native-notes/mcp/notes/note-1/suggestions/suggestion-1"));
     }
 }

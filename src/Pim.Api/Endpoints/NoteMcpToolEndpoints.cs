@@ -67,7 +67,7 @@ public static partial class NoteMcpEndpoints
             var list = await suggestions.ListForMcpAsync(noteId, status, ct);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpToolSuggestionListDto>>.Ok(
                 new NativeNoteMcpOperationResultDto<NativeNoteMcpToolSuggestionListDto>(
-                    service.ReadReceipt("get_native_note_suggestions", noteId, snapshot.Revision,
+                    service.ReadReceipt("list_note_suggestions", noteId, snapshot.Revision,
                         "已读取笔记任务与日程建议"),
                     MapToolSuggestions(list))));
         })
@@ -205,7 +205,7 @@ public static partial class NoteMcpEndpoints
         {
             var owner = UserId(user);
             var result = await operations.RunAsync(owner, request.RequestId, noteId,
-                "discard_native_note_version", new { noteId, versionId, request.ExpectedRevision,
+                "discard_note_version", new { noteId, versionId, request.ExpectedRevision,
                     request.ExpectedCurrentVersionId }, async lockedCt =>
                 {
                     var snapshot = await service.GetVersionsAsync(noteId, 1, lockedCt);
@@ -218,7 +218,7 @@ public static partial class NoteMcpEndpoints
                     var value = new NativeNoteMcpDiscardVersionDto(versionId,
                         after.CurrentVersionId, after.Revision, discarded);
                     return WriteResult(owner, request.RequestId, noteId,
-                        "discard_native_note_version", after.Revision, value,
+                        "discard_note_version", after.Revision, value,
                         "冲突候选已按明确选择清理，当前版本保持不变");
                 }, ct);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpDiscardVersionDto>>.Ok(result));
@@ -234,7 +234,7 @@ public static partial class NoteMcpEndpoints
         {
             var owner = UserId(user);
             var result = await operations.RunAsync(owner, request.RequestId, noteId,
-                "permanently_delete_native_note", new { noteId, request.ExpectedRevision,
+                "permanently_delete_note", new { noteId, request.ExpectedRevision,
                     request.ExpectedDeletedAt, request.Confirm }, async lockedCt =>
                 {
                     if (!request.Confirm)
@@ -248,7 +248,7 @@ public static partial class NoteMcpEndpoints
                         purged.AsrTasks, purged.DerivedTasks, purged.AiCalls, purged.AiImages,
                         purged.AiAudio);
                     return WriteResult(owner, request.RequestId, noteId,
-                        "permanently_delete_native_note", snapshot.Revision, value,
+                        "permanently_delete_note", snapshot.Revision, value,
                         "永久删除协调完成，原稿、材料、处理记录、建议和关联 AI 请求内容已清理");
                 }, ct);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpPurgeResultDto>>.Ok(result));
@@ -467,7 +467,7 @@ public static partial class NoteMcpEndpoints
             CancellationToken ct) =>
         {
             var owner = UserId(user);
-            const string operation = "update_native_note_suggestion";
+            const string operation = "update_note_suggestion";
             var result = await operations.RunAsync(owner, request.RequestId, noteId, operation,
                 new { noteId, suggestionId, request.ExpectedRevision, request.Title,
                     request.Description, request.Priority, request.Due, request.Start, request.End,

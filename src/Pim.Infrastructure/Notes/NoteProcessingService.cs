@@ -67,7 +67,8 @@ public sealed class NoteProcessingService(
     {
         var owner = await RequireActiveOwnerAsync(ct);
         return await StartForOwnerAsync(owner, new(noteId, versionId, null!),
-            automatic: false, ct, useStandingAuthorization: true)
+            automatic: false, ct, useStandingAuthorization: true,
+            allowIncompleteAsr: true)
             ?? throw new DomainException(40901, "该材料版本当前不能发起处理");
     }
 
@@ -286,7 +287,7 @@ public sealed class NoteProcessingService(
 
     private async Task<NoteProcessingStatusDto?> StartForOwnerAsync(Guid owner,
         StartNoteProcessingRequest request, bool automatic, CancellationToken ct,
-        bool useStandingAuthorization = false)
+        bool useStandingAuthorization = false, bool allowIncompleteAsr = false)
     {
         if (request.NoteId == Guid.Empty || request.VersionId == Guid.Empty)
             throw new DomainException(40001, "笔记或材料版本标识无效");
@@ -601,7 +602,8 @@ public sealed class NoteProcessingService(
                     var derivedRequest = state.DerivedRequest!;
                     var startedDerived = await derived.StartForOwnerAsync(owner,
                         derivedRequest,
-                        waitForAsr: hasAudio, allowIncompleteAsr: false, lockedCt);
+                        waitForAsr: hasAudio && !allowIncompleteAsr,
+                        allowIncompleteAsr, lockedCt);
                     state.DerivedTaskId = startedDerived.TaskId;
                     state.DerivedRequest = derivedRequest with
                     {

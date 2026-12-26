@@ -78,7 +78,7 @@ public static partial class NoteMcpEndpoints
             var list = await suggestions.ListAsync(noteId, status, ct);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>>.Ok(
                 new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>(
-                    service.ReadReceipt("get_native_note_suggestions", noteId, snapshot.Revision,
+                    service.ReadReceipt("list_note_suggestions", noteId, snapshot.Revision,
                         "已读取笔记任务与日程建议"),
                     MapSuggestions(list))));
         })
@@ -208,7 +208,7 @@ public static partial class NoteMcpEndpoints
                 owner,
                 request.RequestId,
                 noteId,
-                "extract_native_note_suggestions",
+                "generate_note_suggestions",
                 new
                 {
                     noteId,
@@ -240,8 +240,8 @@ public static partial class NoteMcpEndpoints
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionExtractionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
-                                "extract_native_note_suggestions", request.RequestId),
-                            "extract_native_note_suggestions",
+                                "generate_note_suggestions", request.RequestId),
+                            "generate_note_suggestions",
                             noteId,
                             note.Revision,
                             "applied",
@@ -267,7 +267,7 @@ public static partial class NoteMcpEndpoints
                 owner,
                 request.RequestId,
                 noteId,
-                "confirm_native_note_suggestion",
+                "confirm_note_suggestion",
                 new { noteId, suggestionId, request.ExpectedRevision },
                 async lockedCt =>
                 {
@@ -284,8 +284,8 @@ public static partial class NoteMcpEndpoints
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
-                                "confirm_native_note_suggestion", request.RequestId),
-                            "confirm_native_note_suggestion",
+                                "confirm_note_suggestion", request.RequestId),
+                            "confirm_note_suggestion",
                             noteId,
                             note.Revision,
                             "applied",
@@ -311,7 +311,7 @@ public static partial class NoteMcpEndpoints
                 owner,
                 request.RequestId,
                 noteId,
-                "dismiss_native_note_suggestion",
+                "dismiss_note_suggestion",
                 new { noteId, suggestionId, request.ExpectedRevision },
                 async lockedCt =>
                 {
@@ -327,8 +327,8 @@ public static partial class NoteMcpEndpoints
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
-                                "dismiss_native_note_suggestion", request.RequestId),
-                            "dismiss_native_note_suggestion",
+                                "dismiss_note_suggestion", request.RequestId),
+                            "dismiss_note_suggestion",
                             noteId,
                             note.Revision,
                             "applied",

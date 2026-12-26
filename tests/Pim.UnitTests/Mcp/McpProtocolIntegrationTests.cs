@@ -164,8 +164,8 @@ public sealed class McpProtocolIntegrationTests : IClassFixture<WebApplicationFa
             .Select(tool => tool.GetProperty("name").GetString())
             .ToHashSet(StringComparer.Ordinal);
         Assert.Contains("get_native_notes", names);
-        Assert.Contains("upload_native_note_package", names);
-        Assert.Contains("delete_native_note", names);
+        Assert.Contains("upload_note_bundle", names);
+        Assert.Contains("delete_note", names);
     }
 
     [Fact]

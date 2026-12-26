@@ -16,7 +16,7 @@ public sealed partial class NativeNoteMcpService
     {
         var owner = Owner;
         var noteId = StableIdentity(owner, request.RequestId, "create-native-note-id");
-        return operations.RunAsync(owner, request.RequestId, noteId, "create_native_note",
+        return operations.RunAsync(owner, request.RequestId, noteId, "create_note",
             request, async lockedCt =>
             {
                 var title = NormalizeTitle(request.Title);
@@ -30,7 +30,7 @@ public sealed partial class NativeNoteMcpService
                     SetFolder: true, FolderId: request.FolderId, SetTags: true, Tags: tags);
                 var uploaded = await PublishEditAsync(owner, noteId, versionId, null,
                     content, publication, lockedCt);
-                return PackageResult(owner, noteId, request.RequestId, "create_native_note",
+                return PackageResult(owner, noteId, request.RequestId, "create_note",
                     uploaded, "笔记已创建并成为当前版本；处理任务未启动");
             }, ct);
     }
@@ -39,7 +39,7 @@ public sealed partial class NativeNoteMcpService
         UpdateNoteAsync(Guid noteId, NativeNoteMcpUpdateRequest request, CancellationToken ct)
     {
         var owner = Owner;
-        return operations.RunAsync(owner, request.RequestId, noteId, "update_native_note",
+        return operations.RunAsync(owner, request.RequestId, noteId, "update_note",
             request, async lockedCt =>
             {
                 if (request.ExpectedRevision == Guid.Empty || request.ExpectedCurrentVersionId == Guid.Empty)
@@ -78,7 +78,7 @@ public sealed partial class NativeNoteMcpService
                 var message = uploaded.Upload.Phase == "Conflict"
                     ? "正文已保存为完整冲突候选；当前版本、未修改材料和标签文件夹均保留"
                     : "笔记正文已更新为新材料版本；未修改的照片、手写与录音材料已保留，处理任务未启动";
-                return PackageResult(owner, noteId, request.RequestId, "update_native_note",
+                return PackageResult(owner, noteId, request.RequestId, "update_note",
                     uploaded, message);
             }, ct);
     }
@@ -130,8 +130,9 @@ public sealed partial class NativeNoteMcpService
                 makeCurrent: true, publication, ct);
             var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 100, ct);
             var conflict = completed.Phase == "Conflict";
-            return new NativeNoteMcpPackageUploadDto(completed, snapshot.CurrentVersionId,
-                snapshot.Revision, conflict, snapshot.ConflictCandidates);
+            return new NativeNoteMcpPackageUploadDto(MapMaterialVersion(completed),
+                snapshot.CurrentVersionId, snapshot.Revision, conflict,
+                snapshot.ConflictCandidates.Select(MapMaterialVersion).ToArray());
         }
         catch
         {
