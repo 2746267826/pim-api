@@ -1485,7 +1485,6 @@ function LoadedEditor({
     uploadSessionRef.current = { noteId, baseVersionId, controller }
     return () => {
       if (uploadSessionRef.current?.controller === controller) uploadSessionRef.current = null
-      controller.abort()
     }
   }, [baseVersionId, noteId])
 
