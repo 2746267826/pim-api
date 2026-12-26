@@ -205,7 +205,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
 
         var unchanged = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
         Assert.Equal(afterAppend.HeadVersionId, unchanged.HeadVersionId);
-        Assert.Equal(afterAppend.Revision, unchanged.HeadRevision);
+        Assert.Equal(afterAppend.HeadRevision, unchanged.HeadRevision);
         Assert.NotEqual(selected.Revision, unchanged.HeadRevision);
     }
 
