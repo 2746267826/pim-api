@@ -116,8 +116,9 @@ public sealed class AiProviderDispatchSchedulerTests
         }
 
         var scheduler = new AiProviderDispatchScheduler(options, new SystemUser());
-        await scheduler.AcquireAsync(connectionId, null, "requested-pool", "requested-group",
+        var requestedPoolLease = await scheduler.AcquireAsync(connectionId, null, "requested-pool", "requested-group",
             requestedKind, TimeSpan.FromMinutes(1));
+        Assert.Equal(requestedKind, requestedPoolLease.Kind);
 
         await using var read = new PimDbContext(options);
         Assert.Equal("running", await read.AiProviderDispatchLeases
@@ -127,7 +128,7 @@ public sealed class AiProviderDispatchSchedulerTests
     }
 
     [Fact]
-    public async Task DurableBatchLeaseHasNoExpiryAndUnknownRequestKeyCannotBeReused()
+    public async Task UnknownBatchLeaseRetainsCapacityUntilExplicitReleaseAndCannotBeReused()
     {
         var options = new DbContextOptionsBuilder<PimDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
@@ -163,7 +164,18 @@ public sealed class AiProviderDispatchSchedulerTests
             var row = await read.AiProviderDispatchLeases.SingleAsync();
             Assert.Equal("unknown", row.Status);
             Assert.NotNull(row.ReleasedAt);
+            Assert.Null(row.LeaseExpiresAt);
         }
+
+        using var waitForCapacity = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scheduler.AcquireAsync(
+            connectionId, null, "another-batch", "note-batch", AiProviderDispatchKinds.Batch,
+            TimeSpan.FromMinutes(2), waitForCapacity.Token, holdUntilReleased: true));
+
+        await scheduler.ReleaseAsync(connectionId, "batch-parent", AiProviderDispatchKinds.Batch);
+        var replacement = await scheduler.AcquireAsync(connectionId, null, "replacement-batch", "note-batch",
+            AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2), holdUntilReleased: true);
+        await scheduler.ReleaseAsync(replacement);
 
         await Assert.ThrowsAsync<Pim.Core.Exceptions.DomainException>(() => scheduler.AcquireAsync(
             connectionId, null, "batch-parent", "note-batch", AiProviderDispatchKinds.Batch,
@@ -204,5 +216,14 @@ public sealed class AiProviderDispatchSchedulerTests
     {
         public Guid? UserId => null;
         public string? Role => null;
+    }
+
+    private sealed class MutableTimeProvider(DateTimeOffset initialTime) : TimeProvider
+    {
+        private DateTimeOffset currentTime = initialTime;
+
+        public override DateTimeOffset GetUtcNow() => currentTime;
+
+        public void Advance(TimeSpan duration) => currentTime += duration;
     }
 }

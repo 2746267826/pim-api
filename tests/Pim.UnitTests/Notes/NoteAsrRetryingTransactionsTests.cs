@@ -72,7 +72,7 @@ public sealed class NoteAsrRetryingTransactionsTests
         Assert.Equal(1, factory.CreateCalls);
         await using var verify = database.NewContext(seed.Owner);
         Assert.Equal(1, await verify.NoteAsrBatchJobs.CountAsync(x => x.OwnerId == seed.Owner));
-        Assert.Equal("Creating", (await verify.NoteAsrAttempts.AsNoTracking()
+        Assert.Equal("Running", (await verify.NoteAsrAttempts.AsNoTracking()
             .SingleAsync(x => x.Id == seed.AttemptId)).State);
         CleanupStorage(seed.Owner);
     }
