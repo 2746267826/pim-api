@@ -143,19 +143,19 @@ public static class McpToolCatalog
         Add(tools, "notes", "get_native_notes",
             "List the current user's native notes with recycle-bin status, revision and conflict counts. Never returns another account's notes.");
         Add(tools, "notes", "get_note",
-            "Get one native note aggregate (current version, conflict candidates, processing, derived tasks/results) with a user-visible receipt.");
+            "Read a native-note aggregate for the current account within a 44 KiB response budget. Markdown, block text, recordings, recording material references, transcripts, suggestion descriptions, extractions and tags expose total/offset/continuation fields. Follow each next offset to read remaining content. Large result contents can be read with get_note_result, and binary materials with get_native_note_package.");
         Add(tools, "notes", "get_native_note_versions",
             "Get the current version and every conflict candidate for one native note, plus the revision required for CAS writes.");
         Add(tools, "notes", "get_note_result",
             "Get derived processing tasks and result artifacts for one native note, including failure/retry visibility.");
         Add(tools, "notes", "get_note_processing",
-            "Get the high-level processing status for one native note version (or the current version when omitted).");
+            "Get the high-level processing and recommendation status for one native note version (or the current version when omitted). Recommendation cards and their descriptions include total/offset continuation fields.");
         Add(tools, "notes", "get_native_note_operation",
             "Look up the receipt and logical state of a failed, unknown or succeeded native-note operation by its caller-supplied requestId.");
         Add(tools, "notes", "get_native_note_package",
             "Download a native-note material package as bounded base64 ZIP chunks (offset/maxBytes, at most 16 MB per call) up to the 64 MB upload limit. contentSha256/byteLength describe the whole package; chunkSha256/chunkByteLength describe the returned contentBase64 chunk. Follow nextOffset until hasMore=false.");
         Add(tools, "notes", "list_note_suggestions",
-            "List task/calendar suggestions extracted from one native note with their status and revision.");
+            "List task/calendar suggestions extracted from one native note with status, revision, paged descriptions and total/offset continuation fields.");
         Add(tools, "notes", "get_native_note_folders",
             "List the current user's native-note folders with hierarchy and delete previews.");
         Add(tools, "notes", "get_native_note_tags",

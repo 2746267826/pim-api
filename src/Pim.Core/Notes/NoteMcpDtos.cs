@@ -128,12 +128,71 @@ public sealed record NativeNoteMcpToolDetailDto(
     IReadOnlyList<NativeNoteMcpResultContentDto>? ResultContents = null,
     IReadOnlyList<NativeNoteMcpToolSuggestionDto>? Suggestions = null,
     IReadOnlyList<NativeNoteMcpToolSuggestionExtractionDto>? SuggestionExtractions = null,
-    bool ResultContentsTruncated = false);
+    bool ResultContentsTruncated = false,
+    string? ResultContentsReadTool = null,
+    int TranscriptTotal = 0,
+    int TranscriptOffset = 0,
+    bool TranscriptHasMore = false,
+    int? TranscriptNextOffset = null,
+    int SuggestionTotal = 0,
+    int SuggestionOffset = 0,
+    bool SuggestionHasMore = false,
+    int? SuggestionNextOffset = null,
+    string? SuggestionReadTool = null,
+    int ExtractionTotal = 0,
+    int ExtractionOffset = 0,
+    bool ExtractionHasMore = false,
+    int? ExtractionNextOffset = null,
+    string? ExtractionReadTool = null,
+    int TagTotal = 0,
+    int TagOffset = 0,
+    bool TagHasMore = false,
+    int? TagNextOffset = null,
+    string? TagReadTool = null,
+    bool ResponseTruncated = false);
 
 public sealed record NativeNoteMcpContentDto(
     string Markdown,
     IReadOnlyList<NativeNoteMcpBlockDto> Blocks,
-    IReadOnlyList<NativeNoteMcpRecordingDto> Recordings);
+    IReadOnlyList<NativeNoteMcpRecordingDto> Recordings,
+    int MarkdownOffset = 0,
+    int TotalMarkdownCharacters = 0,
+    bool MarkdownHasMore = false,
+    int? NextMarkdownOffset = null,
+    int BlocksOffset = 0,
+    int TotalBlocks = 0,
+    bool BlocksHaveMore = false,
+    int? NextBlocksOffset = null,
+    int RecordingsOffset = 0,
+    int TotalRecordings = 0,
+    bool RecordingsHaveMore = false,
+    int? NextRecordingsOffset = null,
+    bool BlockMetadataTruncated = false,
+    string? BlockMetadataReadTool = null);
+
+public sealed record NativeNoteMcpDetailPageRequest(
+    int MarkdownOffset = 0,
+    int MarkdownLimit = 10_000,
+    int BlocksOffset = 0,
+    int BlocksLimit = 50,
+    int BlockTextOffset = 0,
+    int BlockTextLimit = 2_000,
+    int RecordingsOffset = 0,
+    int RecordingsLimit = 50,
+    int RecordingMaterialOffset = 0,
+    int RecordingMaterialLimit = 50,
+    int TranscriptOffset = 0,
+    int TranscriptLimit = 20,
+    int TranscriptTextOffset = 0,
+    int TranscriptTextLimit = 2_000,
+    int SuggestionOffset = 0,
+    int SuggestionLimit = 25,
+    int SuggestionDescriptionOffset = 0,
+    int SuggestionDescriptionLimit = 2_000,
+    int ExtractionOffset = 0,
+    int ExtractionLimit = 25,
+    int TagOffset = 0,
+    int TagLimit = 100);
 
 public sealed record NativeNoteMcpBlockDto(
     Guid BlockId,
@@ -144,7 +203,11 @@ public sealed record NativeNoteMcpBlockDto(
     string? MimeType,
     string? Sha256,
     NativeNoteMcpMaterialDto? Material,
-    JsonElement? LogicalMetadata = null);
+    JsonElement? LogicalMetadata = null,
+    int TextOffset = 0,
+    int TotalTextCharacters = 0,
+    bool TextHasMore = false,
+    int? NextTextOffset = null);
 
 public sealed record NativeNoteMcpRecordingDto(
     Guid RecordingId,
@@ -155,7 +218,11 @@ public sealed record NativeNoteMcpRecordingDto(
     long DurationMilliseconds,
     long SizeBytes,
     IReadOnlyList<NativeNoteMcpMaterialDto> Materials,
-    string? Error);
+    string? Error,
+    int MaterialOffset = 0,
+    int TotalMaterials = 0,
+    bool MaterialsHaveMore = false,
+    int? NextMaterialOffset = null);
 
 public sealed record NativeNoteMcpMaterialDto(
     Guid VersionId,
@@ -180,7 +247,11 @@ public sealed record NativeNoteMcpTranscriptDto(
     long DurationMilliseconds,
     string State,
     string? Text,
-    string? Error);
+    string? Error,
+    int TextOffset = 0,
+    int TotalTextCharacters = 0,
+    bool TextHasMore = false,
+    int? NextTextOffset = null);
 
 public sealed record NativeNoteMcpResultContentDto(
     Guid ArtifactId,
@@ -400,7 +471,11 @@ public sealed record NativeNoteMcpRecommendationStatusDto(
     int EventSuggestionCount,
     string? ErrorCode,
     string? ErrorMessage,
-    IReadOnlyList<NativeNoteMcpToolSuggestionDto> Items);
+    IReadOnlyList<NativeNoteMcpToolSuggestionDto> Items,
+    int Total = 0,
+    int Offset = 0,
+    bool HasMore = false,
+    int? NextOffset = null);
 
 /// <summary>Logical derived-result view with no generation task, request or log identifiers.</summary>
 public sealed record NativeNoteMcpResultArtifactDto(
@@ -609,11 +684,18 @@ public sealed record NativeNoteMcpToolSuggestionDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     DateTimeOffset? ConfirmedAt,
-    DateTimeOffset? DismissedAt);
+    DateTimeOffset? DismissedAt,
+    int DescriptionOffset = 0,
+    int TotalDescriptionCharacters = 0,
+    bool DescriptionHasMore = false,
+    int? NextDescriptionOffset = null);
 
 public sealed record NativeNoteMcpToolSuggestionListDto(
     int Total,
-    IReadOnlyList<NativeNoteMcpToolSuggestionDto> Items);
+    IReadOnlyList<NativeNoteMcpToolSuggestionDto> Items,
+    int Offset = 0,
+    bool HasMore = false,
+    int? NextOffset = null);
 
 public sealed record NativeNoteMcpSuggestionExtractionDto(
     string Status,

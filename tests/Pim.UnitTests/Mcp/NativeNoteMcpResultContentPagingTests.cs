@@ -42,7 +42,7 @@ public sealed class NativeNoteMcpResultContentPagingTests
         Assert.Throws<DomainException>(() =>
             NativeNoteMcpService.CreateResultContentPage(version, 8, 10));
         Assert.Throws<DomainException>(() =>
-            NativeNoteMcpService.CreateResultContentPage(version, 0, 50_001));
+            NativeNoteMcpService.CreateResultContentPage(version, 0, 6_001));
     }
 
     [Fact]
@@ -57,7 +57,56 @@ public sealed class NativeNoteMcpResultContentPagingTests
 
         Assert.True(page.Truncated);
         Assert.True(page.Contents.Count < versions.Length);
-        Assert.InRange(serializedBytes, 1, 512 * 1024);
+        Assert.InRange(serializedBytes, 1, 12 * 1024);
+    }
+
+    [Fact]
+    public void NativeNoteAggregateFitsBudgetAndReturnsContinuationOffset()
+    {
+        var markdown = new string('x', 600_000);
+        var detail = new NativeNoteMcpToolDetailDto(
+            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), null, false, 1,
+            DateTimeOffset.UnixEpoch, null, [], [], null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            Content: new NativeNoteMcpContentDto(markdown, [], [], 0,
+                markdown.Length, true, markdown.Length));
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(fitted,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.True(fitted.ResponseTruncated);
+        Assert.True(fitted.Content!.MarkdownHasMore);
+        Assert.True(fitted.Content.NextMarkdownOffset > 0);
+        Assert.InRange(bytes.Length, 1, 44 * 1024);
+    }
+
+    [Fact]
+    public void NativeNoteAggregateKeepsProgressWhenOneResultPageIsTooLarge()
+    {
+        const int totalCharacters = 600_000;
+        var result = new NativeNoteMcpResultContentDto(
+            Guid.NewGuid(), "CompleteRecord", Guid.NewGuid(), "Model",
+            new string('x', totalCharacters), new string('a', 64), true, false,
+            DateTimeOffset.UnixEpoch, 0, totalCharacters, true, totalCharacters);
+        var detail = new NativeNoteMcpToolDetailDto(
+            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), null, false, 1,
+            DateTimeOffset.UnixEpoch, null, [], [], null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            ResultContents: [result]);
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(fitted,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.True(fitted.ResponseTruncated);
+        Assert.True(fitted.ResultContentsTruncated);
+        Assert.Single(fitted.ResultContents!);
+        Assert.True(fitted.ResultContents[0].HasMoreContent);
+        Assert.True(fitted.ResultContents[0].NextContentOffset > 0);
+        Assert.InRange(bytes.Length, 1, 44 * 1024);
     }
 
     [Theory]
