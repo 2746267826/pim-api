@@ -397,7 +397,31 @@ beforeEach(() => {
   authState.role = 'admin'
   authState.hostChannel = 'browser'
   authState.browserSession = null
-  bindNativeNotesApiMock.mockReturnValue(nativeApi)
+  bindNativeNotesApiMock.mockImplementation((context: {
+    getSignal?: () => AbortSignal | undefined
+    signal?: AbortSignal
+  }) => ({
+    ...nativeApi,
+    downloadBundle: (id: string, signal?: AbortSignal) => {
+      const workspaceSignal = context.getSignal?.() ?? context.signal
+      if (!workspaceSignal || !signal) {
+        return nativeApi.downloadBundle(id, signal ?? workspaceSignal)
+      }
+      const controller = new AbortController()
+      function dispose() {
+        workspaceSignal.removeEventListener('abort', abort)
+        signal.removeEventListener('abort', abort)
+      }
+      function abort() {
+        dispose()
+        controller.abort()
+      }
+      workspaceSignal.addEventListener('abort', abort, { once: true })
+      signal.addEventListener('abort', abort, { once: true })
+      if (workspaceSignal.aborted || signal.aborted) abort()
+      return Promise.resolve(nativeApi.downloadBundle(id, controller.signal)).finally(dispose)
+    },
+  }))
   Object.defineProperties(URL, {
     createObjectURL: { configurable: true, value: vi.fn(() => 'blob:synthetic-note-image') },
     revokeObjectURL: { configurable: true, value: vi.fn() },
@@ -3461,6 +3485,7 @@ describe('NativeNotesPage', () => {
     nativeApi.current.mockResolvedValue(currentMaterial)
     nativeApi.version.mockImplementation((id: string) =>
       id === historyVersionId ? Promise.resolve(currentMaterial) : Promise.resolve(material))
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     saveNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
@@ -3498,6 +3523,7 @@ describe('NativeNotesPage', () => {
     nativeApi.current.mockResolvedValue(currentMaterial)
     nativeApi.version.mockImplementation((id: string) =>
       id === historyVersionId ? Promise.resolve(currentMaterial) : Promise.resolve(material))
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     saveNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,

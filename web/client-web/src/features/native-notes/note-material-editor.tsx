@@ -1485,6 +1485,7 @@ function LoadedEditor({
     uploadSessionRef.current = { noteId, baseVersionId, controller }
     return () => {
       if (uploadSessionRef.current?.controller === controller) uploadSessionRef.current = null
+      controller.abort()
     }
   }, [baseVersionId, noteId])
 
@@ -1498,8 +1499,9 @@ function LoadedEditor({
       ? '保存尚未确认完成。重试会继续核对同一次保存，不会另建一份。'
       : ''
 
-  async function save(outcome: 'save' | 'end' = 'save'): Promise<boolean> {
+  async function save(outcome: 'save' | 'end' = 'save', allowManualRetry = false): Promise<boolean> {
     if (busy || continuousInkOpen || inkPending || !isCurrent) return false
+    if (pendingUploadRef.current?.manualRetryRequired && !allowManualRetry) return false
     let saveBlocks: MaterialDraftBlock[]
     try {
       saveBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
@@ -1773,7 +1775,7 @@ function LoadedEditor({
       setError('请先填写笔记标题，再结束；当前正文仍保留在本页。')
       return
     }
-    await save('end')
+    await save('end', true)
   }
 
   async function exportPackage() {
@@ -1888,7 +1890,7 @@ function LoadedEditor({
     <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '开始编辑后会自动同步到当前服务器，断网内容保存在本机草稿。'} actions={
         <div className="flex items-center gap-2">
           {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
-          <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
+          <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save('save', true)}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
           </Button>
           {onEnded && <Button size="sm" variant="secondary" disabled={busy || !isCurrent} onClick={() => void finishSession()}>
@@ -2088,7 +2090,7 @@ function LoadedEditor({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
+          <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save('save', true)}>
             <Save className="size-4" aria-hidden />{busy ? '正在保存…' : frozen ? '重试同一提交' : pendingUploadRef.current ? '继续同一提交' : '保存笔记'}
           </Button>
           {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
@@ -2164,7 +2166,7 @@ function LoadedEditor({
       style={{ bottom: mobileDockBottom, paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}
     >
       <div className="mx-auto flex max-w-3xl justify-end">
-        <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
+        <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save('save', true)}>
           <Save className="size-4" aria-hidden />{busy ? '正在保存…' : '保存笔记'}
         </Button>
       </div>

@@ -88,17 +88,31 @@ describe('native note upload engine', () => {
     } satisfies NoteMaterialUploadApi
 
     const retryDelays: Array<{ attempt: number; waitMs: number }> = []
+    let retryObserved = Promise.resolve()
+    let signalRetryObserved!: () => void
+    const resetRetrySignal = () => {
+      retryObserved = new Promise<void>((resolve) => { signalRetryObserved = resolve })
+    }
+    resetRetrySignal()
     vi.useFakeTimers()
     try {
       const retryingUpload = uploadMaterialBundle(bundle, transientApi, {
         storageConsent: true,
-        onRetry: (attempt, waitMs) => retryDelays.push({ attempt, waitMs }),
+        onRetry: (attempt, waitMs) => {
+          retryDelays.push({ attempt, waitMs })
+          signalRetryObserved()
+        },
       })
       const exhaustedUpload = expect(retryingUpload).rejects.toMatchObject({
         name: 'MaterialUploadRetryExhaustedError',
         originalFailure: transientFailure,
       } satisfies Partial<MaterialUploadRetryExhaustedError>)
-      await vi.runAllTimersAsync()
+      for (let attempt = 0; attempt < 8; attempt++) {
+        await retryObserved
+        const waitMs = retryDelays[attempt]!.waitMs
+        resetRetrySignal()
+        await vi.advanceTimersByTimeAsync(waitMs)
+      }
       await exhaustedUpload
     } finally {
       vi.useRealTimers()
