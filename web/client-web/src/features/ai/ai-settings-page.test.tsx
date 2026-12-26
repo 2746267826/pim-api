@@ -52,7 +52,7 @@ beforeEach(() => {
   models = [{ id, revision, name: '文字主模型', baseUrl: 'https://model.fixture/v1/', model: 'fixture-model', enabled: true,
     capabilities: ['Text'], hasApiKey: true, timeoutSeconds: 60, maxOutputTokens: 1024,
     createdAt: '2026-10-27T00:00:00Z', updatedAt: '2026-10-27T00:00:00Z' }]
-  settings = { revision, enabled: true, textModelId: id, visionModelId: null, transcriptionModelId: null }
+  settings = { revision, enabled: true, textModelId: id, visionModelId: null, transcriptionModelId: null, callContentRetentionDays: 30 }
   connections = [{ id: '88888888-8888-4888-8888-888888888888', revision, name: '共享模型连接', modelCount: 1,
     standardConcurrencyLimit: 4, batchConcurrencyLimit: 1,
     limit: { connectionId: '88888888-8888-4888-8888-888888888888', revision, enabled: false, period: 'month', warningPercent: 80,
@@ -311,6 +311,44 @@ describe('AI文字调用完整页面', () => {
       noteTodoModelId: secondId,
       calendarPlanningModelId: null,
     })))
+  })
+
+  it('does not offer audio understanding as a transcription default', async () => {
+    const audioModelId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    models = [...models, { ...models[0], id: audioModelId, name: '音频理解模型', capabilities: ['Text', 'AudioUnderstanding'] }]
+    open()
+
+    await screen.findByRole('switch', { name: '启用 SDK 直连' })
+
+    expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).toContain('音频理解模型')
+    expect(screen.queryByRole('combobox', { name: '默认音频理解模型' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: '默认语音转写模型' })).toBeTruthy()
+  })
+
+  it('saves manual-only AI call content retention without changing the selected model defaults', async () => {
+    open('/settings/ai?tab=models')
+    await screen.findByRole('switch', { name: '启用 SDK 直连' })
+
+    await userEvent.click(screen.getByRole('combobox', { name: '调用内容保留期限' }))
+    await userEvent.click(await screen.findByRole('option', { name: '仅手动清理' }))
+
+    await waitFor(() => expect(fixture.api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      expectedRevision: revision,
+      textModelId: id,
+      callContentRetentionDays: 0,
+    })))
+  })
+
+  it('keeps the return-to-statistics entry when opening all-time call history', async () => {
+    open('/settings/ai?tab=usage&usageRange=all')
+
+    await screen.findByRole('button', { name: '查看当前筛选下全部记录' })
+    await userEvent.click(screen.getByRole('button', { name: '查看当前筛选下全部记录' }))
+
+    expect(await screen.findByRole('button', { name: '返回统计' })).toBeTruthy()
+    expect(screen.getByTestId('location').textContent).toContain('historySource=usage')
+    await userEvent.click(screen.getByRole('button', { name: '返回统计' }))
+    expect(screen.getByTestId('location').textContent).toBe('/settings/ai?tab=usage&usageRange=all')
   })
 
   it('tests a saved model only after explicit confirmation and shows a leak-free real-provider result', async () => {

@@ -77,16 +77,25 @@ public sealed record MimoBatchItemOutcome(string CustomId, MimoBatchItemDisposit
     int? StatusCode, string? Content, string? RawBody, string? ErrorCode, string? ErrorMessage,
     bool AsrValidated, string? AsrErrorCode, int Occurrences)
 {
-    // Failed responses can still report usage. Keep the transient envelope out of ResultJson.
+    // Failed responses can still report usage from their provider envelope.
     internal string? FailureUsageJson { get; init; }
+    public string? RawJsonl { get; init; }
+    public bool ContentRedacted { get; init; }
+    public bool ContentPurged { get; init; }
 }
 
 public sealed record MimoBatchReconciliation(IReadOnlyList<MimoBatchItemOutcome> Items,
     IReadOnlyList<string> MissingCustomIds, IReadOnlyList<string> DuplicateCustomIds,
     IReadOnlyList<string> UnknownCustomIds, int MalformedLines)
 {
+    /// <summary>Bounded, credential-redacted evidence for lines that could not be reconciled.</summary>
+    public IReadOnlyList<MimoBatchMalformedLine> MalformedLineEvidence { get; init; } = [];
+
     public bool HasFailures => MalformedLines > 0 || Items.Any(x => x.Disposition != MimoBatchItemDisposition.AsrSucceeded);
 }
+
+public sealed record MimoBatchMalformedLine(string Source, int LineNumber, string Evidence,
+    bool EvidenceTruncated, bool ContentRedacted);
 
 /// <summary>Outcome of a create attempt. Unknown means no verified handle exists; never retry it blindly.</summary>
 public abstract record MimoBatchCreateOutcome

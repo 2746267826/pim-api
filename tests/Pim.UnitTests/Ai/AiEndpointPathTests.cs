@@ -14,10 +14,13 @@ public class AiEndpointPathTests
     [Theory]
     [InlineData("FailedValidation", AiRequestStatus.FailedValidation)]
     [InlineData("failed_validation", AiRequestStatus.FailedValidation)]
+    [InlineData("preparing", AiRequestStatus.Preparing)]
+    [InlineData("queued", AiRequestStatus.Queued)]
     [InlineData("TimedOut", AiRequestStatus.TimedOut)]
     [InlineData("timed_out", AiRequestStatus.TimedOut)]
     [InlineData("succeeded", AiRequestStatus.Succeeded)]
     [InlineData("running", AiRequestStatus.Running)]
+    [InlineData("cancelling", AiRequestStatus.Cancelling)]
     [InlineData("cancelled", AiRequestStatus.Cancelled)]
     [InlineData("incomplete", AiRequestStatus.Incomplete)]
     public void TryParseStatus_AcceptsPublicStatusValues(string value, AiRequestStatus expected)
@@ -72,6 +75,8 @@ public class AiEndpointPathTests
             "/api/v1/ai/text-calls/{clientRequestId:guid}",
             "/api/v1/ai/vision-calls",
             "/api/v1/ai/vision-calls/{clientRequestId:guid}",
+            "/api/v1/ai/requests/{logId:guid}/audio",
+            "/api/v1/ai/requests/{logId:guid}/audio/content",
             "/api/v1/ai/requests/{logId:guid}/images",
             "/api/v1/ai/requests/{logId:guid}/images/{imageId:guid}"
         })
@@ -82,7 +87,17 @@ public class AiEndpointPathTests
             {
                 var authorizeData = endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>();
                 Assert.NotEmpty(authorizeData);
-                Assert.Contains(authorizeData, RequiresAdminRole);
+                if (expected is "/api/v1/ai/requests/{id:guid}" or "/api/v1/ai/requests/{logId:guid}/images"
+                    or "/api/v1/ai/requests/{logId:guid}/images/{imageId:guid}"
+                    or "/api/v1/ai/requests/{logId:guid}/audio"
+                    or "/api/v1/ai/requests/{logId:guid}/audio/content")
+                {
+                    Assert.DoesNotContain(authorizeData, RequiresAdminRole);
+                }
+                else
+                {
+                    Assert.Contains(authorizeData, RequiresAdminRole);
+                }
             });
         }
 

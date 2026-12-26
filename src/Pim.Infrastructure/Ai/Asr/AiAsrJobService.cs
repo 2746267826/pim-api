@@ -444,10 +444,16 @@ public sealed class AiAsrJobService(
                 job.MaxOutputTokens);
             using var wire = new AiTextWireCapture
             {
-                BeforeFirstSend = () => MarkProviderAttemptedAsync(job, log)
+                BeforeFirstSend = () => MarkProviderAttemptedAsync(job, log, key)
             };
-            wire.SetAsrAudit(body => preset.AuditRequest(body, connection, audio, audioRow.Id,
-                    job.Language, prompt), RequestBudgetBytes(description.MaxAudioBytes));
+            wire.SetAsrAudit(body =>
+            {
+                var audited = preset.AuditRequest(body, connection, audio, audioRow.Id,
+                    job.Language, prompt);
+                var safe = SafeJson(audited, key, out var redacted);
+                log.ContentRedacted = log.ContentRedacted == true || redacted;
+                return safe;
+            }, RequestBudgetBytes(description.MaxAudioBytes));
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(job.TimeoutSeconds + 60));
             using var userCancel = new CancellationTokenSource();
             using var execution = CancellationTokenSource.CreateLinkedTokenSource(ct, userCancel.Token, deadline.Token);
@@ -466,7 +472,7 @@ public sealed class AiAsrJobService(
                 log.ResponseText = Safe(response.Text, key, out var redacted);
                 parsedResponse = SafeJson(ValidJson(response.RawJson), key, out var rawRedacted);
                 log.ResponseRawJson = parsedResponse;
-                log.ContentRedacted = redacted || rawRedacted;
+                log.ContentRedacted = log.ContentRedacted == true || redacted || rawRedacted;
                 log.FinishReason = response.FinishReason;
                 log.PromptTokens = Count(response.InputTokens);
                 log.CompletionTokens = Count(response.OutputTokens);
@@ -488,7 +494,8 @@ public sealed class AiAsrJobService(
                     succeeded ? "none" : outputLimited ? "output_limit" : "provider_incomplete",
                     succeeded || outputLimited, next, wire.ResponseBody,
                     wire.ResponseTooLarge, ProviderAttempted(),
-                    wire.ResponseBody is not null, reportedSeconds, CancellationToken.None);
+                    wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                    responseSecret: key);
                 return;
             }
             catch (OperationCanceledException)
@@ -502,23 +509,24 @@ public sealed class AiAsrJobService(
                         "user_cancelled", false,
                         "保留原请求标识并核对服务商记录；不要自动重发",
                         wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                        wire.ResponseBody is not null, reportedSeconds, CancellationToken.None);
+                        wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                        responseSecret: key);
                 }
                 else if (deadline.IsCancellationRequested)
                 {
                     await CompleteAsync(job, log, "timed_out", "worker_timeout_outcome_unknown",
                         "ASR后台执行超时，服务商结果未确认", "worker_timeout", false,
                         "核对服务商记录或改用 Batch；不要自动重发", wire.ResponseBody,
-                        wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBody is not null,
-                        reportedSeconds, CancellationToken.None);
+                        wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBodyComplete,
+                        reportedSeconds, CancellationToken.None, responseSecret: key);
                 }
                 else
                 {
                     await CompleteAsync(job, log, "incomplete", "worker_shutdown_outcome_unknown",
                         "执行进程中断，服务商结果未确认", "worker_shutdown", false,
                         "重启后核对调用记录；任务不会自动重发", wire.ResponseBody,
-                        wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBody is not null,
-                        reportedSeconds, CancellationToken.None);
+                        wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBodyComplete,
+                        reportedSeconds, CancellationToken.None, responseSecret: key);
                 }
                 return;
             }
@@ -531,8 +539,8 @@ public sealed class AiAsrJobService(
                         "provider_timeout", false,
                         "确认ASR模型超时设置，或改用 Batch/更短音频；不要自动重发",
                         wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                        wire.ResponseBody is not null, reportedSeconds, CancellationToken.None,
-                        upstreamStatus: error.StatusCode);
+                        wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                        upstreamStatus: error.StatusCode, responseSecret: key);
                     return;
                 }
                 var known = error.StatusCode is >= 400 and < 500 and not 408 and not 429;
@@ -540,8 +548,9 @@ public sealed class AiAsrJobService(
                     "ASR服务返回HTTP " + error.StatusCode + "，本次未自动重试",
                     "upstream_http", known,
                     UpstreamNextAction(error.StatusCode), wire.ResponseBody,
-                    wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBody is not null,
-                    reportedSeconds, CancellationToken.None, upstreamStatus: error.StatusCode);
+                    wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBodyComplete,
+                    reportedSeconds, CancellationToken.None, upstreamStatus: error.StatusCode,
+                    responseSecret: key);
                 return;
             }
             catch (ClientResultException error)
@@ -553,16 +562,16 @@ public sealed class AiAsrJobService(
                         "provider_timeout", false,
                         "确认ASR模型超时设置，或改用 Batch/更短音频；不要自动重发",
                         wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                        wire.ResponseBody is not null, reportedSeconds, CancellationToken.None,
-                        upstreamStatus: error.Status);
+                        wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                        upstreamStatus: error.Status, responseSecret: key);
                     return;
                 }
                 await CompleteAsync(job, log, "failed", "upstream_http_" + error.Status,
                     "ASR服务返回HTTP " + error.Status + "，本次未自动重试", "upstream_http",
                     error.Status is >= 400 and < 500, UpstreamNextAction(error.Status),
                     wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                    wire.ResponseBody is not null, reportedSeconds, CancellationToken.None,
-                    upstreamStatus: error.Status);
+                    wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                    upstreamStatus: error.Status, responseSecret: key);
                 return;
             }
             catch (DomainException error)
@@ -573,8 +582,8 @@ public sealed class AiAsrJobService(
                         "ASR服务商请求超时，结果未确认", "provider_timeout", false,
                         "确认ASR模型超时设置，或改用 Batch/更短音频；不要自动重发",
                         wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                        wire.ResponseBody is not null, reportedSeconds, CancellationToken.None,
-                        upstreamStatus: 504);
+                        wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                        upstreamStatus: 504, responseSecret: key);
                 }
                 else
                 {
@@ -583,7 +592,8 @@ public sealed class AiAsrJobService(
                         Safe(Clip(error.Message, 2000), key, out _), "provider_error", known,
                         known ? "修正请求或配置后明确新建请求" : "核对服务商记录后明确新建请求",
                         wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                        wire.ResponseBody is not null, reportedSeconds, CancellationToken.None);
+                        wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                        responseSecret: key);
                 }
                 return;
             }
@@ -593,8 +603,8 @@ public sealed class AiAsrJobService(
                 await CompleteAsync(job, log, "blocked", "circuit_open", error.Message,
                     "circuit_breaker", true, "等待熔断窗口结束后明确重试；本次未发送服务商",
                     wire.ResponseBody, wire.ResponseTooLarge, ProviderAttempted(),
-                    wire.ResponseBody is not null, reportedSeconds, CancellationToken.None,
-                    providerAttemptedOverride: false);
+                    wire.ResponseBodyComplete, reportedSeconds, CancellationToken.None,
+                    providerAttemptedOverride: false, responseSecret: key);
                 return;
             }
             catch (Exception error)
@@ -607,8 +617,8 @@ public sealed class AiAsrJobService(
                         : "ASR连接或响应异常，服务商结果未确认",
                     wire.RequestRejected ? "request_rejected" : "provider_error",
                     wire.RequestRejected, "核对调用记录后明确新建请求", wire.ResponseBody,
-                    wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBody is not null,
-                    reportedSeconds, CancellationToken.None);
+                    wire.ResponseTooLarge, ProviderAttempted(), wire.ResponseBodyComplete,
+                    reportedSeconds, CancellationToken.None, responseSecret: key);
                 return;
             }
             finally
@@ -918,13 +928,14 @@ public sealed class AiAsrJobService(
     }
 
     private async Task MarkProviderAttemptedAsync(AiAsrJobEntity job,
-        AiRequestLogEntity log)
+        AiRequestLogEntity log, string credential)
     {
         // This runs after request validation, immediately before forwarding the actual HTTP
         // request. Commit the stamp with the durable send marker; a late receipt only fills usage.
         DateTimeOffset sentAt = default;
         var marked = false;
         string? metadata = null;
+        var requestPayloadCaptured = CaptureRequest(log, credential);
         if (db.Database.IsRelational())
         {
             await ExecuteAtomicAsync(async () =>
@@ -934,7 +945,7 @@ public sealed class AiAsrJobService(
                     x.Id == log.Id && x.UserId == job.OwnerId, CancellationToken.None);
                 if (currentLog is null || currentLog.Status is not ("running" or "cancelling")) return;
 
-                metadata = SetProviderAttemptedMetadata(currentLog.MetadataJson, true);
+                metadata = SetProviderAttemptedMetadata(currentLog.MetadataJson, true, requestPayloadCaptured);
                 var jobUpdated = await db.AiAsrJobs.Where(x => x.Id == job.Id &&
                         x.OwnerId == job.OwnerId && !x.ProviderAttempted &&
                         (x.Status == "running" || x.Status == "cancelling"))
@@ -949,6 +960,9 @@ public sealed class AiAsrJobService(
                         (x.Status == "running" || x.Status == "cancelling"))
                     .ExecuteUpdateAsync(update => update
                         .SetProperty(x => x.MetadataJson, metadata)
+                        .SetProperty(x => x.RequestPayloadJson, log.RequestPayloadJson)
+                        .SetProperty(x => x.RequestMessagesJson, log.RequestMessagesJson)
+                        .SetProperty(x => x.ContentRedacted, log.ContentRedacted)
                         .SetProperty(x => x.BillingJson, log.BillingJson)
                         .SetProperty(x => x.InitiatedAt, sentAt),
                         CancellationToken.None);
@@ -967,10 +981,13 @@ public sealed class AiAsrJobService(
             if (currentJob is { ProviderAttempted: false, Status: "running" or "cancelling" } &&
                 currentLog is { Status: "running" or "cancelling" })
             {
-                metadata = SetProviderAttemptedMetadata(currentLog.MetadataJson, true);
+                metadata = SetProviderAttemptedMetadata(currentLog.MetadataJson, true, requestPayloadCaptured);
                 currentJob.ProviderAttempted = true;
                 log.BillingJson = await AiPricingService.FreezeAsync(db, currentLog.ModelProfileId, false, CancellationToken.None);
                 currentLog.BillingJson = log.BillingJson;
+                currentLog.RequestPayloadJson = log.RequestPayloadJson;
+                currentLog.RequestMessagesJson = log.RequestMessagesJson;
+                currentLog.ContentRedacted = log.ContentRedacted;
                 sentAt = Now;
                 currentLog.InitiatedAt = sentAt;
                 currentLog.MetadataJson = metadata;
@@ -982,10 +999,11 @@ public sealed class AiAsrJobService(
         if (!marked) throw new InvalidOperationException("ASR job no longer owns an unattempted send");
         job.ProviderAttempted = true;
         log.InitiatedAt = sentAt;
-        log.MetadataJson = metadata ?? SetProviderAttemptedMetadata(log.MetadataJson, true);
+        log.MetadataJson = metadata ?? SetProviderAttemptedMetadata(log.MetadataJson, true, requestPayloadCaptured);
     }
 
-    internal static string SetProviderAttemptedMetadata(string? metadata, bool? attempted)
+    internal static string SetProviderAttemptedMetadata(string? metadata, bool? attempted,
+        bool? requestPayloadCaptured = null)
     {
         JsonObject root;
         try
@@ -998,6 +1016,7 @@ public sealed class AiAsrJobService(
             root = new JsonObject();
         }
         root["providerAttempted"] = attempted;
+        if (requestPayloadCaptured is { } captured) root["requestBodyCaptured"] = captured;
         return root.ToJsonString(Json);
     }
 
@@ -1005,7 +1024,8 @@ public sealed class AiAsrJobService(
         string? errorCode, string? errorMessage, string abortSource, bool outcomeKnown,
         string? nextAction, string? responseBody, bool responseTooLarge,
         bool providerAttempted, bool responseBodyComplete, double? reportedSeconds,
-        CancellationToken ct, int? upstreamStatus = null, bool? providerAttemptedOverride = null)
+        CancellationToken ct, int? upstreamStatus = null, bool? providerAttemptedOverride = null,
+        string? responseSecret = null)
     {
         var now = Now;
         void Prepare(AiAsrJobEntity current)
@@ -1043,12 +1063,14 @@ public sealed class AiAsrJobService(
             log.OutputHash = Hash(log.ResponseText ?? log.ResponseRawJson);
             if (responseBody is not null)
             {
-                var wireJson = SafeJson(ValidJson(responseBody), null, out _);
+                var wireJson = SafeJson(ValidJson(responseBody), responseSecret, out var responseRedacted);
+                log.ContentRedacted = log.ContentRedacted == true || responseRedacted;
                 log.ResponseRawJson = AiAsrCallService.ComposeResponseAudit(
                     log.ResponseText is null ? null : log.ResponseRawJson, wireJson);
             }
-            log.MetadataJson = JobMetadata(job, attempted, log.ResponseRawJson is not "{}",
-                log.RequestPayloadJson is not "{}", responseTooLarge, reportedSeconds);
+            var requestPayloadCaptured = CaptureRequest(log, responseSecret);
+            log.MetadataJson = JobMetadata(job, attempted, job.ResponseBodyComplete,
+                requestPayloadCaptured, responseTooLarge, reportedSeconds);
             if (attempted) AiRequestBilling.Record(log, log.ResponseRawJson, job.EstimatedAudioSeconds);
         }
 
@@ -1089,6 +1111,8 @@ public sealed class AiAsrJobService(
                         x.Status == currentJob.Status)
                     .ExecuteUpdateAsync(update => update
                         .SetProperty(x => x.Status, log.Status)
+                        .SetProperty(x => x.RequestMessagesJson, log.RequestMessagesJson)
+                        .SetProperty(x => x.RequestPayloadJson, log.RequestPayloadJson)
                         .SetProperty(x => x.ResponseText, log.ResponseText)
                         .SetProperty(x => x.ResponseRawJson, log.ResponseRawJson)
                         .SetProperty(x => x.ContentRedacted, log.ContentRedacted)
@@ -1316,6 +1340,32 @@ public sealed class AiAsrJobService(
         gatewayObservedAt = job.GatewayObservedAt,
         upstreamStatus = job.UpstreamStatus
     }, Json);
+
+    private static bool CaptureRequest(AiRequestLogEntity log, string? credential)
+    {
+        var capturedRequest = AiTextWireCapture.Current?.RequestBody;
+        if (string.IsNullOrWhiteSpace(capturedRequest)) return false;
+
+        log.RequestPayloadJson = SafeJson(capturedRequest, credential, out var payloadRedacted);
+        log.ContentRedacted = log.ContentRedacted == true || payloadRedacted;
+        log.RequestMessagesJson = "[]";
+        try
+        {
+            using var requestDocument = JsonDocument.Parse(log.RequestPayloadJson);
+            if (requestDocument.RootElement.ValueKind == JsonValueKind.Object &&
+                requestDocument.RootElement.TryGetProperty("messages", out var messages))
+            {
+                log.RequestMessagesJson = SafeJson(messages.GetRawText(), credential, out var messagesRedacted);
+                log.ContentRedacted = log.ContentRedacted == true || messagesRedacted;
+            }
+        }
+        catch (JsonException)
+        {
+            // Keep the audited wire payload even if a custom preset emitted non-JSON.
+        }
+
+        return true;
+    }
 
     private static JsonNode? ParseNode(string value)
     {

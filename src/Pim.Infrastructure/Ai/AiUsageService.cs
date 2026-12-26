@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Ai;
 using Pim.Core.Common;
@@ -8,6 +9,8 @@ namespace Pim.Infrastructure.Ai;
 
 public sealed class AiUsageService(PimDbContext db) : IAiUsageService
 {
+    private const int SummaryPageSize = 256;
+
     public async Task<PagedResult<AiRequestLogListItemDto>> ListRequestsAsync(
         AiRequestLogFilter filter,
         CancellationToken ct = default)
@@ -18,7 +21,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         var page = Math.Max(1, filter.Page);
         var pageSize = Math.Clamp(filter.PageSize, 1, 200);
         var items = await query
-            .OrderByDescending(l => l.StartedAt)
+            .OrderByDescending(l => l.InitiatedAt ?? l.StartedAt)
             .ThenByDescending(l => l.Id)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
@@ -38,7 +41,8 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
                 l.ModelProfileId,
                 l.ModelProfileName,
                 l.FinishReason,
-                l.ContentRedacted))
+                l.ContentRedacted,
+                l.InitiatedAt))
             .ToListAsync(ct);
 
         return new PagedResult<AiRequestLogListItemDto>(
@@ -100,6 +104,17 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         }
 
         return new AiRequestDetailView(null, Diagnostic(probe));
+    }
+
+    public async Task<AiRequestLogDetailDto?> GetOwnedRequestDetailAsync(
+        Guid id,
+        Guid requesterUserId,
+        CancellationToken ct = default)
+    {
+        await AiCallRecovery.RecoverExpiredAsync(db, ct);
+        var row = await db.AiRequestLogs.AsNoTracking()
+            .SingleOrDefaultAsync(log => log.Id == id && log.UserId == requesterUserId, ct);
+        return row is null ? null : Complete(row, FromStorageStatus(row.Status));
     }
 
     private static AiRequestLogDetailDto Complete(AiRequestLogEntity l, AiRequestStatus status) =>
@@ -298,40 +313,91 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
     public async Task<AiUsageSummaryDto> GetUsageSummaryAsync(
         DateTimeOffset? from,
         DateTimeOffset? to,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Guid? providerConnectionId = null,
+        Guid? modelProfileId = null,
+        string? purpose = null)
     {
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
-        var filter = new AiRequestLogFilter(from, to, null, null, null, null, null, null, null);
-        var logs = await ApplyFilter(db.AiRequestLogs.AsNoTracking(), filter)
-            .Select(l => new AiUsageSummaryRow(
-                l.Module,
-                l.Purpose,
-                l.Model,
-                l.Status,
-                l.PromptTokens,
-                l.CompletionTokens,
-                l.TotalTokens,
-                l.EstimatedCost,
-                l.DurationMs))
-            .ToListAsync(ct);
+        var query = db.AiRequestLogs.AsNoTracking();
+        if (from is not null) query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) >= from);
+        if (to is not null) query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) < to);
+        if (providerConnectionId is not null) query = query.Where(l => l.ProviderConnectionId == providerConnectionId);
+        if (modelProfileId is not null) query = query.Where(l => l.ModelProfileId == modelProfileId);
+        if (!string.IsNullOrWhiteSpace(purpose)) query = query.Where(l => l.Purpose == purpose);
+        var connectionNames = await db.AiProviderConnections.AsNoTracking()
+            .Select(connection => new { connection.Id, connection.Name })
+            .ToDictionaryAsync(connection => connection.Id, connection => connection.Name, ct);
+        var summary = new UsageAccumulator();
+        var byModule = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
+        var byPurpose = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
+        var byStatus = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
+        var byModel = new Dictionary<(string Model, Guid? ConnectionId, Guid? ProfileId), UsageAccumulator>();
+        var byConnection = new Dictionary<Guid, UsageAccumulator>();
+        var byProfile = new Dictionary<Guid, UsageAccumulator>();
+        Guid? lastId = null;
 
-        return new AiUsageSummaryDto(
-            logs.Count,
-            logs.Count(IsSuccess),
-            logs.Count(l => !IsSuccess(l) && l.Status != "running"),
-            logs.Sum(l => l.PromptTokens ?? 0),
-            logs.Sum(l => l.CompletionTokens ?? 0),
-            logs.Sum(l => l.TotalTokens ?? 0),
-            logs.Sum(l => l.EstimatedCost ?? 0),
-            Group(logs, l => l.Module),
-            Group(logs, l => l.Purpose),
-            Group(logs, l => l.Model),
-            Group(logs, l => l.Status),
-            logs.Count(l => l.Status == "running"),
-            logs.Count(l => l.PromptTokens is null || l.CompletionTokens is null || l.TotalTokens is null),
-            logs.Count(l => l.EstimatedCost is not null),
-            logs.Average(l => (double?)l.DurationMs));
+        while (true)
+        {
+            var pageQuery = query;
+            if (lastId is { } cursor) pageQuery = pageQuery.Where(log => log.Id.CompareTo(cursor) > 0);
+            var page = await pageQuery.OrderBy(log => log.Id).Take(SummaryPageSize)
+                .Select(l => new AiUsageSummaryRow(
+                    l.Id, l.Module, l.Purpose, l.Model, l.Status, l.ModelProfileId, l.ModelProfileName,
+                    l.ProviderConnectionId, l.PromptTokens, l.CompletionTokens, l.TotalTokens,
+                    l.EstimatedCost, l.Currency, l.StartedAt, l.InitiatedAt,
+                    l.FinishedAt, l.BillingJson, l.MetadataJson))
+                .ToListAsync(ct);
+            if (page.Count == 0) break;
+
+            foreach (var log in page)
+            {
+                summary.Add(log);
+                Add(byModule, log.Module, log);
+                Add(byPurpose, log.Purpose, log);
+                Add(byStatus, StatusGroup(log), log);
+                Add(byModel, (log.Model, log.ProviderConnectionId, log.ModelProfileId), log);
+                Add(byConnection, log.ProviderConnectionId ?? Guid.Empty, log);
+                Add(byProfile, log.ModelProfileId ?? Guid.Empty, log);
+            }
+
+            lastId = page[^1].Id;
+        }
+
+        var moduleGroups = BuildGroups(byModule);
+        var purposeGroups = BuildGroups(byPurpose);
+        var statusGroups = BuildGroups(byStatus);
+        var modelGroups = byModel.Select(pair => pair.Value.ToGroup(pair.Key.Model,
+                pair.Key.ConnectionId, pair.Key.ProfileId))
+            .OrderByDescending(group => group.RequestCount).ThenBy(group => group.GroupKey, StringComparer.Ordinal).ToArray();
+        var connectionGroups = byConnection.Select(pair => pair.Value.ToGroup(
+                pair.Key != Guid.Empty && connectionNames.TryGetValue(pair.Key, out var name) && !string.IsNullOrWhiteSpace(name)
+                    ? name : pair.Key != Guid.Empty ? $"连接 {pair.Key.ToString("N")[..8]}" : "未关联服务连接",
+                providerConnectionId: pair.Key == Guid.Empty ? null : pair.Key))
+            .OrderByDescending(group => group.RequestCount).ThenBy(group => group.GroupKey, StringComparer.Ordinal).ToArray();
+        var profileGroups = byProfile.Select(pair => pair.Value.ToGroup(
+                pair.Key != Guid.Empty
+                    ? pair.Value.ModelProfileName ?? $"模型配置 {pair.Key.ToString("N")[..8]}"
+                    : "未关联模型配置", modelProfileId: pair.Key == Guid.Empty ? null : pair.Key))
+            .OrderByDescending(group => group.RequestCount).ThenBy(group => group.GroupKey, StringComparer.Ordinal).ToArray();
+
+        return summary.ToSummary(moduleGroups, purposeGroups, modelGroups, statusGroups,
+            connectionGroups, profileGroups);
     }
+
+    private static void Add<TKey>(Dictionary<TKey, UsageAccumulator> groups, TKey key, AiUsageSummaryRow log)
+        where TKey : notnull
+    {
+        if (!groups.TryGetValue(key, out var accumulator))
+            groups.Add(key, accumulator = new UsageAccumulator());
+        accumulator.Add(log);
+    }
+
+    private static IReadOnlyList<AiUsageGroupDto> BuildGroups(Dictionary<string, UsageAccumulator> groups) => groups
+        .Select(pair => pair.Value.ToGroup(pair.Key))
+        .OrderByDescending(group => group.RequestCount)
+        .ThenBy(group => group.GroupKey, StringComparer.Ordinal)
+        .ToArray();
 
     private static IQueryable<AiRequestLogEntity> ApplyFilter(
         IQueryable<AiRequestLogEntity> query,
@@ -339,12 +405,12 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
     {
         if (filter.From is not null)
         {
-            query = query.Where(l => l.StartedAt >= filter.From);
+            query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) >= filter.From);
         }
 
         if (filter.To is not null)
         {
-            query = query.Where(l => l.StartedAt <= filter.To);
+            query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) < filter.To);
         }
 
         if (!string.IsNullOrWhiteSpace(filter.Module))
@@ -382,41 +448,278 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             query = query.Where(l => l.UserId == filter.UserId);
         }
 
+        if (filter.ProviderConnectionId is not null)
+        {
+            query = query.Where(l => l.ProviderConnectionId == filter.ProviderConnectionId);
+        }
+
+        if (filter.ModelProfileId is not null)
+        {
+            query = query.Where(l => l.ModelProfileId == filter.ModelProfileId);
+        }
+
         return query;
     }
 
     private sealed record AiUsageSummaryRow(
+        Guid Id,
         string Module,
         string Purpose,
         string Model,
         string Status,
+        Guid? ModelProfileId,
+        string? ModelProfileName,
+        Guid? ProviderConnectionId,
         int? PromptTokens,
         int? CompletionTokens,
         int? TotalTokens,
         decimal? EstimatedCost,
-        long? DurationMs);
+        string? Currency,
+        DateTimeOffset StartedAt,
+        DateTimeOffset? InitiatedAt,
+        DateTimeOffset? FinishedAt,
+        string? BillingJson,
+        string MetadataJson)
+    {
+        public AiRequestBillingRow BillingRow => new(Id, Model, ModelProfileName, Status,
+            StartedAt, InitiatedAt, PromptTokens, CompletionTokens, TotalTokens,
+            EstimatedCost, Currency, BillingJson, MetadataJson);
+    }
 
-    private static IReadOnlyList<AiUsageGroupDto> Group(
-        IEnumerable<AiUsageSummaryRow> logs,
-        Func<AiUsageSummaryRow, string> keySelector)
-        => logs.GroupBy(keySelector)
-            .OrderByDescending(g => g.Count())
-            .Select(g => new AiUsageGroupDto(
-                g.Key,
-                g.Count(),
-                g.Count(IsSuccess),
-                g.Count(l => !IsSuccess(l) && l.Status != "running"),
-                g.Sum(l => l.PromptTokens ?? 0),
-                g.Sum(l => l.CompletionTokens ?? 0),
-                g.Sum(l => l.TotalTokens ?? 0),
-                g.Sum(l => l.EstimatedCost ?? 0),
-                g.Count(l => l.Status == "running"),
-                g.Count(l => l.PromptTokens is null || l.CompletionTokens is null || l.TotalTokens is null),
-                g.Count(l => l.EstimatedCost is not null),
-                g.Average(l => (double?)l.DurationMs)))
-            .ToList();
+    private static bool IsSubmitted(AiUsageSummaryRow log)
+    {
+        var submissionState = MetadataString(log.MetadataJson, "submissionState");
+        if (submissionState is not null)
+            return submissionState == "accepted" || IsSuccess(log);
+        return log.InitiatedAt is not null || ProviderAttempted(log) == true || IsSuccess(log);
+    }
 
-    private static bool IsSuccess(AiRequestLogEntity log) => log.Status == "succeeded";
+    private static bool IsPending(AiUsageSummaryRow log) =>
+        log.Status is "preparing" or "queued" or "running" or "cancelling";
+
+    private static bool IsCancelled(AiUsageSummaryRow log) => log.Status == "cancelled";
+
+    private static bool IsOutcomeUnknown(AiUsageSummaryRow log) =>
+        IsSubmitted(log) && !IsSuccess(log) && !IsCancelled(log) &&
+        (MetadataBool(log.MetadataJson, "outcomeKnown") == false ||
+         (log.Status is "incomplete" or "timed_out") &&
+         MetadataBool(log.MetadataJson, "outcomeKnown") is not true);
+
+    private static bool IsNotSubmitted(AiUsageSummaryRow log)
+    {
+        var submissionState = MetadataString(log.MetadataJson, "submissionState");
+        if (submissionState is not null)
+            return submissionState is "not_submitted" or "rejected";
+        return !IsSubmitted(log) && (ProviderAttempted(log) == false ||
+            (log.Status is "preparing" or "queued" or "blocked" or "cancelled"));
+    }
+
+    private static bool IsSubmissionUnknown(AiUsageSummaryRow log)
+    {
+        var submissionState = MetadataString(log.MetadataJson, "submissionState");
+        if (submissionState is not null)
+            return submissionState == "unknown" && ProviderAttempted(log) == true;
+        return !IsSubmitted(log) && !IsNotSubmitted(log) && ProviderAttempted(log) is null &&
+            (log.Status is "running" or "cancelling" or "incomplete" or "timed_out" or "failed" or "failed_validation");
+    }
+
+    private static bool IsConfirmedFailure(AiUsageSummaryRow log) =>
+        IsSubmitted(log) && !IsSuccess(log) && !IsPending(log) && !IsCancelled(log) &&
+        !IsOutcomeUnknown(log) &&
+        (log.Status is "failed" or "blocked" or "timed_out" or "failed_validation" or "incomplete");
+
+    private static string StatusGroup(AiUsageSummaryRow log) =>
+        IsPending(log) ? "pending" : IsCancelled(log) ? "cancelled" :
+        IsOutcomeUnknown(log) ? "outcome_unknown" : IsSubmissionUnknown(log) ? "submission_unknown" :
+        IsNotSubmitted(log) ? "not_submitted" : log.Status;
+
+    private static bool IsBatch(AiUsageSummaryRow log)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(log.BillingJson ?? "{}");
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("batch", out var value) &&
+                value.ValueKind == JsonValueKind.True;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    private static bool? MetadataBool(string json, string name)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty(name, out var value)) return null;
+            return value.ValueKind switch
+            { JsonValueKind.True => true, JsonValueKind.False => false, _ => null };
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static decimal? LegacySingleCost(IReadOnlyList<AiUsageCostTotalDto> totals) =>
+        totals.Count == 1 ? totals[0].Amount : null;
+
+    private static IEnumerable<(string Basis, AiUsageAmountDto Amount, bool Partial)> CostAmounts(AiUsageSummaryRow row)
+    {
+        var detail = AiRequestBilling.Describe(row.BillingRow);
+        if (detail.ConfiguredEstimate is { } configured)
+            yield return (AiUsageCostBases.ConfiguredEstimate, configured, detail.EstimatePartial);
+        if (detail.ProviderActual is { } actual)
+            yield return (AiUsageCostBases.ProviderActual, actual, false);
+        if (detail.ProviderEstimate is { } estimate)
+            yield return (AiUsageCostBases.ProviderEstimate, estimate, false);
+    }
+
+    private static double? MeasuredDuration(AiUsageSummaryRow log) =>
+        log.InitiatedAt is { } initiated && log.FinishedAt is { } finished && finished >= initiated
+            ? (finished - initiated).TotalMilliseconds
+            : null;
+
+    private sealed class UsageAccumulator
+    {
+        private readonly Dictionary<(string Basis, string Currency), CostAccumulator> _costs = [];
+        private double _providerDurationTotal;
+        private int _providerDurationCount;
+        private double _batchWaitTotal;
+        private int _batchWaitCount;
+        private int _unknownTokenUsageCount;
+
+        public int RequestCount { get; private set; }
+        public int SuccessCount { get; private set; }
+        public int FailureCount { get; private set; }
+        public int PendingCount { get; private set; }
+        public int ResultUnknownCount { get; private set; }
+        public int CancelledCount { get; private set; }
+        public int NotSubmittedCount { get; private set; }
+        public int SubmissionUnknownCount { get; private set; }
+        public int RunningCount { get; private set; }
+        public int UnknownPromptTokenUsageCount { get; private set; }
+        public int UnknownCompletionTokenUsageCount { get; private set; }
+        public int UnknownTotalTokenUsageCount { get; private set; }
+        public int KnownCostRequestCount { get; private set; }
+        public long PromptTokens { get; private set; }
+        public long CompletionTokens { get; private set; }
+        public long TotalTokens { get; private set; }
+        public string? ModelProfileName { get; private set; }
+
+        public void Add(AiUsageSummaryRow log)
+        {
+            var submitted = IsSubmitted(log);
+            var notSubmitted = IsNotSubmitted(log);
+            var succeeded = IsSuccess(log);
+            var batch = IsBatch(log);
+
+            if (submitted) RequestCount++;
+            if (succeeded) SuccessCount++;
+            if (IsConfirmedFailure(log)) FailureCount++;
+            if (IsPending(log)) PendingCount++;
+            if (IsOutcomeUnknown(log)) ResultUnknownCount++;
+            if (IsCancelled(log)) CancelledCount++;
+            if (notSubmitted) NotSubmittedCount++;
+            if (IsSubmissionUnknown(log)) SubmissionUnknownCount++;
+            if (log.Status == "running") RunningCount++;
+            if (!notSubmitted)
+            {
+                PromptTokens += log.PromptTokens ?? 0;
+                CompletionTokens += log.CompletionTokens ?? 0;
+                TotalTokens += log.TotalTokens ?? 0;
+                if (log.PromptTokens is null) UnknownPromptTokenUsageCount++;
+                if (log.CompletionTokens is null) UnknownCompletionTokenUsageCount++;
+                if (log.TotalTokens is null) UnknownTotalTokenUsageCount++;
+                if (log.PromptTokens is null || log.CompletionTokens is null || log.TotalTokens is null)
+                    _unknownTokenUsageCount++;
+            }
+
+            var amounts = CostAmounts(log).ToArray();
+            if (amounts.Length > 0) KnownCostRequestCount++;
+            foreach (var (basis, amount, partial) in amounts)
+            {
+                var key = (basis, amount.Currency);
+                if (!_costs.TryGetValue(key, out var total))
+                    _costs.Add(key, total = new CostAccumulator());
+                total.Amount += amount.Amount;
+                if (partial) total.PartialRequestCount++;
+                else total.CompleteRequestCount++;
+            }
+
+            if (succeeded && submitted && MeasuredDuration(log) is { } milliseconds)
+            {
+                if (batch)
+                {
+                    _batchWaitTotal += milliseconds;
+                    _batchWaitCount++;
+                }
+                else
+                {
+                    _providerDurationTotal += milliseconds;
+                    _providerDurationCount++;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(log.ModelProfileName))
+                ModelProfileName ??= log.ModelProfileName;
+        }
+
+        public AiUsageGroupDto ToGroup(string key, Guid? providerConnectionId = null, Guid? modelProfileId = null)
+        {
+            var costs = CostTotals();
+            return new AiUsageGroupDto(
+                key, RequestCount, SuccessCount, FailureCount, PromptTokens, CompletionTokens, TotalTokens,
+                LegacySingleCost(costs), RunningCount, _unknownTokenUsageCount, KnownCostRequestCount,
+                Average(_providerDurationTotal, _providerDurationCount), providerConnectionId, modelProfileId,
+                PendingCount, ResultUnknownCount, CancelledCount, SubmissionUnknownCount, costs);
+        }
+
+        public AiUsageSummaryDto ToSummary(
+            IReadOnlyList<AiUsageGroupDto> byModule, IReadOnlyList<AiUsageGroupDto> byPurpose,
+            IReadOnlyList<AiUsageGroupDto> byModel, IReadOnlyList<AiUsageGroupDto> byStatus,
+            IReadOnlyList<AiUsageGroupDto> byConnection, IReadOnlyList<AiUsageGroupDto> byProfile)
+        {
+            var costs = CostTotals();
+            var providerAverage = Average(_providerDurationTotal, _providerDurationCount);
+            return new AiUsageSummaryDto(
+                RequestCount, SuccessCount, FailureCount, PromptTokens, CompletionTokens, TotalTokens,
+                LegacySingleCost(costs), byModule, byPurpose, byModel, byStatus, RunningCount,
+                _unknownTokenUsageCount, KnownCostRequestCount, providerAverage, RequestCount, PendingCount,
+                ResultUnknownCount, CancelledCount, SuccessCount + FailureCount, FailureCount, costs,
+                providerAverage, Average(_batchWaitTotal, _batchWaitCount), NotSubmittedCount,
+                SubmissionUnknownCount, UnknownPromptTokenUsageCount, UnknownCompletionTokenUsageCount,
+                UnknownTotalTokenUsageCount, byConnection, byProfile);
+        }
+
+        private IReadOnlyList<AiUsageCostTotalDto> CostTotals() => _costs
+            .OrderBy(pair => pair.Key.Basis, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Key.Currency, StringComparer.Ordinal)
+            .Select(pair => new AiUsageCostTotalDto(pair.Key.Basis, pair.Key.Currency, pair.Value.Amount,
+                pair.Value.CompleteRequestCount, pair.Value.PartialRequestCount))
+            .ToArray();
+
+        private static double? Average(double total, int count) => count == 0 ? null : total / count;
+
+        private sealed class CostAccumulator
+        {
+            public decimal Amount { get; set; }
+            public int CompleteRequestCount { get; set; }
+            public int PartialRequestCount { get; set; }
+        }
+    }
+
+    private static bool? ProviderAttempted(AiUsageSummaryRow log) =>
+        MetadataBool(log.MetadataJson, "providerAttempted");
+
+    private static string? MetadataString(string json, string name)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty(name, out var value) &&
+                value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
 
     private static bool IsSuccess(AiUsageSummaryRow log) => log.Status == "succeeded";
 
@@ -427,7 +730,10 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         AiRequestStatus.Blocked => "blocked",
         AiRequestStatus.TimedOut => "timed_out",
         AiRequestStatus.FailedValidation => "failed_validation",
+        AiRequestStatus.Preparing => "preparing",
+        AiRequestStatus.Queued => "queued",
         AiRequestStatus.Running => "running",
+        AiRequestStatus.Cancelling => "cancelling",
         AiRequestStatus.Cancelled => "cancelled",
         AiRequestStatus.Incomplete => "incomplete",
         _ => "failed"
@@ -442,6 +748,9 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         "running" => AiRequestStatus.Running,
         "cancelled" => AiRequestStatus.Cancelled,
         "incomplete" => AiRequestStatus.Incomplete,
+        "preparing" => AiRequestStatus.Preparing,
+        "queued" => AiRequestStatus.Queued,
+        "cancelling" => AiRequestStatus.Cancelling,
         _ => AiRequestStatus.Failed
     };
 }

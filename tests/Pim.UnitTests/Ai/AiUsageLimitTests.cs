@@ -293,10 +293,12 @@ public sealed class AiUsageLimitTests
             OwnerId = Guid.NewGuid(), Model = profile.Model, ProfileRevision = profile.Revision
         };
         string[] expected = ["seg-0", "seg-1"];
-        var rows = await AiBatchUsage.SubmitAsync(db, job, profile, expected, default);
+        var requests = expected.ToDictionary(id => id, id => "{\"custom_id\":\"" + id + "\"}",
+            StringComparer.Ordinal);
+        var rows = await AiBatchUsage.SubmitAsync(db, job, profile, expected, requests, "synthetic-secret", default);
         var submittedAt = new DateTimeOffset(2026, 10, 31, 15, 59, 59, TimeSpan.Zero);
-        foreach (var row in rows) row.InitiatedAt = row.StartedAt = submittedAt;
-        await db.SaveChangesAsync();
+        await AiBatchUsage.MarkCreateStartedAsync(db, rows, submittedAt, default);
+        await AiBatchUsage.MarkCreateAcceptedAsync(db, rows, "{}", "synthetic-secret", default);
         db.ChangeTracker.Clear();
 
         const string success = """
@@ -306,7 +308,7 @@ public sealed class AiUsageLimitTests
             {"custom_id":"not-submitted","response":{"status_code":500,"body":{"usage":{"total_tokens":999}}}}
             """;
         var ambiguous = MimoBatchResultParser.Reconcile(expected, success, success + "\n" + unknown);
-        await AiBatchUsage.RecordAsync(db, job, ambiguous, service, default);
+        await AiBatchUsage.RecordAsync(db, job, ambiguous, service, "synthetic-secret", default);
         var pending = await service.GetUsageAsync(connection.Id, "month", "2026-10");
         Assert.Equal(2, pending.RequestCount);
         Assert.Equal(2, pending.IncompleteRequestCount);
@@ -319,9 +321,9 @@ public sealed class AiUsageLimitTests
             {"custom_id":"seg-1","response":{"status_code":500,"body":{"usage":{"total_tokens":10,"cost_actual":{"amount":10,"currency":"CNY"}}}}}
             """;
         var corrected = MimoBatchResultParser.Reconcile(expected, success, failure);
-        await AiBatchUsage.RecordAsync(db, job, corrected, service, default);
+        await AiBatchUsage.RecordAsync(db, job, corrected, service, "synthetic-secret", default);
         db.ChangeTracker.Clear();
-        await AiBatchUsage.RecordAsync(db, job, corrected, service, default);
+        await AiBatchUsage.RecordAsync(db, job, corrected, service, "synthetic-secret", default);
         var original = await service.GetUsageAsync(connection.Id, "month", "2026-10");
         Assert.Equal(2, original.RequestCount);
         Assert.Equal(0, original.IncompleteRequestCount);

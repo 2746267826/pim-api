@@ -7,6 +7,7 @@ using Pim.Core.Ai;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Auth;
+using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
 using Pim.UnitTests.Harness.RealDb;
@@ -80,6 +81,105 @@ public sealed class AiConnectionTestPostgresTests
         var runtime = await db.AiModelRuntime.AsNoTracking().SingleAsync();
         Assert.Equal(modelId, runtime.NoteTodoModelId);
         Assert.Null(runtime.NoteOrganizationModelId);
+    }
+
+    [SkippableFact]
+    public async Task QueuedConnectionTestDoesNotSendAfterItsSavedModelRevisionChanges()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync("test_j08_queued_revision");
+        await database.MigrateAsync();
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseNpgsql(database.ConnectionString).Options;
+        var db = database.Db;
+        var secrets = new DataProtectionSecretProtector(new EphemeralDataProtectionProvider());
+        var owner = new Owner();
+        var connectionId = Guid.NewGuid();
+        var modelId = Guid.NewGuid();
+        db.Users.Add(new UserEntity
+        {
+            Id = owner.UserId!.Value,
+            Username = "j08-queued-revision-" + Guid.NewGuid().ToString("N"),
+            Email = "j08-queued-revision@example.invalid",
+            Role = "admin"
+        });
+        db.AiProviderConnections.Add(new AiProviderConnectionEntity
+        {
+            Id = connectionId,
+            Name = "J08 queued connection",
+            NormalizedName = "J08 QUEUED CONNECTION",
+            StandardConcurrencyLimit = 1,
+            BatchConcurrencyLimit = 1
+        });
+        db.AiModelProfiles.Add(new AiModelProfileEntity
+        {
+            Id = modelId,
+            Revision = Guid.NewGuid(),
+            Name = "J08 queued revision model",
+            NormalizedName = "J08 QUEUED REVISION MODEL",
+            BaseUrl = "https://fixture.invalid/v1/",
+            Model = "fixture-model",
+            Enabled = true,
+            Capabilities = AiModelCapabilityFlags.Text,
+            ApiKeySecret = secrets.Protect(Key),
+            TimeoutSeconds = 5,
+            MaxOutputTokens = 64,
+            ProviderConnectionId = connectionId
+        });
+        db.AiModelRuntime.Add(new AiModelRuntimeEntity
+        {
+            Id = AiModelRuntimeEntity.SingletonId,
+            Revision = Guid.NewGuid(),
+            Enabled = true,
+            TextModelId = modelId
+        });
+        await db.SaveChangesAsync();
+
+        var scheduler = new AiProviderDispatchScheduler(options, owner);
+        var heldSlot = await scheduler.AcquireAsync(connectionId, null, "j08-held-slot", "fixture-holder",
+            AiProviderDispatchKinds.Standard, TimeSpan.FromMinutes(1));
+        var wire = new Wire();
+        var service = new AiConnectionTestService(db, secrets, new AiProfileChatClientFactory(wire),
+            owner, new AiAsrPresetRegistry([]), new AiTextCallGate(), dispatchScheduler: scheduler);
+        var revision = await db.AiModelProfiles.AsNoTracking().Where(x => x.Id == modelId)
+            .Select(x => x.Revision).SingleAsync();
+        var requestId = Guid.NewGuid();
+        var probe = service.TestAsync(modelId,
+            new AiConnectionTestRequest(requestId, revision, AiModelCapability.Text), default);
+
+        var queuedKey = requestId.ToString("N");
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        var queued = false;
+        while (DateTimeOffset.UtcNow < deadline && !queued)
+        {
+            await using var monitor = new PimDbContext(options);
+            queued = await monitor.AiProviderDispatchLeases.AsNoTracking().AnyAsync(x =>
+                x.RequestKey == queuedKey && x.Status == "queued");
+            if (!queued) await Task.Delay(20);
+        }
+        Assert.True(queued, "connection test did not persist its queued provider lease");
+
+        await using (var update = new PimDbContext(options))
+        {
+            var profile = await update.AiModelProfiles.SingleAsync(x => x.Id == modelId);
+            profile.Revision = Guid.NewGuid();
+            await update.SaveChangesAsync();
+        }
+        await scheduler.ReleaseAsync(heldSlot);
+
+        var result = await probe.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(AiConnectionTestStatus.Blocked, result.Status);
+        Assert.Equal("configuration_changed_before_send", result.ErrorCode);
+        Assert.False(result.ProviderAttempted);
+        Assert.Equal(0, wire.Calls);
+
+        await using var read = new PimDbContext(options);
+        var log = await read.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == result.LogId);
+        Assert.Equal("blocked", log.Status);
+        Assert.Null(log.InitiatedAt);
+        Assert.Equal("configuration_changed_before_send", log.ErrorCode);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.False(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
     }
 
     private sealed class Owner : ICurrentUserService

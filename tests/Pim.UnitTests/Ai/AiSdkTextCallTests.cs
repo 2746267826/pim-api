@@ -247,6 +247,12 @@ public sealed class AiSdkTextCallTests : IDisposable
         var tooLarge = await Caller.CallAsync(Request(), default);
         var stored = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == tooLarge.LogId);
         Assert.Equal(AiRequestStatus.Failed, tooLarge.Status); Assert.Equal("response_too_large", stored.ErrorCode);
+        using var partial = JsonDocument.Parse(stored.ResponseRawJson);
+        Assert.Equal(AiTextResponseLimitHandler.MaxBytes,
+            partial.RootElement.GetProperty("body").GetString()!.Length);
+        using var metadata = JsonDocument.Parse(stored.MetadataJson);
+        Assert.False(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("responseTooLarge").GetBoolean());
     }
 
     [Fact]

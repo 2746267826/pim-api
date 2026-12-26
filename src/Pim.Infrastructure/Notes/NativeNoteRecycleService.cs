@@ -6,6 +6,7 @@ using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Core.Operations;
 using Pim.Core.Storage;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -554,7 +555,9 @@ public sealed class NativeNoteRecycleService(
                 db.AiAsrJobs.RemoveRange(jobs);
                 db.AiCallImages.RemoveRange(images);
                 db.AiCallAudio.RemoveRange(audio);
-                db.AiRequestLogs.RemoveRange(logs);
+                foreach (var log in logs)
+                    AiRequestContentPurger.ClearLog(log, DateTimeOffset.UtcNow,
+                        "native_note_permanently_deleted");
             }
 
             // The material ledger keeps the tombstone until PostgreSQL commits below.

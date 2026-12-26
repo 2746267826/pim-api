@@ -36,4 +36,8 @@
     <ProjectReference Include="..\Pim.Core\Pim.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="Ai/Resources/j08-audio-understanding-sample.wav" />
+  </ItemGroup>
+
 </Project>

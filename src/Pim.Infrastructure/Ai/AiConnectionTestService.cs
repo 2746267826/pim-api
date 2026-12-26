@@ -7,6 +7,7 @@ using Microsoft.Extensions.AI;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Ai.Asr;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -20,7 +21,8 @@ public interface IAiConnectionTestService
     Task<AiConnectionTestResultDto> TestAsync(Guid modelId, AiConnectionTestRequest request,
         CancellationToken ct);
     Task<AiConnectionTestResultDto?> GetLatestAsync(Guid modelId, Guid revision,
-        AiModelCapability capability, CancellationToken ct, Guid? clientRequestId = null);
+        AiModelCapability capability, CancellationToken ct, Guid? clientRequestId = null,
+        AiConnectionTestExecutionMode? executionMode = null);
     Task<IReadOnlyList<AiConnectionTestSummaryDto>> ListLatestAsync(CancellationToken ct);
 }
 
@@ -36,13 +38,19 @@ public sealed class AiConnectionTestService(
     ICurrentUserService currentUser,
     AiAsrPresetRegistry presets,
     AiTextCallGate gate,
-    AiUsageLimitService? usageLimits = null) : IAiConnectionTestService
+    AiUsageLimitService? usageLimits = null,
+    AiProviderDispatchScheduler? dispatchScheduler = null,
+    IMimoBatchClientFactory? batchClients = null) : IAiConnectionTestService
 {
     private const int ChatTestOutputTokens = 16;
     private const int AsrTestOutputTokens = 128;
+    private const int AudioUnderstandingTestOutputTokens = 32;
     private const int PreviewChars = 240;
     private const string PurposeKey = "ai.connection-test";
+    private const string AudioUnderstandingQuestion =
+        "Which two objects are mentioned, and where is the kite relative to the cup? Reply briefly.";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private IMimoBatchClientFactory? BatchClients { get; } = batchClients;
 
     public async Task<AiConnectionTestResultDto> TestAsync(Guid modelId, AiConnectionTestRequest request,
         CancellationToken ct)
@@ -59,20 +67,22 @@ public sealed class AiConnectionTestService(
         if (profile.Revision != request.ExpectedRevision)
             throw new DomainException(40901, "模型配置已被修改，测试请求未发送；请刷新核对后再测试");
 
-        var probe = ProbeName(request.Capability);
+        var probe = ProbeName(request.Capability, request.ExecutionMode);
         var fingerprint = Hash(JsonSerializer.Serialize(new
         {
             kind = PurposeKey,
             modelId = profile.Id,
             revision = profile.Revision,
-            capability = request.Capability
+            capability = request.Capability,
+            executionMode = request.ExecutionMode
         }, Json));
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var existing = await FindAsync(owner, request.ClientRequestId, ct);
         if (existing is not null) return Replay(existing, fingerprint);
 
         var runtimeEnabled = await db.AiModelRuntime.AsNoTracking().AnyAsync(x => x.Enabled, ct);
-        var (configurationError, capabilityMismatch) = Preflight(profile, runtimeEnabled, request.Capability);
+        var (configurationError, capabilityMismatch) = Preflight(profile, runtimeEnabled, request.Capability,
+            request.ExecutionMode);
         var started = DateTimeOffset.UtcNow;
         var row = new AiRequestLogEntity
         {
@@ -91,13 +101,16 @@ public sealed class AiConnectionTestService(
             ModelRevision = profile.Revision,
             ModelEndpoint = profile.BaseUrl,
             CorrelationId = Guid.NewGuid().ToString("N"),
-            Status = configurationError is null ? "running" : "blocked",
+            Status = configurationError is null
+                ? request.ExecutionMode == AiConnectionTestExecutionMode.Batch ? "preparing" : "running"
+                : "blocked",
             AttemptNumber = 1,
             MaxAttempts = 1,
             StartedAt = started,
             FinishedAt = configurationError is null ? null : started,
-            ExecutionExpiresAt = started.AddSeconds(profile.TimeoutSeconds + 60),
-            RequestMessagesJson = RequestSnapshot(request.Capability),
+            ExecutionExpiresAt = request.ExecutionMode == AiConnectionTestExecutionMode.Batch
+                ? started.AddHours(24) : started.AddSeconds(profile.TimeoutSeconds + 60),
+            RequestMessagesJson = RequestSnapshot(request.Capability, request.ExecutionMode),
             RequestPayloadJson = JsonSerializer.Serialize(new
             {
                 probe,
@@ -105,7 +118,8 @@ public sealed class AiConnectionTestService(
                 model = profile.Model,
                 maxOutputTokens = request.Capability == AiModelCapability.Transcription
                     ? AsrTestOutputTokens : ChatTestOutputTokens,
-                timeoutSeconds = profile.TimeoutSeconds
+                timeoutSeconds = profile.TimeoutSeconds,
+                executionMode = request.ExecutionMode.ToString()
             }, Json),
             ErrorCode = configurationError is null ? null
                 : capabilityMismatch ? "capability_mismatch" : "configuration_unavailable",
@@ -114,6 +128,7 @@ public sealed class AiConnectionTestService(
             {
                 probe,
                 capability = request.Capability.ToString(),
+                executionMode = request.ExecutionMode.ToString(),
                 providerAttempted = false,
                 method = "saved-model-connection-test"
             }, Json)
@@ -136,7 +151,7 @@ public sealed class AiConnectionTestService(
         if (configurationError is not null)
             return await FinishAsync(row, profile, probe, request.Capability,
                     capabilityMismatch ? AiConnectionTestStatus.CapabilityMismatch : AiConnectionTestStatus.Blocked,
-                null, row.ErrorCode, configurationError, providerAttempted: false);
+                null, row.ErrorCode, configurationError, providerAttempted: false, executionMode: request.ExecutionMode);
 
         string key;
         try
@@ -145,21 +160,58 @@ public sealed class AiConnectionTestService(
             if (string.IsNullOrEmpty(key))
                 return await FinishAsync(row, profile, probe, request.Capability,
                     AiConnectionTestStatus.Blocked, null, "configuration_unavailable",
-                    "模型凭据不可用，请重新保存后再测试", providerAttempted: false);
+                    "模型凭据不可用，请重新保存后再测试", providerAttempted: false,
+                    executionMode: request.ExecutionMode);
         }
         catch (Exception error) when (error is CryptographicException or FormatException)
         {
             return await FinishAsync(row, profile, probe, request.Capability,
                 AiConnectionTestStatus.Blocked, null, "configuration_unavailable",
-                "模型凭据无法读取，请重新保存后再测试", providerAttempted: false);
+                "模型凭据无法读取，请重新保存后再测试", providerAttempted: false,
+                executionMode: request.ExecutionMode);
         }
+
+        if (request.ExecutionMode == AiConnectionTestExecutionMode.Batch)
+            return await TestBatchAsync(row, profile, request.Capability, probe, key, ct);
 
         var isVision = request.Capability == AiModelCapability.Vision;
         var isAsr = request.Capability == AiModelCapability.Transcription;
-        if (!gate.TryEnter(vision: isVision, asr: isAsr))
+        var isAudioUnderstanding = request.Capability == AiModelCapability.AudioUnderstanding;
+        AiProviderDispatchLease? dispatchLease = null;
+        var gateEntered = false;
+        if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+        {
+            try
+            {
+                dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id,
+                    request.ClientRequestId.ToString("N"), "connection-test",
+                    AiProviderDispatchKinds.Standard, TimeSpan.FromSeconds(profile.TimeoutSeconds + 60),
+                    ct, cancelQueuedOnCancellation: true);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return await FinishAsync(row, profile, probe, request.Capability,
+                    AiConnectionTestStatus.Cancelled, null, "cancelled_before_send",
+                    "测试在等待服务连接额度时已取消；未发送服务商请求。", providerAttempted: false);
+            }
+            catch (DomainException)
+            {
+                return await FinishAsync(row, profile, probe, request.Capability,
+                    AiConnectionTestStatus.Blocked, null, "provider_dispatch_unavailable",
+                    "无法取得服务连接额度，本次未发送服务商请求；请核对连接设置后再测试。",
+                    providerAttempted: false);
+            }
+        }
+        else if (gate.TryEnter(vision: isVision, asr: isAsr))
+        {
+            gateEntered = true;
+        }
+        else
+        {
             return await FinishAsync(row, profile, probe, request.Capability,
                 AiConnectionTestStatus.Blocked, null, "busy",
                 "当前并发已达上限，本次测试未发送服务商；请稍后明确重试", providerAttempted: false);
+        }
 
         var providerAttempted = false;
         try
@@ -167,9 +219,23 @@ public sealed class AiConnectionTestService(
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture
+            using var wire = new AiTextWireCapture(audio: isAudioUnderstanding
+                    ? [ConnectionTestMedia.AudioUnderstandingInput(row.Id, owner)]
+                    : null)
             {
-                BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
+                BeforeFirstSend = async () =>
+                {
+                    var current = await db.AiModelProfiles.AsNoTracking()
+                        .Where(x => x.Id == modelId)
+                        .Select(x => new { x.Revision, x.ProviderConnectionId, x.Enabled })
+                        .SingleOrDefaultAsync(linked.Token);
+                    var runtimeEnabled = await db.AiModelRuntime.AsNoTracking()
+                        .AnyAsync(x => x.Enabled, linked.Token);
+                    if (current is null || current.Revision != profile.Revision ||
+                        current.ProviderConnectionId != profile.ProviderConnectionId || !current.Enabled || !runtimeEnabled)
+                        throw new AiProviderSendRejectedException();
+                    await AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token);
+                }
             };
             try
             {
@@ -182,12 +248,19 @@ public sealed class AiConnectionTestService(
                         ConnectionTestMedia.AudioSha256);
                     var connection = new AiModelConnection(endpoint, profile.Model, key,
                         profile.TimeoutSeconds, AsrTestOutputTokens);
-                    providerAttempted = true;
+                    wire.SetAsrAudit(body =>
+                    {
+                        var audited = asrPreset.AuditRequest(body, connection, audio, row.Id, "auto");
+                        var safe = SafeJson(audited, key, out var redacted);
+                        row.ContentRedacted = row.ContentRedacted == true || redacted;
+                        return safe;
+                    });
                     var result = await asrPreset.TranscribeAsync(connection, audio, "auto", linked.Token);
+                    providerAttempted = wire.ProviderAttempted;
                     var accepted = TranscriptMatches(result.Text);
                     row.ResponseText = Safe(result.Text, key, out var asrRedacted);
                     row.ResponseRawJson = SafeJson(ValidJson(result.RawJson), key, out var asrRawRedacted);
-                    row.ContentRedacted = asrRedacted || asrRawRedacted;
+                    row.ContentRedacted = row.ContentRedacted == true || asrRedacted || asrRawRedacted;
                     row.PromptTokens = Count(result.InputTokens);
                     row.CompletionTokens = Count(result.OutputTokens);
                     row.TotalTokens = Count(result.TotalTokens);
@@ -196,72 +269,151 @@ public sealed class AiConnectionTestService(
                             AiConnectionTestStatus.Succeeded,
                             Preview(row.ResponseText), null,
                             "语音转写测试成功：服务商返回了与内置语音样例匹配的可读转写。",
-                            providerAttempted)
+                            providerAttempted, key)
                         : await FinishAsync(row, profile, probe, request.Capability,
                             AiConnectionTestStatus.Failed, null, "asr_probe_mismatch",
                             "服务商已响应，但转写未包含内置语音样例的可核对文字；本次不计为通过，请核对ASR预设、模型、语言与账号权限。",
-                            providerAttempted);
+                            providerAttempted, key);
                 }
 
+                if (isVision)
+                    wire.SetImages([new AiVisionAuditImage(row.Id,
+                        "data:image/png;base64," + Convert.ToBase64String(ConnectionTestMedia.Png))]);
                 using var client = clients.Create(new AiModelConnection(profile.BaseUrl, profile.Model, key,
-                    profile.TimeoutSeconds, ChatTestOutputTokens));
+                    profile.TimeoutSeconds, isAudioUnderstanding
+                        ? AudioUnderstandingTestOutputTokens : ChatTestOutputTokens));
                 var message = isVision
                     ? new ChatMessage(ChatRole.User,
                     [
                         new TextContent("Reply with only OK. This is a connection-test image."),
                         new DataContent(ConnectionTestMedia.Png, "image/png")
                     ])
-                    : new ChatMessage(ChatRole.User, "Reply with only OK.");
-                var response = await client.Client.GetResponseAsync([message],
-                    new ChatOptions { MaxOutputTokens = ChatTestOutputTokens }, linked.Token);
-                providerAttempted = wire.ProviderAttempted;
-                row.ResponseText = Safe(response.Text, key, out var replyRedacted);
-                var raw = response.RawRepresentation is OpenAI.Chat.ChatCompletion completion
-                    ? System.ClientModel.Primitives.ModelReaderWriter.Write(completion).ToString()
-                    : JsonSerializer.Serialize(new
+                    : isAudioUnderstanding
+                        ? new ChatMessage(ChatRole.User,
+                        [
+                            new TextContent(AudioUnderstandingQuestion),
+                            new DataContent(ConnectionTestMedia.AudioUnderstanding, "audio/wav")
+                        ])
+                        : new ChatMessage(ChatRole.User, "Reply with only OK.");
+                string? responseText;
+                string raw;
+                string? finishReason;
+                int? inputTokens;
+                int? outputTokens;
+                int? totalTokens;
+                if (isAudioUnderstanding)
+                {
+                    if (client.RawClient is null) throw new InvalidOperationException("SDK原始聊天客户端不可用");
+                    var payload = JsonSerializer.Serialize(new
                     {
-                        response.ResponseId,
-                        response.ModelId,
-                        response.FinishReason,
-                        response.Messages,
-                        response.Usage
-                    }, Json);
+                        model = profile.Model,
+                        max_completion_tokens = AudioUnderstandingTestOutputTokens,
+                        messages = new[]
+                        {
+                            new
+                            {
+                                role = "user",
+                                content = new object[]
+                                {
+                                    new { type = "text", text = AudioUnderstandingQuestion },
+                                    new
+                                    {
+                                        type = "input_audio",
+                                        input_audio = new
+                                        {
+                                            data = MimoAudioFormats.DataUrl("wav", ConnectionTestMedia.AudioUnderstanding),
+                                            format = "wav"
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        stream = false
+                    });
+                    using var content = BinaryContent.Create(BinaryData.FromString(payload));
+                    using var response = await client.RawClient.CompleteChatAsync(content,
+                        new RequestOptions { CancellationToken = linked.Token });
+                    raw = response.GetRawResponse().Content.ToString();
+                    (responseText, finishReason, inputTokens, outputTokens, totalTokens) =
+                        ReadRawChatCompletion(raw);
+                }
+                else
+                {
+                    var response = await client.Client.GetResponseAsync([message],
+                        new ChatOptions { MaxOutputTokens = ChatTestOutputTokens }, linked.Token);
+                    responseText = response.Text;
+                    finishReason = response.FinishReason?.Value;
+                    inputTokens = Count(response.Usage?.InputTokenCount);
+                    outputTokens = Count(response.Usage?.OutputTokenCount);
+                    totalTokens = Count(response.Usage?.TotalTokenCount);
+                    raw = response.RawRepresentation is OpenAI.Chat.ChatCompletion completion
+                        ? System.ClientModel.Primitives.ModelReaderWriter.Write(completion).ToString()
+                        : JsonSerializer.Serialize(new
+                        {
+                            response.ResponseId, response.ModelId, response.FinishReason,
+                            response.Messages, response.Usage
+                        }, Json);
+                }
+                providerAttempted = wire.ProviderAttempted;
+                row.ResponseText = Safe(responseText, key, out var replyRedacted);
                 row.ResponseRawJson = SafeJson(raw, key, out var rawRedacted);
-                row.ContentRedacted = replyRedacted || rawRedacted;
+                row.ContentRedacted = row.ContentRedacted == true || replyRedacted || rawRedacted;
                 if (wire.ResponseBody is { } responseBody)
                 {
                     row.ResponseRawJson = SafeJson(ValidJson(responseBody), key, out var wireRedacted);
                     row.ContentRedacted = row.ContentRedacted == true || wireRedacted;
                 }
-                row.FinishReason = response.FinishReason?.Value;
-                row.PromptTokens = Count(response.Usage?.InputTokenCount);
-                row.CompletionTokens = Count(response.Usage?.OutputTokenCount);
-                row.TotalTokens = Count(response.Usage?.TotalTokenCount);
+                row.FinishReason = finishReason;
+                row.PromptTokens = inputTokens;
+                row.CompletionTokens = outputTokens;
+                row.TotalTokens = totalTokens;
+                if (isAudioUnderstanding)
+                {
+                    var understood = AudioUnderstandingMatches(row.ResponseText);
+                    return understood
+                        ? await FinishAsync(row, profile, probe, request.Capability,
+                            AiConnectionTestStatus.Succeeded, Preview(row.ResponseText), null,
+                            "音频理解测试成功：服务商核对了内置语音中的物体及其位置关系。",
+                            providerAttempted, key)
+                        : await FinishAsync(row, profile, probe, request.Capability,
+                            AiConnectionTestStatus.Failed, Preview(row.ResponseText),
+                            "audio_understanding_probe_mismatch",
+                            "服务商已响应，但未能核对内置语音中的两个物体及其位置关系；本次不计为通过。",
+                            providerAttempted, key);
+                }
+
                 return string.IsNullOrWhiteSpace(row.ResponseText)
                     ? await FinishAsync(row, profile, probe, request.Capability,
                         AiConnectionTestStatus.Failed, null, "empty_response",
                         "服务商已响应，但没有返回可读文本；请核对模型能力、内容过滤和服务商状态。",
-                        providerAttempted)
+                        providerAttempted, key)
                     : await FinishAsync(row, profile, probe, request.Capability,
                         AiConnectionTestStatus.Succeeded, Preview(row.ResponseText), null,
                         isVision
                             ? "连接与最小图片请求可用，不代表真实图片识别质量；服务商已接受图片并返回响应。"
                             : "文本测试成功：服务商已返回最小真实响应。",
-                        providerAttempted);
+                        providerAttempted, key);
+            }
+            catch (AiProviderSendRejectedException)
+            {
+                return await FinishAsync(row, profile, probe, request.Capability,
+                    AiConnectionTestStatus.Blocked, null, "configuration_changed_before_send",
+                    "排队期间模型或服务连接设置已变化，本次未发送服务商请求；请刷新配置后明确重新测试。",
+                    providerAttempted: false, secret: key);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 return await FinishAsync(row, profile, probe, request.Capability,
                     AiConnectionTestStatus.TimedOut, null, "timeout",
                     $"测试超时：{profile.TimeoutSeconds} 秒内未收到服务商响应；结果未确认，服务商仍可能计费。",
-                    providerAttempted || wire.ProviderAttempted);
+                    providerAttempted || wire.ProviderAttempted, key);
             }
             catch (OperationCanceledException)
             {
                 return await FinishAsync(row, profile, probe, request.Capability,
                     AiConnectionTestStatus.Cancelled, null, "cancelled",
                     "测试已取消；如果服务商已收到请求，仍可能产生费用。",
-                    providerAttempted || wire.ProviderAttempted);
+                    providerAttempted || wire.ProviderAttempted, key);
             }
             catch (ClientResultException error)
             {
@@ -273,13 +425,13 @@ public sealed class AiConnectionTestService(
                     invalidProtocol
                         ? "服务商返回了无法解析的协议响应；本次不计为通过，请核对模型标识、API根地址与协议。"
                         : HttpErrorMessage(error.Status),
-                    providerAttempted: true);
+                    providerAttempted || wire.ProviderAttempted, secret: key);
             }
             catch (AiAsrProviderHttpException error)
             {
                 return await FinishAsync(row, profile, probe, request.Capability,
                     AiConnectionTestStatus.Failed, null, HttpErrorCode(error.StatusCode),
-                    HttpErrorMessage(error.StatusCode), providerAttempted: true);
+                    HttpErrorMessage(error.StatusCode), providerAttempted || wire.ProviderAttempted, key);
             }
             catch (DomainException error) when (error.ErrorCode == 50206)
             {
@@ -311,7 +463,7 @@ public sealed class AiConnectionTestService(
                 return await FinishAsync(row, profile, probe, request.Capability,
                     AiConnectionTestStatus.Failed, null, "connection_failed",
                     "无法连接服务商；请核对API地址、TLS/网络、模型标识和访问权限。",
-                    providerAttempted || wire.ProviderAttempted);
+                    providerAttempted || wire.ProviderAttempted, key);
             }
             catch (Exception)
             {
@@ -319,17 +471,18 @@ public sealed class AiConnectionTestService(
                 return await FinishAsync(row, profile, probe, request.Capability,
                     AiConnectionTestStatus.Failed, null, "invalid_response",
                     "服务商响应无法解析或测试请求未被接受；请核对协议、模型能力和API根地址。",
-                    providerAttempted || wire.ProviderAttempted);
+                    providerAttempted || wire.ProviderAttempted, key);
             }
         }
         finally
         {
-            gate.Exit(vision: isVision, asr: isAsr);
+            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (gateEntered) gate.Exit(vision: isVision, asr: isAsr);
         }
     }
 
     private static (string? Error, bool CapabilityMismatch) Preflight(AiModelProfileEntity profile,
-        bool runtimeEnabled, AiModelCapability capability)
+        bool runtimeEnabled, AiModelCapability capability, AiConnectionTestExecutionMode executionMode)
     {
         if (!runtimeEnabled)
             return ("SDK直连尚未启用，请先在模型设置中启用", false);
@@ -347,13 +500,362 @@ public sealed class AiConnectionTestService(
             return ("语音转写配置不能用于文字或视觉测试", false);
         if (capability == AiModelCapability.Transcription && string.IsNullOrWhiteSpace(profile.AsrPresetId))
             return ("ASR配置缺少接入预设，请编辑并重新保存后再测试", false);
+        if (executionMode == AiConnectionTestExecutionMode.Batch && capability != AiModelCapability.Transcription)
+            return ("Batch 测试仅适用于语音转写能力", true);
+        if (executionMode == AiConnectionTestExecutionMode.Batch &&
+            (profile.AsrPresetId != MimoMultimodalPreset.PresetId ||
+             string.IsNullOrWhiteSpace(profile.AsrBatchBaseUrl)))
+            return ("当前配置未设置可用的 MiMo Batch 地址，未发送服务商请求", false);
         return (null, false);
+    }
+
+    private async Task<AiConnectionTestResultDto> TestBatchAsync(AiRequestLogEntity row,
+        AiModelProfileEntity profile, AiModelCapability capability, string probe, string secret,
+        CancellationToken ct)
+    {
+        if (BatchClients is null || string.IsNullOrWhiteSpace(profile.AsrBatchBaseUrl))
+            return await FinishAsync(row, profile, probe, capability, AiConnectionTestStatus.Blocked,
+                null, "batch_unavailable", "Batch 客户端或地址不可用，本次未发送服务商请求。", false,
+                executionMode: AiConnectionTestExecutionMode.Batch);
+
+        Uri batchAddress;
+        try { batchAddress = new Uri(profile.AsrBatchBaseUrl, UriKind.Absolute); }
+        catch (UriFormatException)
+        {
+            return await FinishAsync(row, profile, probe, capability, AiConnectionTestStatus.Blocked,
+                null, "configuration_unavailable", "Batch 地址无效，本次未发送服务商请求。", false,
+                executionMode: AiConnectionTestExecutionMode.Batch);
+        }
+
+        AiProviderDispatchLease? dispatchLease = null;
+        var gateEntered = false;
+        var requestKey = row.ClientRequestId!.Value.ToString("N");
+        try
+        {
+            if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+            {
+                try
+                {
+                    dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, requestKey,
+                        "connection-test", AiProviderDispatchKinds.Batch,
+                        TimeSpan.FromSeconds(Math.Min(3600, profile.TimeoutSeconds + 300)), ct,
+                        cancelQueuedOnCancellation: true, holdUntilReleased: true);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    return await FinishAsync(row, profile, probe, capability, AiConnectionTestStatus.Cancelled,
+                        null, "cancelled_before_send", "测试在等待 Batch 调度额度时已取消；未发送服务商请求。", false,
+                        executionMode: AiConnectionTestExecutionMode.Batch);
+                }
+                catch (DomainException)
+                {
+                    return await FinishAsync(row, profile, probe, capability, AiConnectionTestStatus.Blocked,
+                        null, "provider_dispatch_unavailable", "无法取得 Batch 服务连接额度，本次未发送服务商请求。", false,
+                        executionMode: AiConnectionTestExecutionMode.Batch);
+                }
+            }
+            else if (gate.TryEnter(asr: true))
+            {
+                gateEntered = true;
+            }
+            else
+            {
+                return await FinishAsync(row, profile, probe, capability, AiConnectionTestStatus.Blocked,
+                    null, "busy", "当前 ASR 并发已达上限，本次未发送服务商请求。", false,
+                    executionMode: AiConnectionTestExecutionMode.Batch);
+            }
+
+            var prompt = AiAsrPromptTemplate.Normalize(profile.AsrPrompt).Snapshot("auto").Text;
+            var requestBody = BuildBatchRequest(profile.Model, prompt);
+            var line = JsonSerializer.Serialize(new
+            {
+                custom_id = "connection-test",
+                method = "POST",
+                url = MimoBatchDefaults.ChatCompletionsEndpoint,
+                body = requestBody
+            }, Json);
+            var bytes = Encoding.UTF8.GetBytes(line + "\n");
+            row.RequestPayloadJson = BuildBatchAuditRequest(row.Id, profile.Model, prompt);
+            row.RequestMessagesJson = RequestSnapshot(capability, AiConnectionTestExecutionMode.Batch);
+            row.BillingJson = await AiPricingService.FreezeAsync(db, profile.Id, true, ct);
+            row.InitiatedAt = DateTimeOffset.UtcNow;
+            row.MetadataJson = BatchMetadata(row, profile, submissionState: "uploading",
+                providerAttempted: true, batchId: null, outputFileId: null, errorFileId: null,
+                statusRaw: null, outcomeKnown: false, malformedLines: 0);
+            await db.SaveChangesAsync(ct);
+
+            using var clientLease = BatchClients.Create(batchAddress, secret);
+            await using (var content = new MemoryStream(bytes, writable: false))
+            {
+                var uploaded = await clientLease.Client.UploadJsonlAsync(content, bytes.Length,
+                    $"pim-connection-test-{row.Id:N}.jsonl", ct);
+                row.MetadataJson = BatchMetadata(row, profile, "creating", true, null, uploaded.FileId,
+                    null, null, false, 0);
+                await db.SaveChangesAsync(ct);
+                var created = await clientLease.Client.CreateBatchAsync(uploaded.FileId,
+                    MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-connection-test-{row.Id:N}",
+                    MimoBatchDefaults.CompletionWindow, containsAudio: true, ct);
+                if (created is MimoBatchCreateOutcome.Unknown unknown)
+                {
+                    row.Status = "incomplete";
+                    row.ErrorCode = "batch_create_unknown";
+                    row.ErrorMessage = $"Batch 创建结果未确认（{unknown.Reason}）；请核对原请求，不要自动重发。";
+                    row.FinishedAt = DateTimeOffset.UtcNow;
+                    row.MetadataJson = BatchMetadata(row, profile, "unknown", true, null,
+                        uploaded.FileId, null, null, false, 0, unknown.Reason);
+                    await db.SaveChangesAsync(CancellationToken.None);
+                    if (dispatchLease is not null)
+                        await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
+                            requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
+                    return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+                }
+
+                var batch = created.Batch;
+                row.Status = "running";
+                row.ErrorCode = "batch_accepted";
+                row.ErrorMessage = "Batch 已受理，等待最终结果；请稍后用同一请求标识核对。";
+                row.MetadataJson = BatchMetadata(row, profile, "accepted", true, batch.BatchId,
+                    uploaded.FileId, batch.OutputFileId, batch.ErrorFileId, false, 0, batch.StatusRaw);
+                await db.SaveChangesAsync(CancellationToken.None);
+            }
+
+            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            row.Status = "incomplete";
+            row.ErrorCode = "batch_submit_unknown";
+            row.ErrorMessage = "Batch 提交结果未确认；请核对原请求，不要自动重发。";
+            row.FinishedAt = DateTimeOffset.UtcNow;
+            row.MetadataJson = AiRequestContentPurger.PreservePurgeMarker(row.MetadataJson,
+                BatchMetadata(row, profile, "unknown", true, null, null, null, null, false, 0));
+            await db.SaveChangesAsync(CancellationToken.None);
+            if (dispatchLease is not null)
+                await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
+                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
+            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+        }
+        catch (MimoBatchException error) when (IsBatchUncertain(error))
+        {
+            row.Status = "incomplete";
+            row.ErrorCode = "batch_submit_unknown";
+            row.ErrorMessage = "Batch 提交结果未确认；请核对原请求，不要自动重发。";
+            row.FinishedAt = DateTimeOffset.UtcNow;
+            row.MetadataJson = BatchMetadata(row, profile, "unknown", true, null, null, null, null, false, 0);
+            await db.SaveChangesAsync(CancellationToken.None);
+            if (dispatchLease is not null)
+                await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
+                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
+            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+        }
+        catch (MimoBatchException error)
+        {
+            row.Status = "failed";
+            row.ErrorCode = "batch_submit_rejected";
+            row.ErrorMessage = AiRedactor.RedactPlainText(error.Message);
+            row.FinishedAt = DateTimeOffset.UtcNow;
+            row.MetadataJson = BatchMetadata(row, profile, "rejected", true, null, null, null, null, true, 0);
+            await db.SaveChangesAsync(CancellationToken.None);
+            if (dispatchLease is not null)
+                await dispatchScheduler!.ReleaseAsync(profile.ProviderConnectionId!.Value,
+                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
+            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+        }
+        catch (Exception error) when (error is HttpRequestException or InvalidOperationException or JsonException)
+        {
+            row.Status = "incomplete";
+            row.ErrorCode = "batch_submit_unknown";
+            row.ErrorMessage = "Batch 提交结果未确认；请核对原请求，不要自动重发。";
+            row.FinishedAt = DateTimeOffset.UtcNow;
+            row.MetadataJson = BatchMetadata(row, profile, "unknown", true, null, null, null, null, false, 0);
+            await db.SaveChangesAsync(CancellationToken.None);
+            if (dispatchLease is not null)
+                await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
+                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
+            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+        }
+        finally
+        {
+            if (gateEntered) gate.Exit(asr: true);
+        }
+    }
+
+    private async Task<AiRequestLogEntity?> PollBatchAsync(Guid logId, CancellationToken ct)
+    {
+        var row = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == logId, ct);
+        if (row is null || row.Status is not ("running" or "preparing")) return row;
+        var metadata = BatchMetadataOf(row.MetadataJson);
+        if (string.IsNullOrWhiteSpace(metadata.BatchId) || BatchClients is null) return row;
+        var profile = row.ModelProfileId is { } modelId
+            ? await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == modelId, ct)
+            : null;
+        if (profile is null || string.IsNullOrWhiteSpace(profile.AsrBatchBaseUrl)) return row;
+        string secret;
+        try { secret = secrets.Unprotect(profile.ApiKeySecret); }
+        catch (Exception error) when (error is CryptographicException or FormatException)
+        { return row; }
+        if (string.IsNullOrWhiteSpace(secret)) return row;
+        using var clientLease = BatchClients.Create(new Uri(profile.AsrBatchBaseUrl), secret);
+        try
+        {
+            var batch = await clientLease.Client.GetBatchAsync(metadata.BatchId, ct);
+            row.MetadataJson = BatchMetadata(row, profile, "polled", true, batch.BatchId,
+                metadata.InputFileId, batch.OutputFileId ?? metadata.OutputFileId,
+                batch.ErrorFileId ?? metadata.ErrorFileId, false, metadata.MalformedLines, batch.StatusRaw);
+            if (!batch.IsTerminal)
+            {
+                await db.SaveChangesAsync(ct);
+                return row;
+            }
+            var output = batch.OutputFileId is { Length: > 0 }
+                ? await clientLease.Client.DownloadOutputAsync(batch.OutputFileId, ct) : null;
+            var errors = batch.ErrorFileId is { Length: > 0 }
+                ? await clientLease.Client.DownloadErrorAsync(batch.ErrorFileId, ct) : null;
+            var reconciliation = MimoBatchResultParser.Reconcile(["connection-test"], output, errors,
+                credential: secret);
+            var item = reconciliation.Items.Single(x => x.CustomId == "connection-test");
+            row.FinishedAt = DateTimeOffset.UtcNow;
+            row.DurationMs = row.InitiatedAt is { } initiated
+                ? Math.Max(0, (long)(row.FinishedAt.Value - initiated).TotalMilliseconds) : null;
+            var ambiguous = reconciliation.MalformedLines > 0 || item.Disposition is
+                MimoBatchItemDisposition.Missing or MimoBatchItemDisposition.Duplicate or
+                MimoBatchItemDisposition.UnknownCustomId;
+            var accepted = item.Disposition == MimoBatchItemDisposition.AsrSucceeded &&
+                TranscriptMatches(item.Content);
+            row.Status = ambiguous ? "incomplete" : accepted ? "succeeded" : "failed";
+            row.ErrorCode = accepted ? null : ambiguous ? "batch_result_ambiguous" :
+                item.ErrorCode ?? (item.Disposition == MimoBatchItemDisposition.AsrSucceeded
+                    ? "asr_probe_mismatch" : "provider_error");
+            var safeErrorMessage = Safe(item.ErrorMessage ??
+                (item.Disposition == MimoBatchItemDisposition.AsrSucceeded
+                    ? "服务商返回的转写未包含内置语音样例的可核对文字。"
+                    : "Batch 结果未通过连接探测核对。"), secret, out var errorRedacted);
+            row.ErrorMessage = accepted ? null : safeErrorMessage;
+            row.ResponseText = Safe(item.Content, secret, out var textRedacted);
+            row.ResponseRawJson = SafeJson(item.RawJsonl ?? item.RawBody ?? "{}", secret, out var rawRedacted);
+            row.ContentRedacted = row.ContentRedacted == true || item.ContentRedacted || errorRedacted ||
+                textRedacted || rawRedacted;
+            row.OutputChars = row.ResponseText?.Length ?? 0;
+            row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
+            row.MetadataJson = BatchMetadata(row, profile, "terminal", true, batch.BatchId,
+                metadata.InputFileId, batch.OutputFileId, batch.ErrorFileId, !ambiguous,
+                reconciliation.MalformedLines, batch.StatusRaw);
+            AiRequestBilling.Record(row, item.RawBody ?? item.FailureUsageJson);
+            await db.SaveChangesAsync(CancellationToken.None);
+            if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
+                await dispatchScheduler.ReleaseAsync(connectionId, row.ClientRequestId!.Value.ToString("N"),
+                    AiProviderDispatchKinds.Batch, CancellationToken.None);
+            if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
+            return row;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is HttpRequestException or MimoBatchException or JsonException)
+        {
+            return row;
+        }
+    }
+
+    private static object BuildBatchRequest(string model, string prompt) =>
+        new
+        {
+            model,
+            messages = new[]
+            {
+                new
+                {
+                    role = "user",
+                    content = new object[]
+                    {
+                        new { type = "input_audio", input_audio = new
+                        { data = MimoAudioFormats.DataUrl("mp3", ConnectionTestMedia.Audio), format = "mp3" } },
+                        new { type = "text", text = prompt }
+                    }
+                }
+            },
+            max_completion_tokens = AsrTestOutputTokens,
+            stream = false
+        };
+
+    private static string BuildBatchAuditRequest(Guid logId, string model, string prompt) =>
+        JsonSerializer.Serialize(new
+        {
+            custom_id = "connection-test",
+            method = "POST",
+            url = MimoBatchDefaults.ChatCompletionsEndpoint,
+            body = new
+            {
+                model,
+                messages = new[] { new { role = "user", content = "pim-connection-test-audio" } },
+                prompt,
+                max_completion_tokens = AsrTestOutputTokens,
+                stream = false
+            }
+        }, Json);
+
+    private static string BatchMetadata(AiRequestLogEntity row, AiModelProfileEntity profile,
+        string submissionState, bool providerAttempted, string? batchId, string? inputFileId,
+        string? outputFileId, string? errorFileId, bool outcomeKnown, int malformedLines,
+        string? statusRaw = null) => JsonSerializer.Serialize(new
+        {
+            probe = "asr-batch-single-audio",
+            capability = AiModelCapability.Transcription.ToString(),
+            executionMode = AiConnectionTestExecutionMode.Batch.ToString(),
+            providerAttempted,
+            requestBodyCaptured = true,
+            responseBodyComplete = outcomeKnown,
+            method = "saved-model-connection-test",
+            batchId,
+            inputFileId,
+            outputFileId,
+            errorFileId,
+            batchBaseUrl = profile.AsrBatchBaseUrl,
+            dispatchConnectionId = profile.ProviderConnectionId,
+            dispatchRequestKey = row.ClientRequestId?.ToString("N"),
+            submissionState,
+            statusRaw,
+            outcomeKnown,
+            malformedLines
+        }, Json);
+
+    private static ConnectionTestBatchMetadata BatchMetadataOf(string json)
+    {
+        try { return JsonSerializer.Deserialize<ConnectionTestBatchMetadata>(json, Json) ?? new(); }
+        catch (JsonException) { return new(); }
+    }
+
+    private static AiConnectionTestResultDto ResultFromRow(AiRequestLogEntity row,
+        AiModelProfileEntity profile, AiConnectionTestExecutionMode mode) => new(
+        row.ClientRequestId!.Value, profile.Id, profile.Revision, AiModelCapability.Transcription,
+        StatusOf(row.Status, row.ErrorCode), "asr-batch-single-audio", Preview(row.ResponseText),
+        row.ErrorCode, row.ErrorMessage, row.Id, row.DurationMs ?? 0, false,
+        row.FinishedAt ?? row.StartedAt, Metadata(row.MetadataJson).ProviderAttempted, mode);
+
+    private sealed record ConnectionTestBatchMetadata(string? BatchId = null, string? InputFileId = null,
+        string? OutputFileId = null, string? ErrorFileId = null, string? BatchBaseUrl = null,
+        Guid? DispatchConnectionId = null, string? DispatchRequestKey = null,
+        string? SubmissionState = null, string? StatusRaw = null, bool OutcomeKnown = false,
+        int MalformedLines = 0);
+
+    private static bool IsBatchUncertain(MimoBatchException error)
+    {
+        if (error.ErrorCode != 50205) return false;
+        var marker = "返回HTTP ";
+        var start = error.Message.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0) return true;
+        start += marker.Length;
+        var hasStatus = start + 3 <= error.Message.Length &&
+            int.TryParse(error.Message.AsSpan(start, 3), out var status);
+        return !hasStatus || status is 408 or >= 500;
     }
 
     private async Task<AiConnectionTestResultDto> FinishAsync(AiRequestLogEntity row,
         AiModelProfileEntity profile, string probe, AiModelCapability capability,
         AiConnectionTestStatus status, string? preview, string? errorCode, string? errorMessage,
-        bool providerAttempted, string? secret = null)
+        bool providerAttempted, string? secret = null,
+        AiConnectionTestExecutionMode executionMode = AiConnectionTestExecutionMode.Normal)
     {
         row.Status = status switch
         {
@@ -372,9 +874,17 @@ public sealed class AiConnectionTestService(
             row.ErrorMessage = string.IsNullOrEmpty(secret) ? redacted : Safe(redacted, secret, out _);
         }
         row.FinishedAt = DateTimeOffset.UtcNow;
-        row.DurationMs = Math.Max(0, (long)(row.FinishedAt.Value - row.StartedAt).TotalMilliseconds);
+        row.DurationMs = row.InitiatedAt is { } initiatedAt
+            ? Math.Max(0, (long)(row.FinishedAt.Value - initiatedAt).TotalMilliseconds)
+            : null;
         row.OutputChars = row.ResponseText?.Length ?? 0;
         row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
+        var wire = AiTextWireCapture.Current;
+        if (wire?.ResponseBody is { } responseBody)
+        {
+            row.ResponseRawJson = SafeJson(ValidJson(responseBody), secret, out var responseRedacted);
+            row.ContentRedacted = row.ContentRedacted == true || responseRedacted;
+        }
         if (providerAttempted)
             AiRequestBilling.Record(row, AiTextWireCapture.Current?.ResponseBody ?? row.ResponseRawJson);
         if (row.ResponseRawJson.Length > 512 * 1024)
@@ -383,11 +893,32 @@ public sealed class AiConnectionTestService(
                 truncated = true,
                 note = "connection-test response retained only as preview"
             }, Json);
+        var capturedRequest = wire?.RequestBody;
+        if (!string.IsNullOrWhiteSpace(capturedRequest))
+        {
+            row.RequestPayloadJson = SafeJson(capturedRequest, secret, out var requestRedacted);
+            row.ContentRedacted = row.ContentRedacted == true || requestRedacted;
+            row.RequestMessagesJson = "[]";
+            try
+            {
+                using var requestDocument = JsonDocument.Parse(row.RequestPayloadJson);
+                if (requestDocument.RootElement.ValueKind == JsonValueKind.Object &&
+                    requestDocument.RootElement.TryGetProperty("messages", out var messages))
+                    row.RequestMessagesJson = messages.GetRawText();
+            }
+            catch (JsonException)
+            {
+                // Retain the raw audited payload if a custom provider adapter returns non-JSON.
+            }
+        }
         row.MetadataJson = JsonSerializer.Serialize(new
         {
             probe,
             capability = capability.ToString(),
+            executionMode = executionMode.ToString(),
             providerAttempted,
+            requestBodyCaptured = !string.IsNullOrWhiteSpace(capturedRequest),
+            responseBodyComplete = wire?.ResponseBodyComplete == true,
             method = "saved-model-connection-test",
             responsePreviewChars = preview?.Length ?? 0
         }, Json);
@@ -403,7 +934,7 @@ public sealed class AiConnectionTestService(
         if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
         return new AiConnectionTestResultDto(row.ClientRequestId!.Value, profile.Id, profile.Revision,
             capability, status, probe, preview, row.ErrorCode, row.ErrorMessage, row.Id,
-            row.DurationMs ?? 0, false, row.FinishedAt.Value, providerAttempted);
+            row.DurationMs ?? 0, false, row.FinishedAt.Value, providerAttempted, executionMode);
     }
 
     private AiConnectionTestResultDto Replay(AiRequestLogEntity row, string fingerprint)
@@ -413,6 +944,7 @@ public sealed class AiConnectionTestService(
         var providerAttempted = false;
         var probe = "text-minimal";
         var capability = AiModelCapability.Text;
+        var executionMode = AiConnectionTestExecutionMode.Normal;
         try
         {
             using var metadata = JsonDocument.Parse(row.MetadataJson);
@@ -425,17 +957,23 @@ public sealed class AiConnectionTestService(
                 Enum.TryParse<AiModelCapability>(capabilityValue.GetString(), out var parsed) &&
                 Enum.IsDefined(parsed))
                 capability = parsed;
+            if (metadata.RootElement.TryGetProperty("executionMode", out var modeValue) &&
+                modeValue.ValueKind == JsonValueKind.String &&
+                Enum.TryParse<AiConnectionTestExecutionMode>(modeValue.GetString(), out var mode) &&
+                Enum.IsDefined(mode))
+                executionMode = mode;
         }
         catch (JsonException) { }
         var status = StatusOf(row.Status, row.ErrorCode);
         return new AiConnectionTestResultDto(row.ClientRequestId!.Value, row.ModelProfileId!.Value,
             row.ModelRevision ?? Guid.Empty, capability, status, probe, Preview(row.ResponseText),
             row.ErrorCode, row.ErrorMessage, row.Id, row.DurationMs ?? 0, true,
-            row.FinishedAt ?? row.StartedAt, providerAttempted);
+            row.FinishedAt ?? row.StartedAt, providerAttempted, executionMode);
     }
 
     public async Task<AiConnectionTestResultDto?> GetLatestAsync(Guid modelId, Guid revision,
-        AiModelCapability capability, CancellationToken ct, Guid? clientRequestId = null)
+        AiModelCapability capability, CancellationToken ct, Guid? clientRequestId = null,
+        AiConnectionTestExecutionMode? executionMode = null)
     {
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var query = db.AiRequestLogs.AsNoTracking()
@@ -448,7 +986,15 @@ public sealed class AiConnectionTestService(
             .Take(64).ToListAsync(ct);
         foreach (var row in rows)
         {
-            if (Metadata(row.MetadataJson).Capability != capability) continue;
+            var metadata = Metadata(row.MetadataJson);
+            if (metadata.Capability != capability ||
+                executionMode is { } requestedMode && metadata.ExecutionMode != requestedMode) continue;
+            if (metadata.ExecutionMode == AiConnectionTestExecutionMode.Batch &&
+                row.Status is "running" or "preparing")
+            {
+                await PollBatchAsync(row.Id, ct);
+                row = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == row.Id, ct);
+            }
             return ToResult(row);
         }
         return null;
@@ -468,16 +1014,16 @@ public sealed class AiConnectionTestService(
                 x.StartedAt, x.FinishedAt, x.DurationMs, x.MetadataJson, x.ClientRequestId
             })
             .ToListAsync(ct);
-        var seen = new HashSet<(Guid, AiModelCapability)>();
+        var seen = new HashSet<(Guid, AiModelCapability, AiConnectionTestExecutionMode)>();
         var result = new List<AiConnectionTestSummaryDto>();
         foreach (var row in rows)
         {
             var metadata = Metadata(row.MetadataJson);
             if (!Enum.IsDefined(metadata.Capability)) continue;
-            if (!seen.Add((row.ModelProfileId!.Value, metadata.Capability))) continue;
+            if (!seen.Add((row.ModelProfileId!.Value, metadata.Capability, metadata.ExecutionMode))) continue;
             result.Add(new(row.ModelProfileId.Value, row.ModelRevision!.Value, metadata.Capability,
                 StatusOf(row.Status, row.ErrorCode), row.FinishedAt ?? row.StartedAt,
-                metadata.ProviderAttempted, row.Id));
+                metadata.ProviderAttempted, row.Id, metadata.ExecutionMode));
         }
         return result;
     }
@@ -488,14 +1034,17 @@ public sealed class AiConnectionTestService(
         return new(row.ClientRequestId!.Value, row.ModelProfileId!.Value,
             row.ModelRevision ?? Guid.Empty, metadata.Capability, StatusOf(row.Status, row.ErrorCode),
             metadata.Probe, Preview(row.ResponseText), row.ErrorCode, row.ErrorMessage, row.Id,
-            row.DurationMs ?? 0, true, row.FinishedAt ?? row.StartedAt, metadata.ProviderAttempted);
+            row.DurationMs ?? 0, true, row.FinishedAt ?? row.StartedAt, metadata.ProviderAttempted,
+            metadata.ExecutionMode);
     }
 
-    private static (AiModelCapability Capability, string Probe, bool ProviderAttempted) Metadata(string json)
+    private static (AiModelCapability Capability, string Probe, bool ProviderAttempted,
+        AiConnectionTestExecutionMode ExecutionMode) Metadata(string json)
     {
         var capability = AiModelCapability.Text;
         var probe = "text-minimal";
         var attempted = false;
+        var executionMode = AiConnectionTestExecutionMode.Normal;
         try
         {
             using var metadata = JsonDocument.Parse(json);
@@ -509,9 +1058,14 @@ public sealed class AiConnectionTestService(
                 probe = probeValue.GetString() ?? probe;
             if (metadata.RootElement.TryGetProperty("providerAttempted", out var attemptedValue))
                 attempted = attemptedValue.ValueKind == JsonValueKind.True;
+            if (metadata.RootElement.TryGetProperty("executionMode", out var modeValue) &&
+                modeValue.ValueKind == JsonValueKind.String &&
+                Enum.TryParse<AiConnectionTestExecutionMode>(modeValue.GetString(), out var parsedMode) &&
+                Enum.IsDefined(parsedMode))
+                executionMode = parsedMode;
         }
         catch (JsonException) { }
-        return (capability, probe, attempted);
+        return (capability, probe, attempted, executionMode);
     }
 
     private static AiConnectionTestStatus StatusOf(string status, string? errorCode) => status switch
@@ -520,7 +1074,7 @@ public sealed class AiConnectionTestService(
         "timed_out" => AiConnectionTestStatus.TimedOut,
         "blocked" when errorCode == "capability_mismatch" => AiConnectionTestStatus.CapabilityMismatch,
         "blocked" => AiConnectionTestStatus.Blocked,
-        "running" => AiConnectionTestStatus.Running,
+        "running" or "preparing" => AiConnectionTestStatus.Running,
         "cancelled" => AiConnectionTestStatus.Cancelled,
         "incomplete" => AiConnectionTestStatus.Unknown,
         _ => AiConnectionTestStatus.Failed
@@ -530,11 +1084,15 @@ public sealed class AiConnectionTestService(
         db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x => x.UserId == owner &&
             x.ClientRequestId == requestId, ct);
 
-    private static string ProbeName(AiModelCapability capability) => capability switch
+    private static string ProbeName(AiModelCapability capability,
+        AiConnectionTestExecutionMode executionMode = AiConnectionTestExecutionMode.Normal) =>
+        executionMode == AiConnectionTestExecutionMode.Batch && capability == AiModelCapability.Transcription
+            ? "asr-batch-single-audio" : capability switch
     {
         AiModelCapability.Text => "text-minimal",
         AiModelCapability.Vision => "vision-32x32-png",
         AiModelCapability.Transcription => "asr-speech-mp3",
+        AiModelCapability.AudioUnderstanding => "audio-understanding-wav-3s",
         _ => "unknown"
     };
 
@@ -543,10 +1101,30 @@ public sealed class AiConnectionTestService(
         AiModelCapability.Text => "文本",
         AiModelCapability.Vision => "视觉",
         AiModelCapability.Transcription => "语音转写",
+        AiModelCapability.AudioUnderstanding => "音频理解",
         _ => "未知"
     };
 
-    private static string RequestSnapshot(AiModelCapability capability) => capability switch
+    private static string RequestSnapshot(AiModelCapability capability,
+        AiConnectionTestExecutionMode executionMode = AiConnectionTestExecutionMode.Normal) =>
+        executionMode == AiConnectionTestExecutionMode.Batch && capability == AiModelCapability.Transcription
+            ? JsonSerializer.Serialize(new[]
+            {
+                new
+                {
+                    custom_id = "connection-test",
+                    method = "POST",
+                    url = MimoBatchDefaults.ChatCompletionsEndpoint,
+                    body = new
+                    {
+                        model = "saved-model",
+                        audio = "pim-connection-test-audio",
+                        format = "mp3",
+                        prompt = "saved-ASR-prompt",
+                        maxCompletionTokens = AsrTestOutputTokens
+                    }
+                }
+            }, Json) : capability switch
     {
         AiModelCapability.Text => JsonSerializer.Serialize(new[]
         {
@@ -575,8 +1153,43 @@ public sealed class AiConnectionTestService(
                 bytes = ConnectionTestMedia.Audio.Length
             }
         }, Json),
+        AiModelCapability.AudioUnderstanding => JsonSerializer.Serialize(new[]
+        {
+            new
+            {
+                role = "user",
+                content = new object[]
+                {
+                    new { type = "text", text = AudioUnderstandingQuestion },
+                    new { type = "input_audio", input_audio = new
+                    { data = "pim-connection-test-audio", format = "wav" } }
+                }
+            }
+        }, Json),
         _ => "[]"
     };
+
+    private static bool AudioUnderstandingMatches(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var normalized = string.Concat(text.ToLowerInvariant().Where(char.IsLetterOrDigit));
+        var englishObjects = normalized.Contains("redkite", StringComparison.Ordinal) &&
+            normalized.Contains("bluecup", StringComparison.Ordinal);
+        var chineseObjects = normalized.Contains("风筝", StringComparison.Ordinal) &&
+            normalized.Contains("杯", StringComparison.Ordinal) &&
+            (normalized.Contains("红", StringComparison.Ordinal) ||
+             normalized.Contains("红色", StringComparison.Ordinal)) &&
+            (normalized.Contains("蓝", StringComparison.Ordinal) ||
+             normalized.Contains("蓝色", StringComparison.Ordinal));
+        var describesRelation = normalized.Contains("beside", StringComparison.Ordinal) ||
+            normalized.Contains("nextto", StringComparison.Ordinal) ||
+            normalized.Contains("adjacent", StringComparison.Ordinal) ||
+            normalized.Contains("near", StringComparison.Ordinal) ||
+            normalized.Contains("旁", StringComparison.Ordinal) ||
+            normalized.Contains("挨着", StringComparison.Ordinal) ||
+            normalized.Contains("靠着", StringComparison.Ordinal);
+        return (englishObjects || chineseObjects) && describesRelation;
+    }
 
     private static bool TranscriptMatches(string? text)
     {
@@ -597,6 +1210,38 @@ public sealed class AiConnectionTestService(
         var trimmed = value.Trim();
         return trimmed.Length <= PreviewChars ? trimmed : trimmed[..PreviewChars];
     }
+
+    private static (string? Text, string? FinishReason, int? InputTokens, int? OutputTokens, int? TotalTokens)
+        ReadRawChatCompletion(string raw)
+    {
+        using var document = JsonDocument.Parse(raw);
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object) return (null, null, null, null, null);
+        var choice = root.TryGetProperty("choices", out var choices) &&
+                     choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0
+            ? choices[0] : default;
+        var message = choice.ValueKind == JsonValueKind.Object &&
+                      choice.TryGetProperty("message", out var messageValue)
+            ? messageValue : default;
+        var text = message.ValueKind == JsonValueKind.Object &&
+                   message.TryGetProperty("content", out var content) &&
+                   content.ValueKind == JsonValueKind.String
+            ? content.GetString() : null;
+        var finish = choice.ValueKind == JsonValueKind.Object &&
+                     choice.TryGetProperty("finish_reason", out var finishValue) &&
+                     finishValue.ValueKind == JsonValueKind.String
+            ? finishValue.GetString() : null;
+        var usage = root.TryGetProperty("usage", out var usageValue) &&
+                    usageValue.ValueKind == JsonValueKind.Object
+            ? usageValue : default;
+        return (text, finish, ReadInt(usage, "prompt_tokens"),
+            ReadInt(usage, "completion_tokens"), ReadInt(usage, "total_tokens"));
+    }
+
+    private static int? ReadInt(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
+            ? number : null;
 
     private static void PersistRawResponse(AiRequestLogEntity row, AiTextWireCapture wire, string? key)
     {
@@ -638,5 +1283,23 @@ public sealed class AiConnectionTestService(
             "SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYyLjMuMTAwAAAAAAAAAAAAAAD/4zjAAAAAAAAAAAAASW5mbwAAAA8AAAAVAAAMqAAcHBwcJycnJyczMzMzMz4+Pj4+SUlJSVVVVVVVYGBgYGBsbGxsbHd3d3eCgoKCgo6Ojo6OmZmZmZmkpKSksLCwsLC7u7u7u8fHx8fH0tLS0t3d3d3d6enp6en09PT09P////8AAAAATGF2YzYyLjExAAAAAAAAAAAAAAAAJARRAAAAAAAADKilnanpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/4yjEABaowjhcYYZkCWFEwAvXr17QCAo6dK4jvLFixYsuvXnZPaCI8YTJ3d3aIgiv2GAABxQYlC59+EQ/KYJ5PbvlBPLn/63zgObJ/5PBCoMVg/n4nPwx/6z59RwPoynBDuEGUDHggoMKqViDJgBpkjZM5RI7Dm2+yijgtnEHkfnhRUcfBtRduZRw9S62C5v/4yjEKBnhBkQCelBk1u9RcPX3QoOW87Ab6T2+j6Mn9qlh/O1vQXfZaLzhfFcmWvQBTlLVJvL0KmRj4qNCrkuRcwXWcIlnVWosYt3xaotVAAAQZewRgoIld3APz1dE+bm4pOv1516tp7BLlP5/P9e/Nfft+X//35O955f+T8GUifl5i/9Hrt9adK7N5NtGvQn/4yjEQxS7jlg2SES8vNrgqHGF0E7qnU6cT9MhNQiTABebU0xkDQECJnBgH/jQHPLuxL1IEUahA75wbsoY3m+/v5zfHe6dGHq+v2/9H8SnvL6W/0Zvftf0/b1/+p7ki1Kna2v01aKspTo3q25BY9SR8VB1YqfWAx4+CAQurT2pkQWWrXZbqAAO74tn4MI4eJv/4yjEcxjDokw0egokZWvRW/flvUR9a9H+z/6v//td/Zo+GMNZx2B2mvkiFiq02m0Wm2Wq1Wu2ubO7Lebj8aQJR+TMsaGlzj3P8zh5Ow0Sdl7cTnQtoV8cXQFiTgt51kkivzQRj8uCo0HsICPBsJSeIRiEo5HkdWROq4ERRv1UpUgIUcbUpowkiEMpfH8yw5b/4yjEkwvINoG/QhAAzrj7zDjqxrZyXEGfsU6EszSJiXS7yBXLbtQLttmv1BW+4Gt/jhRSGm69TiKV8O0+E4jDugZcNQKd48v/mHH370pp5EwzoY0LK6Zl95V4u4GmlwZJIDZe7pD2KaXWqUp/73373/8TTLaE233itNw4skXDjM6h1iOlqR5TEOzBAT8mX17/4yjE5jlzwrZZj3gAvc7/I6uyCItVjsoHDr3W841FHYbdKDLsv5Jo27LXn6dq+8TlR+HezdFRx+TNKa899+A4rKotYpb9bvj6g6qul+Wymok326bgq8o6at6iGEERRaBKHuJAVPRzyPgUgt6d0iOpOmVnS/qtri+EZavhUS1gsVaupNMs5pFkEZotDiaXNYv/4yjEgygrVqwB2EAAMgaMSBFbGC4462QfSXNRNcmqPCVlwiY0Qlq+6ailoAIDREACkw03K9OA7h3u389pQ4QYBB0fHwpWEcouxkND17t4dQmhLGBWTKSeRxG+LmTsb7CL4TM4hcJEgSknydLmMyRKFuLiYRwivnnRUrqRSQbj1JSdKZfuUHR/ExSUictMear/4yjEZS7UDrYseg0YLOWLHHioqDYwkRhoNw/MBXR6puMlJREVGTTh50iEl5ffieJ+Y9+9/u+YmFSpIIq3hJZeZvpq65tW+a7m/eaauo6u4qTLBE3rl4T614S6Bbss0LOMJZrVgAABoD8AcWKBBypLn807ruaGnA1S3jGYUFJI7E8KjWuEEaNWVyViUNcAcjr/4yjELCWTzr41T0ABVarWVhZUUXKNum6MylBcLXExa81xdCxwsq6jBZrZVpmv/iVX+dVr+edVWmGhyDY5iha4uNfqGa/X2b/9deWaV///+G4Zv4b/1qGba1Wvbv/Xba/X+G//+ob4FjlFVVVFRVQoKSoTeBR3AVVT9071p62//MQTaRJz//wFp+72//3pnyb/4yjEGCJTuqgBhlgBVlYeR9aia///vfT30+DVF0tc3///PrJnyYqbjoOPNYuuWUVmn///4BAJhw+bvZVmhIJgIIAJk21KaoamD/////HWuwdZvde+GPs1JxOXeP5MIg2F6Gj//////7//hjD7733yiUXNJSSgHhaRx7P6hYMV/5uBu12TKXbH1n8q2yB99Az/4yjEER48AsDLwTgBzvMZKf/////+n2p63rf/8xv26vbdlY09ENNUmeWOGRoNxEOGoyD8VkwcEhaJcfHwfnE43MLIIg1F7muOx80gxYkaNyxQaiWLDCYPBqKCxQipzDLqcqCcslzV0ONLmnOYcYehpcC7g/b/+IOW762dEtHNb0KgsENpO7YvqlC9iH047gr/4yjEGxuZusjKYEbqDED4cEUtkgnn44IuOzM7ffs2/P3/gSAZzet4KWkBL4O7ICEkR3cOLMgRJEAEjBUMC/dq/j+OChE3PiIKLDqDqzq5Iq/brbqqg1YKblKPJfJLU8TVzSRCtaqLwAEHc7DtXmAeV7RVYpQ1TNJGc4LtUwZtPH7c9UqppHorp/Bexf/WCyv/4yjELxzRmspfTxgA7dt2tb+Nsx6r0suMGVYxw5/6qv6l7M2wYCAssdTniJ46HYlOljySXgrnSx4Sg1EXLA0/XEIaxKeBUFXYiPfGnfjzv4iV7eyuSaX3pTD44BGhfeVrmFqWU7voD+KZlv8+YfqMRCcXIICA7D2IIIKyEKSJoVIH1YqyyF1YfIMw+3mhxFH/4yjEPixDuqABmJgBUpJAQjEpk6K0FaDsImOv63/TWyBbTQK5cPF8yMDIZcXOM32v2zEiZfIoVEj6lrQjmk2TpHF1JVFM3N//+mgovzcwWospGxMFwuIE+Zl80Jw0JN1kUMrf/+ZksTZPmKajI8p6DqZApkOKxec0ZqZmy3nljef//qH+d3jjALEL3N2dM+v/4yjEEB1h4sgB2EAAGXNbrtn3ha++vN5Ku/zd8WM6uqamnnReac+zjVkEv+8YDdPrErffj6n6R6/afjWh/1KhwUpUlHAQJFqJoWWaWqMsjFkUuc85YzScjwxaHHoEDVCU1AQWtCTvVzuzLd1oVSgKP9SFwgAcj9YBdwpAmKWf/1RSS5K9jS2qxih3/qhUS5H/4yjEHRwTAs20SMTMpE2FTMpdcBE+cYyFDwMKczcNKh/AqwlwzPS2Zrm3RpNC72DAUxtH0Qxj5grOhUt9U+R/Xzf7Gf0N6lL6sWuDOUkyiZRr5RjaPWp0CAMVcXjbgtpVKdlkdbcIUf5yZ1VAGXsTdKkWEulGyjcJpZVI0KGGeo5PP0pZHyvMl4dJWOlPOxT/4yjELxzKArpZSRgAKEK0ssfNeUqRsyw/lzI5ciQ8s+Vih6ktgOyp6BEDgUiNxgbFg3YK/9TRVYoLonr07qp4eKoNRC9RkQAY5YCZJUeBHNcqAZwaERiUYcCIjadOzT8m7vRI4sPC2qo01CzAIYmnyed3M6ZPFVq8vpNy4WzFrBbv//y/H6mBjGigmJFzPsv/4yjEPiy7epW5jHgAdGfbx8Y1/+WwgCMOhjVRkTkgSr6t7WtChW+cfWP/+uT0RjJnafUyw2qZYvFaqvXuYuK6hf/////zXZ0+uIrin2xCnScN48LbgwYsK0sWDMxVRX//////8gcBWEvTquWNY1OyP2OR4cb05tMUb1x/8/Oa1bVbK+AAGh1sbDhKgTSJUyn/4yjEDhHwUmwXyRgA1YNyYcqPBUaIg6HSQsik9trlt8KuQsk2CxoOuCtyNFv03//1akYa3s5iU0LTsuv6KEwlW4c0RbFqsW2wAqrFYIhSwZGR9iU9FEqPCSgIKeZnmkdgqGqnnjomDvwaqiUFXVP8tK79Q//+DQcwaiWS5bLflXf5Ys8O2+JRh7/rOyv53ln/4yjESRIwckAUYYwgTEFNRVVVVUxBTUUzLjEwMSAoYmV0YSAzKVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/4yjEfAAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=");
         internal static readonly string AudioSha256 =
             Convert.ToHexString(SHA256.HashData(Audio)).ToLowerInvariant();
+        internal static readonly byte[] AudioUnderstanding = ReadAudioUnderstanding();
+        internal static readonly string AudioUnderstandingSha256 =
+            Convert.ToHexString(SHA256.HashData(AudioUnderstanding)).ToLowerInvariant();
+
+        internal static AiAudioContextInput AudioUnderstandingInput(Guid requestId, Guid ownerId) => new(
+            "connection-test-audio-understanding.wav", "audio/wav", AudioUnderstandingSha256,
+            AudioUnderstandingSha256, AudioUnderstanding.LongLength, ownerId, requestId, requestId,
+            requestId, 0, 0, 0, 0, 0, "connection-test", AudioUnderstanding);
+
+        private static byte[] ReadAudioUnderstanding()
+        {
+            using var stream = typeof(AiConnectionTestService).Assembly.GetManifestResourceStream(
+                "Pim.Infrastructure.Ai.Resources.j08-audio-understanding-sample.wav")
+                ?? throw new InvalidOperationException("J08 audio-understanding sample resource is missing");
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            return buffer.ToArray();
+        }
     }
 }

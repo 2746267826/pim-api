@@ -21,9 +21,10 @@ public interface IAiProfileChatClientFactory
     AiProfileClientLease Create(AiModelConnection connection);
 }
 
-public sealed class AiProfileClientLease(IChatClient client, IDisposable? transportOwner = null) : IDisposable
+public sealed class AiProfileClientLease(IChatClient client, IDisposable? transportOwner = null, ChatClient? rawClient = null) : IDisposable
 {
     public IChatClient Client => client;
+    public ChatClient? RawClient => rawClient;
     public void Dispose() { client.Dispose(); transportOwner?.Dispose(); }
 }
 
@@ -40,11 +41,12 @@ public sealed class AiTextWireCapture : IDisposable
     public static AiTextWireCapture? Current => Slot.Value;
     public string? RequestBody { get; private set; }
     public string? ResponseBody { get; private set; }
+    public bool ResponseBodyComplete { get; private set; }
     public bool ResponseTooLarge { get; private set; }
     public bool RequestRejected { get; private set; }
     public bool ProviderAttempted { get; private set; }
     // A durable worker commits its send marker and starts HTTP dispatch under one owner lease.
-    internal Func<Task>? BeforeFirstSend { private get; init; }
+    internal Func<Task>? BeforeFirstSend { private get; set; }
     internal Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
         BeforeProviderDispatch { private get; init; }
     private IReadOnlyList<AiVisionAuditImage>? _images;
@@ -60,6 +62,7 @@ public sealed class AiTextWireCapture : IDisposable
             beforeProviderDispatch = null)
     { _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch; Slot.Value = this; }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
+    internal void SetBeforeFirstSend(Func<Task> beforeFirstSend) => BeforeFirstSend = beforeFirstSend;
     public void SetAsrAudit(Func<byte[], string> audit, long maxRequestBytes = 8L * 1024 * 1024)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRequestBytes);
@@ -146,7 +149,11 @@ public sealed class AiTextWireCapture : IDisposable
         Attempt();
     }
     internal void DiscardRequestBody() => RequestBody = null;
-    public void Response(byte[] bytes) => ResponseBody = System.Text.Encoding.UTF8.GetString(bytes);
+    public void Response(byte[] bytes, bool complete = true)
+    {
+        ResponseBody = System.Text.Encoding.UTF8.GetString(bytes);
+        ResponseBodyComplete = complete;
+    }
     public void TooLarge() => ResponseTooLarge = true;
     public void Dispose() => Slot.Value = _previous;
 }
@@ -168,9 +175,9 @@ public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiPro
                 RetryPolicy = new ClientRetryPolicy(0),
                 NetworkTimeout = TimeSpan.FromSeconds(connection.TimeoutSeconds)
             };
-            var client = new CallerScopeChatClient(
-                new ChatClient(connection.Model, new ApiKeyCredential(connection.ApiKey), options).AsIChatClient());
-            return new(client, transport);
+            var rawClient = new ChatClient(connection.Model, new ApiKeyCredential(connection.ApiKey), options);
+            var client = new CallerScopeChatClient(rawClient.AsIChatClient());
+            return new(client, transport, rawClient);
         }
         catch { transport.Dispose(); throw; }
     }
@@ -262,13 +269,7 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
         try
         {
             var original = response.Content;
-            byte[] bytes;
-            try { bytes = await ReadAsync(original, MaxBytes, ct); }
-            catch (InvalidDataException)
-            {
-                capture?.TooLarge(); throw;
-            }
-            capture?.Response(bytes);
+            var bytes = await ReadResponseAsync(original, MaxBytes, capture, ct);
             var replacement = new ByteArrayContent(bytes);
             foreach (var header in original.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             response.Content = replacement; original.Dispose(); return response;
@@ -288,5 +289,44 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             await memory.WriteAsync(buffer.AsMemory(0, read), ct);
         }
         return memory.ToArray();
+    }
+
+    private static async Task<byte[]> ReadResponseAsync(HttpContent content, long max,
+        AiTextWireCapture? capture, CancellationToken ct)
+    {
+        await using var stream = await content.ReadAsStreamAsync(ct);
+        using var memory = new MemoryStream();
+        var buffer = new byte[64 * 1024];
+        try
+        {
+            while (true)
+            {
+                var remaining = max - memory.Length;
+                var readLimit = (int)Math.Min(buffer.Length, remaining + 1);
+                var read = await stream.ReadAsync(buffer.AsMemory(0, readLimit), ct);
+                if (read == 0)
+                {
+                    var complete = memory.ToArray();
+                    capture?.Response(complete, complete: true);
+                    return complete;
+                }
+
+                if (read > remaining)
+                {
+                    if (remaining > 0) memory.Write(buffer, 0, (int)remaining);
+                    var partial = memory.ToArray();
+                    capture?.Response(partial, complete: false);
+                    capture?.TooLarge();
+                    throw new InvalidDataException("AI响应超过大小上限");
+                }
+
+                memory.Write(buffer, 0, read);
+            }
+        }
+        catch (Exception error) when (error is OperationCanceledException or IOException)
+        {
+            capture?.Response(memory.ToArray(), complete: false);
+            throw;
+        }
     }
 }

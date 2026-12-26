@@ -53,12 +53,9 @@ function capture(row: CallDetail, meta: Record<string, unknown>) {
     return { request: '脱敏请求快照', response: '解析快照，未保存原始正文' }
   }
   if (row.purpose === 'ai.asr-job') {
-    // The durable job currently stores its intent and can mark any nonempty snapshot as captured.
-    const sources = jsonObject(row.responseRawJson).sources
-    const raw = sources && typeof sources === 'object' && 'raw' in sources ? sources.raw : null
-    const hasWire = raw === 'http-wire' || raw === 'parsed.upstream' || raw === 'same-as-parsed'
-    return { request: '任务意图快照，实际请求正文未确认', response: meta.responseTooLarge === true
-      ? '超过 4 MiB，未完整保存' : hasWire ? '已保存原始回复' : '原始回复完整性未确认' }
+    const captureState = (value: unknown) => value === true ? '已捕获' : value === false ? '未捕获' : '历史记录未核实'
+    return { request: captureState(meta.requestBodyCaptured), response: meta.responseTooLarge === true
+      ? '超过 4 MiB，未完整保存' : captureState(meta.responseBodyComplete) }
   }
   return {
     request: flag(meta.requestBodyCaptured, '已捕获', '未捕获'),

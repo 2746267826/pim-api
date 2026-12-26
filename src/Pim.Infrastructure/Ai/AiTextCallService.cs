@@ -162,7 +162,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             : audioMode ? "未选择有效音频上下文模型"
                 : vision ? "未选择有效视觉模型" : "未选择有效文本模型";
         else if (!profile.Enabled || !AiModelCapabilityFlags.Has(profile.Capabilities,
-                     vision ? AiModelCapability.Vision : AiModelCapability.Text))
+                     vision ? AiModelCapability.Vision : audioMode ? AiModelCapability.AudioUnderstanding : AiModelCapability.Text))
             configurationError = "模型未启用或未声明对应能力";
         else if (vision && visionMaterials is null) configurationError = "图片材料存储尚不可用";
         else
@@ -825,26 +825,34 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(activeProfile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
+            var requestPayloadCaptured = false;
+            AiTextWireCapture? activeWire = null;
             Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
                 guardedBeforeProviderDispatch = null;
             if (beforeProviderDispatch is not null)
                 guardedBeforeProviderDispatch = async (transportToken, dispatch) =>
                 {
                     await EnsureSdkRuntimeEnabledAsync(transportToken);
-                    return await beforeProviderDispatch(transportToken, dispatch);
+                    return await beforeProviderDispatch(transportToken, async () =>
+                    {
+                        if (activeWire is not null)
+                            requestPayloadCaptured = await CaptureRequestBeforeSendAsync(
+                                row, activeWire, key, transportToken) || requestPayloadCaptured;
+                        return await dispatch();
+                    });
                 };
             using var wire = new AiTextWireCapture(audio: audio,
-                beforeProviderDispatch: guardedBeforeProviderDispatch)
-            {
-                // The note task's custom dispatch path persists the same marker under its owner lease.
-                BeforeFirstSend = beforeProviderDispatch is null
-                    ? async () =>
-                    {
-                        await EnsureSdkRuntimeEnabledAsync(linked.Token);
-                        await AiPricingService.MarkSentAsync(db, row, Now, linked.Token);
-                    }
-                    : null
-            };
+                beforeProviderDispatch: guardedBeforeProviderDispatch);
+            activeWire = wire;
+            // The note task's custom dispatch path persists the same marker under its owner lease.
+            if (beforeProviderDispatch is null)
+                wire.SetBeforeFirstSend(async () =>
+                {
+                    await EnsureSdkRuntimeEnabledAsync(linked.Token);
+                    requestPayloadCaptured = await CaptureRequestBeforeSendAsync(
+                        row, wire, key, linked.Token) || requestPayloadCaptured;
+                    await AiPricingService.MarkSentAsync(db, row, Now, linked.Token);
+                });
             var materialsReady = !vision;
             try
             {
@@ -930,10 +938,18 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 if (wire.RequestBody is { } sent)
                 {
                     row.RequestPayloadJson = SafeJson(sent, key, out var redacted);
-                    using var parsed = JsonDocument.Parse(sent);
                     var messagesRedacted = false;
-                    if (parsed.RootElement.TryGetProperty("messages", out var actual))
-                        row.RequestMessagesJson = SafeJson(actual.GetRawText(), key, out messagesRedacted);
+                    try
+                    {
+                        using var parsed = JsonDocument.Parse(sent);
+                        if (parsed.RootElement.ValueKind == JsonValueKind.Object &&
+                            parsed.RootElement.TryGetProperty("messages", out var actual))
+                            row.RequestMessagesJson = SafeJson(actual.GetRawText(), key, out messagesRedacted);
+                    }
+                    catch (JsonException)
+                    {
+                        // Retain the full audited request if an adapter emits non-JSON.
+                    }
                     row.ContentRedacted = row.ContentRedacted == true || redacted || messagesRedacted;
                 }
                 if (wire.ResponseBody is { } received)
@@ -953,7 +969,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 }
                 if (wire.ProviderAttempted) AiRequestBilling.Record(row, wire.ResponseBody ?? row.ResponseRawJson);
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
-                    requestBodyCaptured = wire.RequestBody is not null, responseBodyComplete = wire.ResponseBody is not null,
+                    requestBodyCaptured = wire.RequestBody is not null || requestPayloadCaptured,
+                    responseBodyComplete = wire.ResponseBodyComplete,
                     responseTooLarge = wire.ResponseTooLarge,
                     providerAttempted = wire.ProviderAttempted,
                     imageEncoding = vision ? "sha256-reference" : null, destinationConsent = consent,
@@ -1158,6 +1175,78 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         { throw new DomainException(50301, "请求已受理但结果记录未能确认保存；请先核对记录，不要自动重复调用"); }
         if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
         return Result(row, false);
+    }
+
+    private async Task<bool> CaptureRequestBeforeSendAsync(AiRequestLogEntity row,
+        AiTextWireCapture wire, string key, CancellationToken ct)
+    {
+        var capturedRequest = wire.RequestBody;
+        if (string.IsNullOrWhiteSpace(capturedRequest)) return false;
+
+        var requestPayload = SafeJson(capturedRequest, key, out var payloadRedacted);
+        var requestMessages = "[]";
+        var messagesRedacted = false;
+        try
+        {
+            using var requestDocument = JsonDocument.Parse(capturedRequest);
+            if (requestDocument.RootElement.ValueKind == JsonValueKind.Object &&
+                requestDocument.RootElement.TryGetProperty("messages", out var messages))
+                requestMessages = SafeJson(messages.GetRawText(), key, out messagesRedacted);
+        }
+        catch (JsonException)
+        {
+            // The full audited request remains available when a provider adapter emits non-JSON.
+        }
+
+        var redacted = row.ContentRedacted == true || payloadRedacted || messagesRedacted;
+        var metadata = SetRequestBodyCapturedMetadata(row.MetadataJson, true);
+        if (db.Database.IsRelational())
+        {
+            var query = db.AiRequestLogs.Where(x => x.Id == row.Id &&
+                (x.Status == "running" || x.Status == "cancelling"));
+            if (row.UserId is { } owner) query = query.Where(x => x.UserId == owner);
+            var updated = await query.ExecuteUpdateAsync(update => update
+                .SetProperty(x => x.RequestPayloadJson, requestPayload)
+                .SetProperty(x => x.RequestMessagesJson, requestMessages)
+                .SetProperty(x => x.ContentRedacted, redacted)
+                .SetProperty(x => x.MetadataJson, metadata), ct);
+            if (updated != 1) throw new AiProviderSendRejectedException();
+        }
+        else
+        {
+            var current = db.AiRequestLogs.Local.FirstOrDefault(x => x.Id == row.Id)
+                ?? await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == row.Id, ct);
+            if (current is null || current.Status is not ("running" or "cancelling") ||
+                row.UserId is { } owner && current.UserId != owner)
+                throw new AiProviderSendRejectedException();
+            current.RequestPayloadJson = requestPayload;
+            current.RequestMessagesJson = requestMessages;
+            current.ContentRedacted = redacted;
+            current.MetadataJson = metadata;
+            await db.SaveChangesAsync(ct);
+        }
+
+        row.RequestPayloadJson = requestPayload;
+        row.RequestMessagesJson = requestMessages;
+        row.ContentRedacted = redacted;
+        row.MetadataJson = metadata;
+        return true;
+    }
+
+    private static string SetRequestBodyCapturedMetadata(string? metadata, bool captured)
+    {
+        JsonObject root;
+        try
+        {
+            root = JsonNode.Parse(string.IsNullOrWhiteSpace(metadata) ? "{}" : metadata)
+                as JsonObject ?? new JsonObject();
+        }
+        catch (JsonException)
+        {
+            root = new JsonObject();
+        }
+        root["requestBodyCaptured"] = captured;
+        return root.ToJsonString(Json);
     }
 
     private static void MarkProviderNotAttempted(AiRequestLogEntity row)

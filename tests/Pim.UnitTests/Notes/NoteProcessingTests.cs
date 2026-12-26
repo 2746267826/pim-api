@@ -372,7 +372,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             var models = await Data<IReadOnlyList<AiModelDto>>(
                 await client.GetAsync("/api/v1/ai/models"));
             var organization = await SaveOrResetModelAsync(client, models,
-                "整理用途 note-processing", "http://organization.invalid/v1/",
+                "整理用途 note-processing", "https://organization.invalid/v1/",
                 "organization-text", [AiModelCapability.Text, AiModelCapability.Vision],
                 4096, "synthetic-organization-key", null);
             await SetNoteOrganizationDefaultAsync(client, organization.Id);
@@ -403,7 +403,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             var changedModels = await Data<IReadOnlyList<AiModelDto>>(
                 await client.GetAsync("/api/v1/ai/models"));
             _ = await SaveOrResetModelAsync(client, changedModels,
-                "整理用途 note-processing", "http://organization-changed.invalid/v1/",
+                "整理用途 note-processing", "https://organization-changed.invalid/v1/",
                 "organization-text", [AiModelCapability.Text, AiModelCapability.Vision],
                 4096, "synthetic-organization-key", null);
 
@@ -434,10 +434,10 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             host.Models.Reset();
             _ = await ConfigureAsync(client, auto: false);
             var organization = await SaveOrganizationProfileAsync(client,
-                "整理用途 note-processing", "http://organization.invalid/v1/",
+                "整理用途 note-processing", "https://organization.invalid/v1/",
                 "organization-text");
             var replacement = await SaveOrganizationProfileAsync(client,
-                "整理用途替换 note-processing", "http://organization-replacement.invalid/v1/",
+                "整理用途替换 note-processing", "https://organization-replacement.invalid/v1/",
                 "organization-replacement");
             await SetNoteOrganizationDefaultAsync(client, organization.Id);
             var enabled = await SetAutoProcessingAsync(client, true);
@@ -726,7 +726,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
 
         var otherAsr = await Data<AiModelDto>(await client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("Other ASR " + Guid.NewGuid().ToString("N"),
-                "http://other-asr.invalid/v1/", "mimo-v2.5-asr", true,
+                "https://other-asr.invalid/v1/", "mimo-v2.5-asr", true,
                 [AiModelCapability.Transcription], 30, 1024, "other-asr-key",
                 AsrPresetId: "mimo-asr")));
         var asrDestination = (await Data<NoteAsrDestinationsDto>(
@@ -744,7 +744,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
 
         var otherDerived = await Data<AiModelDto>(await client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("Other derived " + Guid.NewGuid().ToString("N"),
-                "http://other-derived.invalid/v1/", "synthetic-other-text", true,
+                "https://other-derived.invalid/v1/", "synthetic-other-text", true,
                 [AiModelCapability.Text, AiModelCapability.Vision], 30, 4096,
                 "other-derived-key")));
         Assert.NotEqual(defaults.Derived.Id, otherDerived.Id);
@@ -1187,7 +1187,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
 
         var otherAsr = await Data<AiModelDto>(await client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("Changed ASR " + Guid.NewGuid().ToString("N"),
-                "http://changed-asr.invalid/v1/", "mimo-v2.5-asr", true,
+                "https://changed-asr.invalid/v1/", "mimo-v2.5-asr", true,
                 [AiModelCapability.Transcription], 30, 1024, "changed-asr-key",
                 AsrPresetId: "mimo-asr")));
         var settings = await Data<AiModelSettingsDto>(
@@ -1669,7 +1669,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             var models = await Data<IReadOnlyList<AiModelDto>>(
                 await client.GetAsync("/api/v1/ai/models"));
             var multimodal = await SaveOrResetModelAsync(client, models,
-                "多模态无路由 note-processing", "http://multimodal-unrouted.invalid/v1/",
+                "多模态无路由 note-processing", "https://multimodal-unrouted.invalid/v1/",
                 "mimo-v2.6-flash", [AiModelCapability.Transcription], 1024,
                 "synthetic-multimodal-unrouted-key", "mimo-multimodal");
             var settings = await Data<AiModelSettingsDto>(
@@ -1746,7 +1746,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             var models = await Data<IReadOnlyList<AiModelDto>>(
                 await client.GetAsync("/api/v1/ai/models"));
             var multimodal = await SaveOrResetModelAsync(client, models,
-                "多模态默认 note-processing", "http://multimodal.invalid/v1/",
+                "多模态默认 note-processing", "https://multimodal.invalid/v1/",
                 "mimo-v2.6-flash", [AiModelCapability.Transcription], 1024,
                 "synthetic-multimodal-key", "mimo-multimodal");
             var settings = await Data<AiModelSettingsDto>(
@@ -2902,10 +2902,10 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var models = await Data<IReadOnlyList<AiModelDto>>(
             await client.GetAsync("/api/v1/ai/models"));
         var asr = await SaveOrResetModelAsync(client, models, "ASR note-processing",
-            "http://asr.invalid/v1/", "mimo-v2.5-asr", [AiModelCapability.Transcription],
+            "https://asr.invalid/v1/", "mimo-v2.5-asr", [AiModelCapability.Transcription],
             1024, "synthetic-asr-key", "mimo-asr");
         var derived = await SaveOrResetModelAsync(client, models, "整理 note-processing",
-            "http://derived.invalid/v1/", "synthetic-text",
+            "https://derived.invalid/v1/", "synthetic-text",
             [AiModelCapability.Text, AiModelCapability.Vision], 4096,
             "synthetic-derived-key", null);
         var settings = await Data<AiModelSettingsDto>(

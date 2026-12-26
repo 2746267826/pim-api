@@ -298,6 +298,80 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.DoesNotContain(secret, host.Provider.Body("vision"), StringComparison.Ordinal);
     }
 
+    [SkippableFact]
+    public async Task AudioUnderstandingProbeSendsThreeSecondSpeechAndChecksItsMeaning()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-audio-understanding-admin");
+        var secret = "j08-audio-understanding-secret-" + Guid.NewGuid().ToString("N");
+        var model = await CreateModelAsync(admin, host.Provider, "audio-understanding-match",
+            secret,
+            capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.AudioUnderstanding);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, result.Result!.Status);
+        Assert.Equal("audio-understanding-wav-3s", result.Result.Probe);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("audio-understanding-match"));
+        Assert.Equal("Bearer " + secret, host.Provider.Authorization("audio-understanding-match"));
+        Assert.DoesNotContain(secret, result.Body, StringComparison.Ordinal);
+
+        using var body = JsonDocument.Parse(host.Provider.Body("audio-understanding-match"));
+        var content = body.RootElement.GetProperty("messages")[0].GetProperty("content");
+        var question = content.EnumerateArray()
+            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "text")
+            .GetProperty("text").GetString();
+        Assert.Contains("Which two objects", question, StringComparison.Ordinal);
+        Assert.DoesNotContain("red", question, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("blue", question, StringComparison.OrdinalIgnoreCase);
+        var audio = content.EnumerateArray()
+            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
+            .GetProperty("input_audio");
+        Assert.Equal("wav", audio.GetProperty("format").GetString());
+        var encoded = audio.GetProperty("data").GetString();
+        Assert.StartsWith("data:audio/wav;base64,", encoded, StringComparison.Ordinal);
+        var bytes = Convert.FromBase64String(encoded!["data:audio/wav;base64,".Length..]);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioUnderstanding, bytes);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioUnderstandingSha256,
+            Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+        Assert.InRange(ReadWaveSeconds(bytes), 2.5, 4.0);
+
+        var detail = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{result.Result.LogId}"));
+        Assert.Contains("pim-ai-audio:00001", detail.RequestMessagesJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(encoded!["data:audio/wav;base64,".Length..], detail.RequestMessagesJson,
+            StringComparison.Ordinal);
+        using var metadata = JsonDocument.Parse(detail.MetadataJson);
+        Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+    }
+
+    [SkippableFact]
+    public async Task AudioUnderstandingProbeFailsWhenResponseDoesNotDescribeTheSample()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-audio-understanding-mismatch-admin");
+        var model = await CreateModelAsync(admin, host.Provider, "audio-understanding-mismatch",
+            "j08-audio-understanding-mismatch-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.AudioUnderstanding);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Failed, result.Result!.Status);
+        Assert.Equal("audio_understanding_probe_mismatch", result.Result.ErrorCode);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("audio-understanding-mismatch"));
+    }
+
     private async Task<J08AcceptanceHost> HostAsync()
     {
         if (_host is not null) return _host;
@@ -340,6 +414,19 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(AiConnectionTestService.ConnectionTestMedia.Audio, bytes);
         Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioSha256,
             Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+    }
+
+    private static double ReadWaveSeconds(byte[] bytes)
+    {
+        Assert.True(bytes.Length >= 44);
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(bytes, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(bytes, 8, 4));
+        var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(24, 4));
+        var dataBytes = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40, 4));
+        var channels = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(22, 2));
+        var bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(34, 2));
+        var bytesPerSecond = sampleRate * channels * bitsPerSample / 8.0;
+        return dataBytes / bytesPerSecond;
     }
 
     private static async Task<AiModelDto> CreateModelAsync(HttpClient admin, J08LoopbackProvider provider,
@@ -520,6 +607,10 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
                     return Results.Json(Completion("Connection test."));
                 case "asr-empty":
                     return Results.Json(Completion(""));
+                case "audio-understanding-match":
+                    return Results.Json(Completion("A red kite is beside a blue cup."));
+                case "audio-understanding-mismatch":
+                    return Results.Json(Completion("The audio has been received."));
                 case "revision":
                 case "text-main":
                 case "vision":

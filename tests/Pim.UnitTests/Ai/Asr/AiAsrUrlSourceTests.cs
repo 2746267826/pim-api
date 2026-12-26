@@ -180,13 +180,17 @@ public sealed class AiAsrUrlSourceTests
         Assert.Equal(download.Provenance.Sha256,
             metadata.RootElement.GetProperty("urlPreflightSha256").GetString());
         Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
         Assert.False(metadata.RootElement.GetProperty("providerFetchVerified").GetBoolean());
         Assert.Equal("url-preflight-not-provider-verified",
             metadata.RootElement.GetProperty("urlIntegrityWarning").GetString());
         Assert.DoesNotContain(sourceUrl, row.RequestPayloadJson, StringComparison.Ordinal);
-        Assert.DoesNotContain("/private/take.wav", row.RequestMessagesJson, StringComparison.Ordinal);
+        Assert.Contains("https://audio.example.test/private/take.wav", row.RequestPayloadJson, StringComparison.Ordinal);
+        Assert.Contains("/private/take.wav", row.RequestMessagesJson, StringComparison.Ordinal);
         using var responseAudit = JsonDocument.Parse(row.ResponseRawJson);
-        Assert.False(responseAudit.RootElement.GetProperty("providerWireBodyPersisted").GetBoolean());
+        Assert.Equal("synthetic transcript", responseAudit.RootElement.GetProperty("choices")[0]
+            .GetProperty("message").GetProperty("content").GetString());
 
         var material = new AiAsrMaterialService(fixture.Db, fixture.Files, fixture.Owner, registry);
         var (stored, contentType) = await material.ReadAsync(result.LogId, CancellationToken.None);
@@ -207,6 +211,7 @@ public sealed class AiAsrUrlSourceTests
                 new { message = new { content = echo }, finish_reason = "stop" }
             },
             usage = new { prompt_tokens_details = new { audio_tokens = 3 } },
+            credentialEcho = "synthetic-url-provider-key",
             upstreamEcho = new { url = sourceUrl, path = "/private/take.wav", query = "sig=XZ&opaque=Q7" }
         })));
         var fixture = await FixtureAsync("https://api.synthetic.invalid/v1/");
@@ -228,12 +233,14 @@ public sealed class AiAsrUrlSourceTests
             row.ResponseRawJson, row.ResponseText, row.ErrorMessage, row.MetadataJson);
         foreach (var sensitive in new[]
                  {
-                     sourceUrl, "/private/take.wav", "take.wav", "sig=XZ", "opaque=Q7",
-                     "XZ", "Q7", escaped, "https%3A%2F%2Faudio.example.test"
+                     sourceUrl, "sig=XZ", "opaque=Q7", "XZ", "Q7", escaped,
+                     "synthetic-url-provider-key",
+                     "https%3A%2F%2Faudio.example.test"
                  })
             Assert.DoesNotContain(sensitive, durable, StringComparison.Ordinal);
+        Assert.Contains("/private/take.wav", row.ResponseRawJson, StringComparison.Ordinal);
+        Assert.Contains("upstreamEcho", row.ResponseRawJson, StringComparison.Ordinal);
         Assert.Contains("[REDACTED_REMOTE_AUDIO_URL]", row.ResponseText);
-        Assert.DoesNotContain("upstreamEcho", row.ResponseRawJson, StringComparison.Ordinal);
         Assert.DoesNotContain("sig=XZ", request.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain("sig=XZ", request.Audio.ToString(), StringComparison.Ordinal);
         using var metadata = JsonDocument.Parse(row.MetadataJson);
@@ -276,13 +283,12 @@ public sealed class AiAsrUrlSourceTests
             row.ResponseRawJson, row.ResponseText, row.ErrorMessage, row.MetadataJson, row.FinishReason);
         foreach (var sensitive in new[]
                  {
-                     sourceUrl, "/private/finish.wav", "finish.wav", "sig=FR", "opaque=Z9",
-                     "FR", "Z9", Uri.EscapeDataString(sourceUrl)
+                     sourceUrl, "sig=FR", "opaque=Z9", "FR", "Z9", Uri.EscapeDataString(sourceUrl)
                  })
             Assert.DoesNotContain(sensitive, durable, StringComparison.Ordinal);
         using var responseAudit = JsonDocument.Parse(row.ResponseRawJson);
-        Assert.Equal("incomplete",
-            responseAudit.RootElement.GetProperty("finishReason").GetString());
+        Assert.Equal("https://audio.example.test/private/finish.wav",
+            responseAudit.RootElement.GetProperty("choices")[0].GetProperty("finish_reason").GetString());
         var storedAudio = await fixture.Db.AiCallAudio.AsNoTracking()
             .SingleAsync(x => x.LogId == row.Id);
         Assert.Equal("remote-audio.wav", storedAudio.Name);

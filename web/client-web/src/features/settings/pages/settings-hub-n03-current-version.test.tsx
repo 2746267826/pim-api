@@ -92,7 +92,11 @@ describe('AC-N03-CUR-08 路由定义固定位置', () => {
     expect(paths).toContain('settings/recycle-bin')
     expect(paths).toContain('settings/sync')
     expect(paths).toContain('sync')
-    expect(settingsAdminRoutes.map((route) => route.path)).toEqual(['settings/ai', 'settings/users'])
+    expect(paths).toContain('settings/ai/my-calls')
+    expect(paths).toContain('settings/ai/my-calls/:requestId')
+    expect(settingsAdminRoutes.map((route) => route.path)).toEqual([
+      'settings/ai', 'settings/ai/requests/:requestId', 'settings/users',
+    ])
     expect(filesRoutes.map((route) => route.path)).toEqual(['files'])
     expect(syncRoute).toBeDefined()
     expect(settingsSyncRoute).toBeDefined()

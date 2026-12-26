@@ -271,14 +271,23 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
 
             var connection = new AiModelConnection(endpoint, profile.Model, key!, profile.TimeoutSeconds,
                 profile.MaxOutputTokens);
-            wire.SetAsrAudit(bytes => preset.AuditRequest(bytes, connection, fetched, storedAudio.Id,
-                    request.Language, prompt), fetched.IsRemote ? 512 * 1024 : RequestBudgetBytes(description.MaxAudioBytes));
+            wire.SetAsrAudit(bytes =>
+            {
+                var audited = preset.AuditRequest(bytes, connection, fetched, storedAudio.Id,
+                    request.Language, prompt);
+                if (Uri.TryCreate(fetched.RemoteUrl, UriKind.Absolute, out var remoteUri))
+                    audited = audited.Replace($"pim-ai-audio:{storedAudio.Id:D}",
+                        remoteUri.GetLeftPart(UriPartial.Path), StringComparison.Ordinal);
+                var safe = SafeJson(audited, key, out var requestCredentialRedacted);
+                row.ContentRedacted = row.ContentRedacted == true || requestCredentialRedacted;
+                return safe;
+            }, fetched.IsRemote ? 512 * 1024 : RequestBudgetBytes(description.MaxAudioBytes));
             providerPhase = true;
             var response = await preset.TranscribeAsync(connection, fetched, request.Language, linked.Token, prompt);
             providerReceipt = response.RawJson;
             row.ResponseText = SanitizeRemoteText(Safe(response.Text, key, out var redacted),
                 audio, out var textUrlRedacted);
-            row.ContentRedacted = redacted || textUrlRedacted;
+            row.ContentRedacted = row.ContentRedacted == true || redacted || textUrlRedacted;
             row.FinishReason = SafeUrlFinishReason(response.FinishReason);
             row.PromptTokens = Count(response.InputTokens);
             row.CompletionTokens = Count(response.OutputTokens);
@@ -396,8 +405,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         {
             try
             {
-                // URL mode persists only allowlisted fields. Provider wire bodies may echo the
-                // signed source URL/query, so they are never copied into durable request/response JSON.
+                // URL mode persists the provider structure after replacing the remote URL and
+                // query values. Authentication headers are never part of this captured body.
                 if (wire.RequestRejected)
                 {
                     row.Status = "failed";
@@ -418,11 +427,37 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     AiRequestBilling.Record(row, providerReceipt ?? wire.ResponseBody,
                         audio is null ? null : MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
                 row.ErrorMessage = SanitizeRemoteText(row.ErrorMessage, audio, out _);
-                row.ResponseRawJson = UrlResponseAudit(row);
+                if (wire.ResponseBody is { } providerBody)
+                {
+                    var safeProviderBody = SanitizeRemotePayload(ValidJson(providerBody), audio, key, out var responseRedacted);
+                    row.ResponseRawJson = safeProviderBody;
+                    row.ContentRedacted = row.ContentRedacted == true || responseRedacted;
+                }
+                else
+                {
+                    row.ResponseRawJson = UrlResponseAudit(row);
+                }
+                if (wire.RequestBody is { } providerRequest)
+                {
+                    var safeProviderRequest = SanitizeRemotePayload(providerRequest, audio, key, out var requestRedacted);
+                    row.RequestPayloadJson = safeProviderRequest;
+                    row.ContentRedacted = row.ContentRedacted == true || requestRedacted;
+                    try
+                    {
+                        using var requestDocument = JsonDocument.Parse(safeProviderRequest);
+                        row.RequestMessagesJson = requestDocument.RootElement.ValueKind == JsonValueKind.Object &&
+                            requestDocument.RootElement.TryGetProperty("messages", out var messages)
+                            ? messages.GetRawText() : row.RequestMessagesJson;
+                    }
+                    catch (JsonException)
+                    {
+                        // Keep the audited wire payload even if a vendor adapter emits non-JSON.
+                    }
+                }
                 row.MetadataJson = UrlMetadata(audio, storedAudio?.ObjectKey is not null,
                     !circuitBlocked && !wire.RequestRejected && (wire.ProviderAttempted || providerPhase),
                     wire.RequestBody is not null,
-                    wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
+                    wire.ResponseBodyComplete, reportedSeconds, wire.ResponseTooLarge,
                     abortSource, outcomeKnown, upstreamStatus);
             }
             finally
@@ -752,8 +787,18 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 if (wire.RequestBody is { } sent)
                 {
                     row.RequestPayloadJson = SafeJson(sent, key, out var redacted);
-                    using var json = JsonDocument.Parse(sent); var messageRedacted = false;
-                    if (json.RootElement.TryGetProperty("messages", out var messages)) row.RequestMessagesJson = SafeJson(messages.GetRawText(), key, out messageRedacted);
+                    var messageRedacted = false;
+                    try
+                    {
+                        using var json = JsonDocument.Parse(sent);
+                        if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                            json.RootElement.TryGetProperty("messages", out var messages))
+                            row.RequestMessagesJson = SafeJson(messages.GetRawText(), key, out messageRedacted);
+                    }
+                    catch (JsonException)
+                    {
+                        // Retain the full audited request if an adapter emits non-JSON.
+                    }
                     row.ContentRedacted = row.ContentRedacted == true || redacted || messageRedacted;
                 }
                 if (wire.ResponseBody is { } received || parsedResponse is not null)
@@ -785,7 +830,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 if (wire.ProviderAttempted || parsedResponse is not null)
                     AiRequestBilling.Record(row, row.ResponseRawJson, MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
                 row.MetadataJson = Metadata(storedAudio.ObjectKey is not null, wire.ProviderAttempted || parsedResponse is not null, wire.RequestBody is not null,
-                    wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
+                    wire.ResponseBodyComplete, reportedSeconds, wire.ResponseTooLarge,
                     abortSource, outcomeKnown, upstreamStatus);
                 result = await FinishAsync(row);
             }
@@ -982,6 +1027,58 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             {
                 safe = safe.Replace(encoded, "[REDACTED_REMOTE_AUDIO_URL]", StringComparison.Ordinal);
                 redacted = true;
+            }
+        }
+        return safe;
+    }
+
+    private static string SanitizeRemotePayload(string value, AiAsrInput? audio, string? credential, out bool redacted)
+    {
+        var safeValue = SafeJson(value, credential, out var credentialRedacted);
+        redacted = credentialRedacted;
+        if (audio?.RemoteUrl is not { } remoteUrl ||
+            !Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)) return safeValue;
+        var safeUrl = uri.GetLeftPart(UriPartial.Path);
+        var safe = safeValue;
+        var escapedSafeUrl = safeUrl.Replace("/", "\\/", StringComparison.Ordinal);
+        var encodedUrl = Uri.EscapeDataString(remoteUrl);
+        var encodedSafeUrl = Uri.EscapeDataString(safeUrl);
+        foreach (var (variant, replacement) in new[]
+        {
+            (remoteUrl, safeUrl),
+            (JsonSerializer.Serialize(remoteUrl).Trim('\"'), safeUrl),
+            (encodedUrl, encodedSafeUrl),
+            (JsonSerializer.Serialize(encodedUrl).Trim('\"'), encodedSafeUrl),
+            (remoteUrl.Replace("/", "\\/", StringComparison.Ordinal), escapedSafeUrl),
+            (remoteUrl.Replace("&", "\\u0026", StringComparison.Ordinal), safeUrl),
+            (remoteUrl.Replace("/", "\\/", StringComparison.Ordinal).Replace("&", "\\u0026", StringComparison.Ordinal), escapedSafeUrl)
+        })
+        {
+            if (variant.Length == 0 || !safe.Contains(variant, StringComparison.Ordinal)) continue;
+            safe = safe.Replace(variant, replacement, StringComparison.Ordinal);
+            redacted = true;
+        }
+        if (uri.Query.Length > 1)
+        {
+            var pairs = uri.Query[1..].Split('&', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var pair in pairs)
+            {
+                var separator = pair.IndexOf('=');
+                if (separator <= 0) continue;
+                var key = pair[..separator];
+                var replacement = key + "=[REDACTED_QUERY_VALUE]";
+                foreach (var variant in new[]
+                {
+                    pair,
+                    JsonEncodedText.Encode(pair).ToString(),
+                    pair.Replace("=", "\\u003d", StringComparison.Ordinal),
+                    pair.Replace("&", "\\u0026", StringComparison.Ordinal)
+                })
+                {
+                    if (!safe.Contains(variant, StringComparison.Ordinal)) continue;
+                    safe = safe.Replace(variant, replacement, StringComparison.Ordinal);
+                    redacted = true;
+                }
             }
         }
         return safe;

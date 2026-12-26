@@ -88,7 +88,7 @@ public sealed class AiUsageReminderRealDbE2ETests
             (await ordinary.GetAsync($"/api/v1/ai/usage-reminders?connectionId={connection.Id}")).StatusCode);
 
         var model = await Data<AiModelDto>(await admin.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("J09 合成模型", "http://synthetic.j09/v1", "synthetic-model",
+            new SaveAiModelRequest("J09 合成模型", "https://synthetic.j09/v1", "synthetic-model",
                 true, [AiModelCapability.Text], 30, 64, "synthetic-api-key",
                 ProviderConnectionId: connection.Id)));
         var pricingPath = $"/api/v1/ai/models/{model.Id}/pricing";
