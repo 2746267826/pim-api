@@ -181,7 +181,8 @@ public sealed class AiProviderDispatchScheduler(
                 if (row.RequestLogId is { } logId)
                 {
                     var log = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == logId, ct);
-                    if (log is { Status: "running" or "queued" })
+                    if (log is { Status: "running" or "queued" } &&
+                        AiCallRecovery.IsStandardTextOrVision(log))
                     {
                         log.Status = "incomplete";
                         log.ErrorCode = "outcome_unknown";
@@ -241,19 +242,28 @@ public sealed class AiProviderDispatchScheduler(
                 {
                     var row = await db.AiProviderDispatchLeases.SingleOrDefaultAsync(
                         x => x.ConnectionId == connectionId && x.RequestKey == requestKey, CancellationToken.None);
-                    if (row is null || row.Status != "queued") return false;
-                    row.Status = "cancelled";
-                    row.ReleasedAt = Now;
+                    if (row is null || row.Status is not ("queued" or "running")) return false;
                     if (row.RequestLogId is { } logId)
                     {
                         var log = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == logId);
-                        if (log is { Status: "queued" or "running" })
+                        // Cancellation during admission can race the transition queued ->
+                        // running. A running lease is safe to cancel only while its request
+                        // is still queued, because no provider dispatch has started yet.
+                        if (log is { Status: "queued" })
                         {
+                            row.Status = "cancelled";
+                            row.ReleasedAt = Now;
                             log.Status = "cancelled";
                             log.ErrorCode = "cancelled";
                             log.ErrorMessage = "调用在获得Provider额度前被取消，模型请求尚未发送";
                             log.FinishedAt = Now;
                         }
+                        else return false;
+                    }
+                    else
+                    {
+                        row.Status = "cancelled";
+                        row.ReleasedAt = Now;
                     }
                     await db.SaveChangesAsync();
                     return true;

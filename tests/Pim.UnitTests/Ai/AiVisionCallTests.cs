@@ -11,6 +11,7 @@ using Pim.Core.Storage;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
 using Xunit;
 
@@ -19,8 +20,9 @@ namespace Pim.UnitTests.Ai;
 // Synthetic PNGs, an in-memory file provider and the real SDK over a fake HTTP transport only.
 public sealed class AiVisionCallTests : IDisposable
 {
-    private readonly PimDbContext _db = new(new DbContextOptionsBuilder<PimDbContext>()
-        .UseInMemoryDatabase("ai-vision-" + Guid.NewGuid()).Options);
+    private readonly DbContextOptions<PimDbContext> _options = new DbContextOptionsBuilder<PimDbContext>()
+        .UseInMemoryDatabase("ai-vision-" + Guid.NewGuid()).Options;
+    private readonly PimDbContext _db;
     private readonly User _user = new();
     private readonly Store _files = new();
     private readonly Wire _wire = new();
@@ -31,8 +33,13 @@ public sealed class AiVisionCallTests : IDisposable
     private AiVisionMaterialService Materials => new(_db, _files, _user);
     private AiTextCallService Caller(bool dropImages = false) => new(_db, _secrets,
         dropImages ? new DropFactory(new AiProfileChatClientFactory(_wire)) : new AiProfileChatClientFactory(_wire), _user, _gate, Materials);
+    private AiTextCallService RecoveryCaller => new(_db, _secrets,
+        new AiProfileChatClientFactory(_wire), _user, _gate, Materials,
+        dispatchScheduler: new AiProviderDispatchScheduler(_options, _user));
     private AiTextCallService LimitedCaller() => new(_db, _secrets,
         new AiProfileChatClientFactory(_wire), _user, _gate, Materials, UsageLimits);
+
+    public AiVisionCallTests() => _db = new(_options);
 
     internal static readonly byte[] FirstPng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
     // A different valid opaque fixture; this is not a user attachment.
@@ -51,6 +58,18 @@ public sealed class AiVisionCallTests : IDisposable
             new(model.Id, model.Revision, model.BaseUrl, true), "结合全部图片回答");
     }
 
+    private async Task EnsureOwnerAsync()
+    {
+        var owner = _user.UserId!.Value;
+        if (await _db.Users.AsNoTracking().AnyAsync(x => x.Id == owner)) return;
+        _db.Users.Add(new UserEntity
+        {
+            Id = owner, Username = "synthetic-vision-owner",
+            Email = "synthetic-vision@example.invalid", Role = "admin"
+        });
+        await _db.SaveChangesAsync();
+    }
+
     [Fact]
     public async Task UsageLimitAllowsVisionProviderAfterItsPersistedPlaceholder()
     {
@@ -66,6 +85,66 @@ public sealed class AiVisionCallTests : IDisposable
         Assert.Equal(AiRequestStatus.Succeeded, result.Status);
         Assert.Equal(1, _wire.Calls);
         Assert.Equal(2, _files.Writes);
+    }
+
+    [Fact]
+    public async Task RestartRecoveryReadsPersistedVisionMaterialWithoutUploadingItAgain()
+    {
+        var request = await Request(useUsageLimits: true);
+        await EnsureOwnerAsync();
+        var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == request.Consent.ModelId);
+        var logId = Guid.NewGuid();
+        var imageId = Guid.NewGuid();
+        var imageBytes = FirstPng.ToArray();
+        var imageKey = "recovery-vision-image";
+        _files.Objects[imageKey] = imageBytes;
+        var image = new AiCallImageEntity
+        {
+            Id = imageId, LogId = logId, Index = 0, Name = "照片.png", ContentType = "image/png",
+            SizeBytes = imageBytes.Length,
+            Sha256 = Convert.ToHexString(SHA256.HashData(imageBytes)).ToLowerInvariant(),
+            ProviderKey = "local", ProviderId = _user.UserId, ObjectKey = imageKey
+        };
+        var messages = JsonSerializer.Serialize(new object[]
+        {
+            new
+            {
+                role = "user",
+                content = new object[]
+                {
+                    new { type = "text", text = request.Prompt },
+                    new { type = "image_url", image_url = new { url = $"pim-ai-image:{imageId:D}" } }
+                }
+            }
+        });
+        _db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId, UserId = _user.UserId, ModelProfileId = profile.Id,
+            ProviderConnectionId = profile.ProviderConnectionId, Model = profile.Model,
+            ModelRevision = profile.Revision, ModelEndpoint = profile.BaseUrl,
+            Purpose = "ai.vision-call", SourceObjectType = "ai-model", SourceObjectId = profile.Id.ToString(),
+            Provider = "openai-compatible", CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = "queued", StartedAt = DateTimeOffset.UtcNow, AttemptNumber = 1, MaxAttempts = 1,
+            InputHash = "vision-recovery", RequestMessagesJson = messages, RequestPayloadJson = "{}",
+            MetadataJson = JsonSerializer.Serialize(new
+            {
+                recordFormat = "sdk-vision-v1", providerAttempted = false,
+                visionMaterialManifestHash = AiVisionMaterialService.MaterialBindingHash("vision-recovery", [image])
+            })
+        });
+        _db.AiCallImages.Add(image);
+        await _db.SaveChangesAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(logId, default);
+
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == logId);
+        Assert.Equal("succeeded", log.Status);
+        Assert.Equal(1, _wire.Calls);
+        Assert.Equal(0, _files.Writes);
+        Assert.Equal(1, _files.Reads);
+        Assert.Contains("data:image/png;base64,", _wire.Bodies.Single(), StringComparison.Ordinal);
+        Assert.Equal("released", await _db.AiProviderDispatchLeases
+            .Where(x => x.RequestLogId == logId).Select(x => x.Status).SingleAsync());
     }
 
     [Fact]
@@ -126,13 +205,13 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task FailedFilePreparationRetainsPartialReferences_AndNeverSendsAnIncompleteImageSet()
+    public async Task FailedFilePreparationCleansPartialReferences_AndNeverSendsAnIncompleteImageSet()
     {
         var request = await Request(); _files.FailOnWrite = 2;
         var result = await Caller().CallVisionAsync(request, default);
         Assert.Equal(AiRequestStatus.Failed, result.Status); Assert.Equal(0, _wire.Calls);
         var row = await _db.AiRequestLogs.AsNoTracking().SingleAsync(); Assert.Equal("image_prepare_failed", row.ErrorCode);
-        var images = await Materials.ListAsync(row.Id, default); Assert.True(images[0].Stored); Assert.False(images[1].Stored);
+        var images = await Materials.ListAsync(row.Id, default); Assert.False(images[0].Stored); Assert.False(images[1].Stored);
         Assert.True((await Caller().CallVisionAsync(request, default)).Replayed); Assert.Equal(2, _files.Writes);
         _files.FailOnWrite = 0;
         Assert.Equal(AiRequestStatus.Succeeded, (await Caller().CallVisionAsync(request with { ClientRequestId = Guid.NewGuid() }, default)).Status);
