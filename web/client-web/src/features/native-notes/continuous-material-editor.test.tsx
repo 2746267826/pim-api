@@ -448,8 +448,8 @@ describe('continuous native-note material editor', () => {
     }
     render(<Harness initial={[editedPhoto]} />)
 
-    fireEvent.contextMenu((await screen.findByRole('img', { name: '正文照片 1' }))
-      .closest('[data-pim-material-id]')!)
+    const body = await screen.findByLabelText('笔记正文')
+    fireEvent.contextMenu(body.querySelector('[data-pim-material-id="' + photoId + '"]')!)
     await userEvent.click(screen.getByRole('menuitem', { name: '恢复原图' }))
     await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
     await waitFor(() => expect(screen.getByTestId('read-blocks').textContent).not.toBe('[]'))
@@ -471,8 +471,8 @@ describe('continuous native-note material editor', () => {
     }
     render(<Harness initial={[narrowPhoto]} />)
 
-    fireEvent.contextMenu((await screen.findByRole('img', { name: '正文照片 1' }))
-      .closest('[data-pim-material-id]')!)
+    const body = await screen.findByLabelText('笔记正文')
+    fireEvent.contextMenu(body.querySelector('[data-pim-material-id="' + photoId + '"]')!)
     const width = screen.getByLabelText('照片显示宽度') as HTMLInputElement
     expect(width.min).toBe('80')
     expect(width.value).toBe('100')

@@ -3071,7 +3071,7 @@ describe('NativeNotesPage', () => {
 
   it('publishes authored handwriting vectors and a matching preview in one fixed version', async () => {
     const context = {
-      arc: vi.fn(), beginPath: vi.fn(), fill: vi.fn(), fillRect: vi.fn(),
+      arc: vi.fn(), beginPath: vi.fn(), closePath: vi.fn(), fill: vi.fn(), fillRect: vi.fn(),
       lineTo: vi.fn(), moveTo: vi.fn(), stroke: vi.fn(),
     }
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D)
@@ -3109,7 +3109,7 @@ describe('NativeNotesPage', () => {
     let deferNextPreview = false
     let finishDeferredPreview: ((blob: Blob | null) => void) | undefined
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-      arc: vi.fn(), beginPath: vi.fn(), fill: vi.fn(), fillRect: vi.fn(),
+      arc: vi.fn(), beginPath: vi.fn(), closePath: vi.fn(), fill: vi.fn(), fillRect: vi.fn(),
       lineTo: vi.fn(), moveTo: vi.fn(), stroke: vi.fn(),
     } as unknown as CanvasRenderingContext2D)
     vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((callback) => {

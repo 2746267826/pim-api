@@ -346,6 +346,7 @@ export function InkCanvasEditor({
     gestureRef.current = {
       kind: 'draw',
       pointerId: event.pointerId,
+      pointerType: event.pointerType,
       points,
       style: {
         ...brushRef.current,
@@ -576,7 +577,9 @@ export function InkCanvasEditor({
             points: gesture.points,
             color: gesture.style.color,
             width: gesture.style.width,
-            pressureEnabled: gesture.style.pressureEnabled,
+            ...(gesture.pointerType === 'pen'
+              ? { pressureEnabled: gesture.style.pressureEnabled }
+              : {}),
           }],
           [...previous.strokeIds, createStrokeId()],
         )
