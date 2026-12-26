@@ -77,7 +77,7 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
         if (rows.Count != input.Count) throw Invalid("图片材料清单数量不一致");
         ValidateInput(rows, input);
         foreach (var logId in rows.Select(x => x.LogId).Distinct()) await RequireLogOwnerAsync(owner, logId, ct);
-        var persisted = new List<(AiCallImageEntity Row, FileAttachmentRef Reference)>();
+        var persisted = new List<AiCallImageEntity>();
         CancellationTokenSource? ownershipLost = null;
         CancellationTokenSource? uploadCancellation = null;
         CancellationTokenSource? heartbeatStop = null;
@@ -104,8 +104,8 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
                     throw new VisionPreparationLeaseLostException();
                 if (row.ObjectKey is not null || row.ProviderKey is not null || row.ProviderId is not null)
                 {
-                    if (row.ObjectKey is null || string.IsNullOrWhiteSpace(row.ProviderKey) || row.ProviderId is null)
-                        throw Invalid("图片材料存在不完整的持久化引用");
+                    var existing = OriginalReference(row) ?? throw Invalid("图片材料存在不完整的持久化引用");
+                    await files.ValidateReferenceAsync(owner, existing, ct);
                     continue;
                 }
 
@@ -139,14 +139,14 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
                         leaseLost = true;
                     }
                 }
-                if (reference.ProviderId is null || string.IsNullOrWhiteSpace(reference.ProviderKey) ||
-                    string.IsNullOrWhiteSpace(reference.ObjectKey))
-                {
-                    try { await files.DeleteAsync(owner, reference, CancellationToken.None); } catch { }
+                // Keep any known handle for reconciliation. An incomplete binding must never
+                // be passed to the legacy cross-account lookup, even during rollback.
+                row.ProviderId = reference.ProviderId;
+                row.ProviderKey = reference.ProviderKey;
+                row.ObjectKey = reference.ObjectKey;
+                if (OriginalReference(row) is null)
                     throw Invalid("图片材料存储返回了不完整的账号或对象引用");
-                }
-                row.ProviderId = reference.ProviderId; row.ProviderKey = reference.ProviderKey; row.ObjectKey = reference.ObjectKey;
-                persisted.Add((row, reference));
+                persisted.Add(row);
                 // A process restart must leave each completed object reference available for
                 // bounded cleanup of an interrupted preparing request.
                 await db.SaveChangesAsync(ct);
@@ -155,18 +155,8 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
         }
         catch
         {
-            foreach (var item in persisted.AsEnumerable().Reverse())
-            {
-                try
-                {
-                    await files.DeleteAsync(owner, item.Reference, CancellationToken.None);
-                    item.Row.ProviderId = null; item.Row.ProviderKey = null; item.Row.ObjectKey = null;
-                }
-                catch
-                {
-                    // Keep a durable reference when deletion failed so a later cleanup can retry.
-                }
-            }
+            foreach (var row in persisted.AsEnumerable().Reverse())
+                await TryCleanupImageAsync(owner, row, CancellationToken.None);
             try { await db.SaveChangesAsync(CancellationToken.None); } catch { }
             throw;
         }
@@ -193,18 +183,17 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
         if (rows.Count is < 1 or > MaxImages ||
             !rows.Select((row, index) => row.LogId == logId && row.Index == index).All(x => x))
             throw Changed();
-        if (rows.Any(row => row.ObjectKey is null || string.IsNullOrWhiteSpace(row.ProviderKey) ||
-            row.ProviderId is null || row.ContentType is not ("image/png" or "image/jpeg") ||
+        if (rows.Any(row => row.ContentType is not ("image/png" or "image/jpeg") ||
             row.SizeBytes is < 1 or > MaxImageBytes || !IsSha256(row.Sha256)))
             throw Changed();
         if (rows.Sum(row => row.SizeBytes) > MaxTotalBytes) throw Changed();
 
         foreach (var row in rows)
         {
+            var reference = OriginalReference(row) ?? throw Changed();
             try
             {
-                await files.ValidateReferenceAsync(owner,
-                    new FileAttachmentRef(row.ObjectKey!, row.ProviderKey!, row.ProviderId), ct);
+                await files.ValidateReferenceAsync(owner, reference, ct);
             }
             catch (Exception error) when (error is DomainException or InvalidOperationException)
             {
@@ -259,26 +248,37 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
         var rows = await db.AiCallImages.Where(x => x.LogId == logId)
             .OrderByDescending(x => x.Index).ToListAsync(ct);
         foreach (var row in rows)
-        {
-            if (row.ObjectKey is null || string.IsNullOrWhiteSpace(row.ProviderKey) || row.ProviderId is null)
-                continue;
-            var reference = new FileAttachmentRef(row.ObjectKey, row.ProviderKey, row.ProviderId);
-            try
-            {
-                await files.ValidateReferenceAsync(owner, reference, ct);
-                await files.DeleteAsync(owner, reference, ct);
-                row.ProviderId = null; row.ProviderKey = null; row.ObjectKey = null;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // Keep this reference for a later bounded retry. Continue with the other images.
-            }
-        }
+            await TryCleanupImageAsync(owner, row, ct);
         if (rows.Count > 0) await db.SaveChangesAsync(ct);
+    }
+
+    private static FileAttachmentRef? OriginalReference(AiCallImageEntity row)
+    {
+        if (row.ProviderId is not { } accountId || accountId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(row.ProviderKey) || string.IsNullOrWhiteSpace(row.ObjectKey))
+            return null;
+        return new FileAttachmentRef(row.ObjectKey, row.ProviderKey, accountId) { RequireExactAccount = true };
+    }
+
+    private async Task TryCleanupImageAsync(Guid owner, AiCallImageEntity row, CancellationToken ct)
+    {
+        if (OriginalReference(row) is not { } reference) return;
+        try
+        {
+            await files.ValidateReferenceAsync(owner, reference, ct);
+            await files.DeleteAsync(owner, reference, ct);
+            row.ProviderId = null;
+            row.ProviderKey = null;
+            row.ObjectKey = null;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            // Preserve the complete handle for a later bounded retry, including on rollback.
+        }
     }
 
     public async Task<IReadOnlyList<AiCallImageDto>> ListAsync(Guid logId, CancellationToken ct)
@@ -299,10 +299,9 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
     {
         await RequireLogOwnerAsync(owner, logId, ct);
         var row = await db.AiCallImages.AsNoTracking().SingleOrDefaultAsync(x => x.Id == imageId && x.LogId == logId, ct);
-        if (row?.ObjectKey is null || row.ProviderId is null || string.IsNullOrWhiteSpace(row.ProviderKey) ||
+        if (row is null || OriginalReference(row) is not { } reference ||
             row.ContentType is not ("image/png" or "image/jpeg") || row.SizeBytes is < 1 or > MaxImageBytes ||
             !IsSha256(row.Sha256)) throw Missing();
-        var reference = new FileAttachmentRef(row.ObjectKey, row.ProviderKey!, row.ProviderId);
         await files.ValidateReferenceAsync(owner, reference, ct);
         await using var content = await files.OpenReadAsync(owner, reference, ct);
         using var buffer = new MemoryStream(); var chunk = new byte[81920];

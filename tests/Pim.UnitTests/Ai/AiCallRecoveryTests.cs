@@ -402,6 +402,37 @@ public sealed class AiCallRecoveryTests
         }
     }
 
+    [Theory]
+    [InlineData(AiCallRecovery.NativeNoteAsrSourceObjectType)]
+    [InlineData("ai-model")]
+    public async Task ExpiredAsrCallRecoveryIncludesTaskAndLegacyUnboundRows(string sourceObjectType)
+    {
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .Options;
+        var now = DateTimeOffset.UtcNow;
+        var row = QueuedRow("sdk-asr-v1", true);
+        row.ProviderConnectionId = null;
+        row.SourceObjectType = sourceObjectType;
+        row.Purpose = "ai.asr-call";
+        row.Status = "running";
+        row.ExecutionExpiresAt = now.AddMinutes(-1);
+        await using (var seed = new PimDbContext(options))
+        {
+            seed.AiRequestLogs.Add(row);
+            await seed.SaveChangesAsync();
+        }
+
+        await using (var recovery = new PimDbContext(options))
+            await AiCallRecovery.RecoverExpiredAsync(recovery, default);
+
+        await using var read = new PimDbContext(options);
+        var recovered = await read.AiRequestLogs.SingleAsync();
+        Assert.Equal("incomplete", recovered.Status);
+        Assert.Equal("outcome_unknown", recovered.ErrorCode);
+        Assert.Contains("\"providerAttempted\":true", recovered.MetadataJson);
+    }
+
     [Fact]
     public async Task VisionPreparationCleanupScanIncludesRetryableFailureWithPersistedObject()
     {
@@ -777,13 +808,25 @@ public sealed class AiCallRecoveryTests
 
     private sealed class FailRequestUpdateInterceptor(Guid requestId) : SaveChangesInterceptor
     {
-        public override InterceptionResult<int> SavingChanges(
-            DbContextEventData eventData, InterceptionResult<int> result)
+        private void FailIfTargetRequestIsModified(DbContextEventData eventData)
         {
             if (eventData.Context?.ChangeTracker.Entries<AiRequestLogEntity>().Any(entry =>
                     entry.Entity.Id == requestId && entry.State == EntityState.Modified) == true)
                 throw new InvalidOperationException("Injected request update failure");
+        }
+
+        public override InterceptionResult<int> SavingChanges(
+            DbContextEventData eventData, InterceptionResult<int> result)
+        {
+            FailIfTargetRequestIsModified(eventData);
             return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            FailIfTargetRequestIsModified(eventData);
+            return ValueTask.FromResult(result);
         }
     }
 }

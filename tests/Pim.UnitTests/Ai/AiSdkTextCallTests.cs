@@ -395,6 +395,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     public async Task RestartRecoveryResumesDurableQueuedTextAndReleasesItsLease()
     {
         var model = await Model(withProviderConnection: true);
+        await Enable(model);
         await EnsureOwnerAsync();
         var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
         var logId = Guid.NewGuid();
@@ -501,7 +502,8 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Contains($"\"providerAttempted\":{(expectedStatus == "cancelled" ? "false" : "true")}",
             log.MetadataJson);
         Assert.Equal(0, _wire.Calls);
-        Assert.Equal(leaseStatus, await _db.AiProviderDispatchLeases
+        var expectedLeaseStatus = leaseStatus == "running" ? "unknown" : leaseStatus;
+        Assert.Equal(expectedLeaseStatus, await _db.AiProviderDispatchLeases
             .Where(x => x.RequestLogId == logId).Select(x => x.Status).SingleAsync());
     }
 

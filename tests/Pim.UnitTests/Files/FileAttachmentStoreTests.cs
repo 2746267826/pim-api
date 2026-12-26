@@ -1,11 +1,17 @@
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Exceptions;
 using Pim.Core.Storage;
+using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
 using Pim.Module.Files.Entities;
+using Pim.Module.Files.Providers.Google;
 using Pim.Module.Files.Services;
+using Pim.UnitTests.Ai;
 using Xunit;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
@@ -232,6 +238,179 @@ public class FileAttachmentStoreTests
 
         Assert.Equal(40901, error.ErrorCode);
         Assert.Empty(graph.DeleteCalls);
+    }
+
+    [Fact]
+    public async Task ExactAccount_RechecksAtReadAndDelete_WhenBindingExpiresAfterValidation()
+    {
+        await using var db = CreateDb();
+        var original = SeedProvider(db, accountId: "acc-original");
+        SeedProvider(db, isDefault: true, accountId: "acc-replacement");
+        var graph = new FakeOneDriveGraphClient();
+        var store = CreateStore(db, graph);
+        var reference = new FileAttachmentRef("remote-item", "ONEDRIVE", original.Id) { RequireExactAccount = true };
+        await store.ValidateReferenceAsync(UserId, reference);
+        original.Status = "expired";
+        await db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<DomainException>(() => store.OpenReadAsync(UserId, reference));
+        await Assert.ThrowsAsync<DomainException>(() => store.DeleteAsync(UserId, reference));
+        var ordinary = reference with { RequireExactAccount = false };
+        await Assert.ThrowsAsync<DomainException>(() => store.DeleteAsync(UserId, ordinary));
+        Assert.Empty(graph.DownloadSmallCalls);
+        Assert.Empty(graph.DeleteCalls);
+
+        await using var legacy = await store.OpenReadAsync(UserId, ordinary);
+        Assert.Equal('h', legacy.ReadByte());
+        Assert.Single(graph.DownloadSmallCalls);
+    }
+
+    [Fact]
+    public async Task ExactAccount_RejectsForeignOrIncompleteBindingsBeforeProviderAccess()
+    {
+        await using var db = CreateDb();
+        var provider = SeedProvider(db);
+        var graph = new FakeOneDriveGraphClient();
+        var store = CreateStore(db, graph);
+        var reference = new FileAttachmentRef("remote-item", "onedrive", provider.Id) { RequireExactAccount = true };
+
+        await Assert.ThrowsAsync<DomainException>(() => store.DeleteAsync(Guid.NewGuid(), reference));
+        foreach (var invalid in new[]
+        {
+            reference with { ProviderKey = "google" }, reference with { ProviderId = null },
+            reference with { ProviderId = Guid.Empty }, reference with { ObjectKey = " " }
+        })
+        {
+            await Assert.ThrowsAsync<DomainException>(() => store.OpenReadAsync(UserId, invalid));
+            await Assert.ThrowsAsync<DomainException>(() => store.DeleteAsync(UserId, invalid));
+        }
+        Assert.Empty(graph.DownloadSmallCalls);
+        Assert.Empty(graph.DeleteCalls);
+    }
+
+    [Theory]
+    [InlineData("silent")]
+    [InlineData("disconnected")]
+    [InlineData("error")]
+    public async Task VisionCleanup_PreservesTheFullReferenceUntilDeletionIsConfirmed(string failure)
+    {
+        await using var db = CreateDb();
+        var provider = SeedProvider(db);
+        var replacement = SeedProvider(db, isDefault: true, accountId: "acc-replacement");
+        var cache = new FileProviderTokenCache();
+        cache.Set(provider.Id, "original-access", Now.AddHours(1));
+        cache.Set(replacement.Id, "replacement-access", Now.AddHours(1));
+        var graph = new FakeOneDriveGraphClient();
+        using var harness = new FilesProviderHarness(db, graph, clock: new HarnessClock(Now), cache: cache);
+        var store = new FileAttachmentStore(db, harness.Sessions);
+        var materials = new AiVisionMaterialService(db, store, new CurrentUserService(new HttpContextAccessor()));
+        var log = new AiRequestLogEntity { UserId = UserId };
+        db.AddRange(log, new AiCallImageEntity
+        {
+            LogId = log.Id, ProviderId = provider.Id, ProviderKey = provider.Provider, ObjectKey = "remote-item"
+        });
+        await db.SaveChangesAsync();
+        graph.OnDeleteAsync = async ct =>
+        {
+            if (failure == "error") throw new IOException("Temporary provider failure");
+            if (failure == "silent")
+                graph.ItemsById["remote-item"] = new("remote-item", "attachment.png", 1, "image/png");
+            else
+            {
+                provider.Status = "disconnected";
+                await db.SaveChangesAsync(ct);
+            }
+        };
+
+        await materials.CleanupUnsentForOwnerAsync(UserId, log.Id, default);
+
+        Assert.Equal(("original-access", "remote-item"), Assert.Single(graph.DeleteCalls));
+        var retained = await db.AiCallImages.AsNoTracking().SingleAsync();
+        Assert.Equal(provider.Id, retained.ProviderId);
+        Assert.Equal(provider.Provider, retained.ProviderKey);
+        Assert.Equal("remote-item", retained.ObjectKey);
+
+        provider.Status = "connected";
+        await db.SaveChangesAsync();
+        graph.OnDeleteAsync = null;
+        graph.ItemsById.Clear();
+        db.ChangeTracker.Clear();
+        await materials.CleanupUnsentForOwnerAsync(UserId, log.Id, default);
+        await materials.CleanupUnsentForOwnerAsync(UserId, log.Id, default);
+        var cleared = await db.AiCallImages.AsNoTracking().SingleAsync();
+        Assert.Null(cleared.ProviderId);
+        Assert.Null(cleared.ProviderKey);
+        Assert.Null(cleared.ObjectKey);
+        Assert.Equal(2, graph.DeleteCalls.Count);
+        Assert.Equal(("original-access", "remote-item"), graph.DeleteCalls[1]);
+    }
+
+    [Fact]
+    public async Task VisionRollback_KeepsUnconfirmedUploadAndRecoveryRejectsTheFallbackAccount()
+    {
+        await using var db = CreateDb();
+        var provider = SeedProvider(db, isDefault: true);
+        SeedProvider(db, accountId: "acc-replacement");
+        var graph = new FakeOneDriveGraphClient { NewItemId = "first-image" };
+        var png = AiVisionCallTests.FirstPng;
+        graph.ItemsById[graph.NewItemId] = new(graph.NewItemId, "first.png", png.Length, "image/png");
+        graph.SmallContent = new(png, "image/png");
+        var materials = new AiVisionMaterialService(db, CreateStore(db, graph), new CurrentUserService(new HttpContextAccessor()));
+        var log = new AiRequestLogEntity { UserId = UserId };
+        var input = new AiVisionInput("first.png", "image/png", png, Convert.ToHexString(SHA256.HashData(png)));
+        var rows = AiVisionMaterialService.Describe(log.Id, [input, input]);
+        rows[1].ObjectKey = "incomplete-binding";
+        db.Add(log);
+        db.AiCallImages.AddRange(rows);
+        await db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<DomainException>(() => materials.StoreForOwnerAsync(UserId, rows, [input, input], default));
+
+        Assert.Equal(graph.NewItemId, Assert.Single(graph.DeleteCalls).ItemId);
+        var retained = await db.AiCallImages.AsNoTracking().SingleAsync(x => x.Index == 0);
+        Assert.Equal(graph.NewItemId, retained.ObjectKey);
+        Assert.Equal(provider.Id, retained.ProviderId);
+        await materials.ValidateForRecoveryAsync(UserId, log.Id, [retained], default);
+        provider.Status = "expired";
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<DomainException>(() => materials.ValidateForRecoveryAsync(UserId, log.Id, [retained], default));
+        await Assert.ThrowsAsync<DomainException>(() => materials.ReadForOwnerAsync(UserId, log.Id, retained.Id, default));
+        await materials.CleanupUnsentForOwnerAsync(UserId, log.Id, default);
+        Assert.Empty(graph.DownloadSmallCalls);
+        Assert.Single(graph.DeleteCalls);
+
+        provider.Status = "connected";
+        await db.SaveChangesAsync();
+        Assert.Equal(png, (await materials.ReadForOwnerAsync(UserId, log.Id, retained.Id, default)).Bytes);
+    }
+
+    [Fact]
+    public async Task ExactAccount_GoogleConfirmsTrashEvenWhenTheItemIsStillReturnedById()
+    {
+        await using var db = CreateDb();
+        var provider = SeedProvider(db);
+        provider.Provider = GoogleFileProvider.Key;
+        await db.SaveChangesAsync();
+        var cache = new FileProviderTokenCache();
+        cache.Set(provider.Id, "synthetic-access", Now.AddHours(1));
+        var trashed = false;
+        var handler = new StubHttpHandler
+        {
+            Responder = request => request.Method == HttpMethod.Patch
+                ? StubHttpHandler.Json(200, new { id = "image" })
+                : StubHttpHandler.Json(200, new { id = "image", trashed })
+        };
+        var google = new GoogleDriveClient(new StubHttpClientFactory(handler));
+        using var harness = new FilesProviderHarness(db, clock: new HarnessClock(Now), cache: cache, google: google);
+        harness.Get<GoogleRootIdCache>().Set(provider.Id, "root-id");
+        var store = new FileAttachmentStore(db, harness.Sessions, google: google, tokens: harness.Tokens);
+        var reference = new FileAttachmentRef("image", provider.Provider, provider.Id) { RequireExactAccount = true };
+
+        await Assert.ThrowsAsync<DomainException>(() => store.DeleteAsync(UserId, reference));
+        trashed = true;
+        await store.DeleteAsync(UserId, reference);
+
+        Assert.Equal(new[] { "PATCH", "GET", "PATCH", "GET" }, handler.Requests.Select(call => call.Method));
     }
 
     [Fact]

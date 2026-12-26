@@ -99,7 +99,8 @@ public static class AiCallRecovery
             "ai.connection-test" or "note.task-suggestion.extract";
 
     private static bool IsSpecializedRecoverySource(AiRequestLogEntity row) =>
-        row.SourceObjectType is not (NativeNoteDerivedSourceObjectType or NativeNoteAsrSourceObjectType or NoteAsrBatchSourceObjectType);
+        row.SourceObjectType is not (NativeNoteDerivedSourceObjectType or NoteAsrBatchSourceObjectType) &&
+        (row.SourceObjectType != NativeNoteAsrSourceObjectType || row.Purpose == "ai.asr-call");
 
     internal static IQueryable<AiRequestLogEntity> WhereGenericWorkerEligible(
         IQueryable<AiRequestLogEntity> query) => query.Where(x =>
@@ -444,7 +445,8 @@ public static class AiCallRecovery
                 var outcomeUnknown = !definitelyNotAttempted || runningLeaseWithoutExpiry;
                 var preparing = row.Status == "preparing";
                 var status = outcomeUnknown ? "incomplete" : "failed";
-                var errorCode = outcomeUnknown ? "worker_lost_outcome_unknown"
+                var unknownErrorCode = connectionId is null ? "outcome_unknown" : "worker_lost_outcome_unknown";
+                var errorCode = outcomeUnknown ? unknownErrorCode
                     : preparing ? "preparing_interrupted" : "provider_not_started";
                 var errorMessage = outcomeUnknown ? WorkerLostOutcomeUnknownMessage
                     : preparing ? "普通Provider请求材料尚未完成持久化，进程已中断；未发送模型，请重新发起调用"
@@ -526,7 +528,8 @@ public static class AiCallRecovery
     {
         var rows = await db.AiRequestLogs.AsNoTracking()
             .Where(x => x.Status == "running" && (x.ExecutionExpiresAt == null || x.ExecutionExpiresAt < now) &&
-                (x.Purpose == "ai.connection-test" || x.Purpose == "ai.asr-url-call") &&
+                (x.Purpose == "ai.connection-test" || x.Purpose == "ai.asr-url-call" ||
+                 x.Purpose == "ai.asr-call") &&
                 !db.AiProviderDispatchLeases.Any(lease =>
                     lease.RequestLogId == x.Id && lease.ConnectionId == x.ProviderConnectionId &&
                     lease.Kind == AiProviderDispatchKinds.Standard && lease.Status == "running" &&
@@ -538,8 +541,9 @@ public static class AiCallRecovery
             var close = async () =>
             {
                 var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.Id, ct);
-                if (row is null || row.Status != "running" ||
-                    row.Purpose is not ("ai.connection-test" or "ai.asr-url-call") ||
+                if (row is null || row.Status != "running" || !IsSpecializedRecoverySource(row) ||
+                    row.ProviderConnectionId != candidate.ProviderConnectionId ||
+                    row.Purpose is not ("ai.connection-test" or "ai.asr-url-call" or "ai.asr-call") ||
                     row.ExecutionExpiresAt is { } expires && expires >= now) return false;
                 if (row.ProviderConnectionId is { } providerConnectionId)
                 {
@@ -556,6 +560,8 @@ public static class AiCallRecovery
                     updated = await db.AiRequestLogs.Where(x => x.Id == row.Id &&
                             x.ProviderConnectionId == row.ProviderConnectionId && x.SourceObjectType == row.SourceObjectType &&
                             x.Purpose == row.Purpose && x.Status == "running" && x.MetadataJson == row.MetadataJson &&
+                            x.AttemptNumber == row.AttemptNumber && x.InitiatedAt == row.InitiatedAt &&
+                            x.ExecutionExpiresAt == row.ExecutionExpiresAt &&
                             (x.ExecutionExpiresAt == null || x.ExecutionExpiresAt < now))
                         .ExecuteUpdateAsync(update => update
                             .SetProperty(x => x.Status, "incomplete")
