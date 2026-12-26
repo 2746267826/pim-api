@@ -10,6 +10,7 @@ import { createAiRequestId } from '../request-id'
 import { NoteAsrStartPanel } from '../note-asr-start-panel'
 import { NoteAsrOwnerTasks } from '../note-asr-owner-tasks'
 import { NoteProcessingPanel } from '../note-processing/note-processing-panel'
+import { NoteExportDialog } from '@/features/native-notes/note-export-dialog'
 import {
   noteDerivedApi,
   type NoteDerivedArtifact,
@@ -813,6 +814,8 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
         </div>
       </div>
     )}
+    {selectedSummary?.isHead && <NoteExportDialog noteId={artifact.noteId}
+      defaultSection={artifact.kind === 'CompleteRecord' ? 'summary' : 'overview'} />}
     {version.isPending ? <Skeleton className="h-40" /> : version.isError ? <p role="alert" className="text-sm text-text-2">{showVersionDetails ? '版本读取失败' : '内容读取失败'}：{failureText(version.error, showVersionDetails, '请刷新核对。')}</p>
       : version.data ? <ArtifactEditor key={`${artifact.revision}/${version.data.versionId}`} artifact={artifact} version={version.data} ownerId={ownerId} serverBinding={serverBinding} showVersionDetails={showVersionDetails} onChanged={onChanged} /> : null}
     {version.data && <NoteTaskSuggestionsPanel
