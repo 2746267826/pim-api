@@ -2048,7 +2048,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
         task = await FailCheckpointOnceThenRetryAsync(tasks, assignExistingTeacher.OperationId,
             "assign existing speaker",
             () => _client.PostAsJsonAsync(
-                $"{speakersPath}/segments/0/sentences/{segment.Sentences![0].Id}/speaker",
+                $"{Route}/{task.TaskId}/segments/0/sentences/{segment.Sentences![0].Id}/speaker",
                 assignExistingTeacher));
         var assignedSegment = Assert.Single((await Segments(task.TaskId)).Items);
         Assert.Equal(teacherId, assignedSegment.Sentences![0].SpeakerId);
@@ -2060,7 +2060,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
             roster.Revision, Name: "学生");
         task = await FailCheckpointOnceThenRetryAsync(tasks, assignStudent.OperationId, "create and assign speaker",
             () => _client.PostAsJsonAsync(
-                $"{speakersPath}/segments/0/sentences/{segment.Sentences![1].Id}/speaker", assignStudent));
+                $"{Route}/{task.TaskId}/segments/0/sentences/{segment.Sentences![1].Id}/speaker", assignStudent));
         roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
         var studentId = Assert.Single(roster.Items, speaker => speaker.Name == "学生").SpeakerId;
 

@@ -122,7 +122,7 @@ public sealed class NoteAsrTranscriptProjectionTests
     }
 
     [Fact]
-    public void AcceptedHistoricalResultBuildsSentenceProjectionWithItsReceiptIdentity()
+    public void AcceptedHistoricalResultBuildsSentenceProjectionWithItsSourceRequestIdentity()
     {
         var evidenceId = Guid.NewGuid();
         var requestId = Guid.NewGuid();
@@ -136,7 +136,7 @@ public sealed class NoteAsrTranscriptProjectionTests
 
         var sentences = NoteAsrTranscriptProjection.ToDto(step, []);
         Assert.Equal(new[] { "first", "second" }, sentences.Select(sentence => sentence.Text));
-        Assert.All(sentences, sentence => Assert.Contains(evidenceId.ToString("N"), sentence.Id,
+        Assert.All(sentences, sentence => Assert.Contains(requestId.ToString("N"), sentence.Id,
             StringComparison.Ordinal));
         Assert.All(sentences, sentence => Assert.Equal(requestId, sentence.SourceRequestId));
     }

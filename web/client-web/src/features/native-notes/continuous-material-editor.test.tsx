@@ -105,6 +105,10 @@ function Harness({
 
 describe('continuous native-note material editor', () => {
   it('routes clean document undo and redo through note-level history', async () => {
+    Object.defineProperties(URL, {
+      createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },
+      revokeObjectURL: { configurable: true, value: vi.fn() },
+    })
     const undo = vi.fn()
     const redo = vi.fn()
     render(<Harness

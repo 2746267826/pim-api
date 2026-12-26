@@ -917,7 +917,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         await RequireActiveNoteAsync(owner, noteId, "读取笔记编辑历史", ct);
         var history = await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, lockedCt);
+            await materials.EnsureNoteActiveAsync(owner, noteId, lockedCt);
             var current = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
             if (current.Revision == Guid.Empty)
                 await tasks.SaveTranscriptEditHistoryLockedAsync(current, lockedCt);
@@ -961,7 +961,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
 
         return await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, lockedCt);
+            await materials.EnsureNoteActiveAsync(owner, noteId, lockedCt);
             var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
             var action = redo ? "redo" : "undo";
             var fingerprint = SegmentOperationFingerprint("note-history-" + action, -1,
@@ -1067,9 +1067,10 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     {
         var owner = await RequireActiveOwnerAsync(ct);
         var before = await materials.GetAsync(owner, versionId, ct);
+        // Material store commands acquire the account ledger lock themselves. Keep the task lock
+        // for history sequencing without holding a ledger lease across those commands.
         return await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            await using var lifecycle = await materials.LockActiveNoteAsync(owner, before.Upload.NoteId, lockedCt);
             var expectedVersionId = before.Upload.BaseVersionId;
             var recordsHistory = expectedVersionId is { } baseVersionId &&
                 baseVersionId != versionId &&
@@ -1109,7 +1110,6 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var version = await materials.GetAsync(owner, versionId, ct);
         return await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            await using var lifecycle = await materials.LockActiveNoteAsync(owner, version.Upload.NoteId, lockedCt);
             var previous = await materials.GetCurrentAsync(owner, version.Upload.NoteId, lockedCt);
             var recordsHistory = previous.Upload.VersionId != versionId &&
                 previous.Upload.VersionId == expectedCurrentVersionId;
@@ -1148,7 +1148,6 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var version = await materials.GetAsync(owner, versionId, ct);
         return await tasks.WithLockAsync(owner, async lockedCt =>
         {
-            await using var lifecycle = await materials.LockActiveNoteAsync(owner, version.Upload.NoteId, lockedCt);
             var current = await materials.GetCurrentAsync(owner, version.Upload.NoteId, lockedCt);
             var recordsHistory = current.Upload.VersionId == expectedCurrentVersionId &&
                 current.Upload.VersionId != versionId;
