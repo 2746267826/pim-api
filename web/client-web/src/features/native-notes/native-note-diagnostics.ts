@@ -27,10 +27,6 @@ export function createNativeNoteDiagnosticCorrelationId(): string {
     : 'note-op-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12)
 }
 
-export function getNativeNoteRecoveryDiagnostic(materialId: string): NativeNoteRecoveryDiagnostic | undefined {
-  return recoveryDiagnostics.get(materialId)
-}
-
 export function recordNativeNoteRecoveryFailure(
   materialId: string,
   stage: string,
