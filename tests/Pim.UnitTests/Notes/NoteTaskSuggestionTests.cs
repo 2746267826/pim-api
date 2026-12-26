@@ -998,6 +998,31 @@ public sealed class NoteTaskSuggestionTests
     }
 
     [SkippableFact]
+    public async Task StableSourceReferenceUsesSameIdentityAcrossCompleteRecordAndIndependentAnalysis()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_cross_artifact_identity");
+        var original = await harness.ImportRecommendationAsync(
+            "先写测试", "明天先补测试", artifactKind: NoteDerivedArtifactKind.CompleteRecord);
+        var stableItemKey = Assert.IsType<string>(original.StableItemKey);
+        var confirmed = await harness.Service.ConfirmAsync(
+            original.Id, new(Guid.NewGuid(), original.Revision), default);
+        var completeRecordArtifactId = harness.Source.ArtifactId;
+
+        harness.Source.ArtifactId = Guid.NewGuid();
+        harness.Source.ArtifactVersionId = Guid.NewGuid();
+        harness.Source.GenerationTaskId = Guid.NewGuid();
+        var analysis = await harness.ImportRecommendationAsync(
+            "先写测试", "明天先补测试",
+            artifactKind: NoteDerivedArtifactKind.IndependentAnalysis);
+
+        Assert.NotEqual(completeRecordArtifactId, harness.Source.ArtifactId);
+        Assert.Equal(stableItemKey, analysis.StableItemKey);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Confirmed, analysis.Status);
+        Assert.Equal(confirmed.TaskId, analysis.TaskId);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
     public async Task StableItemLinkHistorySpansVersionsAndTracksTheLatestExplicitChoice()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_history");
@@ -2699,7 +2724,8 @@ public sealed class NoteTaskSuggestionTests
             NoteTaskSuggestionKindDto kind = NoteTaskSuggestionKindDto.Task,
             DateTimeOffset? start = null,
             DateTimeOffset? end = null,
-            string? timeZoneId = null)
+            string? timeZoneId = null,
+            NoteDerivedArtifactKind artifactKind = NoteDerivedArtifactKind.CompleteRecord)
         {
             Source.Recommendations =
             [new(
@@ -2717,7 +2743,7 @@ public sealed class NoteTaskSuggestionTests
             Source.ModelProfileId = Profile.Id;
             Source.ModelRevision = Profile.Revision;
             Source.ModelEndpoint = Profile.BaseUrl;
-            Source.ArtifactKind = NoteDerivedArtifactKind.CompleteRecord;
+            Source.ArtifactKind = artifactKind;
             var result = await Service.ImportDerivedRecommendationsAsync(new(
                 Owner, Source.NoteId, Source.ArtifactId, Source.ArtifactVersionId, Source.ContentSha256), default);
             return Assert.Single(result.Items.Where(x => x.VersionId == Source.ArtifactVersionId));
