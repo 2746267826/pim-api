@@ -107,7 +107,7 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
             RetryPolicy = new ClientRetryPolicy(0),
             NetworkTimeout = TimeSpan.FromSeconds(connection.TimeoutSeconds)
         };
-        using var client = new ChatClient(connection.Model, new ApiKeyCredential(connection.ApiKey), options);
+        var client = new ChatClient(connection.Model, new ApiKeyCredential(connection.ApiKey), options);
         using var callerScope = AiProviderCircuitBreaker.EnterCallerScopeIfUnscoped(ct);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(connection.TimeoutSeconds));
@@ -115,7 +115,7 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
         {
             using var content = BinaryContent.Create(BinaryData.FromString(payload));
             var requestOptions = new RequestOptions { CancellationToken = timeout.Token };
-            using var response = await client.CompleteChatAsync(content, requestOptions);
+            var response = await client.CompleteChatAsync(content, requestOptions);
             var raw = response.GetRawResponse().Content.ToString();
             return MimoMultimodalResponseParser.Parse(raw, audio, connection.Model);
         }

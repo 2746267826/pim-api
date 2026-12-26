@@ -119,18 +119,21 @@ public sealed class MimoBatchClient
                     RetryPolicy = new ClientRetryPolicy(0),
                     NetworkTimeout = _options.CreateTimeout
                 };
-                using var client = new BatchClient(new ApiKeyCredential(RequireApiKey()), options);
+#pragma warning disable OPENAI001
+                var client = new BatchClient(new ApiKeyCredential(RequireApiKey()), options);
+#pragma warning restore OPENAI001
                 using var content = BinaryContent.Create(BinaryData.FromString(payload));
                 var requestOptions = new RequestOptions { CancellationToken = timeout.Token };
-                using var operation = await client.CreateBatchAsync(content, false, requestOptions);
+                var operation = await client.CreateBatchAsync(content, false, requestOptions);
                 var response = operation.GetRawResponse();
                 if ((int)response.Status is >= 500 or 408)
                     return new MimoBatchCreateOutcome.Unknown("create_upstream_unavailable");
                 if ((int)response.Status is >= 300 and <= 399)
                     throw new MimoBatchException(50204, "Batch服务返回重定向，已拒绝跟随，避免凭据泄漏");
-                using var document = JsonDocument.Parse(ReadBounded(response.Content, _options.MaxResponseBytes),
+                var responseBody = Encoding.UTF8.GetString(ReadBounded(response.Content, _options.MaxResponseBytes));
+                using var document = JsonDocument.Parse(responseBody,
                     new JsonDocumentOptions { MaxDepth = 64 });
-                return new MimoBatchCreateOutcome.Known(ParseBatch(document.RootElement));
+                return new MimoBatchCreateOutcome.Known(ParseBatch(document.RootElement), responseBody);
             }
             catch (MimoBatchException error) when (error.ErrorCode is 41301 or 50205)
             {

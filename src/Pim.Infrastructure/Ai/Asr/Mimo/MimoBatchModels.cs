@@ -100,7 +100,7 @@ public sealed record MimoBatchMalformedLine(string Source, int LineNumber, strin
 /// <summary>Outcome of a create attempt. Unknown means no verified handle exists; never retry it blindly.</summary>
 public abstract record MimoBatchCreateOutcome
 {
-    public sealed record Known(MimoBatchRef Batch) : MimoBatchCreateOutcome;
+    public sealed record Known(MimoBatchRef Batch, string? ResponseBody = null) : MimoBatchCreateOutcome;
     public sealed record Unknown(string Reason) : MimoBatchCreateOutcome;
 }
 

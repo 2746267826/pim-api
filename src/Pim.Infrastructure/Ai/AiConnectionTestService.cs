@@ -1,4 +1,5 @@
 using System.ClientModel;
+using System.ClientModel.Primitives;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -331,7 +332,7 @@ public sealed class AiConnectionTestService(
                         stream = false
                     });
                     using var content = BinaryContent.Create(BinaryData.FromString(payload));
-                    using var response = await client.RawClient.CompleteChatAsync(content,
+                    var response = await client.RawClient.CompleteChatAsync(content,
                         new RequestOptions { CancellationToken = linked.Token });
                     raw = response.GetRawResponse().Content.ToString();
                     (responseText, finishReason, inputTokens, outputTokens, totalTokens) =
@@ -580,7 +581,7 @@ public sealed class AiConnectionTestService(
             row.BillingJson = await AiPricingService.FreezeAsync(db, profile.Id, true, ct);
             row.InitiatedAt = DateTimeOffset.UtcNow;
             row.MetadataJson = BatchMetadata(row, profile, submissionState: "uploading",
-                providerAttempted: true, batchId: null, outputFileId: null, errorFileId: null,
+                providerAttempted: true, batchId: null, inputFileId: null, outputFileId: null, errorFileId: null,
                 statusRaw: null, outcomeKnown: false, malformedLines: 0);
             await db.SaveChangesAsync(ct);
 
@@ -610,7 +611,9 @@ public sealed class AiConnectionTestService(
                     return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
                 }
 
-                var batch = created.Batch;
+                var batch = created is MimoBatchCreateOutcome.Known known
+                    ? known.Batch
+                    : throw new InvalidOperationException("Batch创建结果类型无效");
                 row.Status = "running";
                 row.ErrorCode = "batch_accepted";
                 row.ErrorMessage = "Batch 已受理，等待最终结果；请稍后用同一请求标识核对。";
@@ -846,8 +849,9 @@ public sealed class AiConnectionTestService(
         var start = error.Message.IndexOf(marker, StringComparison.Ordinal);
         if (start < 0) return true;
         start += marker.Length;
+        var status = 0;
         var hasStatus = start + 3 <= error.Message.Length &&
-            int.TryParse(error.Message.AsSpan(start, 3), out var status);
+            int.TryParse(error.Message.AsSpan(start, 3), out status);
         return !hasStatus || status is 408 or >= 500;
     }
 
@@ -986,16 +990,17 @@ public sealed class AiConnectionTestService(
             .Take(64).ToListAsync(ct);
         foreach (var row in rows)
         {
+            var currentRow = row;
             var metadata = Metadata(row.MetadataJson);
             if (metadata.Capability != capability ||
                 executionMode is { } requestedMode && metadata.ExecutionMode != requestedMode) continue;
             if (metadata.ExecutionMode == AiConnectionTestExecutionMode.Batch &&
-                row.Status is "running" or "preparing")
+                currentRow.Status is "running" or "preparing")
             {
-                await PollBatchAsync(row.Id, ct);
-                row = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == row.Id, ct);
+                await PollBatchAsync(currentRow.Id, ct);
+                currentRow = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == currentRow.Id, ct);
             }
-            return ToResult(row);
+            return ToResult(currentRow);
         }
         return null;
     }
