@@ -5,7 +5,15 @@ import userEvent from '@testing-library/user-event'
 import { RecordingMarkersPanel } from './recording-markers-panel'
 import type { NativeNotesClient, NativeNoteRecordingMarker } from './api'
 
-const markerPlayer = vi.hoisted(() => vi.fn(() => null))
+const markerPlayer = vi.hoisted(() => vi.fn((props: {
+  noteId: string
+  versionId: string
+  recordingId: string
+  offsetSamples: number
+}) => {
+  void props
+  return null
+}))
 vi.mock('@/features/ai/note-asr-recording-player', () => ({
   NoteRecordingMarkerPlayer: markerPlayer,
   formatSampleTimestamp: (samples: number) => String(samples),
