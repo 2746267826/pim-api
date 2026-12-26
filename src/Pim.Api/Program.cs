@@ -132,6 +132,7 @@ builder.Services.AddSwaggerGen(c =>
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.TransportSecurityOperationFilter>();
     c.DocumentFilter<Pim.Api.Infrastructure.OpenApi.TransportSecurityDocumentFilter>();
     c.DocumentFilter<Pim.Api.Infrastructure.OpenApi.SecuritySchemesDocumentFilter>();
+    c.DocumentFilter<Pim.Api.Infrastructure.OpenApi.NativeNoteMcpRoutesDocumentFilter>();
 });
 
 // Observability: health checks + metrics refresh
