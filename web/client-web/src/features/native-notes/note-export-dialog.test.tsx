@@ -49,6 +49,10 @@ beforeEach(() => {
     configurable: true,
     value: () => undefined,
   })
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+    configurable: true,
+    value: () => undefined,
+  })
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     value: vi.fn(() => 'blob:note-export-preview'),
@@ -62,6 +66,7 @@ afterEach(() => {
   Reflect.deleteProperty(HTMLElement.prototype, 'hasPointerCapture')
   Reflect.deleteProperty(HTMLElement.prototype, 'setPointerCapture')
   Reflect.deleteProperty(HTMLElement.prototype, 'releasePointerCapture')
+  Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
   Reflect.deleteProperty(URL, 'createObjectURL')
   Reflect.deleteProperty(URL, 'revokeObjectURL')
   Reflect.deleteProperty(navigator, 'share')

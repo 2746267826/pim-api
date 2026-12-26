@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using Pim.Infrastructure.Notes;
 using SkiaSharp;
 using Xunit;
 
