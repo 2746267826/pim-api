@@ -218,7 +218,8 @@ internal static partial class NoteMaterialManifestValidator
     private static void ValidateRecordingMarkers(JsonElement recording, long totalSamples,
         HashSet<Guid> markerIds)
     {
-        if (!recording.TryGetProperty("markers", out var markers)) return;
+        if (!recording.TryGetProperty("markers", out var markers) ||
+            markers.ValueKind == JsonValueKind.Null) return;
         Require(markers.ValueKind == JsonValueKind.Array && markers.GetArrayLength() <= 10_000,
             "录音标记列表无效或超过上限");
         foreach (var marker in markers.EnumerateArray())
