@@ -1712,6 +1712,7 @@ function LoadedEditor({
   useEffect(() => {
     if (typeof window === 'undefined' || !dirty || !isCurrent || busy || exporting ||
         continuousInkOpen || inkPending || !title.trim() || !canSubmit ||
+        pendingUploadRef.current?.manualRetryRequired ||
         draftGate.kind === 'stale' || draftGate.kind === 'corrupt' ||
         autoSaveBlockedGenerationRef.current === editGenerationRef.current) return
     const generation = editGenerationRef.current

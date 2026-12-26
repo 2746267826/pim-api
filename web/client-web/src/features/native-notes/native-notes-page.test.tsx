@@ -648,12 +648,12 @@ describe('NativeNotesPage', () => {
     const more = screen.getByText(/更多：旧记录与导入/).closest('details')
     expect(more?.open).toBe(false)
 
-    await userEvent.click(screen.getByText(/更多：旧记录与导入/))
-    expect(more?.open).toBe(true)
+    await userEvent.click(more!.querySelector('summary')!)
+    await waitFor(() => expect(more?.open).toBe(true))
     expect(screen.getByText('旧快速记录')).toBeTruthy()
     expect(screen.getByRole('heading', { name: '从 Android 导入' })).toBeTruthy()
     expect(screen.getByText(/云端笔记会直接显示在笔记列表中，无需导入/)).toBeTruthy()
-    expect(screen.getByText(/仅用于可选的 Android 文件交换或备份恢复/)).toBeTruthy()
+    expect(screen.getByText(/此处用于 Android 文件交换或备份恢复/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '选择笔记包' })).toBeTruthy()
     expect(screen.getByText(/不会自动合并、覆盖或删除旧记录/)).toBeTruthy()
   })
@@ -3481,12 +3481,12 @@ describe('NativeNotesPage', () => {
     expect(JSON.parse(clone.material.inputJson).note.title).toBe('旧版本本机草稿')
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
-    const raw = localStorage.getItem(noteDraftStorageKey({
+    const draftKey = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!)
-    expect(raw).toBeNull()
+    })!
+    await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
   })
 
   it('resumes the same pending submission id after the server head advances', async () => {
@@ -3517,12 +3517,12 @@ describe('NativeNotesPage', () => {
     expect(clone.material.versionId).toBe(pendingVersionId)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
-    const raw = localStorage.getItem(noteDraftStorageKey({
+    const draftKey = noteDraftStorageKey({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!)
-    expect(raw).toBeNull()
+    })!
+    await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
   })
 
   it('clears the persisted draft only after the server save receipt', async () => {
@@ -3716,7 +3716,6 @@ describe('NativeNotesPage', () => {
     expect(await screen.findByRole('heading', { name: '根目录' })).toBeTruthy()
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('根目录草稿')
 
-    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
     const body = nativeApi.begin.mock.calls[0]![0] as { folderId?: string | null }
     expect(body.folderId).toBeUndefined()
@@ -4391,8 +4390,8 @@ describe('NativeNotesPage', () => {
     const disclosure = screen.getByText('查看错误详情').closest('details')
     expect(disclosure?.open).toBe(false)
 
-    await userEvent.click(screen.getByText('查看错误详情'))
-    expect(disclosure?.open).toBe(true)
+    await userEvent.click(disclosure!.querySelector('summary')!)
+    await waitFor(() => expect(disclosure?.open).toBe(true))
     expect(screen.getByText(/HTTP 503 · 错误码 50301 · 关联编号 corr-a10-first-read/)).toBeTruthy()
     expect(screen.getByText('查看诊断').getAttribute('href'))
       .toBe('/diagnostics/client?id=corr-a10-first-read')

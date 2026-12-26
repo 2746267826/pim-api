@@ -88,22 +88,20 @@ describe('native note upload engine', () => {
     } satisfies NoteMaterialUploadApi
 
     const retryDelays: Array<{ attempt: number; waitMs: number }> = []
-    vi.stubGlobal('navigator', { onLine: false })
     vi.useFakeTimers()
     try {
       const retryingUpload = uploadMaterialBundle(bundle, transientApi, {
         storageConsent: true,
         onRetry: (attempt, waitMs) => retryDelays.push({ attempt, waitMs }),
       })
-      await vi.waitFor(() => expect(retryDelays).toHaveLength(1))
-      await vi.runAllTimersAsync()
-      await expect(retryingUpload).rejects.toMatchObject({
+      const exhaustedUpload = expect(retryingUpload).rejects.toMatchObject({
         name: 'MaterialUploadRetryExhaustedError',
         originalFailure: transientFailure,
       } satisfies Partial<MaterialUploadRetryExhaustedError>)
+      await vi.runAllTimersAsync()
+      await exhaustedUpload
     } finally {
       vi.useRealTimers()
-      vi.unstubAllGlobals()
     }
     expect(transientApi.uploadPart).toHaveBeenCalledTimes(9)
     expect(retryDelays).toHaveLength(8)
