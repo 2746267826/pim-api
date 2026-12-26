@@ -536,7 +536,9 @@ export interface paths {
                     limit?: number;
                     before?: number;
                 };
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -803,7 +805,9 @@ export interface paths {
         get: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -831,7 +835,9 @@ export interface paths {
         put: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -931,7 +937,9 @@ export interface paths {
                 query?: {
                     after?: number;
                 };
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -1217,7 +1225,9 @@ export interface paths {
         get: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
@@ -1273,7 +1283,9 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
@@ -1336,7 +1348,9 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
