@@ -556,14 +556,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                         UPDATE ai_request_logs
                         SET status = 'running', execution_expires_at = {executionExpiresAt},
                             error_code = NULL, error_message = NULL, finished_at = NULL,
-                            metadata_json = {promotedMetadata}
+                            metadata_json = CAST({promotedMetadata} AS jsonb)
                         WHERE id = {row.Id}
                           AND status = 'queued'
                           AND attempt_number = {expectedAttemptNumber}
                           AND execution_expires_at IS NOT DISTINCT FROM {expectedExecutionExpiresAt}
                           AND initiated_at IS NULL
                           AND provider_connection_id = {dispatchLease.ConnectionId}
-                          AND metadata_json = {expectedMetadata}
+                          AND metadata_json = CAST({expectedMetadata} AS jsonb)
                           AND metadata_json ->> 'providerAttempted' = 'false'
                           AND metadata_json ->> 'dispatchOwnerToken' = {dispatchOwnerToken}
                           AND metadata_json ->> 'dispatchOwnerKind' = {dispatchOwnerKind}
@@ -593,7 +593,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                           AND execution_expires_at IS NOT DISTINCT FROM {expectedExecutionExpiresAt}
                           AND initiated_at IS NULL
                           AND provider_connection_id = {dispatchLease.ConnectionId}
-                          AND metadata_json = {expectedMetadata}
+                          AND metadata_json = CAST({expectedMetadata} AS jsonb)
                           AND metadata_json ->> 'providerAttempted' = 'false'
                           AND source_object_type = {row.SourceObjectType}
                           AND purpose = {row.Purpose}
@@ -1001,13 +1001,13 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 var nextStatus = scheduledProvider ? "queued" : "running";
                 updated = await db.Database.ExecuteSqlInterpolatedAsync($"""
                     UPDATE ai_request_logs
-                    SET status = {nextStatus}, execution_expires_at = {executionExpiresAt}, metadata_json = {metadata}
+                    SET status = {nextStatus}, execution_expires_at = {executionExpiresAt}, metadata_json = CAST({metadata} AS jsonb)
                     WHERE id = {current.Id}
                       AND user_id = {owner}
                       AND status = 'preparing'
                       AND initiated_at IS NULL
                       AND provider_connection_id IS NOT DISTINCT FROM {current.ProviderConnectionId}
-                      AND metadata_json = {expectedMetadata}
+                      AND metadata_json = CAST({expectedMetadata} AS jsonb)
                       AND execution_expires_at = {preparationExpiry}
                       AND execution_expires_at > clock_timestamp()
                     """, ct);

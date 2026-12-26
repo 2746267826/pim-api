@@ -618,12 +618,12 @@ public static class AiCallRecovery
             {
                 updated = await db.Database.ExecuteSqlInterpolatedAsync($"""
                     UPDATE ai_request_logs
-                    SET metadata_json = {metadata}, execution_expires_at = {executionExpiresAt}
+                    SET metadata_json = CAST({metadata} AS jsonb), execution_expires_at = {executionExpiresAt}
                     WHERE id = {logId}
                       AND user_id = {owner}
                       AND status = 'preparing'
                       AND initiated_at IS NULL
-                      AND metadata_json = {expectedMetadata}
+                      AND metadata_json = CAST({expectedMetadata} AS jsonb)
                       AND execution_expires_at = {expectedExpiry}
                       AND execution_expires_at > clock_timestamp()
                     """, ct);
@@ -812,12 +812,12 @@ public static class AiCallRecovery
             {
                 updated = await db.Database.ExecuteSqlInterpolatedAsync($"""
                     UPDATE ai_request_logs
-                    SET metadata_json = {metadata}
+                    SET metadata_json = CAST({metadata} AS jsonb)
                     WHERE id = {logId}
                       AND status = 'queued'
                       AND provider_connection_id = {connectionId}
                       AND initiated_at IS NULL
-                      AND metadata_json = {expectedMetadata}
+                      AND metadata_json = CAST({expectedMetadata} AS jsonb)
                       AND metadata_json ->> 'providerAttempted' = 'false'
                       AND metadata_json ->> 'dispatchOwnerToken' = {ownerToken}
                       AND (metadata_json ->> 'dispatchOwnerExpiresAt')::timestamptz > clock_timestamp()
