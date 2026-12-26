@@ -1963,6 +1963,13 @@
       "get": {
         "parameters": [
           {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "in": "query",
             "name": "limit",
             "schema": {
@@ -2218,6 +2225,15 @@
     },
     "/api/v1/notifications/preferences": {
       "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2246,6 +2262,15 @@
         ]
       },
       "put": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2327,6 +2352,13 @@
     "/api/v1/notifications/stream": {
       "get": {
         "parameters": [
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "in": "query",
             "name": "after",
@@ -2587,6 +2619,13 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2636,6 +2675,13 @@
             "required": true,
             "schema": {
               "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
               "type": "string"
             }
           }
@@ -2697,6 +2743,13 @@
             "required": true,
             "schema": {
               "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
               "type": "string"
             }
           }
