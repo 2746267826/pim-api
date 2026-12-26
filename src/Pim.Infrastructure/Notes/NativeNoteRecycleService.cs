@@ -27,7 +27,8 @@ public sealed class NativeNoteRecycleService(
     ILogger<NativeNoteRecycleService>? logger = null,
     NoteProcessingStore? processing = null,
     IEnumerable<INotePurgeContributor>? purgeContributors = null,
-    NoteProcessingService? processingService = null)
+    NoteProcessingService? processingService = null,
+    NoteMcpOperationStore? mcpOperations = null)
 {
     private const string AsrSourceType = "native-note-asr-task";
     private const string DerivedSourceType = "native-note-derived-task";
@@ -280,7 +281,8 @@ public sealed class NativeNoteRecycleService(
         // Finish those stops while the note still rejects new work, then publish Active.
         await StopQueuedWorkAsync(owner, noteId, ct);
         var restored = await materials.RestoreSoftDeletedAsync(
-            owner, noteId, deleted.DeletedAt, expectedRevision, ct);
+            owner, noteId, deleted.DeletedAt, expectedRevision,
+            preserveFolderAssignment, ct);
         if (!restored)
         {
             if (!await IsActiveNoteAsync(owner, noteId, ct))
@@ -305,9 +307,6 @@ public sealed class NativeNoteRecycleService(
             await db.SaveChangesAsync(ct);
         }
 
-        if (!preserveFolderAssignment)
-            await materials.DetachRestoredNoteFromDeletedFolderAsync(owner, noteId, ct);
-
         await AbandonPendingIntentAsync(owner, noteId, deleted.DeletedAt, ct);
         if (processingService is not null)
             await processingService.MarkRestoredAsync(owner, noteId, ct);
@@ -321,12 +320,12 @@ public sealed class NativeNoteRecycleService(
 
     public Task<NativeNotePurgeResult> PurgeAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt = null,
-        CancellationToken ct = default)
-        => PurgeCoreAsync(owner, noteId, expectedDeletedAt, ct);
+        CancellationToken ct = default, Guid? mcpRequestId = null)
+        => PurgeCoreAsync(owner, noteId, expectedDeletedAt, ct, mcpRequestId);
 
     private async Task<NativeNotePurgeResult> PurgeCoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt,
-        CancellationToken ct)
+        CancellationToken ct, Guid? mcpRequestId)
     {
         var deleted = await materials.GetDeletedAsync(owner, noteId, ct);
         if (deleted is not null)
@@ -346,7 +345,10 @@ public sealed class NativeNoteRecycleService(
 
             if (existing is { Phase: RecycleBinPurgePhases.Completed }
                 or { Phase: RecycleBinPurgePhases.DbCommitted })
+            {
+                await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
                 return NoWorkPurgeResult;
+            }
 
             throw new DomainException(40401, "笔记不存在或已永久删除");
         }
@@ -356,6 +358,7 @@ public sealed class NativeNoteRecycleService(
         if (existing is { Phase: RecycleBinPurgePhases.Completed })
         {
             await materials.CompletePurgeAsync(owner, noteId, deleted.DeletedAt, ct);
+            await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
             return Result(existing);
         }
 
@@ -368,6 +371,7 @@ public sealed class NativeNoteRecycleService(
         if (intent.Phase == RecycleBinPurgePhases.Completed)
         {
             await materials.CompletePurgeAsync(owner, noteId, deleted.DeletedAt, ct);
+            await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
             return NoWorkPurgeResult;
         }
         var leaseToken = intent.LeaseToken
@@ -381,6 +385,7 @@ public sealed class NativeNoteRecycleService(
                 await RenewIntentLeaseAsync(intent.Id, leaseToken, ct);
                 await materials.CompletePurgeAsync(owner, noteId, effectiveExpected, ct);
                 await MarkCompletedAsync(intent.Id, leaseToken, ct);
+                await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
                 return Result(intent);
             }
 
@@ -614,6 +619,7 @@ public sealed class NativeNoteRecycleService(
 
             await materials.CompletePurgeAsync(owner, noteId, effectiveExpected, ct);
             await MarkCompletedAsync(intent.Id, leaseToken, ct);
+            await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
 
             logger?.LogInformation(
                 "Native note permanently deleted: note {NoteId}, materials {MaterialVersions}, asr {AsrTasks}, derived {DerivedTasks}",
@@ -644,6 +650,12 @@ public sealed class NativeNoteRecycleService(
     private IPermanentFileAttachmentStore PermanentAttachments =>
         attachments as IPermanentFileAttachmentStore
         ?? throw new DomainException(50301, "笔记附件永久清理服务暂不可用，请稍后重试");
+
+    private Task PurgeMcpResponsesAsync(Guid owner, Guid noteId, Guid? exceptRequestId,
+        CancellationToken ct)
+        => mcpOperations is null
+            ? Task.CompletedTask
+            : mcpOperations.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, ct);
 
     private static HashSet<FileAttachmentRef> AttachmentReferences(
         List<AiCallImageEntity> images, List<AiCallAudioEntity> audio)

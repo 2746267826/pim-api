@@ -285,6 +285,24 @@ public sealed partial class NoteMaterialUploadStore
         ledger.DeletedFolders.Values.Any(deleted =>
             deleted.NoteFolders.ContainsKey(Key(noteId)));
 
+    private static bool IsInPendingDeletedFolder(Ledger ledger, Guid noteId) =>
+        ledger.DeletedFolders.Values.Any(deleted => deleted.Pending &&
+            deleted.NoteFolders.ContainsKey(Key(noteId)));
+
+    private static void DetachNoteFromDeletedFolder(Ledger ledger, Guid noteId)
+    {
+        var noteKey = Key(noteId);
+        foreach (var (folderKey, deleted) in ledger.DeletedFolders.ToArray())
+        {
+            if (!deleted.NoteFolders.ContainsKey(noteKey)) continue;
+            var remaining = deleted.NoteFolders
+                .Where(pair => !string.Equals(pair.Key, noteKey, StringComparison.Ordinal))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            ledger.DeletedFolders[folderKey] = deleted with { NoteFolders = remaining };
+        }
+        ledger.NoteFolders.Remove(noteKey);
+    }
+
     private static void RemovePurgedNoteOrganizationState(Ledger ledger, Guid noteId)
     {
         var noteKey = Key(noteId);

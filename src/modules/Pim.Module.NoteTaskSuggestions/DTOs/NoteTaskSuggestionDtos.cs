@@ -98,6 +98,11 @@ public sealed record NoteTaskSuggestionListDto(
     int Total,
     IReadOnlyList<NoteTaskSuggestionDto> Items);
 
+public sealed record NoteTaskSuggestionExtractionPageDto(
+    int Total,
+    int Offset,
+    IReadOnlyList<NoteTaskSuggestionExtractionDto> Items);
+
 [JsonConverter(typeof(UpdateNoteTaskSuggestionRequestJsonConverter))]
 public sealed record UpdateNoteTaskSuggestionRequest(
     Guid ExpectedRevision,

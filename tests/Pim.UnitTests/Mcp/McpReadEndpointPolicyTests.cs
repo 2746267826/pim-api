@@ -70,19 +70,19 @@ public sealed class McpReadEndpointPolicyTests
             "/api/v1/native-notes/mcp/notes"));
         Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_native_notes", "GET",
             "/api/v1/native-notes/mcp/notes/note-1"));
-        Assert.True(McpReadEndpointPolicy.IsReadAllowed("get_native_note", "GET",
-            "/api/v1/native-notes/mcp/notes/note-1"));
-        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_native_note", "GET",
+        Assert.True(McpReadEndpointPolicy.IsReadAllowed("get_note", "GET",
+            "/api/v1/native-notes/mcp/tool/notes/note-1"));
+        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_note", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/versions"));
-        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_native_note", "GET",
-            "/api/v1/native-notes/mcp/notes/note-1/processing"));
-        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_native_note", "GET",
+        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_note", "GET",
+            "/api/v1/native-notes/mcp/tool/notes/note-1/processing"));
+        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_note", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/package"));
         Assert.True(McpReadEndpointPolicy.IsReadAllowed("get_native_note_package", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/package"));
         Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_native_note_package", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/versions"));
-        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_native_note", "GET",
+        Assert.False(McpReadEndpointPolicy.IsReadAllowed("get_note", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/unmapped"));
     }
 

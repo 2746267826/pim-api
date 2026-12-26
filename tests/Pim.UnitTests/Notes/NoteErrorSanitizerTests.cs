@@ -54,6 +54,9 @@ public class NoteErrorSanitizerTests
     [InlineData("phase mismatch")]
     [InlineData("材料 private/secret.md 不存在")]
     [InlineData("任务 123456 已过期")]
+    [InlineData("Authorization: Bearer test-token-abcdef123")]
+    [InlineData("ChangeKey: CQAAABYAAAB2b2xhdGlsZQAAABYAAA==")]
+    [InlineData("GraphEventId: AAMkAGQ1YjM0LWV4YW1wbGU=")]
     public void ReplacesInternalDetailWithStatusFallback(string message)
     {
         Assert.Equal(NoteErrorSanitizer.FallbackMessage(409),
@@ -96,6 +99,10 @@ public class NoteErrorSanitizerTests
         Assert.Equal("请求参数格式无效", NoteErrorSanitizer.BadRequestMessage("line 1", false));
         Assert.Equal("请求参数格式无效: line 1", NoteErrorSanitizer.BadRequestMessage("line 1", true));
     }
+
+    [Fact]
+    public void OperationMessagePreservesMissingErrorText() =>
+        Assert.Null(NoteErrorSanitizer.SanitizeOperationMessage(null, 40901));
 
     [Theory]
     [InlineData(40401, 404)]

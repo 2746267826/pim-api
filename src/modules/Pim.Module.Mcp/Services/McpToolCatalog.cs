@@ -139,23 +139,33 @@ public static class McpToolCatalog
         Add(tools, "quicknotes", "get_quick_note", "Get a quick note by id.");
         Add(tools, "quicknotes", "get_quick_note_attachment_meta", "Quick note attachment metadata.");
 
-        // NativeNotes 8：服务器唯一的原生笔记事实源，按当前 MCP 用户隔离。
-        Add(tools, "native-notes", "get_native_notes",
+        // NativeNotes 13：服务器唯一的原生笔记事实源，按当前 MCP 用户隔离。
+        Add(tools, "notes", "get_native_notes",
             "List the current user's native notes with recycle-bin status, revision and conflict counts. Never returns another account's notes.");
-        Add(tools, "native-notes", "get_native_note",
-            "Get one native note aggregate (current version, conflict candidates, processing, derived tasks/results) with a user-visible receipt.");
-        Add(tools, "native-notes", "get_native_note_versions",
+        Add(tools, "notes", "get_note",
+            "Read a native-note aggregate for the current account within a 44 KiB response budget. Markdown, block text, recordings, recording material references, transcripts, suggestion descriptions, extractions and tags expose total/offset/continuation fields. Follow each next offset to read remaining content. Large result contents can be read with get_note_result, and binary materials with get_native_note_package.");
+        Add(tools, "notes", "get_native_note_versions",
             "Get the current version and every conflict candidate for one native note, plus the revision required for CAS writes.");
-        Add(tools, "native-notes", "get_native_note_results",
+        Add(tools, "notes", "get_note_result",
             "Get derived processing tasks and result artifacts for one native note, including failure/retry visibility.");
-        Add(tools, "native-notes", "get_native_note_processing",
-            "Get the high-level processing status for one native note version (or the current version when omitted).");
-        Add(tools, "native-notes", "get_native_note_operation",
+        Add(tools, "notes", "get_note_processing",
+            "Get the high-level processing and recommendation status for one native note version (or the current version when omitted). Recommendation cards and their descriptions include total/offset continuation fields.");
+        Add(tools, "notes", "get_native_note_operation",
             "Look up the receipt and logical state of a failed, unknown or succeeded native-note operation by its caller-supplied requestId.");
-        Add(tools, "native-notes", "get_native_note_package",
+        Add(tools, "notes", "get_native_note_package",
             "Download a native-note material package as bounded base64 ZIP chunks (offset/maxBytes, at most 16 MB per call) up to the 64 MB upload limit. contentSha256/byteLength describe the whole package; chunkSha256/chunkByteLength describe the returned contentBase64 chunk. Follow nextOffset until hasMore=false.");
-        Add(tools, "native-notes", "get_native_note_suggestions",
-            "List task/calendar suggestions extracted from one native note with their status and revision.");
+        Add(tools, "notes", "list_note_suggestions",
+            "List task/calendar suggestions extracted from one native note with status, revision, paged descriptions and total/offset continuation fields.");
+        Add(tools, "notes", "get_native_note_folders",
+            "List the current user's native-note folders with hierarchy and delete previews.");
+        Add(tools, "notes", "get_native_note_tags",
+            "List the current user's active native-note tags and their note counts.");
+        Add(tools, "notes", "get_native_note_organization_recycle",
+            "List deleted native-note folders and tags with their restore previews.");
+        Add(tools, "notes", "get_native_note_tag_rename_preview",
+            "Preview native-note tag rename or merge impacts before confirming the mutation.");
+        Add(tools, "notes", "get_native_note_permanent_delete_preview",
+            "Preview retained native-note materials and processing records before permanent deletion.");
 
         // Files 7
         Add(tools, "files", "get_file_providers", "List file providers.");
@@ -238,29 +248,57 @@ public static class McpToolCatalog
         AddW(tools, "quicknotes", "upload_quick_note_attachment", "Upload a quick note attachment.");
         AddW(tools, "quicknotes", "delete_quick_note_attachment", "Delete a quick note attachment.");
 
-        // NativeNotes 12：全部写入都要求 requestId，用于幂等重放与 requestId 冲突检测。
-        AddW(tools, "native-notes", "upload_native_note_package",
-            "Upload a complete native-note material package (base64 ZIP) and optionally promote it to current. Requires requestId; CAS via expectedCurrentVersionId/expectedRevision.");
-        AddW(tools, "native-notes", "promote_native_note_version",
+        // NativeNotes 25：全部写入都要求 requestId，用于幂等重放与 requestId 冲突检测。
+        AddW(tools, "notes", "upload_note_bundle",
+            "Upload a complete native-note material package (base64 ZIP). New notes become current. Existing notes require expectedCurrentVersionId and expectedRevision, then become current if both still match at commit; a concurrent change preserves the full package as a conflict candidate.");
+        AddW(tools, "notes", "promote_note_version",
             "Explicitly choose a verified native-note material version as current; the previous head and conflict candidates stay on disk.");
-        AddW(tools, "native-notes", "cancel_native_note_upload",
+        AddW(tools, "notes", "cancel_native_note_upload",
             "Cancel an unfinished (Uploading) native-note material upload; completed versions are never removed.");
-        AddW(tools, "native-notes", "restore_native_note",
+        AddW(tools, "notes", "restore_note",
             "Restore a recycled native note to Active; processing stays stopped until the user explicitly continues.");
-        AddW(tools, "native-notes", "delete_native_note",
+        AddW(tools, "notes", "delete_note",
             "Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored.");
-        AddW(tools, "native-notes", "start_native_note_processing",
-            "Start the server-side high-level processing chain for one complete native-note version. Returns an explicit error when AI runtime is unavailable instead of faking success.");
-        AddW(tools, "native-notes", "retry_native_note_processing",
-            "Retry selected failed native-note processing steps with duplicate-charge acknowledgement. Optional expectedRevision CAS accepts the current note snapshot revision or organization task revision; stale values return 409.");
-        AddW(tools, "native-notes", "adopt_native_note_result",
-            "Adopt one derived result version as the artifact head with expected-head-revision CAS.");
-        AddW(tools, "native-notes", "extract_native_note_suggestions",
+        AddW(tools, "notes", "process_note",
+            "Start native-note organization and ASR for one complete version. Currently only all_recordings is supported. Incremental new_recordings requires additional ASR task planning and reuse support.");
+        AddW(tools, "notes", "retry_note_processing",
+            "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent, while organization accepts stepKeys and consent.");
+        AddW(tools, "notes", "adopt_note_result",
+            "Adopt one derived result version as the artifact head using both expected-head-revision and the content SHA-256 returned by get_note_result.");
+        AddW(tools, "notes", "generate_note_suggestions",
             "Queue task/calendar suggestion extraction from one fixed derived result version with explicit consent.");
-        AddW(tools, "native-notes", "confirm_native_note_suggestion",
+        AddW(tools, "notes", "confirm_note_suggestion",
             "Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent.");
-        AddW(tools, "native-notes", "dismiss_native_note_suggestion",
+        AddW(tools, "notes", "dismiss_note_suggestion",
             "Dismiss a draft task/calendar suggestion; requestId is idempotent.");
+        AddW(tools, "notes", "create_note",
+            "Create a native note with a title, Markdown body, optional folder and tags. Processing is not started automatically.");
+        AddW(tools, "notes", "update_note",
+            "Patch a native note title, Markdown body, folder or tags with version CAS. Omitted fields and original media stay intact.");
+        AddW(tools, "notes", "discard_note_version",
+            "Discard an explicitly selected conflict candidate after checking the current note revision and version.");
+        AddW(tools, "notes", "permanently_delete_note",
+            "Permanently delete a recycled native note after a fresh preview and explicit confirmation.");
+        AddW(tools, "notes", "create_native_note_folder",
+            "Create a native-note folder, optionally under a parent folder.");
+        AddW(tools, "notes", "rename_native_note_folder",
+            "Rename a native-note folder using its last-read updatedAt value as a CAS check.");
+        AddW(tools, "notes", "move_native_note_folder",
+            "Move a native-note folder in the hierarchy using its last-read updatedAt value as a CAS check.");
+        AddW(tools, "notes", "delete_native_note_folder",
+            "Recycle a native-note folder, its descendants and assigned notes using a fresh impact-preview token.");
+        AddW(tools, "notes", "restore_native_note_folder",
+            "Restore a recycled native-note folder using its delete generation and explicit conflict resolution.");
+        AddW(tools, "notes", "set_native_note_tags",
+            "Replace the active tags assigned to a native note using the note revision as a CAS check.");
+        AddW(tools, "notes", "rename_native_note_tag",
+            "Rename a native-note tag or merge it into an explicitly previewed existing tag.");
+        AddW(tools, "notes", "delete_native_note_tag",
+            "Recycle a native-note tag and its note associations using its last-read updatedAt value.");
+        AddW(tools, "notes", "restore_native_note_tag",
+            "Restore a recycled native-note tag and its associations using its delete generation.");
+        AddW(tools, "notes", "update_note_suggestion",
+            "Edit a task or calendar-event suggestion draft using its current revision.");
 
         // Files 5
         AddW(tools, "files", "upload_file", "Upload a file to a provider path.");
@@ -290,5 +328,5 @@ public static class McpToolCatalog
 
     private static void Add(List<McpToolInfo> list, string group, string name, string description)
         => list.Add(new McpToolInfo(name, group, description, false,
-            !string.Equals(group, "native-notes", StringComparison.Ordinal)));
+            !string.Equals(group, "notes", StringComparison.Ordinal)));
 }

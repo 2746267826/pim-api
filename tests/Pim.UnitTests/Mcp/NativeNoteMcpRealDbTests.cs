@@ -60,9 +60,9 @@ public sealed class NativeNoteMcpRealDbTests
 
         foreach (var tool in new[]
                  {
-                     "get_native_note", "get_native_note_versions", "get_native_note_results",
-                     "get_native_note_processing", "get_native_note_package",
-                     "get_native_note_suggestions",
+                     "get_note", "get_native_note_versions", "get_note_result",
+                     "get_note_processing", "get_native_note_package",
+                     "list_note_suggestions",
                  })
         {
             var denied = await host.CallAsync(host.McpBRead, tool,
@@ -72,7 +72,7 @@ public sealed class NativeNoteMcpRealDbTests
         }
 
         var package = Package(fixture);
-        var crossOwnerUpload = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+        var crossOwnerUpload = await host.CallAsync(host.McpBWrite, "upload_note_bundle", new
         {
             noteId = fixture.Request.NoteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -111,7 +111,7 @@ public sealed class NativeNoteMcpRealDbTests
             }
         }
 
-        var writeWithReadToken = await host.CallAsync(host.McpARead, "delete_native_note", new
+        var writeWithReadToken = await host.CallAsync(host.McpARead, "delete_note", new
         {
             noteId = fixture.Request.NoteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -126,7 +126,7 @@ public sealed class NativeNoteMcpRealDbTests
             new { noteId = fixture.Request.NoteId });
         var versionsData = versions.Payload.GetProperty("data");
         var crossNotePromote = await host.CallAsync(host.McpAWrite,
-            "promote_native_note_version", new
+            "promote_note_version", new
             {
                 noteId = fixture.Request.NoteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -178,7 +178,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(HttpStatusCode.Forbidden,
             (await listClient.GetAsync(detailPath)).StatusCode);
 
-        using var detailClient = await host.VerifyReadTokenAsync("get_native_note");
+        using var detailClient = await host.VerifyReadTokenAsync("get_note");
         Assert.Equal(HttpStatusCode.OK, (await detailClient.GetAsync(detailPath)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden,
             (await detailClient.GetAsync(listPath)).StatusCode);
@@ -215,10 +215,9 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
-        var emptyHeadCas = await host.CallAsync(host.McpAWrite, "upload_native_note_package",
+        var emptyHeadCas = await host.CallAsync(host.McpAWrite, "upload_note_bundle",
             new
             {
                 noteId,
@@ -229,7 +228,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(emptyHeadCas.IsError, emptyHeadCas.Payload.GetRawText());
         Assert.Equal(409, emptyHeadCas.Payload.GetProperty("code").GetInt32());
         var emptyRevisionCas = await host.CallAsync(host.McpAWrite,
-            "upload_native_note_package", new
+            "upload_note_bundle", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -241,7 +240,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(0, (await host.CallAsync(host.McpARead, "get_native_notes", new { }))
             .Payload.GetProperty("data").GetProperty("total").GetInt32());
 
-        var uploaded = await host.CallAsync(host.McpAWrite, "upload_native_note_package", uploadArgs);
+        var uploaded = await host.CallAsync(host.McpAWrite, "upload_note_bundle", uploadArgs);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
         Assert.Equal(0, uploaded.Payload.GetProperty("code").GetInt32());
         var uploadReceipt = uploaded.Payload.GetProperty("data").GetProperty("receipt");
@@ -251,7 +250,7 @@ public sealed class NativeNoteMcpRealDbTests
         var versionId = uploadResult.GetProperty("upload").GetProperty("versionId").GetGuid();
         Assert.Equal(versionId, uploadResult.GetProperty("currentVersionId").GetGuid());
 
-        var replay = await host.CallAsync(host.McpAWrite, "upload_native_note_package", uploadArgs);
+        var replay = await host.CallAsync(host.McpAWrite, "upload_note_bundle", uploadArgs);
         Assert.False(replay.IsError);
         Assert.True(replay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
@@ -263,34 +262,32 @@ public sealed class NativeNoteMcpRealDbTests
         var activity = await host.RestA.GetFromJsonAsync<JsonElement>("/api/v1/mcp/activity");
         Assert.Equal(0, activity.GetProperty("code").GetInt32());
         var uploadActivity = activity.GetProperty("data").EnumerateArray()
-            .Last(item => item.GetProperty("toolName").GetString() == "upload_native_note_package");
+            .Last(item => item.GetProperty("toolName").GetString() == "upload_note_bundle");
         Assert.Contains("[redacted base64", uploadActivity.GetProperty("argumentsSummary").GetString());
         Assert.DoesNotContain(Convert.ToBase64String(package)[..32],
             uploadActivity.GetProperty("argumentsSummary").GetString());
 
-        var mismatchedReplay = await host.CallAsync(host.McpAWrite, "upload_native_note_package",
+        var mismatchedReplay = await host.CallAsync(host.McpAWrite, "upload_note_bundle",
             new
             {
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(package),
-                promote = false,
             });
         Assert.True(mismatchedReplay.IsError);
         Assert.Equal(409, mismatchedReplay.Payload.GetProperty("code").GetInt32());
         var mismatchedRevisionReplay = await host.CallAsync(host.McpAWrite,
-            "upload_native_note_package", new
+            "upload_note_bundle", new
             {
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(package),
-                promote = true,
                 expectedRevision = Guid.NewGuid().ToString("D"),
             });
         Assert.True(mismatchedRevisionReplay.IsError);
         Assert.Equal(409, mismatchedRevisionReplay.Payload.GetProperty("code").GetInt32());
 
-        var staleCurrent = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var staleCurrent = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -299,7 +296,7 @@ public sealed class NativeNoteMcpRealDbTests
         });
         Assert.True(staleCurrent.IsError);
         Assert.Equal(409, staleCurrent.Payload.GetProperty("code").GetInt32());
-        var staleRevision = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var staleRevision = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -384,13 +381,13 @@ public sealed class NativeNoteMcpRealDbTests
             }
         }
 
-        var empty = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var empty = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId, requestId = Guid.NewGuid().ToString("D"), packageBase64 = string.Empty,
         });
         Assert.True(empty.IsError);
         Assert.Equal(400, empty.Payload.GetProperty("code").GetInt32());
-        var notZip = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var notZip = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -398,7 +395,7 @@ public sealed class NativeNoteMcpRealDbTests
         });
         Assert.True(notZip.IsError);
         Assert.Equal(400, notZip.Payload.GetProperty("code").GetInt32());
-        var traversal = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var traversal = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -406,7 +403,7 @@ public sealed class NativeNoteMcpRealDbTests
         });
         Assert.True(traversal.IsError);
         Assert.Equal(400, traversal.Payload.GetProperty("code").GetInt32());
-        var missingMetadata = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var missingMetadata = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -415,7 +412,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(missingMetadata.IsError);
         Assert.Equal(400, missingMetadata.Payload.GetProperty("code").GetInt32());
         var missingManifest = await host.CallAsync(host.McpAWrite,
-            "upload_native_note_package", new
+            "upload_note_bundle", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -425,7 +422,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(missingManifest.IsError);
         Assert.Equal(400, missingManifest.Payload.GetProperty("code").GetInt32());
         var duplicateEntry = await host.CallAsync(host.McpAWrite,
-            "upload_native_note_package", new
+            "upload_note_bundle", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -433,7 +430,7 @@ public sealed class NativeNoteMcpRealDbTests
             });
         Assert.True(duplicateEntry.IsError);
         Assert.Equal(400, duplicateEntry.Payload.GetProperty("code").GetInt32());
-        var wrongNote = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var wrongNote = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -459,7 +456,7 @@ public sealed class NativeNoteMcpRealDbTests
             packageBase64 = "not-base64",
         };
 
-        var failed = await host.CallAsync(host.McpAWrite, "upload_native_note_package",
+        var failed = await host.CallAsync(host.McpAWrite, "upload_note_bundle",
             uploadArgs);
         Assert.True(failed.IsError);
         var failureDetails = failed.Payload.GetProperty("details");
@@ -481,7 +478,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal("failed", status.GetProperty("receipt").GetProperty("status").GetString());
         Assert.Equal(operationId, status.GetProperty("receipt").GetProperty("operationId").GetString());
 
-        var replay = await host.CallAsync(host.McpAWrite, "upload_native_note_package",
+        var replay = await host.CallAsync(host.McpAWrite, "upload_note_bundle",
             uploadArgs);
         Assert.True(replay.IsError);
         var replayReceipt = replay.Payload.GetProperty("details").GetProperty("data")
@@ -503,11 +500,10 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId,
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
         var uploaded = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", uploadArgs);
+            "upload_note_bundle", uploadArgs);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
 
         await using (var scope = host.Factory.Services.CreateAsyncScope())
@@ -530,7 +526,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.DoesNotContain(requestId, lookup.Payload.GetRawText(), StringComparison.Ordinal);
 
         var replay = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", uploadArgs);
+            "upload_note_bundle", uploadArgs);
         Assert.True(replay.IsError, replay.Payload.GetRawText());
         Assert.Equal(409, replay.Payload.GetProperty("code").GetInt32());
         var details = replay.Payload.GetProperty("details");
@@ -563,11 +559,10 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId,
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
         var uploaded = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", uploadArgs);
+            "upload_note_bundle", uploadArgs);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
         var versionsBefore = await host.CallAsync(host.McpBRead, "get_native_note_versions",
             new { noteId });
@@ -597,7 +592,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.DoesNotContain(requestId, lookup.Payload.GetRawText(), StringComparison.Ordinal);
 
         var replay = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", uploadArgs);
+            "upload_note_bundle", uploadArgs);
         Assert.True(replay.IsError, replay.Payload.GetRawText());
         Assert.Equal(409, replay.Payload.GetProperty("code").GetInt32());
         var details = replay.Payload.GetProperty("details");
@@ -637,24 +632,22 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = firstRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
-            promote = true,
         };
 
-        var first = await host.CallAsync(host.McpAWrite, "upload_native_note_package", firstArgs);
+        var first = await host.CallAsync(host.McpAWrite, "upload_note_bundle", firstArgs);
         Assert.False(first.IsError, first.Payload.GetRawText());
 
-        var replay = await host.CallAsync(host.McpAWrite, "upload_native_note_package", firstArgs);
+        var replay = await host.CallAsync(host.McpAWrite, "upload_note_bundle", firstArgs);
         Assert.False(replay.IsError, replay.Payload.GetRawText());
         Assert.True(replay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
 
         var secondRequestId = Guid.NewGuid();
-        var rejected = await host.CallAsync(host.McpAWrite, "upload_native_note_package", new
+        var rejected = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
             noteId,
             requestId = secondRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
-            promote = false,
         });
         Assert.True(rejected.IsError, rejected.Payload.GetRawText());
         Assert.Equal(409, rejected.Payload.GetProperty("code").GetInt32());
@@ -695,10 +688,9 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = retainedRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: retainedNoteId))),
-            promote = true,
         };
         var retainedWrite = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", retainedArgs);
+            "upload_note_bundle", retainedArgs);
         Assert.False(retainedWrite.IsError, retainedWrite.Payload.GetRawText());
 
         var foldedNoteId = Guid.NewGuid();
@@ -709,10 +701,9 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = foldedRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: foldedNoteId))),
-            promote = true,
         };
         var foldedWrite = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", foldedArgs);
+            "upload_note_bundle", foldedArgs);
         Assert.False(foldedWrite.IsError, foldedWrite.Payload.GetRawText());
         DateTimeOffset foldedCreatedAt;
         string foldedFingerprint;
@@ -742,9 +733,8 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = lastRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: lastNoteId))),
-            promote = true,
         };
-        var lastWrite = await host.CallAsync(host.McpBWrite, "upload_native_note_package",
+        var lastWrite = await host.CallAsync(host.McpBWrite, "upload_note_bundle",
             lastArgs);
         Assert.False(lastWrite.IsError, lastWrite.Payload.GetRawText());
         Assert.Equal(200_000, await host.Db.NoteMcpOperations
@@ -766,7 +756,7 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("total").GetInt32();
         Assert.Equal(1, foldedTotal);
 
-        var foldedReplay = await host.CallAsync(host.McpBWrite, "upload_native_note_package",
+        var foldedReplay = await host.CallAsync(host.McpBWrite, "upload_note_bundle",
             foldedArgs);
         Assert.True(foldedReplay.IsError, foldedReplay.Payload.GetRawText());
         Assert.Equal(409, foldedReplay.Payload.GetProperty("code").GetInt32());
@@ -796,7 +786,7 @@ public sealed class NativeNoteMcpRealDbTests
         var retainedTotal = retainedVersionsBefore.Payload.GetProperty("data")
             .GetProperty("total").GetInt32();
         var retainedReplay = await host.CallAsync(host.McpBWrite,
-            "upload_native_note_package", retainedArgs);
+            "upload_note_bundle", retainedArgs);
         Assert.False(retainedReplay.IsError, retainedReplay.Payload.GetRawText());
         Assert.True(retainedReplay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
@@ -809,13 +799,12 @@ public sealed class NativeNoteMcpRealDbTests
         // note version persisted.
         var rejectedNoteId = Guid.NewGuid();
         var rejectedRequestId = Guid.NewGuid();
-        var rejected = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+        var rejected = await host.CallAsync(host.McpBWrite, "upload_note_bundle", new
         {
             noteId = rejectedNoteId,
             requestId = rejectedRequestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: rejectedNoteId))),
-            promote = true,
         });
         Assert.True(rejected.IsError, rejected.Payload.GetRawText());
         Assert.Equal(409, rejected.Payload.GetProperty("code").GetInt32());
@@ -858,12 +847,11 @@ public sealed class NativeNoteMcpRealDbTests
             var noteId = Guid.NewGuid();
             var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
             var requestId = Guid.NewGuid();
-            var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+            var uploaded = await host.CallAsync(host.McpBWrite, "upload_note_bundle", new
             {
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(Package(fixture)),
-                promote = true,
             });
             Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
             var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
@@ -934,12 +922,11 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
-            promote = true,
         };
 
         // The real MCP write takes the seeded account from 39,999 to 40,000 retained full
         // responses. The account is then left without any MCP read or write until the sweep.
-        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        var uploaded = await host.CallAsync(host.McpBWrite, "upload_note_bundle", args);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
         Assert.Equal(40_000, await host.Db.NoteMcpOperations
             .CountAsync(x => x.OwnerId == host.UserB));
@@ -1013,7 +1000,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(1, versionsBefore.Payload.GetProperty("data")
             .GetProperty("total").GetInt32());
 
-        var replay = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        var replay = await host.CallAsync(host.McpBWrite, "upload_note_bundle", args);
         Assert.True(replay.IsError, replay.Payload.GetRawText());
         Assert.Equal(409, replay.Payload.GetProperty("code").GetInt32());
         var replayDetails = replay.Payload.GetProperty("details");
@@ -1223,9 +1210,8 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
-            promote = true,
         };
-        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        var uploaded = await host.CallAsync(host.McpBWrite, "upload_note_bundle", args);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
 
         Assert.Equal(40_000, await host.Db.NoteMcpOperations
@@ -1370,7 +1356,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.False(versions.IsError, versions.Payload.GetRawText());
         Assert.Equal(1, versions.Payload.GetProperty("data").GetProperty("total").GetInt32());
 
-        var replay = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        var replay = await host.CallAsync(host.McpBWrite, "upload_note_bundle", args);
         Assert.True(replay.IsError, replay.Payload.GetRawText());
         Assert.Equal(409, replay.Payload.GetProperty("code").GetInt32());
         Assert.Equal(40901,
@@ -1403,9 +1389,8 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = requestId.ToString("D"),
             packageBase64 = Convert.ToBase64String(Package(
                 NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId))),
-            promote = true,
         };
-        var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", args);
+        var uploaded = await host.CallAsync(host.McpBWrite, "upload_note_bundle", args);
         Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
 
         var beforeMetrics = await host.RestA.GetStringAsync("/metrics");
@@ -1517,12 +1502,11 @@ public sealed class NativeNoteMcpRealDbTests
             var noteId = Guid.NewGuid();
             var fixture = NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId);
             var requestId = Guid.NewGuid();
-            var uploaded = await host.CallAsync(host.McpBWrite, "upload_native_note_package", new
+            var uploaded = await host.CallAsync(host.McpBWrite, "upload_note_bundle", new
             {
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(Package(fixture)),
-                promote = true,
             });
             Assert.False(uploaded.IsError, uploaded.Payload.GetRawText());
             var readBack = await host.ReadNoteAsync(host.McpBRead, noteId);
@@ -1606,7 +1590,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.NotEqual(headVersion, conflictVersion);
         var revision = data.GetProperty("revision").GetGuid();
 
-        var stale = await host.CallAsync(host.McpAWrite, "promote_native_note_version", new
+        var stale = await host.CallAsync(host.McpAWrite, "promote_note_version", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -1617,7 +1601,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(stale.IsError);
         Assert.Equal(409, stale.Payload.GetProperty("code").GetInt32());
 
-        var promoted = await host.CallAsync(host.McpAWrite, "promote_native_note_version", new
+        var promoted = await host.CallAsync(host.McpAWrite, "promote_note_version", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -1653,21 +1637,21 @@ public sealed class NativeNoteMcpRealDbTests
         var active = await host.ReadNoteAsync(host.McpARead, noteId);
         var activeRevision = active.GetProperty("data").GetProperty("revision").GetGuid();
         var deleteRequestId = Guid.NewGuid().ToString("D");
-        var recycled = await host.CallAsync(host.McpAWrite, "delete_native_note", new
+        var recycled = await host.CallAsync(host.McpAWrite, "delete_note", new
         {
             noteId, requestId = deleteRequestId, expectedRevision = activeRevision.ToString("D"),
         });
         Assert.False(recycled.IsError, recycled.Payload.GetRawText());
         Assert.Equal("Recycled", recycled.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("status").GetString());
-        var recycleReplay = await host.CallAsync(host.McpAWrite, "delete_native_note", new
+        var recycleReplay = await host.CallAsync(host.McpAWrite, "delete_note", new
         {
             noteId, requestId = deleteRequestId, expectedRevision = activeRevision.ToString("D"),
         });
         Assert.True(recycleReplay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
         var blockedRecycleUpload = await host.CallAsync(host.McpAWrite,
-            "upload_native_note_package", new
+            "upload_note_bundle", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -1678,7 +1662,7 @@ public sealed class NativeNoteMcpRealDbTests
 
         var recycledRevision = recycled.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("revision").GetGuid();
-        var restored = await host.CallAsync(host.McpAWrite, "restore_native_note", new
+        var restored = await host.CallAsync(host.McpAWrite, "restore_note", new
         {
             noteId, requestId = Guid.NewGuid().ToString("D"),
             expectedRevision = recycledRevision.ToString("D"),
@@ -1689,7 +1673,7 @@ public sealed class NativeNoteMcpRealDbTests
 
         var restoredRevision = restored.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("revision").GetGuid();
-        var deleted = await host.CallAsync(host.McpAWrite, "delete_native_note", new
+        var deleted = await host.CallAsync(host.McpAWrite, "delete_note", new
         {
             noteId, requestId = Guid.NewGuid().ToString("D"),
             expectedRevision = restoredRevision.ToString("D"),
@@ -1808,18 +1792,18 @@ public sealed class NativeNoteMcpRealDbTests
         var noteId = fixture.Request.NoteId;
         var versionId = fixture.Request.VersionId;
 
-        var processing = await host.CallAsync(host.McpARead, "get_native_note_processing",
+        var processing = await host.CallAsync(host.McpARead, "get_note_processing",
             new { noteId });
         Assert.False(processing.IsError);
-        Assert.Equal("get_native_note_processing",
+        Assert.Equal("get_note_processing",
             processing.Payload.GetProperty("data").GetProperty("receipt")
                 .GetProperty("operation").GetString());
         Assert.False(string.IsNullOrWhiteSpace(processing.Payload.GetProperty("data")
             .GetProperty("receipt").GetProperty("message").GetString()));
 
-        var results = await host.CallAsync(host.McpARead, "get_native_note_results", new { noteId });
+        var results = await host.CallAsync(host.McpARead, "get_note_result", new { noteId });
         Assert.False(results.IsError);
-        Assert.Equal("get_native_note_results",
+        Assert.Equal("get_note_result",
             results.Payload.GetProperty("data").GetProperty("receipt")
                 .GetProperty("operation").GetString());
         Assert.Empty(results.Payload.GetProperty("data").GetProperty("artifacts").EnumerateArray());
@@ -1827,11 +1811,12 @@ public sealed class NativeNoteMcpRealDbTests
             results.Payload.GetProperty("data").GetProperty("processing")
                 .GetProperty("state").GetString());
 
-        var start = await host.CallAsync(host.McpAWrite, "start_native_note_processing", new
+        var start = await host.CallAsync(host.McpAWrite, "process_note", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             versionId = versionId.ToString("D"),
+            recordingScope = "all_recordings",
         });
         if (start.IsError)
         {
@@ -1845,11 +1830,11 @@ public sealed class NativeNoteMcpRealDbTests
             Assert.NotEqual("Completed", state);
         }
 
-        var afterStart = await host.CallAsync(host.McpARead, "get_native_note_processing",
+        var afterStart = await host.CallAsync(host.McpARead, "get_note_processing",
             new { noteId });
         Assert.False(afterStart.IsError);
         var afterStartData = afterStart.Payload.GetProperty("data");
-        Assert.Equal("get_native_note_processing",
+        Assert.Equal("get_note_processing",
             afterStartData.GetProperty("receipt").GetProperty("operation").GetString());
         var afterStartStatus = afterStartData.GetProperty("result");
         if (start.IsError)
@@ -1860,19 +1845,19 @@ public sealed class NativeNoteMcpRealDbTests
                 "A failed processing start must leave a visible pending reason or issue");
         }
 
-        var retry = await host.CallAsync(host.McpAWrite, "retry_native_note_processing", new
+        var retry = await host.CallAsync(host.McpAWrite, "retry_note_processing", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             versionId = versionId.ToString("D"),
-            stepKeys = new[] { "record" },
+            stepKeys = new[] { "complete_record" },
             consent = Consent(),
             acknowledgePossibleDuplicateCharge = true,
         });
         Assert.True(retry.IsError);
         Assert.Contains(retry.Payload.GetProperty("code").GetInt32(), new[] { 404, 409 });
         var retryWithoutSteps = await host.CallAsync(host.McpAWrite,
-            "retry_native_note_processing", new
+            "retry_note_processing", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -1884,25 +1869,26 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(retryWithoutSteps.IsError);
         Assert.Equal(400, retryWithoutSteps.Payload.GetProperty("code").GetInt32());
 
-        var adopt = await host.CallAsync(host.McpAWrite, "adopt_native_note_result", new
+        var adopt = await host.CallAsync(host.McpAWrite, "adopt_note_result", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             artifactId = Guid.NewGuid().ToString("D"),
             versionId = Guid.NewGuid().ToString("D"),
             expectedHeadRevision = Guid.NewGuid().ToString("D"),
+            expectedContentSha256 = new string('0', 64),
         });
         Assert.True(adopt.IsError);
         Assert.Contains(adopt.Payload.GetProperty("code").GetInt32(), new[] { 404, 409 });
 
-        var suggestions = await host.CallAsync(host.McpARead, "get_native_note_suggestions",
+        var suggestions = await host.CallAsync(host.McpARead, "list_note_suggestions",
             new { noteId });
         Assert.False(suggestions.IsError);
         Assert.Equal(0, suggestions.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("total").GetInt32());
 
         var extraction = await host.CallAsync(host.McpAWrite,
-            "extract_native_note_suggestions", new
+            "generate_note_suggestions", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -1915,7 +1901,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(extraction.IsError);
         Assert.Contains(extraction.Payload.GetProperty("code").GetInt32(), new[] { 404, 409, 503 });
 
-        var confirm = await host.CallAsync(host.McpAWrite, "confirm_native_note_suggestion", new
+        var confirm = await host.CallAsync(host.McpAWrite, "confirm_note_suggestion", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -1924,7 +1910,7 @@ public sealed class NativeNoteMcpRealDbTests
         });
         Assert.True(confirm.IsError);
         Assert.Equal(404, confirm.Payload.GetProperty("code").GetInt32());
-        var dismiss = await host.CallAsync(host.McpAWrite, "dismiss_native_note_suggestion", new
+        var dismiss = await host.CallAsync(host.McpAWrite, "dismiss_note_suggestion", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -1933,7 +1919,7 @@ public sealed class NativeNoteMcpRealDbTests
         });
         Assert.True(dismiss.IsError);
         Assert.Equal(404, dismiss.Payload.GetProperty("code").GetInt32());
-        Assert.Equal(0, (await host.CallAsync(host.McpARead, "get_native_note_suggestions",
+        Assert.Equal(0, (await host.CallAsync(host.McpARead, "list_note_suggestions",
                 new { noteId })).Payload.GetProperty("data").GetProperty("result")
             .GetProperty("total").GetInt32());
     }
@@ -1948,6 +1934,7 @@ public sealed class NativeNoteMcpRealDbTests
         var artifact = await host.DerivedStore.EnsureArtifactAsync(host.UserA, noteId,
             NoteDerivedArtifactKind.CompleteRecord, default);
         var derivedVersionId = Guid.NewGuid();
+        const string derivedContent = "# 采用测试\n\n已覆盖真实 PostgreSQL 派生版本。";
         await host.DerivedStore.AppendGeneratedAsync(host.UserA, artifact.ArtifactId,
             new NoteDerivedVersionDraft(
                 derivedVersionId,
@@ -1956,7 +1943,7 @@ public sealed class NativeNoteMcpRealDbTests
                 null,
                 fixture.Request.VersionId,
                 null,
-                "# 采用测试\n\n已覆盖真实 PostgreSQL 派生版本。",
+                derivedContent,
                 new string('a', 64),
                 new string('b', 64),
                 "plan-v1",
@@ -1968,6 +1955,41 @@ public sealed class NativeNoteMcpRealDbTests
                 null),
             default);
 
+        var firstContentPage = await host.CallAsync(host.McpARead,
+            "get_note_result", new
+            {
+                noteId,
+                artifactId = artifact.ArtifactId.ToString("D"),
+                versionId = derivedVersionId.ToString("D"),
+                contentOffset = 0,
+                contentLimit = 2,
+            });
+        Assert.False(firstContentPage.IsError, firstContentPage.Payload.GetRawText());
+        var firstContent = firstContentPage.Payload.GetProperty("data")
+            .GetProperty("contents")[0];
+        Assert.Equal("# ", firstContent.GetProperty("contentMarkdown").GetString());
+        Assert.Equal(0, firstContent.GetProperty("contentOffset").GetInt32());
+        Assert.True(firstContent.GetProperty("hasMoreContent").GetBoolean());
+        var nextContentOffset = firstContent.GetProperty("nextContentOffset").GetInt32();
+        Assert.Equal(2, nextContentOffset);
+
+        var nextContentPage = await host.CallAsync(host.McpARead,
+            "get_note_result", new
+            {
+                noteId,
+                artifactId = artifact.ArtifactId.ToString("D"),
+                versionId = derivedVersionId.ToString("D"),
+                contentOffset = nextContentOffset,
+                contentLimit = 100,
+            });
+        Assert.False(nextContentPage.IsError, nextContentPage.Payload.GetRawText());
+        var nextContent = nextContentPage.Payload.GetProperty("data")
+            .GetProperty("contents")[0];
+        Assert.Equal(derivedContent[2..],
+            nextContent.GetProperty("contentMarkdown").GetString());
+        Assert.Equal(2, nextContent.GetProperty("contentOffset").GetInt32());
+        Assert.False(nextContent.GetProperty("hasMoreContent").GetBoolean());
+
         var adoptRequestId = Guid.NewGuid();
         var adoptArgs = new
         {
@@ -1976,11 +1998,24 @@ public sealed class NativeNoteMcpRealDbTests
             artifactId = artifact.ArtifactId.ToString("D"),
             versionId = derivedVersionId.ToString("D"),
             expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+            expectedContentSha256 = Sha256(Encoding.UTF8.GetBytes(derivedContent)),
         };
-        var adopted = await host.CallAsync(host.McpAWrite, "adopt_native_note_result", adoptArgs);
+        var staleContentHash = await host.CallAsync(host.McpAWrite,
+            "adopt_note_result", new
+            {
+                noteId,
+                requestId = Guid.NewGuid().ToString("D"),
+                artifactId = artifact.ArtifactId.ToString("D"),
+                versionId = derivedVersionId.ToString("D"),
+                expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+                expectedContentSha256 = new string('0', 64),
+            });
+        Assert.True(staleContentHash.IsError);
+        Assert.Equal(409, staleContentHash.Payload.GetProperty("code").GetInt32());
+        var adopted = await host.CallAsync(host.McpAWrite, "adopt_note_result", adoptArgs);
         Assert.False(adopted.IsError, adopted.Payload.GetRawText());
         var adoptedData = adopted.Payload.GetProperty("data");
-        Assert.Equal("adopt_native_note_result",
+        Assert.Equal("adopt_note_result",
             adoptedData.GetProperty("receipt").GetProperty("operation").GetString());
         Assert.False(adoptedData.GetProperty("receipt").GetProperty("replayed").GetBoolean());
         Assert.Equal(derivedVersionId,
@@ -1990,14 +2025,14 @@ public sealed class NativeNoteMcpRealDbTests
                 .GetProperty("headVersionId").GetGuid());
         Assert.False(adoptedData.GetProperty("result").GetProperty("hasConflict").GetBoolean());
 
-        var adoptedReplay = await host.CallAsync(host.McpAWrite, "adopt_native_note_result",
+        var adoptedReplay = await host.CallAsync(host.McpAWrite, "adopt_note_result",
             adoptArgs);
         Assert.False(adoptedReplay.IsError, adoptedReplay.Payload.GetRawText());
         Assert.True(adoptedReplay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
         Assert.Equal(derivedVersionId, adoptedReplay.Payload.GetProperty("data")
             .GetProperty("result").GetProperty("artifact").GetProperty("headVersionId").GetGuid());
-        var adoptConflict = await host.CallAsync(host.McpAWrite, "adopt_native_note_result",
+        var adoptConflict = await host.CallAsync(host.McpAWrite, "adopt_note_result",
             new
             {
                 noteId,
@@ -2005,6 +2040,7 @@ public sealed class NativeNoteMcpRealDbTests
                 artifactId = artifact.ArtifactId.ToString("D"),
                 versionId = Guid.NewGuid().ToString("D"),
                 expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+                expectedContentSha256 = new string('0', 64),
             });
         Assert.True(adoptConflict.IsError);
         Assert.Equal(409, adoptConflict.Payload.GetProperty("code").GetInt32());
@@ -2019,12 +2055,12 @@ public sealed class NativeNoteMcpRealDbTests
             expectedRevision = dismissTarget.Revision.ToString("D"),
         };
         var dismissed = await host.CallAsync(host.McpAWrite,
-            "dismiss_native_note_suggestion", dismissArgs);
+            "dismiss_note_suggestion", dismissArgs);
         Assert.False(dismissed.IsError, dismissed.Payload.GetRawText());
         Assert.Equal("Dismissed", dismissed.Payload.GetProperty("data").GetProperty("result")
             .GetProperty("status").GetString());
         var dismissedReplay = await host.CallAsync(host.McpAWrite,
-            "dismiss_native_note_suggestion", dismissArgs);
+            "dismiss_note_suggestion", dismissArgs);
         Assert.True(dismissedReplay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
 
@@ -2038,21 +2074,21 @@ public sealed class NativeNoteMcpRealDbTests
             expectedRevision = confirmTarget.Revision.ToString("D"),
         };
         var confirmed = await host.CallAsync(host.McpAWrite,
-            "confirm_native_note_suggestion", confirmArgs);
+            "confirm_note_suggestion", confirmArgs);
         Assert.False(confirmed.IsError, confirmed.Payload.GetRawText());
         var confirmedResult = confirmed.Payload.GetProperty("data").GetProperty("result");
         Assert.Equal("Confirmed", confirmedResult.GetProperty("status").GetString());
         var taskId = confirmedResult.GetProperty("taskId").GetGuid();
         Assert.NotEqual(Guid.Empty, taskId);
         var confirmedReplay = await host.CallAsync(host.McpAWrite,
-            "confirm_native_note_suggestion", confirmArgs);
+            "confirm_note_suggestion", confirmArgs);
         Assert.True(confirmedReplay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
         Assert.Equal(taskId, confirmedReplay.Payload.GetProperty("data")
             .GetProperty("result").GetProperty("taskId").GetGuid());
 
         var ownerBCannotConfirm = await host.CallAsync(host.McpBWrite,
-            "confirm_native_note_suggestion", new
+            "confirm_note_suggestion", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -2062,7 +2098,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(ownerBCannotConfirm.IsError);
         Assert.Equal(404, ownerBCannotConfirm.Payload.GetProperty("code").GetInt32());
 
-        var suggestions = await host.CallAsync(host.McpARead, "get_native_note_suggestions",
+        var suggestions = await host.CallAsync(host.McpARead, "list_note_suggestions",
             new { noteId });
         Assert.False(suggestions.IsError);
         Assert.Equal(2, suggestions.Payload.GetProperty("data").GetProperty("result")
@@ -2205,7 +2241,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal("Uploaded", secondState.GetProperty("phase").GetString());
         Assert.False(secondState.GetProperty("hasConflict").GetBoolean());
 
-        var promoted = await host.CallAsync(host.McpAWrite, "promote_native_note_version", new
+        var promoted = await host.CallAsync(host.McpAWrite, "promote_note_version", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -2229,7 +2265,7 @@ public sealed class NativeNoteMcpRealDbTests
             .Single(item => item.GetProperty("versionId").GetGuid() == second.Request.VersionId)
             .GetProperty("phase").GetString());
 
-        var staleRecycle = await host.CallAsync(host.McpAWrite, "delete_native_note", new
+        var staleRecycle = await host.CallAsync(host.McpAWrite, "delete_note", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -2238,7 +2274,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.True(staleRecycle.IsError);
         Assert.Equal(409, staleRecycle.Payload.GetProperty("code").GetInt32());
 
-        var recycled = await host.CallAsync(host.McpAWrite, "delete_native_note", new
+        var recycled = await host.CallAsync(host.McpAWrite, "delete_note", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
@@ -2264,12 +2300,13 @@ public sealed class NativeNoteMcpRealDbTests
             new { noteId });
         var revision = versions.Payload.GetProperty("data").GetProperty("revision").GetGuid();
         var blockedStart = await host.CallAsync(host.McpAWrite,
-            "start_native_note_processing", new
+            "process_note", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
                 versionId = fixture.Request.VersionId.ToString("D"),
                 expectedRevision = revision.ToString("D"),
+                recordingScope = "all_recordings",
             });
         Assert.True(blockedStart.IsError, blockedStart.Payload.GetRawText());
         Assert.Equal(409, blockedStart.Payload.GetProperty("code").GetInt32());
@@ -2282,12 +2319,13 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = Guid.NewGuid().ToString("D"),
             versionId = fixture.Request.VersionId.ToString("D"),
             expectedRevision = revision.ToString("D"),
+            recordingScope = "all_recordings",
         };
-        var started = await host.CallAsync(host.McpAWrite, "start_native_note_processing",
+        var started = await host.CallAsync(host.McpAWrite, "process_note",
             startArgs);
         Assert.False(started.IsError, started.Payload.GetRawText());
         var startedData = started.Payload.GetProperty("data");
-        Assert.Equal("start_native_note_processing",
+        Assert.Equal("process_note",
             startedData.GetProperty("receipt").GetProperty("operation").GetString());
         Assert.False(startedData.GetProperty("receipt").GetProperty("replayed").GetBoolean());
         var startedStatus = startedData.GetProperty("result");
@@ -2300,7 +2338,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.NotEqual(Guid.Empty, startedOrganizationRevision);
 
         var startedReplay = await host.CallAsync(host.McpAWrite,
-            "start_native_note_processing", startArgs);
+            "process_note", startArgs);
         Assert.False(startedReplay.IsError, startedReplay.Payload.GetRawText());
         Assert.True(startedReplay.Payload.GetProperty("data").GetProperty("receipt")
             .GetProperty("replayed").GetBoolean());
@@ -2310,6 +2348,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.False(task.Blocked);
         Assert.NotEmpty(task.Steps);
         var failedKey = task.Steps[0].Key;
+        var failedSelector = NativeNoteMcpService.MapProcessingItemKey("organization", failedKey);
         var taskId = task.Request.TaskId;
         var updated = await host.DerivedStore.UpdateTaskAsync(host.UserA, taskId, state =>
         {
@@ -2338,13 +2377,13 @@ public sealed class NativeNoteMcpRealDbTests
             confirmed = true,
         };
         var staleRetry = await host.CallAsync(host.McpAWrite,
-            "retry_native_note_processing", new
+            "retry_note_processing", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
                 versionId = fixture.Request.VersionId.ToString("D"),
                 expectedRevision = startedOrganizationRevision.ToString("D"),
-                stepKeys = new[] { failedKey },
+                stepKeys = new[] { failedSelector },
                 consent = retryConsent,
                 acknowledgePossibleDuplicateCharge = true,
             });
@@ -2354,7 +2393,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(updated.Revision, afterStale.Revision);
 
         var currentProcessing = await host.CallAsync(host.McpARead,
-            "get_native_note_processing", new
+            "get_note_processing", new
             {
                 noteId,
                 versionId = fixture.Request.VersionId.ToString("D"),
@@ -2370,15 +2409,15 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = Guid.NewGuid().ToString("D"),
             versionId = fixture.Request.VersionId.ToString("D"),
             expectedRevision = currentRevision.ToString("D"),
-            stepKeys = new[] { failedKey },
+            stepKeys = new[] { failedSelector },
             consent = retryConsent,
             acknowledgePossibleDuplicateCharge = true,
         };
-        var retried = await host.CallAsync(host.McpAWrite, "retry_native_note_processing",
+        var retried = await host.CallAsync(host.McpAWrite, "retry_note_processing",
             retryArgs);
         Assert.False(retried.IsError, retried.Payload.GetRawText());
         var retriedData = retried.Payload.GetProperty("data");
-        Assert.Equal("retry_native_note_processing",
+        Assert.Equal("retry_note_processing",
             retriedData.GetProperty("receipt").GetProperty("operation").GetString());
         Assert.False(retriedData.GetProperty("receipt").GetProperty("replayed").GetBoolean());
         var retriedProcessing = retriedData.GetProperty("result").GetProperty("processing");
@@ -2391,7 +2430,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.DoesNotContain("attemptId", retriedData.GetRawText(), StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("stepId", retriedData.GetRawText(), StringComparison.OrdinalIgnoreCase);
 
-        var replay = await host.CallAsync(host.McpAWrite, "retry_native_note_processing",
+        var replay = await host.CallAsync(host.McpAWrite, "retry_note_processing",
             retryArgs);
         Assert.False(replay.IsError, replay.Payload.GetRawText());
         Assert.True(replay.Payload.GetProperty("data").GetProperty("receipt")
@@ -2642,6 +2681,16 @@ public sealed class NativeNoteMcpRealDbTests
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
 
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
+
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
@@ -2684,6 +2733,16 @@ public sealed class NativeNoteMcpRealDbTests
             DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
 
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
@@ -2740,6 +2799,16 @@ public sealed class NativeNoteMcpRealDbTests
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
 
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
+
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
@@ -2795,6 +2864,16 @@ public sealed class NativeNoteMcpRealDbTests
             DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
 
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
@@ -2991,7 +3070,7 @@ public sealed class NativeNoteMcpRealDbTests
 
         public async Task<JsonElement> ReadNoteAsync(HttpClient mcp, Guid noteId)
         {
-            var call = await CallAsync(mcp, "get_native_note", new { noteId });
+            var call = await CallAsync(mcp, "get_note", new { noteId });
             Assert.False(call.IsError, call.Payload.GetRawText());
             return call.Payload;
         }

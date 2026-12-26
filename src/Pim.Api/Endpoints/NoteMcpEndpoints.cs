@@ -16,7 +16,7 @@ namespace Pim.Api.Endpoints;
 /// MCP-verified JWT and only exposes the current account's notes; the MCP write-token scope
 /// additionally binds each tool to exactly one of these mutations.
 /// </summary>
-public static class NoteMcpEndpoints
+public static partial class NoteMcpEndpoints
 {
     private const string GroupRoute = "/api/v1/native-notes/mcp";
     private const long MaxPackageRequestBytes = 96L * 1024 * 1024;
@@ -24,48 +24,55 @@ public static class NoteMcpEndpoints
     public static IEndpointRouteBuilder MapNoteMcpEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup(GroupRoute).RequireAuthorization()
-            .WithTags("Native notes MCP");
+            .WithTags("Native notes MCP")
+            .ExcludeFromDescription()
+            .WithMetadata(new ApiExplorerSettingsAttribute { IgnoreApi = true });
+
+        MapToolEndpoints(group);
 
         group.MapGet("/notes", async (string? status, int? offset, int? limit,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpPageDto>.Ok(
                 await service.ListAsync(status, offset ?? 0, limit ?? 20, ct))))
-            .Produces<ApiResponse<NativeNoteMcpPageDto>>().Produces(400).Produces(401);
+            .Produces<ApiResponse<NativeNoteMcpPageDto>>().Produces(400).Produces(401)
+            .ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}", async (Guid noteId, bool? includeResults,
             int? versionLimit, NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpDetailDto>.Ok(
-                await service.GetAsync(noteId, includeResults ?? true, versionLimit ?? 20, ct))))
+                await service.GetAsync(noteId, includeResults ?? true,
+                    versionLimit ?? 20, ct))))
             .Produces<ApiResponse<NativeNoteMcpDetailDto>>().Produces(400).Produces(401)
-            .Produces<ApiResponse<string>>(404);
+            .Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}/versions", async (Guid noteId, int? limit,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpVersionsDto>.Ok(
                 await service.GetVersionsAsync(noteId, limit ?? 50, ct))))
             .Produces<ApiResponse<NativeNoteMcpVersionsDto>>().Produces(400).Produces(401)
-            .Produces<ApiResponse<string>>(404);
+            .Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}/results", async (Guid noteId,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpResultsDto>.Ok(
                 await service.GetResultsAsync(noteId, ct))))
             .Produces<ApiResponse<NativeNoteMcpResultsDto>>().Produces(401)
-            .Produces<ApiResponse<string>>(404);
+            .Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}/processing", async (Guid noteId, Guid? versionId,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>.Ok(
                 await service.GetProcessingAsync(noteId, versionId, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>>()
-            .Produces(401).Produces<ApiResponse<string>>(404);
+            .Produces(401).Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}/operations/{requestId:guid}", async (Guid noteId,
             Guid requestId, NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpOperationStatusDto>.Ok(
                 await service.GetOperationAsync(noteId, requestId, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationStatusDto>>()
-            .Produces(400).Produces(401).Produces<ApiResponse<string>>(404);
+            .Produces(400).Produces(401).Produces<ApiResponse<string>>(404)
+            .ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}/suggestions", async (Guid noteId,
             NoteTaskSuggestionStatusDto? status, NativeNoteMcpService service,
@@ -75,12 +82,13 @@ public static class NoteMcpEndpoints
             var list = await suggestions.ListAsync(noteId, status, ct);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>>.Ok(
                 new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>(
-                    service.ReadReceipt("get_native_note_suggestions", noteId, snapshot.Revision,
+                    service.ReadReceipt("list_note_suggestions", noteId, snapshot.Revision,
                         "已读取笔记任务与日程建议"),
                     MapSuggestions(list))));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>>>()
-            .Produces(400).Produces(401).Produces<ApiResponse<string>>(404);
+            .Produces(400).Produces(401).Produces<ApiResponse<string>>(404)
+            .ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}/package", async (Guid noteId, Guid? versionId,
             HttpContext context, NativeNoteMcpService service, CancellationToken ct) =>
@@ -128,7 +136,8 @@ public static class NoteMcpEndpoints
             }
         })
             .Produces<Stream>(200, "application/zip").Produces(401)
-            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409)
+            .ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/package", async (Guid noteId,
             NativeNoteMcpPackageRequest request, NativeNoteMcpService service,
@@ -137,7 +146,8 @@ public static class NoteMcpEndpoints
                 await service.UploadPackageAsync(noteId, request, ct))))
             .WithMetadata(new RequestSizeLimitAttribute(MaxPackageRequestBytes))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpPackageUploadDto>>>()
-            .Produces(400).Produces(401).Produces(409).Produces(413);
+            .Produces(400).Produces(401).Produces(409).Produces(413)
+            .ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/promote", async (Guid noteId,
             NativeNoteMcpPromoteRequest request, NativeNoteMcpService service,
@@ -145,7 +155,7 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpVersionMutationDto>>.Ok(
                 await service.PromoteAsync(noteId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpVersionMutationDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/cancel-upload", async (Guid noteId,
             NativeNoteMcpCancelUploadRequest request, NativeNoteMcpService service,
@@ -153,7 +163,7 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpCancelUploadDto>>.Ok(
                 await service.CancelUploadAsync(noteId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpCancelUploadDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/recycle", async (Guid noteId,
             NativeNoteMcpRecycleRequest request, NativeNoteMcpService service,
@@ -161,7 +171,7 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>>.Ok(
                 await service.RecycleAsync(noteId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/restore", async (Guid noteId,
             NativeNoteMcpRecycleRequest request, NativeNoteMcpService service,
@@ -169,7 +179,7 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>>.Ok(
                 await service.RestoreAsync(noteId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/processing/start", async (Guid noteId,
             NativeNoteMcpProcessingStartRequest request, NativeNoteMcpService service,
@@ -177,7 +187,8 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>.Ok(
                 await service.StartProcessingAsync(noteId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(503);
+            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(503)
+            .ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/processing/retry", async (Guid noteId,
             NativeNoteMcpProcessingRetryRequest request, NativeNoteMcpService service,
@@ -185,7 +196,7 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpRetryDto>>.Ok(
                 await service.RetryProcessingAsync(noteId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpRetryDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/results/{artifactId:guid}/adopt", async (
             Guid noteId, Guid artifactId, NativeNoteMcpAdoptRequest request,
@@ -193,7 +204,7 @@ public static class NoteMcpEndpoints
             Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>>.Ok(
                 await service.AdoptResultAsync(noteId, artifactId, request, ct))))
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/suggestions/extractions", async (Guid noteId,
             NativeNoteMcpSuggestionExtractionRequest request, ICurrentUserService user,
@@ -205,7 +216,7 @@ public static class NoteMcpEndpoints
                 owner,
                 request.RequestId,
                 noteId,
-                "extract_native_note_suggestions",
+                "generate_note_suggestions",
                 new
                 {
                     noteId,
@@ -237,8 +248,8 @@ public static class NoteMcpEndpoints
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionExtractionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
-                                "extract_native_note_suggestions", request.RequestId),
-                            "extract_native_note_suggestions",
+                                "generate_note_suggestions", request.RequestId),
+                            "generate_note_suggestions",
                             noteId,
                             note.Revision,
                             "applied",
@@ -251,7 +262,8 @@ public static class NoteMcpEndpoints
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionExtractionDto>>.Ok(result));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionExtractionDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(503);
+            .Produces(400).Produces(401).Produces(404).Produces(409).Produces(503)
+            .ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/suggestions/{suggestionId:guid}/confirm", async (
             Guid noteId, Guid suggestionId, NativeNoteMcpSuggestionConfirmRequest request,
@@ -264,7 +276,7 @@ public static class NoteMcpEndpoints
                 owner,
                 request.RequestId,
                 noteId,
-                "confirm_native_note_suggestion",
+                "confirm_note_suggestion",
                 new { noteId, suggestionId, request.ExpectedRevision },
                 async lockedCt =>
                 {
@@ -281,8 +293,8 @@ public static class NoteMcpEndpoints
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
-                                "confirm_native_note_suggestion", request.RequestId),
-                            "confirm_native_note_suggestion",
+                                "confirm_note_suggestion", request.RequestId),
+                            "confirm_note_suggestion",
                             noteId,
                             note.Revision,
                             "applied",
@@ -295,7 +307,7 @@ public static class NoteMcpEndpoints
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>>.Ok(result));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         group.MapPost("/notes/{noteId:guid}/suggestions/{suggestionId:guid}/dismiss", async (
             Guid noteId, Guid suggestionId, NativeNoteMcpSuggestionDismissRequest request,
@@ -308,7 +320,7 @@ public static class NoteMcpEndpoints
                 owner,
                 request.RequestId,
                 noteId,
-                "dismiss_native_note_suggestion",
+                "dismiss_note_suggestion",
                 new { noteId, suggestionId, request.ExpectedRevision },
                 async lockedCt =>
                 {
@@ -324,8 +336,8 @@ public static class NoteMcpEndpoints
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
-                                "dismiss_native_note_suggestion", request.RequestId),
-                            "dismiss_native_note_suggestion",
+                                "dismiss_note_suggestion", request.RequestId),
+                            "dismiss_note_suggestion",
                             noteId,
                             note.Revision,
                             "applied",
@@ -338,7 +350,7 @@ public static class NoteMcpEndpoints
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>>.Ok(result));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>>>()
-            .Produces(400).Produces(401).Produces(404).Produces(409);
+            .Produces(400).Produces(401).Produces(404).Produces(409).ExcludeFromDescription();
 
         return endpoints;
     }
@@ -349,6 +361,16 @@ public static class NoteMcpEndpoints
     internal static NativeNoteMcpSuggestionListDto MapSuggestions(
         NoteTaskSuggestionListDto list)
         => new(list.Total, list.Items.Select(MapSuggestion).ToArray());
+
+    internal static NativeNoteMcpToolSuggestionListDto MapToolSuggestions(
+        NoteTaskSuggestionListDto list, int descriptionOffset = 0,
+        int descriptionLimit = 2_000)
+    {
+        if (descriptionOffset < 0 || descriptionLimit is < 1 or > 10_000)
+            throw new DomainException(40001, "建议说明分页范围无效");
+        return new(list.Total, list.Items.Select(item =>
+            MapToolSuggestion(item, descriptionOffset, descriptionLimit)).ToArray());
+    }
 
     internal static NativeNoteMcpSuggestionDto MapSuggestion(NoteTaskSuggestionDto suggestion)
         => new(
@@ -373,6 +395,49 @@ public static class NoteMcpEndpoints
             suggestion.ConfirmedAt,
             suggestion.DismissedAt);
 
+    internal static NativeNoteMcpToolSuggestionDto MapToolSuggestion(
+        NoteTaskSuggestionDto suggestion, int descriptionOffset = 0,
+        int descriptionLimit = 2_000)
+    {
+        var description = suggestion.Description;
+        var start = description is null ? 0 : Math.Min(descriptionOffset, description.Length);
+        if (description is not null && start > 0 && start < description.Length &&
+            char.IsLowSurrogate(description[start]) && char.IsHighSurrogate(description[start - 1]))
+            start--;
+        var end = description is null
+            ? 0
+            : (int)Math.Min(description.Length, (long)start + descriptionLimit);
+        if (description is not null && end < description.Length && end > start &&
+            char.IsHighSurrogate(description[end - 1]) && char.IsLowSurrogate(description[end]))
+            end++;
+        return new(
+            suggestion.Id,
+            suggestion.Ordinal,
+            suggestion.VersionId,
+            suggestion.Title,
+            suggestion.Kind.ToString(),
+            description is null ? null : description[start..end],
+            suggestion.Priority,
+            suggestion.Due,
+            suggestion.Start,
+            suggestion.End,
+            suggestion.TimeZoneId,
+            suggestion.TaskBookId,
+            suggestion.CalendarId,
+            suggestion.Status.ToString(),
+            suggestion.Revision,
+            suggestion.TaskId,
+            suggestion.EventId,
+            suggestion.CreatedAt,
+            suggestion.UpdatedAt,
+            suggestion.ConfirmedAt,
+            suggestion.DismissedAt,
+            start,
+            description?.Length ?? 0,
+            description is not null && end < description.Length,
+            description is not null && end < description.Length ? end : null);
+    }
+
     internal static NativeNoteMcpSuggestionExtractionDto MapExtraction(
         NoteTaskSuggestionExtractionDto extraction)
         => new(
@@ -380,11 +445,59 @@ public static class NoteMcpEndpoints
             extraction.AttemptCount,
             extraction.SuggestionCount,
             extraction.ErrorCode,
-            extraction.ErrorMessage,
+            NoteErrorSanitizer.SanitizeOperationMessage(extraction.ErrorMessage, 40901),
             extraction.CreatedAt,
             extraction.UpdatedAt,
             extraction.StartedAt,
             extraction.FinishedAt);
+
+    internal static NativeNoteMcpToolSuggestionExtractionDto MapToolExtraction(
+        NoteTaskSuggestionExtractionDto extraction)
+        => new(
+            extraction.VersionId,
+            extraction.Status.ToString(),
+            extraction.AttemptCount,
+            extraction.SuggestionCount,
+            extraction.ErrorCode,
+            NoteErrorSanitizer.SanitizeOperationMessage(extraction.ErrorMessage, 40901),
+            extraction.CreatedAt,
+            extraction.UpdatedAt,
+            extraction.StartedAt,
+            extraction.FinishedAt);
+
+    private static async Task<NativeNoteMcpRecommendationStatusDto> GetRecommendationStatusAsync(
+        Guid noteId, NoteTaskSuggestionService suggestions, CancellationToken ct,
+        int offset, int limit, int descriptionOffset, int descriptionLimit)
+    {
+        var rawList = await suggestions.ListForMcpAsync(noteId, null, ct, offset, limit);
+        var list = MapToolSuggestions(rawList, descriptionOffset, descriptionLimit);
+        var counts = await suggestions.CountForMcpAsync(noteId, ct);
+        var extractions = await suggestions.ListExtractionsAsync(noteId, ct);
+        var latest = extractions.FirstOrDefault();
+        var state = latest?.Status switch
+        {
+            NoteTaskSuggestionExtractionStatusDto.Queued => "queued",
+            NoteTaskSuggestionExtractionStatusDto.Running => "running",
+            NoteTaskSuggestionExtractionStatusDto.Succeeded => "succeeded",
+            NoteTaskSuggestionExtractionStatusDto.Failed when list.Total > 0 => "partial",
+            NoteTaskSuggestionExtractionStatusDto.Failed => "needs_action",
+            _ when list.Total > 0 => "succeeded",
+            _ => "idle",
+        };
+        return new NativeNoteMcpRecommendationStatusDto(
+            state,
+            latest?.VersionId,
+            counts.TaskCount,
+            counts.EventCount,
+            latest?.ErrorCode,
+            latest is null ? null : NoteErrorSanitizer.SanitizeOperationMessage(
+                latest.ErrorMessage, 40901),
+            list.Items,
+            rawList.Total,
+            offset,
+            offset + list.Items.Count < rawList.Total,
+            offset + list.Items.Count < rawList.Total ? offset + list.Items.Count : null);
+    }
 
     private static async Task<string> HashStreamAsync(FileStream stream, CancellationToken ct)
     {
