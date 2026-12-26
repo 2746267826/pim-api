@@ -26,8 +26,17 @@ export type ExtractionIntentState =
 
 export type ConfirmIntentState =
   | { kind: 'none' }
-  | { kind: 'ready'; value: { requestId: string; revision: string } }
+  | { kind: 'ready'; value: SuggestionResolutionIntent }
   | { kind: 'blocked'; message: string }
+
+export type SuggestionResolutionAction = 'Create' | 'CreateSeparate' | 'LinkExisting' | 'Recreate'
+export type SuggestionResolutionIntent = {
+  requestId: string
+  revision: string
+  action: SuggestionResolutionAction
+  targetId?: string
+  previousTargetId?: string
+}
 
 export function loadExtractionIntent(
   userId: string,
@@ -113,10 +122,30 @@ export function loadConfirmIntent(
     const raw = window.localStorage.getItem(confirmIntentScope(userId, serverBinding, suggestionId))
     if (!raw) return { kind: 'none' }
     const value: unknown = JSON.parse(raw)
+    const action = isRecord(value) && value.action === undefined ? 'Create' :
+      isRecord(value) && isResolutionAction(value.action) ? value.action : null
+    const rawTargetId = isRecord(value) ? value.targetId : undefined
+    const rawPreviousTargetId = isRecord(value) ? value.previousTargetId : undefined
+    const targetId = isUuid(rawTargetId) ? rawTargetId : undefined
+    const previousTargetId = isUuid(rawPreviousTargetId) ? rawPreviousTargetId : undefined
+    const targetMatchesAction = action === 'LinkExisting'
+      ? targetId !== undefined && rawPreviousTargetId === undefined
+      : action === 'Recreate'
+        ? rawTargetId === undefined && previousTargetId !== undefined
+        : rawTargetId === undefined && rawPreviousTargetId === undefined
     if (isRecord(value) && value.expectedUserId === userId && value.suggestionId === suggestionId &&
-        isUuid(value.revision) && isUuid(value.requestId)) {
+        isUuid(value.revision) && isUuid(value.requestId) && action !== null && targetMatchesAction) {
       if (value.revision === expectedRevision) {
-        return { kind: 'ready', value: { requestId: value.requestId, revision: value.revision } }
+        return {
+          kind: 'ready',
+          value: {
+            requestId: value.requestId,
+            revision: value.revision,
+            action,
+            ...(action === 'LinkExisting' && targetId !== undefined ? { targetId } : {}),
+            ...(action === 'Recreate' && previousTargetId !== undefined ? { previousTargetId } : {}),
+          },
+        }
       }
       return {
         kind: 'blocked',
@@ -141,12 +170,26 @@ export function saveConfirmIntent(
   suggestionId: string,
   revision: string,
   requestId: string,
+  action: SuggestionResolutionAction = 'Create',
+  targetId?: string,
+  previousTargetId?: string,
 ): string | null {
+  const targetMatchesAction = action === 'LinkExisting'
+    ? isUuid(targetId) && previousTargetId === undefined
+    : action === 'Recreate'
+      ? targetId === undefined && isUuid(previousTargetId)
+      : targetId === undefined && previousTargetId === undefined
+  if (!isResolutionAction(action) || !targetMatchesAction) {
+    return '本机冻结的操作内容无效，已停止发送请求。'
+  }
   return save(confirmIntentScope(userId, serverBinding, suggestionId), {
     expectedUserId: userId,
     suggestionId,
     revision,
     requestId,
+    action,
+    ...(targetId ? { targetId } : {}),
+    ...(previousTargetId ? { previousTargetId } : {}),
   }, '本机无法保存冻结的确认请求标识，已停止创建任务或日程。')
 }
 
@@ -202,6 +245,8 @@ const SHA256 = /^[0-9a-f]{64}$/i
 const isRecord = (value: unknown): value is UnknownRecord =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isUuid = (value: unknown): value is string => typeof value === 'string' && UUID.test(value)
+const isResolutionAction = (value: unknown): value is SuggestionResolutionAction =>
+  value === 'Create' || value === 'CreateSeparate' || value === 'LinkExisting' || value === 'Recreate'
 const hasControlCharacters = (value: string) =>
   [...value].some((character) => {
     const code = character.charCodeAt(0)

@@ -96,7 +96,10 @@ public sealed class NoteTaskSuggestionEntity : IUserOwnedEntity
     [Column("confirm_request_id")] public Guid? ConfirmRequestId { get; set; }
     [Column("task_id")] public Guid? TaskId { get; set; }
     [Column("event_id")] public Guid? EventId { get; set; }
+    [Column("stable_item_key"), MaxLength(64)] public string? StableItemKey { get; set; }
+    [Column("source_reference"), MaxLength(2_000)] public string? SourceReference { get; set; }
     [Column("item_fingerprint"), MaxLength(64)] public string? ItemFingerprint { get; set; }
+    [Column("resolution"), MaxLength(32)] public string? Resolution { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("confirmed_at")] public DateTimeOffset? ConfirmedAt { get; set; }
@@ -104,4 +107,24 @@ public sealed class NoteTaskSuggestionEntity : IUserOwnedEntity
 
     [ForeignKey(nameof(ExtractionId))]
     public NoteTaskSuggestionExtractionEntity? Extraction { get; set; }
+
+    public ICollection<NoteTaskSuggestionLinkEntity> Links { get; set; } = new List<NoteTaskSuggestionLinkEntity>();
+}
+
+[Table("note_task_suggestion_links")]
+public sealed class NoteTaskSuggestionLinkEntity : IUserOwnedEntity
+{
+    [Key][Column("id")] public Guid Id { get; set; } = Guid.NewGuid();
+    [Column("user_id")] public Guid UserId { get; set; }
+    [Column("note_id")] public Guid NoteId { get; set; }
+    [Column("suggestion_id")] public Guid SuggestionId { get; set; }
+    [Column("kind"), MaxLength(32)] public string Kind { get; set; } = NoteTaskSuggestionKinds.Task;
+    [Column("target_id")] public Guid TargetId { get; set; }
+    [Column("resolution"), MaxLength(32)] public string Resolution { get; set; } = "Created";
+    [Column("is_current")] public bool IsCurrent { get; set; } = true;
+    [Column("linked_at")] public DateTimeOffset LinkedAt { get; set; } = DateTimeOffset.UtcNow;
+    [Column("replaced_at")] public DateTimeOffset? ReplacedAt { get; set; }
+
+    [ForeignKey(nameof(SuggestionId))]
+    public NoteTaskSuggestionEntity? Suggestion { get; set; }
 }

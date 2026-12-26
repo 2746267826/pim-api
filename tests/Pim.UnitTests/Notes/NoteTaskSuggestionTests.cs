@@ -10,6 +10,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
@@ -963,6 +964,389 @@ public sealed class NoteTaskSuggestionTests
         Assert.Equal(NoteTaskSuggestionStatusDto.Dismissed, dismissed.Status);
         Assert.Null(dismissed.TaskId);
         Assert.Equal(0, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task StableSourceReferenceCarriesConfirmedObjectAndReadsItsCurrentState()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_stable_identity");
+        var first = await harness.ImportRecommendationAsync("先写测试", "明天先补测试");
+        var confirmed = await harness.Service.ConfirmAsync(
+            first.Id, new(Guid.NewGuid(), first.Revision), default);
+        var taskId = confirmed.TaskId!.Value;
+        var storedTask = await harness.AdminDb.Set<TaskEntity>().SingleAsync(x => x.Id == taskId);
+        storedTask.Title = "人工维护后的任务标题";
+        storedTask.Status = TaskStatuses.Completed;
+        storedTask.CompletedAt = DateTimeOffset.Parse("2026-12-26T03:00:00Z");
+        await harness.AdminDb.SaveChangesAsync();
+
+        harness.AdvanceSourceVersion();
+        var linkedVersion = await harness.ImportRecommendationAsync(
+            "措辞变化后的任务", "明天先补测试");
+
+        var linked = (await harness.Service.ListAsync(harness.Source.NoteId, null, default))
+            .Items.Single(x => x.Id == linkedVersion.Id);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Confirmed, linked.Status);
+        Assert.Equal(taskId, linked.TaskId);
+        Assert.Equal("明天先补测试", linked.SourceReference);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Completed, linked.LinkedObject?.State);
+        Assert.Equal("人工维护后的任务标题", linked.LinkedObject?.Title);
+        Assert.Equal("Created", linked.Resolution);
+        Assert.Contains(linked.LinkHistory!, x => x.IsCurrent && x.TargetId == taskId);
+        Assert.Single(linked.LinkHistory!);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task StableSourceReferenceUsesSameIdentityAcrossCompleteRecordAndIndependentAnalysis()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_cross_artifact_identity");
+        var original = await harness.ImportRecommendationAsync(
+            "先写测试", "明天先补测试", artifactKind: NoteDerivedArtifactKind.CompleteRecord);
+        var stableItemKey = Assert.IsType<string>(original.StableItemKey);
+        var confirmed = await harness.Service.ConfirmAsync(
+            original.Id, new(Guid.NewGuid(), original.Revision), default);
+        var completeRecordArtifactId = harness.Source.ArtifactId;
+
+        harness.Source.ArtifactId = Guid.NewGuid();
+        harness.Source.ArtifactVersionId = Guid.NewGuid();
+        harness.Source.GenerationTaskId = Guid.NewGuid();
+        var analysis = await harness.ImportRecommendationAsync(
+            "先写测试", "明天先补测试",
+            artifactKind: NoteDerivedArtifactKind.IndependentAnalysis);
+
+        Assert.NotEqual(completeRecordArtifactId, harness.Source.ArtifactId);
+        Assert.Equal(stableItemKey, analysis.StableItemKey);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Confirmed, analysis.Status);
+        Assert.Equal(confirmed.TaskId, analysis.TaskId);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task StableEventSourceReferenceUsesSameIdentityAcrossCompleteRecordAndIndependentAnalysis()
+    {
+        await using var harness = await Harness.CreateAsync(
+            "test_note_task_suggestion_cross_artifact_event_identity");
+        var start = DateTimeOffset.UtcNow.AddDays(2);
+        var end = start.AddHours(1);
+        var original = await harness.ImportRecommendationAsync(
+            "机器学习答疑",
+            "明天先补测试",
+            kind: NoteTaskSuggestionKindDto.Event,
+            start: start,
+            end: end,
+            timeZoneId: "UTC",
+            artifactKind: NoteDerivedArtifactKind.CompleteRecord);
+        var stableItemKey = Assert.IsType<string>(original.StableItemKey);
+        var confirmed = await harness.Service.ConfirmAsync(
+            original.Id, new(Guid.NewGuid(), original.Revision), default);
+        var completeRecordArtifactId = harness.Source.ArtifactId;
+
+        harness.Source.ArtifactId = Guid.NewGuid();
+        harness.Source.ArtifactVersionId = Guid.NewGuid();
+        harness.Source.GenerationTaskId = Guid.NewGuid();
+        var analysis = await harness.ImportRecommendationAsync(
+            "机器学习专题答疑",
+            "明天先补测试",
+            kind: NoteTaskSuggestionKindDto.Event,
+            start: start,
+            end: end,
+            timeZoneId: "UTC",
+            artifactKind: NoteDerivedArtifactKind.IndependentAnalysis);
+
+        Assert.NotEqual(completeRecordArtifactId, harness.Source.ArtifactId);
+        Assert.Equal(stableItemKey, analysis.StableItemKey);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Confirmed, analysis.Status);
+        Assert.Equal(confirmed.EventId, analysis.EventId);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Active, analysis.LinkedObject?.State);
+        Assert.Equal(1, await harness.AdminDb.Set<EventEntity>().CountAsync());
+    }
+
+    [Fact]
+    public void StableItemKeyIsScopedToNoteAndSuggestionKind()
+    {
+        var noteId = Guid.NewGuid();
+        const string sourceReference = "明天先补测试";
+        var taskKey = NoteTaskSuggestionService.StableItemKeyFor(
+            noteId, NoteTaskSuggestionKinds.Task, sourceReference);
+
+        Assert.NotEqual(taskKey, NoteTaskSuggestionService.StableItemKeyFor(
+            noteId, NoteTaskSuggestionKinds.Event, sourceReference));
+        Assert.NotEqual(taskKey, NoteTaskSuggestionService.StableItemKeyFor(
+            Guid.NewGuid(), NoteTaskSuggestionKinds.Task, sourceReference));
+    }
+
+    [SkippableFact]
+    public async Task StableItemLinkHistorySpansVersionsAndTracksTheLatestExplicitChoice()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_history");
+        var first = await harness.ImportRecommendationAsync("先写测试", "明天先补测试");
+        var original = await harness.Service.ConfirmAsync(
+            first.Id, new(Guid.NewGuid(), first.Revision), default);
+
+        harness.AdvanceSourceVersion();
+        var changedRecommendation = await harness.ImportRecommendationAsync(
+            "调整后的测试任务",
+            "明天先补测试",
+            DateTimeOffset.Parse("2026-11-05T01:00:00Z"));
+        Assert.Equal(NoteTaskSuggestionStatusDto.Draft, changedRecommendation.Status);
+        Assert.Single(changedRecommendation.PossibleDuplicates!);
+
+        var separate = await harness.Service.ConfirmAsync(
+            changedRecommendation.Id,
+            new(Guid.NewGuid(), changedRecommendation.Revision, CreateSeparate: true),
+            default);
+
+        Assert.NotEqual(original.TaskId, separate.TaskId);
+        Assert.Equal(2, separate.LinkHistory!.Count);
+        Assert.Contains(separate.LinkHistory, link =>
+            link.TargetId == original.TaskId && !link.IsCurrent && link.ReplacedAt is not null);
+        Assert.Contains(separate.LinkHistory, link =>
+            link.TargetId == separate.TaskId && link.IsCurrent);
+        Assert.Single(separate.LinkHistory, link => link.IsCurrent);
+    }
+
+    [SkippableFact]
+    public async Task DismissalPropagatesAcrossStableIdentityAndRestoreShowsItAgain()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_restore");
+        var first = await harness.ImportRecommendationAsync("先写测试", "明天先补测试");
+        await harness.Service.DismissAsync(first.Id, new(first.Revision), default);
+
+        harness.AdvanceSourceVersion();
+        var imported = await harness.ImportRecommendationAsync(
+            "再次识别的待办", "明天先补测试");
+        var ignored = (await harness.Service.ListAsync(harness.Source.NoteId, null, default))
+            .Items.Single(x => x.Id == imported.Id);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Dismissed, ignored.Status);
+
+        var restored = await harness.Service.RestoreAsync(
+            ignored.Id, new(ignored.Revision), default);
+        Assert.Equal(NoteTaskSuggestionStatusDto.Draft, restored.Status);
+        Assert.Equal(0, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task LinkingExistingCreatesNoObjectAndExplicitSeparateCreateBypassesDuplicateGuard()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_existing");
+        var originalSuggestion = await harness.CreateSuggestionAsync();
+        var existing = await harness.Service.ConfirmAsync(
+            originalSuggestion.Id,
+            new(Guid.NewGuid(), originalSuggestion.Revision), default);
+
+        harness.AdvanceSourceVersion();
+        var recommendation = await harness.CreateSuggestionAsync();
+        var linked = await harness.Service.LinkExistingAsync(recommendation.Id,
+            new(Guid.NewGuid(), recommendation.Revision, existing.TaskId!.Value), default);
+        Assert.Equal(existing.TaskId, linked.TaskId);
+        Assert.Equal("Linked", linked.Resolution);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Active, linked.LinkedObject?.State);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+
+        harness.AdvanceSourceVersion();
+        var separate = await harness.CreateSuggestionAsync();
+        var newTask = await harness.Service.ConfirmAsync(separate.Id,
+            new(Guid.NewGuid(), separate.Revision, CreateSeparate: true), default);
+        Assert.NotEqual(existing.TaskId, newTask.TaskId);
+        Assert.Equal(2, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task ConcurrentConfirmOfSameStableItemCreatesOnlyOneObject()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_stable_race");
+        var first = await harness.ImportRecommendationAsync("先写测试", "明天先补测试");
+        harness.AdvanceSourceVersion();
+        var second = await harness.ImportRecommendationAsync(
+            "措辞略有变化", "明天先补测试");
+        await using var secondDb = harness.NewContext();
+        var secondService = harness.NewService(secondDb);
+
+        async Task<Exception?> Confirm(Func<Task<NoteTaskSuggestionDto>> action)
+        {
+            try
+            {
+                await action();
+                return null;
+            }
+            catch (Exception error)
+            {
+                return error;
+            }
+        }
+
+        var outcomes = await Task.WhenAll(
+            Confirm(() => harness.Service.ConfirmAsync(
+                first.Id, new(Guid.NewGuid(), first.Revision), default)),
+            Confirm(() => secondService.ConfirmAsync(
+                second.Id, new(Guid.NewGuid(), second.Revision), default)));
+
+        Assert.Single(outcomes, outcome => outcome is null);
+        var duplicate = Assert.IsType<DomainException>(Assert.Single(outcomes, outcome => outcome is not null));
+        Assert.Equal(40901, duplicate.ErrorCode);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task ChangedTimingShowsCurrentHistoricalObjectAndCanLinkWithoutCreatingAnother()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_possible_duplicate");
+        var originalSuggestion = await harness.ImportRecommendationAsync(
+            "先写测试", "明天先补测试");
+        var original = await harness.Service.ConfirmAsync(
+            originalSuggestion.Id, new(Guid.NewGuid(), originalSuggestion.Revision), default);
+        var originalTask = await harness.AdminDb.Set<TaskEntity>()
+            .SingleAsync(x => x.Id == original.TaskId);
+        originalTask.Title = "人工更新后的测试任务";
+        originalTask.Due = DateTimeOffset.Parse("2026-11-04T08:00:00Z");
+        await harness.AdminDb.SaveChangesAsync();
+
+        harness.AdvanceSourceVersion();
+        var recommendation = await harness.ImportRecommendationAsync(
+            title: "更新日期后的测试任务",
+            due: DateTimeOffset.Parse("2026-11-05T08:00:00Z"),
+            sourceReference: "明天先补测试");
+
+        Assert.Equal(NoteTaskSuggestionStatusDto.Draft, recommendation.Status);
+        var candidate = Assert.Single(recommendation.PossibleDuplicates!);
+        Assert.Equal(original.TaskId, candidate.TargetId);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Active, candidate.LinkedObject.State);
+        Assert.Equal("人工更新后的测试任务", candidate.LinkedObject.Title);
+        Assert.Equal(originalTask.Due, candidate.LinkedObject.Due);
+
+        var implicitCreate = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.ConfirmAsync(recommendation.Id,
+                new(Guid.NewGuid(), recommendation.Revision), default));
+        Assert.Equal(40901, implicitCreate.ErrorCode);
+        Assert.Contains("明确选择另建", implicitCreate.Message);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+
+        var linked = await harness.Service.LinkExistingAsync(recommendation.Id,
+            new(Guid.NewGuid(), recommendation.Revision, candidate.TargetId), default);
+
+        Assert.Equal(original.TaskId, linked.TaskId);
+        Assert.Equal("Linked", linked.Resolution);
+        Assert.Empty(linked.PossibleDuplicates!);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task RepeatedSourceQuoteIsDisplayedButDoesNotCreateStableIdentity()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_ambiguous_source");
+        harness.Source.ContentMarkdown = "明天先补测试。\n\n明天先补测试。";
+        harness.Source.ContentSha256 = NoteTaskSuggestionService.Hash(harness.Source.ContentMarkdown);
+        harness.Source.SourceReferenceCorpus = harness.Source.ContentMarkdown;
+
+        var suggestion = await harness.ImportRecommendationAsync(
+            "先写测试", "明天先补测试");
+
+        Assert.Equal("明天先补测试", suggestion.SourceReference);
+        Assert.Null(suggestion.StableItemKey);
+    }
+
+    [SkippableFact]
+    public async Task OverlappingSourceQuoteDoesNotCreateStableIdentity()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_overlapping_source");
+        harness.Source.SourceReferenceCorpus = "aaa";
+
+        var suggestion = await harness.ImportRecommendationAsync("核对重叠引用", "aa");
+
+        Assert.Equal("aa", suggestion.SourceReference);
+        Assert.Null(suggestion.StableItemKey);
+    }
+
+    [SkippableFact]
+    public async Task AmbiguousSourceReferenceStillImportsAndRequiresExplicitResolution()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_ambiguous_resolution");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。\n\n明天先补测试。";
+        var first = await harness.ImportRecommendationAsync("先写测试", "明天先补测试。");
+        Assert.Null(first.StableItemKey);
+
+        var created = await harness.Service.ConfirmAsync(
+            first.Id, new(Guid.NewGuid(), first.Revision), default);
+        Assert.NotNull(created.TaskId);
+
+        harness.AdvanceSourceVersion();
+        var second = await harness.ImportRecommendationAsync("先写测试", "明天先补测试。");
+        Assert.Null(second.StableItemKey);
+        var candidate = Assert.Single(second.PossibleDuplicates!);
+        Assert.Equal(created.TaskId, candidate.TargetId);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.ConfirmAsync(second.Id, new(Guid.NewGuid(), second.Revision), default));
+        Assert.Equal(40901, error.ErrorCode);
+        Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task ConcurrentImportOfSameDerivedVersionCreatesOneExtractionAndSuggestion()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_import_race");
+        harness.Source.Recommendations =
+        [new("Task", "先写测试", "测试说明", 5,
+            "2026-11-02T01:00:00Z", null, null, null, "明天先补测试。")];
+        harness.Source.ModelProfileId = harness.Profile.Id;
+        harness.Source.ModelRevision = harness.Profile.Revision;
+        harness.Source.ModelEndpoint = harness.Profile.BaseUrl;
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
+        await using var secondDb = harness.NewContext();
+        var secondService = harness.NewService(secondDb);
+        var request = new ImportNoteTaskSuggestionRecommendationsRequest(
+            harness.Owner, harness.Source.NoteId, harness.Source.ArtifactId,
+            harness.Source.ArtifactVersionId, harness.Source.ContentSha256);
+
+        var results = await Task.WhenAll(
+            harness.Service.ImportDerivedRecommendationsAsync(request, default),
+            secondService.ImportDerivedRecommendationsAsync(request, default));
+
+        Assert.All(results, result => Assert.Single(result.Items, x =>
+            x.VersionId == harness.Source.ArtifactVersionId));
+        Assert.Single(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>()
+            .Where(x => x.PromptVersion == "note-derived-recommendations-v1").ToListAsync());
+        Assert.Single(await harness.AdminDb.Set<NoteTaskSuggestionEntity>()
+            .Where(x => x.ArtifactVersionId == harness.Source.ArtifactVersionId).ToListAsync());
+    }
+
+    [SkippableFact]
+    public async Task LegacyMarkdownVersionCannotBeImportedAsEmptyStructuredRecommendations()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_legacy_markdown");
+        harness.Source.Recommendations = null;
+        var request = new ImportNoteTaskSuggestionRecommendationsRequest(
+            harness.Owner, harness.Source.NoteId, harness.Source.ArtifactId,
+            harness.Source.ArtifactVersionId, harness.Source.ContentSha256);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.ImportDerivedRecommendationsAsync(request, default));
+
+        Assert.Equal(40901, error.ErrorCode);
+        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().ToListAsync());
+        Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionEntity>().ToListAsync());
+    }
+
+    [SkippableFact]
+    public async Task RecreatingDeletedLinkedObjectKeepsItsHistoricalAssociation()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_recreate");
+        var suggestion = await harness.CreateSuggestionAsync();
+        var original = await harness.Service.ConfirmAsync(
+            suggestion.Id, new(Guid.NewGuid(), suggestion.Revision), default);
+        await harness.DeleteTaskAsync(original.TaskId!.Value);
+
+        var deleted = await harness.Service.GetAsync(suggestion.Id, default);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Deleted, deleted.LinkedObject?.State);
+        var replacement = await harness.Service.CreateReplacementAsync(
+            suggestion.Id, new(Guid.NewGuid(), deleted.Revision), default);
+
+        Assert.NotEqual(original.TaskId, replacement.TaskId);
+        Assert.Equal(NoteTaskSuggestionObjectStateDto.Active, replacement.LinkedObject?.State);
+        Assert.Contains(replacement.LinkHistory!, x => !x.IsCurrent && x.TargetId == original.TaskId);
+        Assert.Contains(replacement.LinkHistory!, x => x.IsCurrent && x.TargetId == replacement.TaskId);
+        Assert.Equal(2, await harness.AdminDb.Set<TaskEntity>().IgnoreQueryFilters().CountAsync());
     }
 
     [SkippableFact]
@@ -2014,7 +2398,7 @@ public sealed class NoteTaskSuggestionTests
     {
         var drafts = NoteTaskSuggestionPrompt.Parse("""
             {"suggestions":[
-              {"kind":"Task","title":"写测试","description":null,"priority":9,"due":"2026-11-20T09:00:00+08:00"},
+            {"kind":"Task","title":"写测试","description":null,"priority":9,"due":"2026-11-20T09:00:00+08:00"},
               {"kind":"Event","title":"答疑","description":null,"priority":5,"due":null,
                "start":"2026-11-21T19:00:00+08:00","end":"2026-11-21T20:00:00+08:00",
                "timeZoneId":"Asia/Shanghai"}
@@ -2387,6 +2771,38 @@ public sealed class NoteTaskSuggestionTests
             return await Service.GetAsync(stored.Id, default);
         }
 
+        public async Task<NoteTaskSuggestionDto> ImportRecommendationAsync(
+            string title,
+            string? sourceReference,
+            DateTimeOffset? due = null,
+            NoteTaskSuggestionKindDto kind = NoteTaskSuggestionKindDto.Task,
+            DateTimeOffset? start = null,
+            DateTimeOffset? end = null,
+            string? timeZoneId = null,
+            NoteDerivedArtifactKind artifactKind = NoteDerivedArtifactKind.CompleteRecord)
+        {
+            Source.Recommendations =
+            [new(
+                kind.ToString(),
+                title,
+                "测试说明",
+                5,
+                kind == NoteTaskSuggestionKindDto.Task
+                    ? (due ?? DateTimeOffset.Parse("2026-11-02T01:00:00Z")).ToString("O") : null,
+                kind == NoteTaskSuggestionKindDto.Event ? start?.ToString("O") : null,
+                kind == NoteTaskSuggestionKindDto.Event ? end?.ToString("O") : null,
+                kind == NoteTaskSuggestionKindDto.Event ? timeZoneId : null,
+                sourceReference)];
+            Source.SourceReferenceCorpus = "明天先补测试。";
+            Source.ModelProfileId = Profile.Id;
+            Source.ModelRevision = Profile.Revision;
+            Source.ModelEndpoint = Profile.BaseUrl;
+            Source.ArtifactKind = artifactKind;
+            var result = await Service.ImportDerivedRecommendationsAsync(new(
+                Owner, Source.NoteId, Source.ArtifactId, Source.ArtifactVersionId, Source.ContentSha256), default);
+            return Assert.Single(result.Items.Where(x => x.VersionId == Source.ArtifactVersionId));
+        }
+
         public async Task WaitForJobClaimAsync(Guid extractionId, CancellationToken ct)
         {
             var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
@@ -2522,6 +2938,12 @@ public sealed class NoteTaskSuggestionTests
         public string InputSha256 { get; set; } = "";
         public string ManifestSha256 { get; set; } = "";
         public Guid? GenerationTaskId { get; set; }
+        public NoteDerivedArtifactKind ArtifactKind { get; set; } = NoteDerivedArtifactKind.CompleteRecord;
+        public Guid? ModelProfileId { get; set; }
+        public Guid? ModelRevision { get; set; }
+        public string? ModelEndpoint { get; set; }
+        public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; } = [];
+        public string SourceReferenceCorpus { get; set; } = "明天先补测试。";
         public int ReadCount { get; private set; }
         public Func<Task>? BeforeReturn { get; set; }
 
@@ -2537,7 +2959,15 @@ public sealed class NoteTaskSuggestionTests
                 ContentSha256,
                 InputSha256,
                 ManifestSha256,
-                GenerationTaskId);
+                GenerationTaskId)
+            {
+                ArtifactKind = ArtifactKind,
+                ModelProfileId = ModelProfileId,
+                ModelRevision = ModelRevision,
+                ModelEndpoint = ModelEndpoint,
+                Recommendations = Recommendations,
+                SourceReferenceCorpus = SourceReferenceCorpus
+            };
         }
     }
 

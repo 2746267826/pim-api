@@ -8386,6 +8386,16 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
 
+                    b.Property<string>("StableItemKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("stable_item_key");
+
+                    b.Property<string>("SourceReference")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("source_reference");
+
                     b.Property<Guid>("ExtractionId")
                         .HasColumnType("uuid")
                         .HasColumnName("extraction_id");
@@ -8419,6 +8429,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsConcurrencyToken()
                         .HasColumnType("uuid")
                         .HasColumnName("revision");
+
+                    b.Property<string>("Resolution")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("resolution");
 
                     b.Property<string>("SourceContentSha256")
                         .IsRequired()
@@ -8481,15 +8496,13 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("EventId")
-                        .IsUnique()
-                        .HasFilter("\"event_id\" IS NOT NULL");
+                    b.HasIndex("EventId");
 
                     b.HasIndex("ExtractionId");
 
-                    b.HasIndex("TaskId")
-                        .IsUnique()
-                        .HasFilter("\"task_id\" IS NOT NULL");
+                    b.HasIndex("TaskId");
+
+                    b.HasIndex("UserId", "NoteId", "StableItemKey", "CreatedAt");
 
                     b.HasIndex("UserId", "ConfirmRequestId")
                         .IsUnique()
@@ -8506,6 +8519,64 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.HasIndex("UserId", "NoteId", "Status", "UpdatedAt");
 
                     b.ToTable("note_task_suggestions");
+                });
+
+            modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionLinkEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("IsCurrent")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_current");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("kind");
+
+                    b.Property<DateTimeOffset>("LinkedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("linked_at");
+
+                    b.Property<Guid>("NoteId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_id");
+
+                    b.Property<DateTimeOffset?>("ReplacedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("replaced_at");
+
+                    b.Property<string>("Resolution")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("resolution");
+
+                    b.Property<Guid>("SuggestionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("suggestion_id");
+
+                    b.Property<Guid>("TargetId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("target_id");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SuggestionId")
+                        .IsUnique()
+                        .HasFilter("\"is_current\" = TRUE");
+
+                    b.HasIndex("UserId", "NoteId", "TargetId");
+
+                    b.ToTable("note_task_suggestion_links");
                 });
 
             modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionExtractionEntity", b =>
@@ -11017,6 +11088,19 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Extraction");
+
+                    b.Navigation("Links");
+                });
+
+            modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionLinkEntity", b =>
+                {
+                    b.HasOne("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionEntity", "Suggestion")
+                        .WithMany("Links")
+                        .HasForeignKey("SuggestionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Suggestion");
                 });
 
             modelBuilder.Entity("Pim.Module.PcTracker.Entities.ActivityCategoryRuleEntity", b =>

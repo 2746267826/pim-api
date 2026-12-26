@@ -41,6 +41,9 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         var unauthorized = await anonymous.PostAsJsonAsync(
             NoteTaskSuggestionEndpointPaths.Root + "/extractions", new { });
         Assert.Equal(HttpStatusCode.Unauthorized, unauthorized.StatusCode);
+        var unauthorizedImport = await anonymous.PostAsJsonAsync(
+            NoteTaskSuggestionEndpointPaths.ImportDerivedRecommendations, new { });
+        Assert.Equal(HttpStatusCode.Unauthorized, unauthorizedImport.StatusCode);
 
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(factory, "task-suggestion-http");
         using var client = AuthRegistrationTestHost.Authed(factory, session.AccessToken);
@@ -88,19 +91,39 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         Assert.True(create.GetProperty("responses").TryGetProperty("503", out _));
         Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/confirm", out _));
         Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/dismiss", out _));
+        Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/restore", out _));
+        Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/link-existing", out _));
+        Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/recreate", out _));
+        Assert.True(paths.TryGetProperty(
+            NoteTaskSuggestionEndpointPaths.ImportDerivedRecommendations, out var importPath));
+        Assert.True(importPath.TryGetProperty("post", out var importOperation));
+        Assert.True(importOperation.TryGetProperty("requestBody", out _));
 
         var schemas = document.RootElement.GetProperty("components").GetProperty("schemas");
         Assert.True(schemas.TryGetProperty(nameof(StartNoteTaskSuggestionExtractionRequest), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionExtractionDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionKindDto), out _));
+        Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionObjectStateDto), out _));
+        Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDuplicateCandidateDto), out _));
+        Assert.True(schemas.TryGetProperty(nameof(ImportNoteTaskSuggestionRecommendationsRequest), out _));
+        Assert.True(schemas.TryGetProperty(nameof(NoteDerivedTaskSuggestionDraft), out _));
         var suggestionSchema = schemas.GetProperty(nameof(NoteTaskSuggestionDto));
         foreach (var field in new[] { "kind", "start", "end", "timeZoneId", "eventId" })
             Assert.True(suggestionSchema.GetProperty("properties").TryGetProperty(field, out _));
+        Assert.True(suggestionSchema.GetProperty("properties")
+            .TryGetProperty("possibleDuplicates", out _));
         var updateProperties = schemas.GetProperty(nameof(UpdateNoteTaskSuggestionRequest))
             .GetProperty("properties");
         foreach (var field in new[] { "start", "end", "timeZoneId" })
             Assert.True(updateProperties.TryGetProperty(field, out _));
+        var recommendationProperties = schemas.GetProperty(nameof(NoteDerivedTaskSuggestionDraft))
+            .GetProperty("properties");
+        foreach (var field in new[]
+                 { "kind", "title", "description", "priority", "due", "start",
+                     "end", "timeZoneId", "sourceReference" })
+            Assert.True(recommendationProperties.TryGetProperty(field, out _));
+        Assert.False(recommendationProperties.TryGetProperty("stableItemKey", out _));
     }
 
     [SkippableFact]
