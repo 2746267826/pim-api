@@ -112,6 +112,24 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        StorageUsageBreakdown: {
+            /** Format: int64 */
+            fileBytes: number;
+            /** Format: int64 */
+            legacyNoteBytes: number;
+            /** Format: int64 */
+            noteBytes: number;
+            /** Format: int64 */
+            otherBytes: number;
+            /** Format: int64 */
+            recycledBytes: number;
+            /** Format: int64 */
+            shareBytes: number;
+            /** Format: int64 */
+            sharedBytes: number;
+            /** Format: int64 */
+            transferBytes: number;
+        };
         StringApiResponse: {
             /** Format: int32 */
             code: number;

@@ -451,6 +451,54 @@
         ],
         "type": "object"
       },
+      "StorageUsageBreakdown": {
+        "additionalProperties": false,
+        "properties": {
+          "fileBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "legacyNoteBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "noteBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "otherBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recycledBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "shareBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sharedBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "transferBytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "fileBytes",
+          "legacyNoteBytes",
+          "noteBytes",
+          "otherBytes",
+          "recycledBytes",
+          "shareBytes",
+          "sharedBytes",
+          "transferBytes"
+        ],
+        "type": "object"
+      },
       "StringApiResponse": {
         "additionalProperties": false,
         "properties": {
