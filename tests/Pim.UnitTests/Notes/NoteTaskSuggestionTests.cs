@@ -1194,7 +1194,7 @@ public sealed class NoteTaskSuggestionTests
             secondService.ImportDerivedRecommendationsAsync(request, default));
 
         Assert.All(results, result => Assert.Single(result.Items, x =>
-            x.ArtifactVersionId == harness.Source.ArtifactVersionId));
+            x.VersionId == harness.Source.ArtifactVersionId));
         Assert.Single(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>()
             .Where(x => x.PromptVersion == "note-derived-recommendations-v1").ToListAsync());
         Assert.Single(await harness.AdminDb.Set<NoteTaskSuggestionEntity>()
@@ -2689,7 +2689,7 @@ public sealed class NoteTaskSuggestionTests
             Source.ArtifactKind = NoteDerivedArtifactKind.CompleteRecord;
             var result = await Service.ImportDerivedRecommendationsAsync(new(
                 Owner, Source.NoteId, Source.ArtifactId, Source.ArtifactVersionId, Source.ContentSha256), default);
-            return Assert.Single(result.Items.Where(x => x.ArtifactVersionId == Source.ArtifactVersionId));
+            return Assert.Single(result.Items.Where(x => x.VersionId == Source.ArtifactVersionId));
         }
 
         public async Task WaitForJobClaimAsync(Guid extractionId, CancellationToken ct)

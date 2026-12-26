@@ -32,11 +32,12 @@ const taskSuggestions = vi.hoisted(() => ({
   update: vi.fn(), confirm: vi.fn(), dismiss: vi.fn(),
 }))
 const calendarApi = vi.hoisted(() => ({ list: vi.fn() }))
+const taskBookApi = vi.hoisted(() => ({ list: vi.fn() }))
 vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => auth }))
 vi.mock('./api', () => ({ noteDerivedApi: derived }))
 vi.mock('../api', () => ({ aiApi: assistant }))
 vi.mock('./note-task-suggestions/api', () => ({ noteTaskSuggestionsApi: taskSuggestions }))
-vi.mock('@/features/calendar/api', () => ({ calendarsApi: calendarApi }))
+vi.mock('@/features/calendar/api', () => ({ calendarsApi: calendarApi, taskBooksApi: taskBookApi }))
 
 const owner = auth.user.id
 const noteId = '22222222-2222-4222-8222-222222222222'
@@ -162,6 +163,7 @@ beforeEach(() => {
   assistant.asrRoutingAttempts.mockResolvedValue([])
   taskSuggestions.list.mockResolvedValue({ total: 0, items: [] })
   calendarApi.list.mockResolvedValue([])
+  taskBookApi.list.mockResolvedValue([])
 })
 afterEach(() => { cleanup(); client?.clear() })
 
