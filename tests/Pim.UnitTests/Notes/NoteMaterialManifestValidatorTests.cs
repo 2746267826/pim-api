@@ -91,6 +91,41 @@ public sealed class NoteMaterialManifestValidatorTests
     }
 
     [Fact]
+    public void AcceptsRecordingMarkersAtTheFinalSampleAndRejectsOutOfRangeOrDuplicateIds()
+    {
+        var recordingId = Guid.NewGuid();
+        var markerId = Guid.NewGuid().ToString("D");
+        var recording = new NoteSegmentSampleLimitFixture.Recording(recordingId, 1,
+            [new NoteSegmentSampleLimitFixture.Chunk(1, 1, 16_000)],
+            [new { id = markerId, offsetSamples = 16_000, text = "结论", createdAtMillis = 10L, updatedAtMillis = 10L }]);
+        var request = NoteSegmentSampleLimitFixture.Create(recording);
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Contains(files, file => file.Kind == "RecordingManifest" && file.RecordingId == recordingId.ToString("D"));
+
+        var tooLate = recording with
+        {
+            Markers = [new { id = markerId, offsetSamples = 16_001, text = "越界", createdAtMillis = 10L, updatedAtMillis = 10L }],
+        };
+        var offsetError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(NoteSegmentSampleLimitFixture.Create(tooLate), Options));
+        Assert.Equal(40001, offsetError.ErrorCode);
+
+        var duplicate = recording with
+        {
+            Markers =
+            [
+                new { id = markerId, offsetSamples = 100, text = "甲", createdAtMillis = 10L, updatedAtMillis = 10L },
+                new { id = markerId, offsetSamples = 200, text = "乙", createdAtMillis = 11L, updatedAtMillis = 11L },
+            ],
+        };
+        var duplicateError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(NoteSegmentSampleLimitFixture.Create(duplicate), Options));
+        Assert.Equal(40001, duplicateError.ErrorCode);
+    }
+
+    [Fact]
     public void AcceptsCanonicalInkStylesIdsAndDefaults()
     {
         var strokeId = Guid.NewGuid().ToString("D");
@@ -117,6 +152,93 @@ public sealed class NoteMaterialManifestValidatorTests
         var files = NoteMaterialManifestValidator.Validate(request, Options);
 
         Assert.Equal(3, files.Count);
+    }
+
+    [Fact]
+    public void AcceptsPhotoOriginalAndDisplayWidthAsPairedMaterialFiles()
+    {
+        var current = new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(),
+            new string('a', 64), DisplayWidth: 1280);
+        var original = current with
+        {
+            OriginalAssetId = Guid.NewGuid(),
+            OriginalMimeType = "image/jpeg",
+            OriginalSha256 = new string('b', 64),
+        };
+        var request = BuildPhotoRequest(original);
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Contains(files, file => file.Kind == "Photo" && file.BlockId == original.BlockId.ToString("D"));
+        Assert.Contains(files, file => file.Kind == "PhotoOriginal" &&
+            file.Path == $"originals/{original.OriginalAssetId:D}.jpg" &&
+            file.Sha256 == original.OriginalSha256 && file.BlockId == original.BlockId.ToString("D"));
+    }
+
+    [Theory]
+    [InlineData(79)]
+    [InlineData(2049)]
+    public void RejectsPhotoDisplayWidthOutsideTheSupportedRange(int displayWidth)
+    {
+        var request = BuildPhotoRequest(new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(),
+            new string('a', 64), DisplayWidth: displayWidth));
+
+        var error = Assert.Throws<DomainException>(() => NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("照片显示宽度无效", error.Message);
+    }
+
+    [Fact]
+    public void AcceptsCopiedPhotoBlocksThatShareOnePhotoAndOriginalFile()
+    {
+        var first = new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64),
+            OriginalAssetId: Guid.NewGuid(), OriginalMimeType: "image/png", OriginalSha256: new string('b', 64));
+        var second = first with { BlockId = Guid.NewGuid() };
+        var request = BuildPhotoRequest(first, second);
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(4, files.Count);
+        Assert.Contains(files, file => file.Kind == "Photo" && file.BlockId is null);
+        Assert.Contains(files, file => file.Kind == "PhotoOriginal" && file.BlockId is null);
+    }
+
+    [Fact]
+    public void RejectsPhotoBlocksThatReuseAnAssetIdWithDifferentHashes()
+    {
+        var first = new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64));
+        var second = first with { BlockId = Guid.NewGuid(), Sha256 = new string('b', 64) };
+        var request = BuildPhotoRequest(first, second);
+
+        var error = Assert.Throws<DomainException>(() => NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("原稿包含重复附件路径", error.Message);
+    }
+
+    [Fact]
+    public void RejectsPhotoOriginalWhenItsManifestFileIsMissing()
+    {
+        var photo = new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64),
+            OriginalAssetId: Guid.NewGuid(), OriginalMimeType: "image/webp", OriginalSha256: new string('b', 64));
+        var request = BuildPhotoRequest(photo, includeOriginalFiles: false);
+
+        var error = Assert.Throws<DomainException>(() => NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+    }
+
+    [Fact]
+    public void RejectsIncompletePhotoOriginalMetadata()
+    {
+        var photo = new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64),
+            OriginalAssetId: Guid.NewGuid());
+        var request = BuildPhotoRequest(photo);
+
+        var error = Assert.Throws<DomainException>(() => NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
     }
 
     public static IEnumerable<object[]> InvalidInk()
@@ -457,4 +579,107 @@ public sealed class NoteMaterialManifestValidatorTests
         }, Json);
         return new(versionId, noteId, null, inputJson, manifestJson, true);
     }
+
+    private static BeginNoteMaterialUploadRequest BuildPhotoRequest(
+        PhotoDescriptor photo, bool includeOriginalFiles = true) => BuildPhotoRequest(new[] { photo }, includeOriginalFiles);
+
+    private static BeginNoteMaterialUploadRequest BuildPhotoRequest(
+        params PhotoDescriptor[] photos) => BuildPhotoRequest(photos, includeOriginalFiles: true);
+
+    private static BeginNoteMaterialUploadRequest BuildPhotoRequest(
+        IReadOnlyList<PhotoDescriptor> photos, bool includeOriginalFiles)
+    {
+        var versionId = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var noteBlocks = photos.Select(photo =>
+        {
+            var block = new Dictionary<string, object?>
+            {
+                ["id"] = photo.BlockId.ToString("D"),
+                ["kind"] = "photo",
+                ["assetId"] = photo.AssetId.ToString("D"),
+                ["mimeType"] = "image/png",
+                ["sha256"] = photo.Sha256,
+            };
+            if (photo.DisplayWidth is { } displayWidth) block["displayWidth"] = displayWidth;
+            if (photo.OriginalAssetId is { } originalAssetId)
+                block["originalAssetId"] = originalAssetId.ToString("D");
+            if (photo.OriginalMimeType is { } originalMimeType) block["originalMimeType"] = originalMimeType;
+            if (photo.OriginalSha256 is { } originalSha256) block["originalSha256"] = originalSha256;
+            return block;
+        }).ToArray();
+        var noteJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1,
+            id = noteId.ToString("D"),
+            title = "validator",
+            revision = 1,
+            createdAtMillis = 1,
+            blocks = noteBlocks,
+        }, Json);
+        var inputJson = $"{{\"schemaVersion\":1,\"id\":\"{versionId:D}\",\"createdAtMillis\":1,\"note\":{noteJson},\"recordings\":[]}}";
+        var markdown = string.Join("\n\n", photos.Select(photo =>
+            $"![照片](assets/{photo.AssetId:D}.png)"));
+        var noteBytes = Encoding.UTF8.GetByteCount(noteJson);
+        var markdownBytes = Encoding.UTF8.GetByteCount(markdown);
+        var photoFiles = new Dictionary<string, (string Kind, string Sha256, string? BlockId)>();
+        foreach (var photo in photos)
+        {
+            AddPhotoFile(photoFiles, $"assets/{photo.AssetId:D}.png", "Photo",
+                photo.Sha256, photo.BlockId.ToString("D"));
+            if (includeOriginalFiles && photo.OriginalAssetId is { } originalAssetId &&
+                photo.OriginalMimeType is { } originalMimeType && photo.OriginalSha256 is { } originalSha256)
+            {
+                var extension = originalMimeType switch
+                {
+                    "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                    _ => "unknown",
+                };
+                AddPhotoFile(photoFiles, $"originals/{originalAssetId:D}.{extension}", "PhotoOriginal",
+                    originalSha256, photo.BlockId.ToString("D"));
+            }
+        }
+        var files = new List<object>
+        {
+            new { path = "note.json", kind = "Document",
+                sha256 = NoteMaterialManifestValidator.Hash(noteJson), sizeBytes = noteBytes },
+            new { path = "document.md", kind = "Markdown",
+                sha256 = NoteMaterialManifestValidator.Hash(markdown), sizeBytes = markdownBytes },
+        };
+        files.AddRange(photoFiles.Select(file => (object)new
+        {
+            path = file.Key, kind = file.Value.Kind, sha256 = file.Value.Sha256, sizeBytes = 128,
+            blockId = file.Value.BlockId,
+        }));
+        var manifestJson = JsonSerializer.Serialize(new
+        {
+            schemaVersion = 1,
+            versionId = versionId.ToString("D"),
+            noteId = noteId.ToString("D"),
+            revision = 1,
+            inputSha256 = NoteMaterialManifestValidator.Hash(inputJson),
+            files,
+        }, Json);
+        return new(versionId, noteId, null, inputJson, manifestJson, true);
+    }
+
+    private static void AddPhotoFile(Dictionary<string, (string Kind, string Sha256, string? BlockId)> files,
+        string path, string kind, string sha256, string blockId)
+    {
+        if (!files.TryGetValue(path, out var previous))
+        {
+            files.Add(path, (kind, sha256, blockId));
+            return;
+        }
+        if (previous.Kind == kind && previous.Sha256 == sha256) files[path] = (kind, sha256, null);
+    }
+
+    private sealed record PhotoDescriptor(
+        Guid BlockId,
+        Guid AssetId,
+        string Sha256,
+        int? DisplayWidth = null,
+        Guid? OriginalAssetId = null,
+        string? OriginalMimeType = null,
+        string? OriginalSha256 = null);
 }

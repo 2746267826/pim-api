@@ -282,6 +282,68 @@ describe('native note material model', () => {
     })
   })
 
+  it('shares one Photo and PhotoOriginal manifest entry when a photo block is copied', async () => {
+    const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9, 8, 7])
+    const originalBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const originalAssetId = '77777777-7777-4777-8777-777777777777'
+    const firstId = '55555555-5555-4555-8555-555555555555'
+    const secondId = '66666666-6666-4666-8666-666666666666'
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '复制照片',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [firstId, secondId].map((id) => ({
+        id,
+        kind: 'photo' as const,
+        assetId,
+        mimeType: 'image/png' as const,
+        bytes: photoBytes.slice(),
+        originalAssetId,
+        originalMimeType: 'image/png' as const,
+        originalBytes: originalBytes.slice(),
+      })),
+    })
+
+    const manifest = JSON.parse(bundle.manifestJson) as {
+      files: Array<{ path: string; kind: string; blockId?: string }>
+    }
+    const photoFiles = bundle.files.filter((file) => file.kind === 'Photo')
+    const originalFiles = bundle.files.filter((file) => file.kind === 'PhotoOriginal')
+
+    expect(photoFiles).toHaveLength(1)
+    expect(originalFiles).toHaveLength(1)
+    expect(manifest.files.find((file) => file.kind === 'Photo')?.blockId).toBeUndefined()
+    expect(manifest.files.find((file) => file.kind === 'PhotoOriginal')?.blockId).toBeUndefined()
+  })
+
+  it('rejects a photo original larger than the server file limit before hashing it', async () => {
+    const oversizedOriginal = new Uint8Array(32 * 1024 * 1024 + 1)
+
+    await expect(buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '超大原图',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [{
+        id: '55555555-5555-4555-8555-555555555555',
+        kind: 'photo',
+        assetId,
+        mimeType: 'image/png',
+        bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]),
+        originalAssetId: '77777777-7777-4777-8777-777777777777',
+        originalMimeType: 'image/png',
+        originalBytes: oversizedOriginal,
+      }],
+    })).rejects.toThrow('照片原图不能超过 32 MiB')
+  })
+
   it('treats a legacy photo without placement as inline when reading and rewriting it', async () => {
     const photoBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 6, 5, 4])
     const bundle = await buildMaterialBundle({
@@ -668,7 +730,7 @@ describe('native note material model', () => {
     })
   })
 
-  it('rejects malformed D04 ink when loading a fixed material version', async () => {
+  it('keeps malformed ink local to its card and preserves its raw vector and preview', async () => {
     const bundle = await buildMaterialBundle({
       versionId,
       noteId,
@@ -701,7 +763,151 @@ describe('native note material model', () => {
     }
     material.inputJson = JSON.stringify(input)
 
-    expect(() => parseMaterialVersion(material)).toThrow('数量必须与笔画一致')
+    const parsed = parseMaterialVersion(material)
+    const ink = parsed.blocks.find((block) => block.kind === 'ink')
+    expect(ink).toMatchObject({ kind: 'ink', recoveryReadOnly: true })
+    if (!ink || ink.kind !== 'ink') throw new Error('expected an ink block')
+    const preview = bundle.files.find((file) => file.kind === 'InkPreview')!.bytes
+    const hydrated = await hydrateParsedPhotos(parsed, material, async () => preview)
+    const recovered = hydrated.find((block) => block.kind === 'ink')
+    expect(recovered).toMatchObject({
+      id: assetId,
+      kind: 'ink',
+      recoveryReadOnly: true,
+      bytes: preview,
+    })
+    if (!recovered || recovered.kind !== 'ink') throw new Error('expected a hydrated ink block')
+    expect(recovered.rawInkJson).toContain('strokeStyles')
+    expect(recovered.rawInkJson).toContain('"x":20')
+  })
+
+  it('rebuilds a broken ink preview from a valid original without blocking the note', async () => {
+    const vector = {
+      width: 320,
+      height: 240,
+      strokes: [{ color: '#b8373c', width: 2.5, points: [{ x: 10, y: 10 }] }],
+    }
+    const sourcePreview = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1])
+    const rebuiltPreview = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 2])
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '损坏预览恢复',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: '前文仍可编辑' },
+        { id: assetId, kind: 'ink', ink: vector, bytes: sourcePreview },
+        { id: '55555555-5555-4555-8555-555555555555', kind: 'markdown', text: '后文仍可编辑' },
+      ],
+    })
+    const material = asMaterialVersion(bundle)
+    const parsed = parseMaterialVersion(material)
+    const hydrated = await hydrateParsedPhotos(parsed, material, async () => new Uint8Array([0]), async () => rebuiltPreview)
+    const ink = hydrated.find((block) => block.kind === 'ink')
+    expect(ink).toMatchObject({
+      id: assetId,
+      kind: 'ink',
+      bytes: rebuiltPreview,
+      recoveryError: undefined,
+      previewNeedsSync: true,
+    })
+    expect(hydrated.map((block) => block.kind)).toEqual(['markdown', 'ink', 'markdown'])
+
+    const saved = await buildMaterialBundle({
+      versionId: '66666666-6666-4666-8666-666666666666',
+      noteId,
+      baseVersionId: versionId,
+      revision: 1,
+      title: '损坏预览恢复',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 30,
+      blocks: hydrated,
+      preservedFiles: parsed.manifestFiles,
+      preserveSourceFiles: false,
+      sourceInputJson: material.inputJson,
+    })
+    expect(saved.files.find((file) => file.kind === 'InkPreview')?.bytes).toEqual(rebuiltPreview)
+  })
+
+  it('keeps valid ink editable and preserves the remote preview when rebuilding fails', async () => {
+    const preview = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1])
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '预览重建重试',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [{
+        id: assetId,
+        kind: 'ink',
+        ink: { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 10 }] }] },
+        bytes: preview,
+      }],
+    })
+    const material = asMaterialVersion(bundle)
+    const parsed = parseMaterialVersion(material)
+    const hydrated = await hydrateParsedPhotos(
+      parsed,
+      material,
+      async () => new Uint8Array([0]),
+      async () => { throw new Error('画布不可用') },
+    )
+    expect(hydrated[0]).toMatchObject({
+      kind: 'ink',
+      recoveryStage: 'preview',
+      recoveryReadOnly: false,
+      recoveryError: '原稿阶段：已恢复；预览阶段：画布不可用',
+      bytes: new Uint8Array(),
+    })
+
+    const saved = await buildMaterialBundle({
+      versionId: '66666666-6666-4666-8666-666666666666',
+      noteId,
+      baseVersionId: versionId,
+      revision: 1,
+      title: '预览重建重试',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 30,
+      blocks: hydrated,
+      preservedFiles: parsed.manifestFiles,
+      preserveSourceFiles: false,
+      sourceInputJson: material.inputJson,
+    })
+    expect(saved.files.find((file) => file.kind === 'InkPreview')).toMatchObject({
+      sha256: parsed.manifestFiles.find((file) => file.kind === 'InkPreview')?.sha256,
+      sizeBytes: preview.length,
+      preserved: true,
+    })
+  })
+
+  it('deduplicates shared photo assets while preserving each body block identity', async () => {
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 7])
+    const firstId = '44444444-4444-4444-8444-444444444444'
+    const secondId = '55555555-5555-4555-8555-555555555555'
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '复制照片',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: firstId, kind: 'photo', assetId, mimeType: 'image/png', bytes },
+        { id: secondId, kind: 'photo', assetId, mimeType: 'image/png', bytes: bytes.slice() },
+      ],
+    })
+    const input = JSON.parse(bundle.inputJson) as { note: { blocks: Array<{ id: string; assetId: string }> } }
+    const photoFiles = bundle.files.filter((file) => file.kind === 'Photo')
+    expect(input.note.blocks.map((block) => block.id)).toEqual([firstId, secondId])
+    expect(input.note.blocks.map((block) => block.assetId)).toEqual([assetId, assetId])
+    expect(photoFiles).toHaveLength(1)
+    expect(photoFiles[0]).toMatchObject({ path: 'assets/' + assetId + '.png', blockId: undefined })
   })
 
   it('round-trips unknown block fields and preserves mixed recording and attachment descriptors on append', async () => {
@@ -1023,8 +1229,35 @@ describe('native note material model', () => {
 
     const ink = parsed.blocks.find((block) => block.kind === 'ink')!
     const badPath = { ...parsed, blocks: parsed.blocks.map((block) => block === ink ? { ...block, path: `${block.path}.bad` } : block) }
-    await expect(hydrateParsedPhotos(badPath, material, async (_versionId, index) => new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path))))).rejects.toThrow('路径不一致')
-    await expect(hydrateParsedPhotos(parsed, material, async (_versionId, index) => { const bytes = new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path))); if (manifest.files[index]!.kind === 'InkPreview') bytes[0] ^= 1; return bytes })).rejects.toThrow('预览图原字节摘要')
+    const recoveredBadPath = await hydrateParsedPhotos(
+      badPath,
+      material,
+      async (_versionId, index) => new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path))),
+      async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 8]),
+    )
+    expect(recoveredBadPath.find((block) => block.kind === 'ink')).toMatchObject({
+      kind: 'ink',
+      recoveryStage: 'original',
+      recoveryReadOnly: true,
+      recoveryError: expect.stringContaining('路径不一致'),
+    })
+
+    const recoveredBadPreview = await hydrateParsedPhotos(
+      parsed,
+      material,
+      async (_versionId, index) => {
+        const bytes = new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path)))
+        if (manifest.files[index]!.kind === 'InkPreview') bytes[0] ^= 1
+        return bytes
+      },
+      async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]),
+    )
+    expect(recoveredBadPreview.find((block) => block.kind === 'ink')).toMatchObject({
+      kind: 'ink',
+      previewNeedsSync: true,
+      recoveryReadOnly: false,
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]),
+    })
   })
 
   it('treats uppercase colors and stroke IDs as unchanged source and keeps the original preview path', async () => {

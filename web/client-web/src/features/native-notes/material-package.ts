@@ -133,7 +133,34 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
       }
       if (!hasImageSignature(bytes, raw.mimeType)) throw new Error(`照片文件签名与 MIME 不匹配：${path}`)
       expectedPaths.add(path)
-      const photo = { id: raw.id, kind: 'photo' as const, assetId: raw.assetId, mimeType: raw.mimeType, bytes, placement }
+      const hasOriginal = raw.originalAssetId !== undefined || raw.originalMimeType !== undefined ||
+        raw.originalSha256 !== undefined
+      let original: Pick<MaterialDraftBlock & { kind: 'photo' },
+        'originalAssetId' | 'originalMimeType' | 'originalSha256' | 'originalBytes'> = {}
+      if (hasOriginal) {
+        if (!isUuid(raw.originalAssetId) || typeof raw.originalMimeType !== 'string' ||
+            !isPhotoMime(raw.originalMimeType) || typeof raw.originalSha256 !== 'string' ||
+            !HASH_PATTERN.test(raw.originalSha256)) {
+          throw new Error('照片块的原图信息不完整或格式无效')
+        }
+        const originalPath = `originals/${raw.originalAssetId}.${photoExtension(raw.originalMimeType)}`
+        const originalBytes = requireEntry(entryMap, originalPath)
+        if (!originalBytes.length || originalBytes.length > MAX_PHOTO_BYTES ||
+            await sha256Hex(originalBytes) !== raw.originalSha256) {
+          throw new Error(`照片原图为空、超限或摘要不匹配：${originalPath}`)
+        }
+        if (!hasImageSignature(originalBytes, raw.originalMimeType)) {
+          throw new Error(`照片原图签名与 MIME 不匹配：${originalPath}`)
+        }
+        expectedPaths.add(originalPath)
+        original = {
+          originalAssetId: raw.originalAssetId,
+          originalMimeType: raw.originalMimeType,
+          originalSha256: raw.originalSha256,
+          originalBytes,
+        }
+      }
+      const photo = { id: raw.id, kind: 'photo' as const, assetId: raw.assetId, mimeType: raw.mimeType, bytes, placement, ...original }
       blocks.push(photo)
       if (placement === 'inline') rendered.push(`![照片](${path})`)
       continue
@@ -230,7 +257,7 @@ function inspectZip(bytes: Uint8Array): ZipEntryInfo[] {
       ? MAX_METADATA_BYTES
       : path === 'document.md'
         ? MAX_DOCUMENT_BYTES
-        : isAndroidPhotoPath(path)
+        : isAndroidPhotoPath(path) || isAndroidPhotoOriginalPath(path)
           ? MAX_PHOTO_BYTES
           : MAX_INK_PREVIEW_BYTES
     if (size > limit) throw new Error(`ZIP 文件项超过解压上限：${path}`)
@@ -460,11 +487,16 @@ function isAndroidPackagePath(path: string) {
 }
 
 function isSupportedAndroidPackagePath(path: string) {
-  return path === 'note.json' || path === 'document.md' || isAndroidPhotoPath(path) || isAndroidInkPreviewPath(path)
+  return path === 'note.json' || path === 'document.md' || isAndroidPhotoPath(path) ||
+    isAndroidPhotoOriginalPath(path) || isAndroidInkPreviewPath(path)
 }
 
 function isAndroidPhotoPath(path: string) {
   return /^assets\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/i.test(path)
+}
+
+function isAndroidPhotoOriginalPath(path: string) {
+  return /^originals\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/i.test(path)
 }
 
 function isAndroidInkPreviewPath(path: string) {

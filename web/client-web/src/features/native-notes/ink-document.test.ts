@@ -82,6 +82,7 @@ describe('D04 ink document', () => {
       strokeExtension: 'keep-first',
       points: [{ pointExtension: { keep: true } }],
     })
+    expect(parsed.strokes[0]).not.toHaveProperty('pressureEnabled')
     expect(parsed.strokeStyles).toEqual([
       {
         color: RED_COLOR,
@@ -122,6 +123,27 @@ describe('D04 ink document', () => {
       points: [{ x: 12, y: 18, pressure: 1, pointExtension: 'keep-point' }],
     })
     expect(parsed.strokeStyles).toEqual([{ color: LEGACY_INK_COLOR, width: 2.5 }])
+    expect(parsed.strokes[0]).not.toHaveProperty('pressureEnabled')
+  })
+
+  it('preserves explicitly declared pressure mode without adding it to legacy strokes', () => {
+    const parsed = parseInkDocument({
+      width: 320,
+      height: 240,
+      strokeStyles: [
+        { color: RED_COLOR, width: 3, pressureEnabled: true },
+        { color: BLUE_COLOR, width: 4 },
+      ],
+      strokes: [
+        { points: [{ x: 10, y: 20, pressure: 0.5 }] },
+        { pressureEnabled: false, points: [{ x: 30, y: 40, pressure: 0.5 }] },
+      ],
+    })
+
+    expect(parsed.strokes[0]).toHaveProperty('pressureEnabled', true)
+    expect(parsed.strokeStyles[0]).toHaveProperty('pressureEnabled', true)
+    expect(parsed.strokes[1]).toHaveProperty('pressureEnabled', false)
+    expect(parsed.strokeStyles[1]).toHaveProperty('pressureEnabled', false)
   })
 
   it('retains style fields when replacing or appending strokes', () => {
@@ -146,6 +168,8 @@ describe('D04 ink document', () => {
       },
       { color: BLUE_COLOR, width: 2.2 },
     ])
+    expect(next.strokes[0]).not.toHaveProperty('pressureEnabled')
+    expect(next.strokes[1]).not.toHaveProperty('pressureEnabled')
   })
 
   it('retains style fields on both sides of a partial erase', () => {
@@ -171,6 +195,32 @@ describe('D04 ink document', () => {
         futureStyle: { source: 'android', keep: true },
       },
     ])
+  })
+
+  it('erases the visible edge of pressure-wide strokes in partial and whole modes', () => {
+    const pressuredInk = parseInkDocument({
+      width: 320,
+      height: 240,
+      strokeIds: [STROKE_1],
+      strokes: [{
+        width: 10,
+        color: RED_COLOR,
+        pressureEnabled: true,
+        points: [
+          { x: 40, y: 100, pressure: 1 },
+          { x: 280, y: 100, pressure: 1 },
+        ],
+      }],
+    })
+    const eraserPoint = [{ x: 160, y: 118, pressure: 1 }]
+
+    const partial = eraseInk(pressuredInk, 'partial', eraserPoint)
+    expect(partial.changed).toBe(true)
+    expect(partial.ink.strokes).toHaveLength(2)
+
+    const whole = eraseInk(pressuredInk, 'whole', eraserPoint)
+    expect(whole.changed).toBe(true)
+    expect(whole.ink.strokes).toHaveLength(0)
   })
 
   it('retains style extensions when an existing stroke changes color and width', () => {

@@ -82,7 +82,11 @@ public sealed class NoteDerivedPlanTests
                 $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
                 NoteDerivedFixture.Digest([1, 2, 3]), 0, 160, "Full transcript text", Guid.NewGuid())
         };
-        var snapshot = NoteDerivedFixture.Snapshot(material, transcripts: transcripts);
+        var marker = new NoteDerivedRecordingMarkerInput(material.RecordingId, 32_000, "讲师给出的重点定义");
+        var snapshot = NoteDerivedFixture.Snapshot(material, transcripts: transcripts) with
+        {
+            RecordingMarkers = [marker]
+        };
         var record = NoteDerivedPrompts.Record(snapshot, []);
         var analysis = NoteDerivedPrompts.Analysis(snapshot, Guid.NewGuid(), "Validated complete record", []);
 
@@ -90,9 +94,24 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains("Full transcript text", record, StringComparison.Ordinal);
         Assert.Contains(transcripts[0].LogId!.Value.ToString("D"), record, StringComparison.Ordinal);
         Assert.Contains(transcripts[0].SourceSha256, record, StringComparison.Ordinal);
+        Assert.Contains(marker.RecordingId.ToString("D"), record, StringComparison.Ordinal);
+        Assert.Contains("offsetSamples=32000", record, StringComparison.Ordinal);
+        Assert.Contains(marker.Text, record, StringComparison.Ordinal);
+        Assert.Contains(marker.Text, analysis, StringComparison.Ordinal);
         Assert.Contains("完整记录整理器", record, StringComparison.Ordinal);
         Assert.Contains("独立分析器", analysis, StringComparison.Ordinal);
         Assert.Contains("Validated complete record", analysis, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PromptVersionTracksMarkerPromptChangesAndKeepsEarlierPlanMappings()
+    {
+        Assert.Equal("note-derived-prompts-v2",
+            NoteDerivedPrompts.PromptVersionForPlan("note-derived-v2"));
+        Assert.Equal("note-derived-prompts-v3",
+            NoteDerivedPrompts.PromptVersionForPlan("note-derived-v3"));
+        Assert.Equal("note-derived-prompts-v4",
+            NoteDerivedPrompts.PromptVersionForPlan(NoteDerivedLimits.PlanVersion));
     }
 
     [Fact]

@@ -1420,17 +1420,17 @@ function Workspace({
 
   function reloadServerVersion() {
     if (!serverVersionMoved) return
-    if (!confirmDiscardEditor('载入服务器当前版本会删除本页尚未保存到服务器的本机草稿。')) return
+    if (!confirmDiscardEditor('载入服务器当前版本会放弃当前页面中尚未保存到服务器的更改。')) return
     const scope: NoteDraftScope = { ownerId, serverBinding, noteId: selectedNoteId }
     const existing = loadNoteDraft(scope)
     if (existing.status === 'corrupt') {
-      setError(`本机草稿损坏，未自动删除。请先在编辑器中下载或备份恢复副本：${existing.error.message}`)
+      setError(`页面暂存数据损坏，未自动删除。请先在编辑器中下载或备份恢复副本：${existing.error.message}`)
       return
     }
     if (existing.status === 'ok') {
       const cleared = clearNoteDraft(scope, existing.draft.localRevision)
       if (!cleared.ok) {
-        setError(`无法清理本机草稿：${cleared.error.message}`)
+        setError(`无法清理页面暂存：${cleared.error.message}`)
         return
       }
     }
@@ -1439,20 +1439,20 @@ function Workspace({
     updateEditorDirty(false)
     setSeed(null)
     setError('')
-    setMessage('已删除这份本机草稿并切回服务器当前版本。')
+    setMessage('已清除这份页面暂存并切回服务器当前版本。')
     setLocalDraftLibraryVersion((current) => current + 1)
   }
 
   function openLocalDraft(draft: StoredNoteDraft) {
     if (blockNavigationWhilePromoting()) return
-    if (!confirmDiscardEditor('继续将打开当前浏览器中的未提交草稿。')) return
+    if (!confirmDiscardEditor('继续将载入当前页面中的未提交暂存内容。')) return
     updateEditorDirty(false)
     setError('')
     setMessage('')
     const draftFolderId = draft.folderId ?? null
     if (draft.baseVersionId) {
       setSeed(null)
-      setMessage('正在打开本机草稿对应的服务器版本；未提交内容仍只在本机，直到保存成功。')
+      setMessage('正在打开页面暂存对应的服务器版本；未提交内容仍保留在当前页面，直到保存成功。')
       const next = directoryParams(draftFolderId ?? '')
       next.delete('tag')
       next.set('note', draft.binding.noteId)
@@ -1466,10 +1466,10 @@ function Workspace({
       body: '',
       blocks: restored.blocks,
       folderId: draftFolderId,
-      legacyNotice: '已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。',
+      legacyNotice: '已载入当前页面暂存的未提交内容。内容尚未保存到服务器。',
     })
     if (restored.missingBlockCount > 0) {
-      setMessage(`本机草稿有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
+      setMessage(`页面暂存有 ${restored.missingBlockCount} 个原版本附件无法还原；请核对后再保存。`)
     }
     setLocalDraftLibraryVersion((current) => current + 1)
     const next = directoryParams(draftFolderId ?? '')
@@ -1752,7 +1752,7 @@ function Workspace({
         {localDrafts.length > 0 && <Card className="mt-3 p-4">
           <div>
             <h2 className="text-sm font-semibold text-text-1">本机未提交草稿</h2>
-            <p className="mt-1 text-xs leading-5 text-text-3">按当前账号和服务器隔离保存在此浏览器，尚未保存到服务器。</p>
+            <p className="mt-1 text-xs leading-5 text-text-3">按当前账号和服务器隔离保留在当前页面，离开或刷新后会丢弃。</p>
           </div>
           <div className="mt-3 space-y-2">
             {localDrafts.map(({ draft }) => <div key={draft.binding.noteId}
@@ -1761,7 +1761,7 @@ function Workspace({
               className="flex items-center gap-2 rounded-ctl border border-border bg-bg p-3">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-medium text-text-1">{draft.title.trim() || '未命名笔记'}</p>
-                <p className="mt-0.5 text-[11px] text-text-4">本机草稿 · {formatTime(draft.updatedAt)}</p>
+                <p className="mt-0.5 text-[11px] text-text-4">页面暂存 · {formatTime(draft.updatedAt)}</p>
               </div>
               <Button size="sm" variant="secondary" onClick={() => openLocalDraft(draft)}>继续编辑</Button>
             </div>)}
@@ -1843,7 +1843,7 @@ function Workspace({
           />
         </div>}
         {serverVersionMoved && <InlineAlert className="mb-3" tone="warn" title="服务器当前版本已更新">
-          <p>当前页面仍保留你的未提交草稿和材料节点，没有自动替换。保存会基于本次载入的版本提交；也可以明确丢弃本机草稿后载入服务器最新版本。</p>
+          <p>当前页面仍保留你的未提交内容和材料节点，没有自动替换。保存会基于本次载入的版本提交；也可以明确放弃页面暂存后载入服务器最新版本。</p>
           <Button className="mt-2" size="sm" variant="secondary" onClick={reloadServerVersion}>
             载入服务器最新版本
           </Button>
@@ -2235,4 +2235,4 @@ interface WorkspaceSession {
   controller: AbortController
 }
 
-const DIRTY_DRAFT_NOTICE = '当前编辑内容尚未保存到服务器，但会作为本机草稿保留。确定继续吗？'
+const DIRTY_DRAFT_NOTICE = '当前编辑内容尚未保存到服务器，只保留在当前页面。确定离开并放弃这些内容吗？'

@@ -43,6 +43,8 @@ public sealed partial class NoteMaterialUploadStore
         var noteFolders = ledger.NoteFolders
             .Where(pair => subtreeIds.Contains(pair.Value))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        foreach (var noteKey in noteFolders.Keys)
+            RequireRecordingStopped(ledger, Guid.ParseExact(noteKey, "D"));
         var deletedAt = _clock.GetUtcNow();
         var deleted = new StoredDeletedFolder(folderId, deletedAt, folderRows,
             noteFolders, Pending: true);
@@ -290,6 +292,9 @@ public sealed partial class NoteMaterialUploadStore
         var noteKey = Key(noteId);
         ledger.NoteFolders.Remove(noteKey);
         ledger.NoteTags.Remove(noteKey);
+        foreach (var session in ledger.RecordingLeases
+                     .Where(pair => pair.Value.NoteId == noteId).ToArray())
+            ledger.RecordingLeases.Remove(session.Key);
         ledger.ManualTagAssignments.Remove(noteKey);
         ledger.ManualTagAssignmentFingerprints.Remove(noteKey);
 

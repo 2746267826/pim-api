@@ -3,10 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const apiGet = vi.hoisted(() => vi.fn())
 const apiPost = vi.hoisted(() => vi.fn())
+const apiPut = vi.hoisted(() => vi.fn())
+const apiDelete = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
-  return { ...actual, apiGet, apiPost }
+  return { ...actual, apiGet, apiPost, apiPut, apiDelete }
 })
 
 import { bindNativeNotesApi } from './api'
@@ -14,9 +16,45 @@ import { bindNativeNotesApi } from './api'
 beforeEach(() => {
   apiGet.mockReset()
   apiPost.mockReset()
+  apiPut.mockReset()
+  apiDelete.mockReset()
 })
 
 describe('native notes workspace-bound API', () => {
+  it('uses the recording session and marker routes with the finalized payload shapes', async () => {
+    const api = bindNativeNotesApi({ assertActive: () => undefined })
+    const marker = {
+      id: 'marker-id', noteId: 'note-id', recordingId: 'recording-id', offsetSamples: 16_000,
+      text: '结论', createdAtMillis: 10, updatedAtMillis: 10,
+    }
+    apiPut.mockResolvedValue({ noteId: 'note-id', sessionId: 'session-id', active: true, deviceName: 'Windows' })
+    apiGet.mockResolvedValue({ noteId: 'note-id', recordingId: 'recording-id', sampleRateHz: 16_000, items: [marker] })
+    apiPost.mockResolvedValue(marker)
+    apiDelete.mockResolvedValue(marker)
+
+    await api.recordingLease('note-id', { sessionId: 'session-id', active: true, deviceName: 'Windows' })
+    await api.createRecordingMarker('note-id', 'recording-id', {
+      sessionId: 'session-id', offsetSamples: 16_000, text: '结论',
+    })
+    await api.recordingMarkers('note-id', 'recording-id')
+    await api.updateRecordingMarker('note-id', 'recording-id', 'marker-id', '重点')
+    await api.deleteRecordingMarker('note-id', 'recording-id', 'marker-id')
+
+    expect(apiPut).toHaveBeenNthCalledWith(1,
+      '/api/v1/native-notes/note-id/recording-lease',
+      { sessionId: 'session-id', active: true, deviceName: 'Windows' }, expect.any(Object))
+    expect(apiPost).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers',
+      { sessionId: 'session-id', offsetSamples: 16_000, text: '结论' }, expect.any(Object))
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers', expect.any(Object))
+    expect(apiPut).toHaveBeenNthCalledWith(2,
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers/marker-id',
+      { text: '重点' }, expect.any(Object))
+    expect(apiDelete).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers/marker-id', expect.any(Object))
+  })
+
   it('merges the workspace abort signal into version reads', async () => {
     const controller = new AbortController()
     const assertActive = vi.fn()

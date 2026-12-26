@@ -7,7 +7,7 @@ import {
   mergePendingDraftsIntoServerResult,
   readLocalNoteCache,
 } from './local-note-search'
-import { clearNoteDraft, saveNoteDraft } from '@/features/native-notes/note-draft-storage'
+import { clearNoteDraft, clearPageNoteDrafts, saveNoteDraft } from '@/features/native-notes/note-draft-storage'
 import type { GlobalSearchParams } from './types'
 
 const SCOPE = { ownerId: 'owner-a', serverBinding: 'https://pim-a.example' }
@@ -54,6 +54,7 @@ function cacheNote(noteId = 'note-1', body = '第一段 云端内容', extra?: {
 
 beforeEach(() => {
   localStorage.clear()
+  clearPageNoteDrafts()
 })
 
 describe('local note search cache', () => {

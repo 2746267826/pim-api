@@ -487,6 +487,33 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             "note.json", "document.md",
         };
+        bool AddSourceMaterial(string path, string? sha, string blockId, string kind)
+        {
+            if (!expectedPaths.Add(path))
+            {
+                if (kind != "Photo" && kind != "PhotoOriginal") return false;
+                var existingIndex = manifestFiles.FindIndex(file => file.Path == path);
+                if (existingIndex < 0) return false;
+                var existing = manifestFiles[existingIndex];
+                if (existing.Kind != kind || (sha is not null && existing.Sha256 != sha)) return false;
+                manifestFiles[existingIndex] = existing with { BlockId = null };
+                return true;
+            }
+
+            Guid sourceVersionId;
+            (NoteUploadedMaterial File, int Index) source;
+            if (TryFindMaterialFile(path, sha, currentByPath, out source))
+                sourceVersionId = currentVersionId.Value;
+            else if (TryFindMaterialFile(path, sha, candidateByPath, out source))
+                sourceVersionId = candidateVersionId;
+            else
+                throw new DomainException(40901, "候选兼容材料缺少原始文件，双方原包仍保留");
+
+            manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
+                blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
+                source.File.Samples, null, source.File, source.Index, sourceVersionId));
+            return true;
+        }
         foreach (var block in noteNode["blocks"]!.AsArray())
         {
             var blockObject = block?.AsObject()
@@ -516,18 +543,22 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             {
                 throw new InvalidDataException("Invalid merged block kind");
             }
-            if (!expectedPaths.Add(path)) return null;
-            Guid sourceVersionId;
-            (NoteUploadedMaterial File, int Index) source;
-            if (TryFindMaterialFile(path, sha, currentByPath, out source))
-                sourceVersionId = currentVersionId.Value;
-            else if (TryFindMaterialFile(path, sha, candidateByPath, out source))
-                sourceVersionId = candidateVersionId;
-            else
-                throw new DomainException(40901, "候选兼容材料缺少原始文件，双方原包仍保留");
-            manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
-                blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
-                source.File.Samples, null, source.File, source.Index, sourceVersionId));
+            var kindToAdd = kind == "photo" ? "Photo" : "InkPreview";
+            if (!AddSourceMaterial(path, sha, blockId, kindToAdd)) return null;
+            if (kind == "photo" && blockObject.TryGetPropertyValue("originalAssetId", out var originalAssetNode) &&
+                originalAssetNode is not null)
+            {
+                var originalAssetId = Guid.Parse(StringAt(blockObject, "originalAssetId"));
+                var originalExtension = StringAt(blockObject, "originalMimeType") switch
+                {
+                    "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                    _ => throw new InvalidDataException("Invalid merged photo original type"),
+                };
+                var originalPath = $"originals/{originalAssetId:D}.{originalExtension}";
+                if (!AddSourceMaterial(originalPath, StringAt(blockObject, "originalSha256"),
+                        blockId, "PhotoOriginal"))
+                    return null;
+            }
         }
         // Recordings are not editable blocks. The current version stays the audio authority.
         foreach (var source in currentByPath.Values
@@ -636,6 +667,42 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return true;
         source = default;
         return false;
+    }
+
+    private static void ValidatePhotoOriginalContinuity(JsonObject sourceNote, JsonObject targetNote)
+    {
+        var sourceBlocks = BlocksById(sourceNote);
+        var targetBlocks = BlocksById(targetNote);
+        foreach (var (blockId, sourceBlock) in sourceBlocks)
+        {
+            if (sourceBlock is null || OptionalStringAt(sourceBlock, "kind") != "photo" ||
+                !targetBlocks.TryGetValue(blockId, out var targetBlock) || targetBlock is null ||
+                OptionalStringAt(targetBlock, "kind") != "photo")
+                continue;
+
+            var sourceAssetId = StringAt(sourceBlock, "assetId");
+            var sourceMimeType = StringAt(sourceBlock, "mimeType");
+            var sourceSha256 = StringAt(sourceBlock, "sha256");
+            var targetAssetId = StringAt(targetBlock, "assetId");
+            var targetMimeType = StringAt(targetBlock, "mimeType");
+            var targetSha256 = StringAt(targetBlock, "sha256");
+            var sourceOriginalAssetId = OptionalStringAt(sourceBlock, "originalAssetId");
+            var sourceOriginalMimeType = OptionalStringAt(sourceBlock, "originalMimeType");
+            var sourceOriginalSha256 = OptionalStringAt(sourceBlock, "originalSha256");
+            var targetOriginalAssetId = OptionalStringAt(targetBlock, "originalAssetId");
+            var targetOriginalMimeType = OptionalStringAt(targetBlock, "originalMimeType");
+            var targetOriginalSha256 = OptionalStringAt(targetBlock, "originalSha256");
+            var sourceHasOriginal = sourceOriginalAssetId is not null;
+            var originalMatches = sourceOriginalAssetId == targetOriginalAssetId &&
+                sourceOriginalMimeType == targetOriginalMimeType && sourceOriginalSha256 == targetOriginalSha256;
+            var displayUnchanged = sourceAssetId == targetAssetId &&
+                sourceMimeType == targetMimeType && sourceSha256 == targetSha256;
+            var originalCapturesSourceDisplay = targetOriginalAssetId == sourceAssetId &&
+                targetOriginalMimeType == sourceMimeType && targetOriginalSha256 == sourceSha256;
+
+            if (sourceHasOriginal ? !originalMatches : !displayUnchanged && !originalCapturesSourceDisplay)
+                throw Invalid("续写照片必须保留其原图；编辑照片时需将当前显示图保全为原图，已删除照片可留在历史版本");
+        }
     }
 
     private async Task<Stream> OpenMergeSourcePartAsync(Guid userId, MergeMaterialFile file,
@@ -892,17 +959,26 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             request.BaseVersionId != sourceVersionId)
             throw Conflict("当前材料版本已变化或来源不是当前完整版本，请重新读取后再编辑");
         var source = await RequestAsync(userId, sourceVersionId, ct);
+        var sourceRoot = JsonNode.Parse(source.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid source material metadata");
+        var targetRoot = JsonNode.Parse(request.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid target material metadata");
+        var sourceNote = sourceRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid source note metadata");
+        var targetNote = targetRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid target note metadata");
+        ValidatePhotoOriginalContinuity(sourceNote, targetNote);
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
-        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest" or "Photo" or "InkPreview"))
+        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest"))
         {
             if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
                     file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
                     file.RecordingId == sourceFile.RecordingId && file.Segment == sourceFile.Segment &&
                     file.ChunkIndex == sourceFile.ChunkIndex && file.Samples == sourceFile.Samples &&
                     file.BlockId == sourceFile.BlockId && file.AudioFormat == sourceFile.AudioFormat))
-                throw Invalid("续写材料必须完整保留原版本的音频、照片与手写预览；请从当前版本重新载入原稿");
+                throw Invalid("续写材料必须完整保留原版本的录音；请从当前版本重新载入原稿");
         }
         var key = Key(request.VersionId);
         if (!ledger.Versions.TryGetValue(key, out var targetEntry))
@@ -1149,6 +1225,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, fileIndex, files[fileIndex], ct);
         if (entry.Phase == "Uploading")
         {
+            // Commit marker sidecar state before ledger publication. If this write fails, the
+            // ledger is untouched. If the later ledger write fails, the version remains
+            // Uploading and a retry reloads both files under the same user lock. Explicit marker
+            // arrays must still match the sidecar, so intervening online edits cause a conflict
+            // instead of being replaced by this older material snapshot.
+            await SynchronizeRecordingMarkersFromMaterialAsync(
+                userId, ledger, entry.NoteId, request.InputJson, ct);
             var current = Current(ledger, entry.NoteId);
             var conflict = current != entry.BaseVersionId;
             var firstCurrent = current is null && !conflict;
@@ -1832,6 +1915,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return await DeletedItemAsync(userId, noteId, ledger, ct)
                 ?? throw new DomainException(40401, "笔记不存在或已永久删除");
 
+        RequireRecordingStopped(ledger, noteId);
         var now = NextLifecycleTime(ledger, noteId);
         var stored = await ReadDeletionAsync(userId, noteId, ledger, now, ct)
             ?? throw new DomainException(40401, "笔记不存在或上传已过期");
@@ -2038,6 +2122,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var targetStatus = recycled ? "Recycled" : "Active";
         if (currentStatus == targetStatus)
             return new NativeNoteMcpRecycleDto(currentStatus, RevisionOf(ledger, noteId), UpdatedAtOf(ledger, noteId));
+        if (recycled) RequireRecordingStopped(ledger, noteId);
 
         var now = NextLifecycleTime(ledger, noteId);
         if (!recycled && NoteDeletedAt(ledger, noteId) is { } deletedAt)
@@ -2221,7 +2306,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         if (Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() != file.Sha256)
             throw Invalid("材料文件摘要不匹配，未接受为完整版本");
-        if (file.Kind is "Photo" or "InkPreview")
+        if (file.Kind is "Photo" or "PhotoOriginal" or "InkPreview")
         {
             var mime = ImageFileSignature.Detect(header.AsSpan(0, headerLength));
             var valid = file.Path.EndsWith(".png", StringComparison.Ordinal) && mime == "image/png" ||
@@ -2860,6 +2945,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredTagAlias> TagAliases { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteDeletion> DeletedNotes { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<Guid, StoredRecordingLease> RecordingLeases { get; init; } = [];
         public HashSet<Guid> PurgedNoteIds { get; init; } = [];
         public int SchemaVersion { get; init; } = 2;
     }
