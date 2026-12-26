@@ -546,16 +546,8 @@ export function InkCanvasEditor({
       stroke.points.map((point) => point.x + maximumStrokeRadius(stroke) + 12)))
     const maxY = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
       stroke.points.map((point) => point.y + maximumStrokeRadius(stroke) + 12)))
-    const width = clamp(
-      gesture.startWidth + (clientX - gesture.startClientX) * gesture.scaleX,
-      maxX,
-      Number.MAX_SAFE_INTEGER,
-    )
-    const height = clamp(
-      gesture.startHeight + (clientY - gesture.startClientY) * gesture.scaleY,
-      maxY,
-      Number.MAX_SAFE_INTEGER,
-    )
+    const width = Math.max(maxX, gesture.startWidth + (clientX - gesture.startClientX) * gesture.scaleX)
+    const height = Math.max(maxY, gesture.startHeight + (clientY - gesture.startClientY) * gesture.scaleY)
     commitInk({ ...gesture.baseInk, width, height })
     if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
       gesture.startViewBox.x === 0 && gesture.startViewBox.y === 0) {
