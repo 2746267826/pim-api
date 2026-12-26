@@ -15,6 +15,7 @@ const STROKE_1 = '11111111-1111-4111-8111-111111111111'
 const STROKE_2 = '22222222-2222-4222-8222-222222222222'
 
 let strokeStyles: string[] = []
+let fillStyles: string[] = []
 let currentStrokeStyle = ''
 let currentFillStyle = ''
 const context = {
@@ -38,6 +39,7 @@ const context = {
   },
   set fillStyle(value: string) {
     currentFillStyle = value
+    fillStyles.push(value)
   },
   lineCap: 'butt',
   lineJoin: 'miter',
@@ -48,6 +50,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   localStorage.clear()
   strokeStyles = []
+  fillStyles = []
   currentStrokeStyle = ''
   currentFillStyle = ''
   context.arc.mockClear()
@@ -142,7 +145,7 @@ describe('InkCanvasEditor', () => {
     expect(pressureRadii[0]).not.toBe(pressureRadii[1])
     expect(context.fill).toHaveBeenCalled()
     expect(context.stroke).not.toHaveBeenCalled()
-    expect(strokeStyles).toContain(INK)
+    expect(fillStyles).toContain(INK)
   })
 
   it('edits existing vectors without dropping extension fields and supports undo', async () => {

@@ -3157,7 +3157,7 @@ describe('NativeNotesPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '取消' }))
     await userEvent.click(screen.getByRole('button', { name: /编辑手写卡片 2/ }))
-    expect(screen.getByTestId('ink-canvas').querySelectorAll('path')).toHaveLength(1)
+    expect(screen.getByTestId('ink-canvas').querySelectorAll('[data-stroke-id]')).toHaveLength(1)
   })
 
   it('imports an Android package into a local draft and still requires server-storage consent', async () => {
@@ -3773,6 +3773,7 @@ describe('NativeNotesPage', () => {
     view.unmount()
 
     page()
+    await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).not.toBe('刷新后新建草稿')
     expect(screen.queryByText('页面暂存的未提交内容')).toBeNull()
   })

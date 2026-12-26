@@ -67,6 +67,10 @@ afterEach(() => {
 
 beforeEach(() => {
   installProseMirrorLayoutStubs()
+  Object.defineProperties(URL, {
+    createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },
+    revokeObjectURL: { configurable: true, value: vi.fn() },
+  })
 })
 
 function Harness({
