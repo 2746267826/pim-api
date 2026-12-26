@@ -810,13 +810,13 @@ public sealed partial class NativeNoteMcpService(
                                 "ASR 处理状态已变化，请重新读取后重试");
                         var segments = await ReadAllAsrSegmentsAsync(asrTask.TaskId, lockedCt);
                         var selectedIndexes = request.SegmentIndexes?.ToArray() ?? segments
-                            .Where(segment => segment.State != "Succeeded")
+                            .Where(segment => segment.Status != "Succeeded")
                             .Select(segment => segment.Index)
                             .ToArray();
                         if (selectedIndexes.Length == 0)
                             throw new DomainException(40901, "没有失败或待处理的录音片段需要恢复");
                         if (selectedIndexes.Any(index => index >= segments.Count ||
-                            segments[index].Index != index || segments[index].State == "Succeeded"))
+                            segments[index].Index != index || segments[index].Status == "Succeeded"))
                             throw new DomainException(40901,
                                 "只能恢复当前失败或待处理的录音片段；成功片段的质量重转需使用单片质量重转流程");
                         if (asrTask.Route != NoteAsrRoute.Local &&
