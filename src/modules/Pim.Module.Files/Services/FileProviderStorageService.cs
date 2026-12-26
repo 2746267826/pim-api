@@ -199,7 +199,6 @@ public sealed class FileProviderStorageService(PimDbContext db, ICurrentUserServ
                 if (references.All(entry => entry.Trashed)) return StorageObjectKind.Recycled;
                 return references.Length > 1 ? StorageObjectKind.Shared : StorageObjectKind.File;
             }, StringComparer.Ordinal);
-    }
 
     private async Task<FileProviderEntity> OwnedAsync(Guid userId, Guid providerId, CancellationToken ct) =>
         await db.Set<FileProviderEntity>().AsNoTracking()

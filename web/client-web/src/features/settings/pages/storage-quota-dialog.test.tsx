@@ -53,6 +53,7 @@ function renderDialog(onSaved = vi.fn(), onClose = vi.fn()) {
 
 describe('管理员逐账号存储额度', () => {
   beforeEach(() => {
+    sessionStorage.clear()
     api.get.mockReset().mockResolvedValue(account())
     api.put.mockReset().mockResolvedValue(operation({ ...usage, quotaBytes: 10 * GIB }, true))
     api.success.mockReset()

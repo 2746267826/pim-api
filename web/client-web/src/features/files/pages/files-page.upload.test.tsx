@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('../api', () => ({ filesApi: api }))
 vi.mock('@/lib/notify', () => ({ notifySuccess: vi.fn(), notifyError: vi.fn() }))
+vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => ({ user: null }) }))
 
 import { FilesPage } from './files-page'
 import { uploadEngine } from '../upload-engine'
