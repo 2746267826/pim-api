@@ -877,7 +877,7 @@ export function NoteRecordingMarkerPlayer({
       current = false
       controller.abort()
     }
-  }, [noteId, offsetSamples, recordingId, retry, versionId])
+  }, [noteId, offsetSamples, recordingId, retry, serverBinding, versionId])
 
   if (playback) return <NoteAsrRecordingPlayer
     task={playback.task}

@@ -111,12 +111,16 @@ export function BulkOperationDialog({
         autoLookupAttempt.current === latestAttempt.request.attemptId) return
     autoLookupAttempt.current = latestAttempt.request.attemptId
     void lookupReceipt(latestAttempt)
+  // The attempt identity, dialog visibility, and connection state intentionally
+  // control this lookup. The callback reads the latest operation state when invoked.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [latestAttempt, online, open])
 
   useEffect(() => {
     if (!open || !online || latestAttempt?.receipt?.status !== 'processing') return
     const timer = window.setTimeout(() => void lookupReceipt(latestAttempt), 2_000)
     return () => window.clearTimeout(timer)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [latestAttempt, online, open])
 
   async function loadPreview(nextAction: 'move' | 'recycle', items: NativeNoteBulkItem[], target: string | null) {
