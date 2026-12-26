@@ -3721,6 +3721,12 @@ describe('NativeNotesPage', () => {
   })
 
   it('restores a root draft into root when reopened from a named folder and keeps root on first save', async () => {
+    const completionCalls: Array<{ phase: 'before-refresh' | 'after-refresh'; versionId: string }> = []
+    let recoveryPhase: 'before-refresh' | 'after-refresh' = 'before-refresh'
+    nativeApi.complete.mockImplementation(async (id: string) => {
+      completionCalls.push({ phase: recoveryPhase, versionId: id })
+      return completeMaterialUpload(id)
+    })
     const folderId = '55555555-5555-4555-8555-555555555555'
     const folder = {
       folderId,
@@ -3752,8 +3758,8 @@ describe('NativeNotesPage', () => {
     expect(summary).toBeTruthy()
     expect(JSON.parse(localStorage.getItem(summary!.storageKey)!)).toMatchObject({ folderId: null })
     view.unmount()
+    recoveryPhase = 'after-refresh'
 
-    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     nativeApi.version.mockImplementation(async (id: string) => {
       const request = [...nativeApi.begin.mock.calls]
         .reverse()
@@ -3792,6 +3798,7 @@ describe('NativeNotesPage', () => {
         cloneVersionIds: [],
         completeVersionIds: [beginVersionIds[0]],
       })
+      expect(completionCalls).toEqual([{ phase: 'after-refresh', versionId: beginVersionIds[0] }])
     })
     const body = nativeApi.begin.mock.calls[0]![0] as { folderId?: string | null }
     expect(body.folderId).toBeUndefined()
