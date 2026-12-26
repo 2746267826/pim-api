@@ -7457,6 +7457,95 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-notes/{noteId}/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ExportNativeNote"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/{noteId}/exports/options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    noteId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NoteExportOptionsDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/native-notes/{noteId}/folder": {
         parameters: {
             query?: never;
@@ -10039,6 +10128,42 @@ export interface components {
             /** Format: uuid */
             versionId: string;
         };
+        NoteExportOptionsDto: {
+            /** Format: uuid */
+            noteId: string;
+            sections: components["schemas"]["NoteExportSectionOptionDto"][];
+            snapshotId: string;
+            /** Format: uuid */
+            sourceVersionId: string;
+            title: string;
+        };
+        NoteExportOptionsDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NoteExportOptionsDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NoteExportRequest: {
+            format: string;
+            sections: string[];
+            snapshotId: string;
+        };
+        NoteExportSectionOptionDto: {
+            available: boolean;
+            /** Format: int32 */
+            completedItems: number;
+            /** Format: int32 */
+            itemCount: number;
+            partial: boolean;
+            section: string;
+            /** Format: int32 */
+            totalItems: number;
+            unavailableReason?: string | null;
+            /** Format: uuid */
+            versionId?: string | null;
+        };
         NoteMaterialUploadDto: {
             /** Format: uuid */
             baseVersionId?: string | null;
@@ -10726,4 +10851,89 @@ export interface components {
     pathItems: never;
 }
 export type $defs = Record<string, never>;
-export type operations = Record<string, never>;
+export interface operations {
+    ExportNativeNote: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                noteId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["NoteExportRequest"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    /** @description Authenticated export content is private and must not be stored by shared caches. */
+                    "Cache-Control"?: string;
+                    /** @description Safe attachment filename for the generated export. */
+                    "Content-Disposition"?: string;
+                    /** @description Always nosniff for generated export content. */
+                    "X-Content-Type-Options"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/pdf": string;
+                    "application/zip": string;
+                    "image/png": string;
+                    "text/markdown": string;
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StringApiResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unprocessable Content */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StringApiResponse"];
+                };
+            };
+            426: components["responses"]["PimHttpsRequired"];
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StringApiResponse"];
+                };
+            };
+        };
+    };
+}

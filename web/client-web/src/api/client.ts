@@ -844,14 +844,19 @@ export interface BlobFetchOptions {
    * host 通道忽略本开关：页面没有 refresh token，401 一律走同一套宿主刷新（规格 §6.2）。
    */
   refreshOn401?: boolean
+  /** Optional authenticated request details for server-generated exports. */
+  method?: 'GET' | 'POST'
+  body?: BodyInit
+  headers?: HeadersInit
   /** Guard the download and any 401 replay against the initiating workspace session. */
   assertActive?: () => void
 }
 
 export interface BoundedDownloadOptions extends BlobFetchOptions {
-  expectedFilename: string
+  expectedFilename?: string
   maxBytes?: number
   expectedContentType?: string
+  allowedContentTypes?: readonly string[]
 }
 
 export interface BoundedDownload {
@@ -892,9 +897,10 @@ export async function fetchBoundedDownload(
     throw error
   }
 
-  const expectedType = (opts.expectedContentType ?? 'application/zip').toLowerCase()
+  const acceptedTypes = opts.allowedContentTypes?.map(type => type.toLowerCase()) ??
+    [(opts.expectedContentType ?? 'application/zip').toLowerCase()]
   const actualType = (res.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase()
-  if (actualType !== expectedType) {
+  if (!actualType || !acceptedTypes.includes(actualType)) {
     discardDownloadBody(res)
     throw new ApiError('下载内容类型不匹配，未保存文件', -1, res.status)
   }
@@ -906,7 +912,7 @@ export async function fetchBoundedDownload(
     discardDownloadBody(res)
     throw error
   }
-  if (filename !== opts.expectedFilename || !isSafeDownloadFilename(filename)) {
+  if ((opts.expectedFilename !== undefined && filename !== opts.expectedFilename) || !isSafeDownloadFilename(filename)) {
     discardDownloadBody(res)
     throw new ApiError('下载文件名与固定材料版本不匹配，未保存文件', -1, res.status)
   }
@@ -960,7 +966,7 @@ export async function fetchBoundedDownload(
   if (total === 0 || (declaredLength !== undefined && total !== declaredLength)) {
     throw new ApiError('下载长度与响应标头不一致，未保存文件', -1, res.status)
   }
-  return { blob: new Blob(chunks, { type: expectedType }), filename }
+  return { blob: new Blob(chunks, { type: actualType }), filename }
 }
 
 async function fetchDownloadResponse(
@@ -980,7 +986,13 @@ async function fetchDownloadResponse(
     if (token) headers.Authorization = `Bearer ${token}`
     return headers
   }
-  let res = await fetch(apiUrl(path), { headers: authHeaders(), signal })
+  const requestInit: RequestInit = {
+    method: opts.method ?? 'GET',
+    body: opts.body,
+    headers: { ...authHeaders(), ...Object.fromEntries(new Headers(opts.headers).entries()) },
+    signal,
+  }
+  let res = await fetch(apiUrl(path), requestInit)
   try {
     assertRequestActive(requestOptions)
   } catch (error) {
@@ -994,7 +1006,7 @@ async function fetchDownloadResponse(
     assertRequestActive(requestOptions)
     if (refreshed.status !== 'ok') throwRefreshFailure(refreshed)
     if (!sessionStillCurrent(refreshed.session)) throwRefreshFailure(refreshed)
-    res = await fetch(apiUrl(path), { headers: authHeaders(), signal })
+    res = await fetch(apiUrl(path), { ...requestInit, headers: { ...authHeaders(), ...Object.fromEntries(new Headers(opts.headers).entries()) } })
     try {
       assertRequestActive(requestOptions)
     } catch (error) {
@@ -1003,10 +1015,37 @@ async function fetchDownloadResponse(
     }
   }
   if (!res.ok) {
-    discardDownloadBody(res)
-    throw new ApiError(`下载失败（HTTP ${res.status}）`, -1, res.status)
+    throw await downloadResponseError(res)
   }
   return res
+}
+
+async function downloadResponseError(response: Response): Promise<ApiError> {
+  const fallback = `下载失败（HTTP ${response.status}）`
+  if (!(response.headers.get('content-type') ?? '').toLowerCase().includes('json')) {
+    discardDownloadBody(response)
+    return new ApiError(fallback, -1, response.status)
+  }
+
+  try {
+    const body: unknown = await response.json()
+    if (body && typeof body === 'object') {
+      const envelope = body as Record<string, unknown>
+      const message = typeof envelope.message === 'string' && envelope.message.trim()
+        ? envelope.message.slice(0, 4096)
+        : typeof envelope.detail === 'string' && envelope.detail.trim()
+          ? envelope.detail.slice(0, 4096)
+          : fallback
+      const code = typeof envelope.code === 'number' && Number.isSafeInteger(envelope.code)
+        ? envelope.code
+        : -1
+      return new ApiError(message, code, response.status)
+    }
+  } catch {
+    discardDownloadBody(response)
+  }
+
+  return new ApiError(fallback, -1, response.status)
 }
 
 function parseDownloadFilename(disposition: string | null): string {

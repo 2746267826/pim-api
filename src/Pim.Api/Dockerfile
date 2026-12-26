@@ -72,7 +72,7 @@ RUN set -eux; \
 EXPOSE 5000
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends supervisor tini ffmpeg \
+    && apt-get install -y --no-install-recommends supervisor tini ffmpeg fonts-noto-cjk \
     && ffmpeg -version >/dev/null \
     && opus_probe="$(mktemp -d)" \
     && ffmpeg -nostdin -hide_banner -loglevel error \
