@@ -4951,16 +4951,6 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
 
-                    b.Property<string>("StableItemKey")
-                        .HasMaxLength(64)
-                        .HasColumnType("character varying(64)")
-                        .HasColumnName("stable_item_key");
-
-                    b.Property<string>("SourceReference")
-                        .HasMaxLength(2000)
-                        .HasColumnType("character varying(2000)")
-                        .HasColumnName("source_reference");
-
                     b.Property<string>("Operation")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -8395,6 +8385,16 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<Guid?>("EventId")
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
+
+                    b.Property<string>("StableItemKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("stable_item_key");
+
+                    b.Property<string>("SourceReference")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("source_reference");
 
                     b.Property<Guid>("ExtractionId")
                         .HasColumnType("uuid")
