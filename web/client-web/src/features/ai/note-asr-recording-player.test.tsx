@@ -182,6 +182,71 @@ it('rejects an ASR location that extends outside its authenticated source chunk'
   await expect(buildNoteAsrRecordingPlaybackPlan(task, segment, material)).rejects.toThrow('转写分片位置')
 })
 
+it('maps a G13 logical segment across two authenticated source files', async () => {
+  const chunks: ChunkFixture[] = [
+    { index: 1, samples: 16_000, format: 'opus', sha256: 'a'.repeat(64), sizeBytes: 480 },
+    { index: 2, samples: 12_000, format: 'opus', sha256: 'b'.repeat(64), sizeBytes: 520 },
+  ]
+  const { material, task } = await makeFixture(chunks)
+  const segment = segmentFor(1, chunks[0]!, {
+    sourceOffsetSamples: 8_000,
+    recordingOffsetSamples: 8_000,
+    timelineOffsetSamples: 8_000,
+    samples: 12_000,
+    sourceSpans: [
+      {
+        recordingSegment: 1, chunkIndex: 1, sourceFileIndex: 1, sourceFormat: 'opus',
+        sourceOffsetSamples: 8_000, stepOffsetSamples: 0,
+        recordingOffsetSamples: 8_000, timelineOffsetSamples: 8_000, samples: 8_000,
+        sourcePath: 'recordings/' + recordingId + '/s0001-c000001.opus', sourceSha256: chunks[0]!.sha256,
+      },
+      {
+        recordingSegment: 1, chunkIndex: 2, sourceFileIndex: 2, sourceFormat: 'opus',
+        sourceOffsetSamples: 0, stepOffsetSamples: 8_000,
+        recordingOffsetSamples: 16_000, timelineOffsetSamples: 16_000, samples: 4_000,
+        sourcePath: 'recordings/' + recordingId + '/s0001-c000002.opus', sourceSha256: chunks[1]!.sha256,
+      },
+    ],
+  })
+
+  const plan = await buildNoteAsrRecordingPlaybackPlan(task, segment, material)
+
+  expect(plan).toMatchObject({ startChunkIndex: 0, startOffsetSamples: 8_000, totalSamples: 28_000 })
+  expect(plan.chunks.map((chunk) => [chunk.recordingOffsetSamples, chunk.samples])).toEqual([
+    [0, 16_000], [16_000, 12_000],
+  ])
+})
+
+it('rejects a logical source-span map with a sample gap', async () => {
+  const chunks: ChunkFixture[] = [
+    { index: 1, samples: 16_000, format: 'opus', sha256: 'a'.repeat(64), sizeBytes: 480 },
+    { index: 2, samples: 12_000, format: 'opus', sha256: 'b'.repeat(64), sizeBytes: 520 },
+  ]
+  const { material, task } = await makeFixture(chunks)
+  const segment = segmentFor(1, chunks[0]!, {
+    sourceOffsetSamples: 8_000,
+    recordingOffsetSamples: 8_000,
+    timelineOffsetSamples: 8_000,
+    samples: 12_000,
+    sourceSpans: [
+      {
+        recordingSegment: 1, chunkIndex: 1, sourceFileIndex: 1, sourceFormat: 'opus',
+        sourceOffsetSamples: 8_000, stepOffsetSamples: 0,
+        recordingOffsetSamples: 8_000, timelineOffsetSamples: 8_000, samples: 7_999,
+        sourcePath: 'recordings/' + recordingId + '/s0001-c000001.opus', sourceSha256: chunks[0]!.sha256,
+      },
+      {
+        recordingSegment: 1, chunkIndex: 2, sourceFileIndex: 2, sourceFormat: 'opus',
+        sourceOffsetSamples: 0, stepOffsetSamples: 8_000,
+        recordingOffsetSamples: 16_000, timelineOffsetSamples: 16_000, samples: 4_001,
+        sourcePath: 'recordings/' + recordingId + '/s0001-c000002.opus', sourceSha256: chunks[1]!.sha256,
+      },
+    ],
+  })
+
+  await expect(buildNoteAsrRecordingPlaybackPlan(task, segment, material)).rejects.toThrow('转写分片位置')
+})
+
 it('skips a validated zero-sample WAV placeholder without shifting later offsets', async () => {
   const chunks: ChunkFixture[] = [
     { index: 1, samples: 0, format: 'wav', sha256: 'a'.repeat(64), sizeBytes: 44 },

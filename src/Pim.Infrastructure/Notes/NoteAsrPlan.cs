@@ -284,6 +284,7 @@ internal sealed class NoteAsrState
     // but can never erase a stop that landed after this intent was committed to the task file.
     public Dictionary<Guid, NoteAsrRetryIntent> RetryIntents { get; set; } = [];
     public List<NoteAsrStep> Steps { get; set; } = [];
+    public List<NoteAsrSpeaker> Speakers { get; set; } = [];
     // Null is the legacy dedicated cloud-ASR pipeline. New tasks persist the resolved route before an attempt exists.
     public string? Route { get; set; }
     public Guid? AttemptId { get; set; }
@@ -348,8 +349,29 @@ internal sealed class NoteAsrStep
     public string? DisplayedProviderHandle { get; set; }
     public string? DisplayedCoverageJson { get; set; }
     public bool TranscriptManuallyModified { get; set; }
+    public bool SpeakerManuallyModified { get; set; }
+    public Guid? TranscriptEditSessionId { get; set; }
+    public DateTimeOffset? TranscriptEditSessionExpiresAt { get; set; }
     public string? PendingTranscript { get; set; }
+    public string? PendingTranscriptCoverageJson { get; set; }
+    public List<NoteAsrTranscriptSentence> PendingTranscriptSentences { get; set; } = [];
+    public string? PendingTranscriptSentenceIssue { get; set; }
+    public Guid? PendingTranscriptResultId { get; set; }
+    public Guid? PendingTranscriptSourceRequestId { get; set; }
+    public Guid? PendingTranscriptEvidenceId { get; set; }
+    public Guid? PendingTranscriptLogId { get; set; }
+    public string? PendingTranscriptReceiptKind { get; set; }
+    public string? PendingTranscriptProviderHandle { get; set; }
     public string? MachineTranscript { get; set; }
+    public List<NoteAsrTranscriptSentence> TranscriptSentences { get; set; } = [];
+    public List<NoteAsrTranscriptSentence> MachineTranscriptSentences { get; set; } = [];
+    public string? SentenceTimelineIssue { get; set; }
+    public bool SentenceTimelineHasGaps { get; set; }
+    public bool SentenceTimelineHasOverlaps { get; set; }
+    public Guid? TranscriptSentenceResultId { get; set; }
+    public Guid? TranscriptSentenceSourceRequestId { get; set; }
+    public bool TranscriptManuallyCleared { get; set; }
+    public NoteAsrTranscriptSnapshot? NoContentPreviousTranscriptState { get; set; }
     public Guid? SegmentRetryTaskId { get; set; }
     public Guid? ProjectedSegmentRetryTaskId { get; set; }
     public Guid? AdoptedSegmentRetryTaskId { get; set; }
@@ -372,20 +394,17 @@ internal sealed class NoteAsrStep
         TimelineOffset == other.TimelineOffset && Samples == other.Samples &&
         NoteAsrPlan.SameSources(this, other);
 
-    internal void ReceiveTranscript(string text)
-    {
-        if (TranscriptManuallyModified && !string.Equals(DisplayedTranscript, MachineTranscript, StringComparison.Ordinal))
-            PendingTranscript = text;
-        else
-            AdoptTranscript(text);
-    }
+    internal void ReceiveTranscript(string text, string? coverageJson = null,
+        Guid? resultIdentity = null, Guid? sourceRequestId = null, Guid? evidenceId = null,
+        Guid? logId = null, string? receiptKind = null, string? providerHandle = null) =>
+        NoteAsrTranscriptProjection.Receive(this, text, coverageJson, resultIdentity, sourceRequestId,
+            evidenceId, logId, receiptKind, providerHandle);
 
-    internal void AdoptTranscript(string text)
-    {
-        MachineTranscript = DisplayedTranscript = text;
-        TranscriptManuallyModified = false;
-        PendingTranscript = null;
-    }
+    internal void AdoptTranscript(string text, string? coverageJson = null,
+        Guid? resultIdentity = null, Guid? sourceRequestId = null, Guid? evidenceId = null,
+        Guid? logId = null, string? receiptKind = null, string? providerHandle = null) =>
+        NoteAsrTranscriptProjection.Adopt(this, text, coverageJson, resultIdentity, sourceRequestId,
+            evidenceId, logId, receiptKind, providerHandle);
     public bool NoContentMarked { get; set; }
     public Guid? NoContentOperationId { get; set; }
     // Keeps the originating task and operation when a disposition is inherited or later restored.
@@ -394,11 +413,15 @@ internal sealed class NoteAsrStep
     public Guid? NoContentOriginOperationId { get; set; }
     public Guid? LastDispositionOperationId { get; set; }
     public string? NoContentPreviousTranscript { get; set; }
+    public List<NoteAsrTranscriptSentence> NoContentPreviousTranscriptSentences { get; set; } = [];
+    public string? NoContentPreviousSentenceTimelineIssue { get; set; }
+    public bool NoContentPreviousSpeakerManuallyModified { get; set; }
     public Guid? NoContentPreviousEvidenceId { get; set; }
     public Guid? NoContentPreviousLogId { get; set; }
     public string? NoContentPreviousStatus { get; set; }
     public string? NoContentPreviousError { get; set; }
     public bool NoContentPreviousTranscriptManuallyModified { get; set; }
+    public bool NoContentPreviousTranscriptManuallyCleared { get; set; }
     public List<Guid> NoContentPendingRequestIds { get; set; } = [];
     [System.Text.Json.Serialization.JsonIgnore]
     public NoteAsrAttempt Current => Attempts[^1];

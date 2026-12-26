@@ -941,7 +941,8 @@ internal static class NoteDerivedReceipts
             }
 
             var evidenceInput = EvidenceInputFingerprint(state, transcript, proof);
-            var evidenceOutput = Digest(transcript.Text);
+            var machineText = transcript.MachineText ?? transcript.Text;
+            var evidenceOutput = Digest(machineText);
             if (proof.OwnerId != state.Owner || proof.TaskId != state.Request.AsrTaskId ||
                 proof.VersionId != state.Request.VersionId ||
                 context.Attempt is null || proof.AttemptId != context.Attempt.Id)
@@ -956,7 +957,7 @@ internal static class NoteDerivedReceipts
                 proof.SourceSha256 != transcript.SourceSha256 ||
                 proof.SourceOffsetSamples != transcript.SourceOffsetSamples ||
                 proof.Samples != transcript.Samples ||
-                !string.Equals(proof.ResultText, transcript.Text, StringComparison.Ordinal) ||
+                !string.Equals(proof.ResultText, machineText, StringComparison.Ordinal) ||
                 !string.Equals(proof.ProviderHandle, transcript.ProviderHandle, StringComparison.Ordinal) ||
                 !string.Equals(proof.ReceiptKind, transcript.ReceiptKind, StringComparison.Ordinal))
                 AddIssue(local, "asr_evidence_mismatch",
@@ -988,7 +989,8 @@ internal static class NoteDerivedReceipts
 
         var expectedInput = AsrFingerprint(state, context.Asr, context.Attempt, context.AsrModel,
             asrStep, context.AudioByLogId.GetValueOrDefault(log.Id), log);
-        var expectedOutput = Digest(transcript.Text);
+        var machineText = transcript.MachineText ?? transcript.Text;
+        var expectedOutput = Digest(machineText);
         CheckAsrLog(local, log, state, transcript, asrStep, stepKey);
         var audio = context.AudioByLogId.GetValueOrDefault(log.Id);
         if (audio is null)
@@ -1009,7 +1011,7 @@ internal static class NoteDerivedReceipts
             AddIssue(local, "asr_output_missing", "ASR 成功回执没有可核验正文", stepKey);
         else
         {
-            if (!string.Equals(log.ResponseText, transcript.Text, StringComparison.Ordinal))
+            if (!string.Equals(log.ResponseText, machineText, StringComparison.Ordinal))
                 AddIssue(local, "asr_result_mismatch",
                     "ASR 成功回执正文与固定转写快照不一致", stepKey);
             if (log.OutputHash != expectedOutput)

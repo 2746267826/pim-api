@@ -77,6 +77,55 @@ export type NoteAsrTask = NativeNotesComponents['schemas']['NoteAsrTaskDto']
 export type NoteAsrStart = NativeNotesComponents['schemas']['StartNoteAsrRequest']
 export type NoteAsrRetry = NativeNotesComponents['schemas']['RetryNoteAsrRequest']
 export type NoteAsrSegments = NativeNotesComponents['schemas']['NoteAsrSegmentsDto']
+export type NoteAsrTranscriptSentence = {
+  id: string
+  ordinal: number
+  startSeconds: number
+  endSeconds: number
+  text: string
+  modelSpeaker?: string | null
+  speakerId?: string | null
+  speakerName?: string | null
+  hasSpeakerOverride?: boolean
+  timestampEstimated?: boolean
+  sourceRequestId?: string | null
+}
+export type NoteAsrSpeaker = { speakerId: string; name: string; sentenceCount: number }
+export type NoteAsrSegment = NoteAsrSegments['items'][number] & {
+  sentences?: NoteAsrTranscriptSentence[] | null
+  pendingSentences?: NoteAsrTranscriptSentence[] | null
+  sentenceTimelineIssue?: string | null
+  sentenceTimelineHasGaps?: boolean
+  sentenceTimelineHasOverlaps?: boolean
+  speakers?: NoteAsrSpeaker[] | null
+  transcriptManuallyCleared?: boolean
+  transcriptEditing?: boolean
+  pendingSentenceTimelineIssue?: string | null
+  pendingSentenceTimelineHasGaps?: boolean
+  pendingSentenceTimelineHasOverlaps?: boolean
+}
+type NoteAsrOperation = { operationId: string; expectedUserId: string; expectedRevision: string }
+export type NoteAsrTranscriptHistoryOperation = {
+  operationId: string
+  expectedUserId: string
+  expectedHistoryRevision: string
+}
+export type NoteAsrTranscriptHistory = { revision: string; canUndo: boolean; canRedo: boolean }
+export type NoteAsrSegmentSentenceRequest = NoteAsrOperation & { text: string }
+export type NoteAsrTranscriptEditSessionRequest = NoteAsrOperation & { sessionId: string }
+export type NoteAsrSegmentTranscriptEditRequest =
+  NativeNotesComponents['schemas']['NoteAsrSegmentTranscriptRequest'] & { editSessionId?: string | null }
+export type NoteAsrSegmentSentenceEditRequest = NoteAsrSegmentSentenceRequest & { editSessionId?: string | null }
+export type NoteAsrSpeakerAssignmentRequest = NoteAsrOperation & {
+  expectedSpeakerRevision: string
+  speakerId?: string | null
+  name?: string | null
+  applyToMatchingModelSpeaker?: boolean
+  restoreModelSpeaker?: boolean
+}
+export type NoteAsrSpeakerRenameRequest = NoteAsrOperation & { expectedSpeakerRevision: string; name: string }
+export type NoteAsrSpeakerMergeRequest = NoteAsrOperation & { expectedSpeakerRevision: string; targetSpeakerId: string }
+export type NoteAsrSpeakers = { revision: string; items: NoteAsrSpeaker[] }
 export type NoteAsrSources = NativeNotesComponents['schemas']['NoteAsrSourcesDto']
 export type NoteAsrDestinations = NativeNotesComponents['schemas']['NoteAsrDestinationsDto']
 export type NoteAsrDestination = NativeNotesComponents['schemas']['NoteAsrDestinationDto']
@@ -135,14 +184,37 @@ export const aiApi = {
     }
   },
   noteAsrSegments: (id: string, offset: number, signal?: AbortSignal) => apiGet<NoteAsrSegments>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/segments?offset=${offset}&limit=10`, { signal }),
+  noteAsrSpeakers: (id: string, signal?: AbortSignal) => apiGet<NoteAsrSpeakers>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/speakers`, { signal }),
+  noteAsrTranscriptHistory: (id: string, signal?: AbortSignal) =>
+    apiGet<NoteAsrTranscriptHistory>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/transcript-history`, { signal }),
+  noteAsrUndoTranscript: (id: string, body: NoteAsrTranscriptHistoryOperation) =>
+    apiPost<NoteAsrTranscriptHistory>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/transcript-history/undo`, body),
+  noteAsrRedoTranscript: (id: string, body: NoteAsrTranscriptHistoryOperation) =>
+    apiPost<NoteAsrTranscriptHistory>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/transcript-history/redo`, body),
   noteAsrStop: (id: string) => apiPost<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/stop`, {}),
   noteAsrRetry: (id: string, body: NoteAsrRetry) => apiPost<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/retry`, body),
   noteAsrRetranscribe: (id: string, index: number, body: NoteAsrRetry) =>
     apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/retranscribe', body),
   noteAsrSegmentDisposition: (id: string, index: number, restore: boolean, body: NativeNotesComponents['schemas']['NoteAsrSegmentDispositionRequest']) =>
     apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + (restore ? '/restore-no-content' : '/no-content'), body),
-  noteAsrEditTranscript: (id: string, index: number, body: NativeNotesComponents['schemas']['NoteAsrSegmentTranscriptRequest']) =>
+  noteAsrEditTranscript: (id: string, index: number, body: NoteAsrSegmentTranscriptEditRequest) =>
     apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript', body),
+  noteAsrBeginTranscriptEdit: (id: string, index: number, body: NoteAsrTranscriptEditSessionRequest) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript-edit-session', body),
+  noteAsrRenewTranscriptEdit: (id: string, index: number, sessionId: string) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript-edit-session/' + encodeURIComponent(sessionId) + '/renew', {}),
+  noteAsrEndTranscriptEdit: (id: string, index: number, body: NoteAsrTranscriptEditSessionRequest) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript-edit-session/end', body),
+  noteAsrEditSentence: (id: string, index: number, sentenceId: string, body: NoteAsrSegmentSentenceEditRequest) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/sentences/' + encodeURIComponent(sentenceId) + '/transcript', body),
+  noteAsrCreateSpeaker: (id: string, body: NoteAsrSpeakerRenameRequest) =>
+    apiPost<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/speakers`, body),
+  noteAsrRenameSpeaker: (id: string, speakerId: string, body: NoteAsrSpeakerRenameRequest) =>
+    apiPut<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/speakers/${encodeURIComponent(speakerId)}`, body),
+  noteAsrMergeSpeakers: (id: string, speakerId: string, body: NoteAsrSpeakerMergeRequest) =>
+    apiPost<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/speakers/${encodeURIComponent(speakerId)}/merge`, body),
+  noteAsrAssignSpeaker: (id: string, index: number, sentenceId: string, body: NoteAsrSpeakerAssignmentRequest) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/sentences/' + encodeURIComponent(sentenceId) + '/speaker', body),
   noteAsrResolveTranscript: (id: string, index: number, body: NativeNotesComponents['schemas']['NoteAsrSegmentResultRequest']) =>
     apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript-result', body),
   asrReprocessHistory: (sourceTaskId: string, expectedUserId: string, offset = 0, limit = 20, signal?: AbortSignal) =>

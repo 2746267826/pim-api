@@ -25,6 +25,10 @@ internal static class NoteDerivedLimits
 
 internal sealed record NoteDerivedTextInput(int Ordinal, Guid BlockId, string Text);
 
+internal sealed record NoteDerivedTranscriptSentenceInput(
+    string Id, double StartSeconds, double EndSeconds, string Text,
+    string? ModelSpeaker = null, string? SpeakerName = null, bool HasSpeakerOverride = false);
+
 internal sealed record NoteDerivedTranscriptInput(
     int Ordinal,
     int AsrSegmentIndex,
@@ -43,7 +47,9 @@ internal sealed record NoteDerivedTranscriptInput(
     string? ProviderHandle = null,
     long RecordingOffsetSamples = 0,
     long TimelineOffsetSamples = 0,
-    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null);
+    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null,
+    string? MachineText = null,
+    IReadOnlyList<NoteDerivedTranscriptSentenceInput>? Sentences = null);
 
 internal sealed record NoteDerivedImageInput(
     int Ordinal,

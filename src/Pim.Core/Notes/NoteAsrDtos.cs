@@ -14,7 +14,28 @@ public sealed record NoteAsrSegmentDispositionRequest(Guid OperationId, Guid Exp
     Guid ExpectedRevision);
 
 public sealed record NoteAsrSegmentTranscriptRequest(Guid OperationId, Guid ExpectedUserId,
-    Guid ExpectedRevision, string Transcript);
+    Guid ExpectedRevision, string Transcript, Guid? EditSessionId = null);
+
+public sealed record NoteAsrSegmentSentenceRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, string Text, Guid? EditSessionId = null);
+
+public sealed record NoteAsrTranscriptEditSessionRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, Guid SessionId);
+
+public sealed record NoteAsrTranscriptHistoryOperationRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedHistoryRevision);
+
+public sealed record NoteAsrTranscriptHistoryDto(Guid Revision, bool CanUndo, bool CanRedo);
+
+public sealed record NoteAsrSpeakerAssignmentRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, Guid ExpectedSpeakerRevision, Guid? SpeakerId = null, string? Name = null,
+    bool ApplyToMatchingModelSpeaker = false, bool RestoreModelSpeaker = false);
+
+public sealed record NoteAsrSpeakerRenameRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, Guid ExpectedSpeakerRevision, string Name);
+
+public sealed record NoteAsrSpeakerMergeRequest(Guid OperationId, Guid ExpectedUserId,
+    Guid ExpectedRevision, Guid ExpectedSpeakerRevision, Guid TargetSpeakerId);
 
 public sealed record NoteAsrSegmentResultRequest(Guid OperationId, Guid ExpectedUserId,
     Guid ExpectedRevision, string Choice);
@@ -45,7 +66,44 @@ public sealed record NoteAsrSegmentDto(int Index, Guid RecordingId, int Recordin
     Guid? RetranscriptionTaskId = null, string? RetranscriptionStatus = null,
     string? RetranscriptionError = null, bool AwaitingExplicitRetranscription = false,
     AiAsrDestinationConsent? AdoptedDestination = null, string? AdoptedExecutionMode = null,
-    string? AdoptedRoute = null);
+    string? AdoptedRoute = null, IReadOnlyList<NoteAsrTranscriptSentenceDto>? Sentences = null,
+    string? SentenceTimelineIssue = null, bool SentenceTimelineHasGaps = false,
+    bool SentenceTimelineHasOverlaps = false, IReadOnlyList<NoteAsrSpeakerDto>? Speakers = null,
+    bool TranscriptManuallyCleared = false,
+    IReadOnlyList<NoteAsrTranscriptSentenceDto>? PendingSentences = null,
+    bool TranscriptEditing = false, string? PendingSentenceTimelineIssue = null,
+    bool PendingSentenceTimelineHasGaps = false, bool PendingSentenceTimelineHasOverlaps = false,
+    string? TranscriptResultIdentity = null);
+
+public sealed record NoteAsrTranscriptSentenceDto(string Id, int Ordinal, double StartSeconds,
+    double EndSeconds, string Text, string? ModelSpeaker = null, Guid? SpeakerId = null,
+    string? SpeakerName = null, bool TimestampEstimated = true, Guid? SourceRequestId = null,
+    bool HasSpeakerOverride = false);
+
+public sealed record NoteAsrSpeakerDto(Guid SpeakerId, string Name, int SentenceCount);
+
+public sealed record NoteAsrSpeakersDto(Guid Revision, IReadOnlyList<NoteAsrSpeakerDto> Items);
+
+public sealed record NoteAsrTranscriptExportResult(NoteAsrTranscriptExportDto Transcript, string Markdown);
+
+public sealed record NoteAsrTranscriptExportDto(int SchemaVersion, Guid NoteId, Guid VersionId,
+    Guid? TaskId, int SampleRate, string TimeBasis,
+    IReadOnlyList<NoteAsrTranscriptExportSpeakerDto> Speakers,
+    IReadOnlyList<NoteAsrTranscriptExportSegmentDto> Segments);
+
+public sealed record NoteAsrTranscriptExportSpeakerDto(Guid SpeakerId, string Name);
+
+public sealed record NoteAsrTranscriptExportSegmentDto(int Index, Guid RecordingId,
+    long RecordingOffsetSamples, long TimelineOffsetSamples, long Samples, string Status,
+    string? Transcript, bool TranscriptManuallyModified, bool TranscriptManuallyCleared,
+    string? SentenceTimelineIssue, bool SentenceTimelineHasGaps, bool SentenceTimelineHasOverlaps,
+    IReadOnlyList<NoteAsrSourceSpanDto> SourceSpans,
+    IReadOnlyList<NoteAsrTranscriptExportSentenceDto> Sentences);
+
+public sealed record NoteAsrTranscriptExportSentenceDto(string Id, int Ordinal,
+    long RecordingStartSamplesEstimate, long RecordingEndSamplesEstimate, string Text,
+    string? ModelSpeaker, Guid? SpeakerId, string? SpeakerName, string SpeakerSource,
+    Guid? SourceRequestId, bool HasSpeakerOverride);
 
 public sealed record NoteAsrSourceSpanDto(int RecordingSegment, int ChunkIndex, int SourceFileIndex,
     string SourcePath, string SourceSha256, string SourceFormat, long SourceOffsetSamples,

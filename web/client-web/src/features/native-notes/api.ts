@@ -477,6 +477,19 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           },
         )
       }),
+
+    downloadCompleteBundle: (versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => fetchBoundedDownload(
+        "/api/v1/native-notes/versions/" + encodeURIComponent(versionId) + "/complete-bundle",
+        options.signal,
+        {
+          refreshOn401: true,
+          assertActive: options.assertActive,
+          expectedFilename: versionId.toLowerCase() + ".pimnote.complete.zip",
+          expectedContentType: "application/zip",
+          maxBytes: MAX_BOUNDED_DOWNLOAD_BYTES,
+        },
+      )),
   }
 }
 

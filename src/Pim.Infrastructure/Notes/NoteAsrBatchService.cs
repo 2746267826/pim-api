@@ -502,16 +502,35 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     step.NoContentPreviousError = source.NoContentPreviousError;
                     step.NoContentPreviousTranscriptManuallyModified =
                         source.NoContentPreviousTranscriptManuallyModified;
+                    step.NoContentPreviousTranscriptManuallyCleared =
+                        source.NoContentPreviousTranscriptManuallyCleared;
+                    step.NoContentPreviousTranscriptState = source.NoContentPreviousTranscriptState is { } previousState
+                        ? NoteAsrTranscriptProjection.CloneSnapshot(previousState) : null;
+                    step.NoContentPreviousTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                        source.NoContentPreviousTranscriptSentences);
+                    step.NoContentPreviousSentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                    step.NoContentPreviousSpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
                     step.NoContentOperationId = source.NoContentOperationId;
                     step.NoContentOriginTaskId = source.NoContentOriginTaskId ?? parent.Request.TaskId;
                     step.NoContentOriginOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
                     step.LastDispositionOperationId = source.LastDispositionOperationId;
-                    step.DisplayedTranscript = source.NoContentPreviousTranscript;
-                    step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
-                    step.DisplayedLogId = source.NoContentPreviousLogId;
-                    step.DisplayedReceiptKind = source.DisplayedReceiptKind;
-                    step.DisplayedProviderHandle = source.DisplayedProviderHandle;
-                    step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                    if (step.NoContentPreviousTranscriptState is { } previousState)
+                        NoteAsrTranscriptProjection.Restore(step, previousState);
+                    else
+                    {
+                        step.DisplayedTranscript = source.NoContentPreviousTranscript;
+                        step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+                        step.DisplayedLogId = source.NoContentPreviousLogId;
+                        step.DisplayedReceiptKind = source.DisplayedReceiptKind;
+                        step.DisplayedProviderHandle = source.DisplayedProviderHandle;
+                        step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                        step.TranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                        step.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+                    }
                     step.AwaitingExplicitRetranscription = false;
                     step.ExecutionEpoch = source.ExecutionEpoch;
                     step.Current.Status = "NoContent";
@@ -519,7 +538,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 }
                 else if (step.NoContentMarked && HasInheritedNoContentDisposition(current, step, parent, source))
                 {
-                    var hasTranscript = !string.IsNullOrWhiteSpace(source.NoContentPreviousTranscript);
+                    var hasTranscript = source.NoContentPreviousTranscript is not null;
                     var previous = step.Attempts.LastOrDefault(x => x.Status != "NoContent");
                     step.NoContentOriginTaskId ??= source.NoContentOriginTaskId ?? parent.Request.TaskId;
                     step.NoContentOriginOperationId ??= source.NoContentOriginOperationId ??
@@ -527,13 +546,27 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     step.NoContentMarked = false;
                     step.NoContentOperationId = null;
                     step.LastDispositionOperationId = source.LastDispositionOperationId;
-                    step.DisplayedTranscript = source.NoContentPreviousTranscript;
-                    step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
-                    step.DisplayedLogId = source.NoContentPreviousLogId;
-                    step.DisplayedReceiptKind = source.DisplayedReceiptKind;
-                    step.DisplayedProviderHandle = source.DisplayedProviderHandle;
-                    step.DisplayedCoverageJson = source.DisplayedCoverageJson;
-                    step.TranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+                    step.NoContentPreviousTranscriptState = source.NoContentPreviousTranscriptState is { } inheritedState
+                        ? NoteAsrTranscriptProjection.CloneSnapshot(inheritedState) : null;
+                    if (step.NoContentPreviousTranscriptState is { } restoredState)
+                        NoteAsrTranscriptProjection.Restore(step, restoredState);
+                    else
+                    {
+                        step.DisplayedTranscript = source.NoContentPreviousTranscript;
+                        step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+                        step.DisplayedLogId = source.NoContentPreviousLogId;
+                        step.DisplayedReceiptKind = source.DisplayedReceiptKind;
+                        step.DisplayedProviderHandle = source.DisplayedProviderHandle;
+                        step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                        step.TranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+                        step.TranscriptManuallyCleared = source.NoContentPreviousTranscriptManuallyCleared;
+                        step.TranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                        step.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+                    }
                     step.AwaitingExplicitRetranscription = !hasTranscript;
                     step.ExecutionEpoch = source.ExecutionEpoch;
                     step.Attempts.Add(new NoteAsrAttempt
@@ -1618,7 +1651,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             if (segmentIndex < 0 || string.IsNullOrWhiteSpace(item.Content))
                 throw new DomainException(40901, "Batch 成功条目未绑定固定分片或缺少转写文本");
             await evidence.WriteForPersistedOwnerAsync(job.OwnerId, attemptId, segmentIndex, "batch", job.BatchId,
-                item.Content, null, updateAttemptCounters: true, ct);
+                item.Content, BatchTranscriptCoverage(item.RawBody), updateAttemptCounters: true, ct);
         }
         await evidence.FinalizeBatchForPersistedOwnerAsync(job.OwnerId, attemptId,
             MimoBatchStatus.Normalize(job.StatusRaw) == MimoBatchStatusKind.Completed, ct);
@@ -1643,6 +1676,23 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                index >= 0 && customId == NoteAsrBatchJsonlReader.CustomId(index)
             ? index
             : -1;
+    }
+
+    private static string? BatchTranscriptCoverage(string? rawBody)
+    {
+        if (string.IsNullOrWhiteSpace(rawBody)) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(rawBody, new JsonDocumentOptions { MaxDepth = 64 });
+            var semantics = MimoMultimodalResponseParser.Inspect(document.RootElement);
+            return semantics.HasTranscript
+                ? MimoTranscriptParser.CreateCoverageJson(semantics.Text)
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private async Task ImportTerminalIfReadyAsync(NoteAsrBatchJobEntity job, string apiKey, CancellationToken ct)

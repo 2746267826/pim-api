@@ -8,6 +8,7 @@ using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
@@ -480,6 +481,7 @@ public sealed class NoteDerivedService(
         else
         {
             var asr = await asrTasks.ReadAsync(owner, asrTaskId.Value, ct);
+            asr.Speakers = (await asrTasks.ReadSpeakersAsync(owner, asr.NoteId, ct)).ToList();
             asrRevision = asr.Revision;
             if (asr.Request.VersionId != version.Upload.VersionId ||
                 asr.InputSha256 != inputSha || asr.ManifestSha256 != manifestSha)
@@ -554,10 +556,15 @@ public sealed class NoteDerivedService(
                             step.Path, StepKey: $"asr:{step.Index:D5}"));
                         continue;
                     }
+                    NoteAsrTranscriptProjection.EnsureCurrentFromAcceptedResult(step, proof.ResultText,
+                        proof.CoverageJson, proof.Id, attempt.RequestId, proof.Id,
+                        receiptKind: proof.ReceiptKind, providerHandle: proof.ProviderHandle);
                     transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId, step.RecordingSegment,
                         step.ChunkIndex, step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples,
-                        proof.ResultText, null, proof.Id, proof.ReceiptKind, proof.ProviderHandle,
-                        step.RecordingOffset, step.TimelineOffset, NoteAsrPlan.ToSourceSpans(step)));
+                        step.DisplayedTranscript ?? proof.ResultText, null, proof.Id, proof.ReceiptKind,
+                        proof.ProviderHandle, step.RecordingOffset, step.TimelineOffset,
+                        NoteAsrPlan.ToSourceSpans(step), MachineText: proof.ResultText,
+                        Sentences: NoteAsrTranscriptProjection.ToDerived(step, asr.Speakers)));
                     continue;
                 }
                 if (attempt.Status != "Succeeded" || attempt.LogId is null)
@@ -616,11 +623,17 @@ public sealed class NoteDerivedService(
                         step.Path, StepKey: $"asr:{step.Index:D5}"));
                     continue;
                 }
+                NoteAsrTranscriptProjection.EnsureCurrentFromAcceptedResult(step, receipt.ResponseText,
+                    MimoTranscriptParser.CreateCoverageJson(receipt.ResponseText,
+                        step.Samples / (double)NoteAsrPlan.SampleRate), receipt.Id, attempt.RequestId,
+                    logId: receipt.Id);
                 transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId, step.RecordingSegment,
                     step.ChunkIndex, step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples,
-                    receipt.ResponseText, receipt.Id, RecordingOffsetSamples: step.RecordingOffset,
+                    step.DisplayedTranscript ?? receipt.ResponseText, receipt.Id,
+                    RecordingOffsetSamples: step.RecordingOffset,
                     TimelineOffsetSamples: step.TimelineOffset,
-                    SourceSpans: NoteAsrPlan.ToSourceSpans(step)));
+                    SourceSpans: NoteAsrPlan.ToSourceSpans(step), MachineText: receipt.ResponseText,
+                    Sentences: NoteAsrTranscriptProjection.ToDerived(step, asr.Speakers)));
             }
             if (asr.Steps.Count == 0)
                 issues.Add(new("asr_segment_missing", "ASR 任务没有可核对片段"));

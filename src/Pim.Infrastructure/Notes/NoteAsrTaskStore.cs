@@ -26,6 +26,8 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
     }
     private string ChainPath(Guid owner, Guid versionId) =>
         Path.Combine(Folder(owner), "chains", versionId.ToString("D") + ".json");
+    private string TranscriptEditHistoryPath(Guid owner, Guid noteId) =>
+        Path.Combine(Folder(owner), "transcript-edit-history", noteId.ToString("D") + ".json");
     internal async Task<NoteAsrState> CreateAsync(Guid owner, StartNoteAsrRequest request,
         NoteMaterialVersionDto version, List<NoteAsrStep> steps, NoteAsrRouteConsent? route,
         string? executionMode, int samplesPerCall, CancellationToken ct, NoteAsrSegmentRetry? segmentRetry = null)
@@ -110,6 +112,8 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             ParentTaskId = request.ParentTaskId, ReprocessReason = request.ReprocessReason,
             SamplesPerCall = samplesPerCall, SegmentRetry = segmentRetry,
             SourceExecutionEpoch = sourceStep?.ExecutionEpoch, SourceSamplesPerCall = source?.SamplesPerCall };
+        if (source is not null)
+            state.Speakers = source.Speakers.Select(CloneSpeaker).ToList();
         if (segmentRetry is null && request.ParentTaskId is { } parentTaskId)
         {
             var parent = await ReadAsync(owner, parentTaskId, ct);
@@ -117,7 +121,10 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
                 parent.InputSha256 != state.InputSha256 || parent.ManifestSha256 != state.ManifestSha256)
                 throw new DomainException(40901, "派生任务与父任务的固定材料不一致");
             InheritNoContentDispositions(parent, state);
+            state.Speakers = parent.Speakers.Select(CloneSpeaker).ToList();
         }
+        state.Speakers = (await ReadSpeakersLockedAsync(owner, state.NoteId, ct))
+            .Select(CloneSpeaker).ToList();
         if (source is not null && sourceStep is not null)
         {
             source.SegmentOperations[request.TaskId] = segmentRetry!.Fingerprint;
@@ -162,12 +169,34 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             target.NoContentPreviousError = source.NoContentPreviousError;
             target.NoContentPreviousTranscriptManuallyModified =
                 source.NoContentPreviousTranscriptManuallyModified;
-            target.DisplayedTranscript = source.NoContentPreviousTranscript;
-            target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
-            target.DisplayedLogId = source.NoContentPreviousLogId;
-            target.DisplayedReceiptKind = source.DisplayedReceiptKind;
-            target.DisplayedProviderHandle = source.DisplayedProviderHandle;
-            target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+            target.TranscriptManuallyModified =
+                source.NoContentPreviousTranscriptManuallyModified;
+            target.NoContentPreviousTranscriptManuallyCleared =
+                source.NoContentPreviousTranscriptManuallyCleared;
+            target.NoContentPreviousTranscriptState = source.NoContentPreviousTranscriptState is { } snapshot
+                ? NoteAsrTranscriptProjection.CloneSnapshot(snapshot) : null;
+            target.NoContentPreviousTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                source.NoContentPreviousTranscriptSentences);
+            target.NoContentPreviousSentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+            target.NoContentPreviousSpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+            if (target.NoContentPreviousTranscriptState is { } snapshot)
+                NoteAsrTranscriptProjection.Restore(target, snapshot);
+            else
+            {
+                target.DisplayedTranscript = source.NoContentPreviousTranscript;
+                target.TranscriptManuallyCleared = source.NoContentPreviousTranscriptManuallyCleared;
+                target.TranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                    source.NoContentPreviousTranscriptSentences);
+                target.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                    source.NoContentPreviousTranscriptSentences);
+                target.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                target.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+                target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+                target.DisplayedLogId = source.NoContentPreviousLogId;
+                target.DisplayedReceiptKind = source.DisplayedReceiptKind;
+                target.DisplayedProviderHandle = source.DisplayedProviderHandle;
+                target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+            }
             target.AwaitingExplicitRetranscription = false;
             target.ExecutionEpoch = source.ExecutionEpoch;
             target.Current.Status = "NoContent";
@@ -345,8 +374,24 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
     // The caller holds the task lock and, for result writes, the note lifecycle lock.
     internal async Task<NoteAsrState> SaveCheckpointLockedAsync(NoteAsrState state, CancellationToken ct)
     {
-        state.Revision = Guid.NewGuid(); state.UpdatedAt = DateTimeOffset.UtcNow;
-        await SaveAsync(state, ct); return state;
+        var previous = await ReadAsync(state.Owner, state.Request.TaskId, ct);
+        var changedSegments = previous.Steps.Join(state.Steps, oldStep => oldStep.Index,
+                newStep => newStep.Index,
+                (oldStep, newStep) => (oldStep, newStep))
+            .Where(pair => NoteAsrTranscriptProjection.ResultIdentity(pair.oldStep) !=
+                NoteAsrTranscriptProjection.ResultIdentity(pair.newStep))
+            .Select(pair => pair.newStep.Index)
+            .ToHashSet();
+        var resultIdentities = state.Steps.Where(step => changedSegments.Contains(step.Index))
+            .ToDictionary(step => step.Index, NoteAsrTranscriptProjection.ResultIdentity);
+
+        state.Revision = Guid.NewGuid();
+        state.UpdatedAt = DateTimeOffset.UtcNow;
+        await SaveAsync(state, ct);
+        if (changedSegments.Count > 0)
+            await InvalidateTranscriptEditHistoryLockedAsync(state.Owner, state.NoteId,
+                state.Request.TaskId, changedSegments, resultIdentities, ct);
+        return state;
     }
     internal async Task<NoteAsrState> ReadLockedAsync(Guid owner, Guid id, CancellationToken ct)
     {
@@ -391,6 +436,13 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
     {
         if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
         await using var ownerLease = await LockAsync(owner, ct);
+        return await ListForNoteLockedAsync(owner, noteId, ct);
+    }
+
+    internal async Task<IReadOnlyList<Guid>> ListForNoteLockedAsync(Guid owner, Guid noteId,
+        CancellationToken ct)
+    {
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
         if (!Directory.Exists(Folder(owner))) return [];
 
         var result = new List<Guid>();
@@ -403,6 +455,236 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
 
         return result;
     }
+
+    internal async Task<NoteAsrTranscriptEditHistory> ReadTranscriptEditHistoryLockedAsync(
+        Guid owner, Guid noteId, CancellationToken ct)
+    {
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        var path = TranscriptEditHistoryPath(owner, noteId);
+        if (!File.Exists(path)) return new() { Owner = owner, NoteId = noteId };
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete);
+        var history = await JsonSerializer.DeserializeAsync<NoteAsrTranscriptEditHistory>(stream, Json, ct)
+            ?? throw new InvalidDataException("Invalid transcript edit history");
+        if (history.SchemaVersion != 1 || history.Owner != owner || history.NoteId != noteId)
+            throw new InvalidDataException("Invalid transcript edit history identity");
+        return history;
+    }
+
+    internal async Task SaveTranscriptEditHistoryLockedAsync(NoteAsrTranscriptEditHistory history,
+        CancellationToken ct)
+    {
+        if (history.NoteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        history.Revision = Guid.NewGuid();
+        history.UpdatedAt = DateTimeOffset.UtcNow;
+        var path = TranscriptEditHistoryPath(history.Owner, history.NoteId);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await JsonSerializer.SerializeAsync(stream, history, Json, ct);
+                await stream.FlushAsync(ct);
+                stream.Flush(true);
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    private async Task InvalidateTranscriptEditHistoryLockedAsync(Guid owner, Guid noteId,
+        Guid taskId, IReadOnlySet<int> segmentIndexes,
+        IReadOnlyDictionary<int, string> resultIdentities, CancellationToken ct)
+    {
+        var history = await ReadTranscriptEditHistoryLockedAsync(owner, noteId, ct);
+        var removedEntryIds = history.UndoStack.Concat(history.RedoStack)
+            .Where(entry => entry.TaskId == taskId && segmentIndexes.Contains(entry.SegmentIndex))
+            .Select(entry => entry.Id).ToHashSet();
+        var pendingToRemove = history.Pending.Where(pending =>
+        {
+            var entry = pending.Entry ?? history.UndoStack.Concat(history.RedoStack)
+                .SingleOrDefault(candidate => candidate.Id == pending.EntryId);
+            return entry is not null && entry.TaskId == taskId && segmentIndexes.Contains(entry.SegmentIndex) &&
+                resultIdentities.TryGetValue(entry.SegmentIndex, out var resultIdentity) &&
+                !string.Equals(entry.ResultIdentity, resultIdentity, StringComparison.Ordinal);
+        }).ToArray();
+        if (removedEntryIds.Count == 0 && pendingToRemove.Length == 0) return;
+
+        history.UndoStack.RemoveAll(entry => removedEntryIds.Contains(entry.Id));
+        history.RedoStack.RemoveAll(entry => removedEntryIds.Contains(entry.Id));
+        foreach (var pending in pendingToRemove) history.Pending.Remove(pending);
+        await SaveTranscriptEditHistoryLockedAsync(history, ct);
+    }
+
+    internal async Task<IReadOnlyList<NoteAsrSpeaker>> ReadSpeakersAsync(Guid owner, Guid noteId,
+        CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        return await ReadSpeakersLockedAsync(owner, noteId, ct);
+    }
+
+    internal Task<(Guid Revision, IReadOnlyList<NoteAsrSpeaker> Speakers,
+        IReadOnlyDictionary<Guid, int> SentenceCounts)> ReadSpeakerUsageAsync(Guid owner,
+        Guid noteId, CancellationToken ct) => WithLockAsync(owner,
+        lockedCt => ReadSpeakerUsageLockedAsync(owner, noteId, lockedCt), ct);
+
+    internal async Task<(Guid Revision, IReadOnlyList<NoteAsrSpeaker> Speakers,
+        IReadOnlyDictionary<Guid, int> SentenceCounts)> ReadSpeakerUsageLockedAsync(Guid owner,
+        Guid noteId, CancellationToken ct)
+    {
+        var registry = await ReadSpeakerRegistryLockedAsync(owner, noteId, ct);
+        var speakers = registry.Speakers;
+        var counts = new Dictionary<Guid, HashSet<string>>();
+        if (!Directory.Exists(Folder(owner)))
+            return (registry.Revision, speakers, new Dictionary<Guid, int>());
+
+        foreach (var taskPath in Directory.EnumerateFiles(Folder(owner), "*.json"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(taskPath), "D", out var taskId))
+                continue;
+            var state = await ReadAsync(owner, taskId, ct);
+            if (state.NoteId != noteId) continue;
+
+            foreach (var step in state.Steps)
+            {
+                Add(step.TranscriptSentences, "current");
+                Add(step.PendingTranscriptSentences, "pending");
+                Add(step.NoContentPreviousTranscriptSentences, "no-content");
+                if (step.NoContentPreviousTranscriptState is not { } snapshot) continue;
+                Add(snapshot.TranscriptSentences, "snapshot-current");
+                Add(snapshot.MachineTranscriptSentences, "snapshot-machine");
+                Add(snapshot.PendingTranscriptSentences, "snapshot-pending");
+
+                void Add(IEnumerable<NoteAsrTranscriptSentence> sentences, string source)
+                {
+                    var ordinal = 0;
+                    foreach (var sentence in sentences)
+                    {
+                        ordinal++;
+                        if (sentence.SpeakerId is not { } id) continue;
+                        var canonical = NoteAsrTranscriptProjection.ResolveSpeakerId(speakers, id);
+                        if (!counts.TryGetValue(canonical, out var sentenceIds))
+                        {
+                            sentenceIds = [];
+                            counts.Add(canonical, sentenceIds);
+                        }
+                        var sentenceKey = string.IsNullOrWhiteSpace(sentence.Id)
+                            ? $"{state.Request.TaskId:D}:{step.Index}:{source}:{ordinal}"
+                            : sentence.Id;
+                        sentenceIds.Add(sentenceKey);
+                    }
+                }
+            }
+        }
+
+        return (registry.Revision, speakers,
+            counts.ToDictionary(item => item.Key, item => item.Value.Count));
+    }
+
+    internal async Task<IReadOnlyList<NoteAsrSpeaker>> ReadSpeakersLockedAsync(Guid owner, Guid noteId,
+        CancellationToken ct) => (await ReadSpeakerRegistryLockedAsync(owner, noteId, ct)).Speakers;
+
+    internal async Task<NoteAsrSpeakerRegistry> ReadSpeakerRegistryLockedAsync(Guid owner,
+        Guid noteId, CancellationToken ct)
+    {
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        var path = SpeakerRegistryPath(owner, noteId);
+        if (File.Exists(path))
+        {
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (document.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                var legacySpeakers = document.RootElement.Deserialize<List<NoteAsrSpeaker>>(Json) ?? [];
+                var migrated = new NoteAsrSpeakerRegistry
+                {
+                    Owner = owner, NoteId = noteId, Revision = Guid.NewGuid(),
+                    Speakers = NormalizeSpeakers(legacySpeakers)
+                };
+                await SaveSpeakerRegistryLockedAsync(migrated, ct);
+                return migrated;
+            }
+
+            var stored = document.RootElement.Deserialize<NoteAsrSpeakerRegistry>(Json)
+                ?? throw new InvalidDataException("Invalid note speaker registry");
+            if (stored.SchemaVersion != 1 || stored.Owner != owner || stored.NoteId != noteId)
+                throw new InvalidDataException("Invalid note speaker registry identity");
+            stored.Speakers = NormalizeSpeakers(stored.Speakers);
+            if (stored.Revision == Guid.Empty)
+                await SaveSpeakerRegistryLockedAsync(stored, ct);
+            return stored;
+        }
+
+        var imported = new Dictionary<Guid, (NoteAsrSpeaker Speaker, DateTimeOffset UpdatedAt)>();
+        if (Directory.Exists(Folder(owner)))
+        {
+            foreach (var taskPath in Directory.EnumerateFiles(Folder(owner), "*.json"))
+            {
+                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(taskPath), "D", out var taskId))
+                    continue;
+                var state = await ReadAsync(owner, taskId, ct);
+                if (state.NoteId != noteId) continue;
+                foreach (var speaker in state.Speakers)
+                    if (speaker.Id != Guid.Empty &&
+                        (!imported.TryGetValue(speaker.Id, out var prior) || state.UpdatedAt >= prior.UpdatedAt))
+                        imported[speaker.Id] = (CloneSpeaker(speaker), state.UpdatedAt);
+            }
+        }
+
+        var registry = new NoteAsrSpeakerRegistry
+        {
+            Owner = owner, NoteId = noteId, Revision = Guid.NewGuid(),
+            Speakers = NormalizeSpeakers(imported.Values.Select(item => item.Speaker))
+        };
+        await SaveSpeakerRegistryLockedAsync(registry, ct);
+        return registry;
+    }
+
+    internal async Task SaveSpeakerRegistryLockedAsync(NoteAsrSpeakerRegistry registry,
+        CancellationToken ct, bool updateSpeakerRevision = true)
+    {
+        if (registry.Owner == Guid.Empty || registry.NoteId == Guid.Empty)
+            throw new DomainException(40001, "说话人名册标识无效");
+        registry.SchemaVersion = 1;
+        if (updateSpeakerRevision || registry.Revision == Guid.Empty)
+            registry.Revision = Guid.NewGuid();
+        registry.UpdatedAt = DateTimeOffset.UtcNow;
+        registry.Speakers = NormalizeSpeakers(registry.Speakers);
+        var path = SpeakerRegistryPath(registry.Owner, registry.NoteId);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await JsonSerializer.SerializeAsync(stream, registry, Json, ct);
+                await stream.FlushAsync(ct);
+                stream.Flush(true);
+            }
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    private string SpeakerRegistryPath(Guid owner, Guid noteId) =>
+        Path.Combine(Folder(owner), "speakers", noteId.ToString("D") + ".json");
+
+    private static List<NoteAsrSpeaker> NormalizeSpeakers(IEnumerable<NoteAsrSpeaker> speakers) =>
+        speakers.Where(speaker => speaker.Id != Guid.Empty && !string.IsNullOrWhiteSpace(speaker.Name))
+            .GroupBy(speaker => speaker.Id).Select(group => CloneSpeaker(group.Last())).ToList();
+
+    private static NoteAsrSpeaker CloneSpeaker(NoteAsrSpeaker speaker) => new()
+    {
+        Id = speaker.Id, Name = speaker.Name, MergedIntoSpeakerId = speaker.MergedIntoSpeakerId
+    };
 
     internal async Task<IReadOnlyList<Guid>> DeleteForNoteAsync(Guid owner, Guid noteId,
         CancellationToken ct)
@@ -441,9 +723,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             var running = item.Path + ".running";
             if (File.Exists(running)) File.Delete(running);
         }
+        var speakerRegistry = SpeakerRegistryPath(owner, noteId);
+        if (File.Exists(speakerRegistry)) File.Delete(speakerRegistry);
+        var transcriptEditHistory = TranscriptEditHistoryPath(owner, noteId);
+        if (File.Exists(transcriptEditHistory)) File.Delete(transcriptEditHistory);
 
         return matching.Select(item => item.Id).ToArray();
     }
+
     internal static NoteAsrStep? RecoverableRoutedStep(NoteAsrState state) =>
         state.Route is not null &&
         NoteAsrRoute.IsCloud(state.Route) &&
@@ -503,4 +790,54 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             catch (IOException) when (attempt < 100) { await Task.Delay(50, ct); }
         }
     }
+}
+
+internal sealed class NoteAsrSpeakerRegistry
+{
+    public int SchemaVersion { get; set; } = 1;
+    public Guid Owner { get; set; }
+    public Guid NoteId { get; set; }
+    public Guid Revision { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public List<NoteAsrSpeaker> Speakers { get; set; } = [];
+    public Dictionary<Guid, string> OperationReceipts { get; set; } = [];
+    public Dictionary<Guid, Guid> OperationSpeakerIds { get; set; } = [];
+}
+
+internal sealed class NoteAsrTranscriptEditHistory
+{
+    public int SchemaVersion { get; set; } = 1;
+    public Guid Owner { get; set; }
+    public Guid NoteId { get; set; }
+    public Guid Revision { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public List<NoteAsrTranscriptEditHistoryEntry> UndoStack { get; set; } = [];
+    public List<NoteAsrTranscriptEditHistoryEntry> RedoStack { get; set; } = [];
+    public List<NoteAsrTranscriptEditHistoryPending> Pending { get; set; } = [];
+    public Dictionary<Guid, string> OperationReceipts { get; set; } = [];
+}
+
+internal sealed class NoteAsrTranscriptEditHistoryEntry
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid TaskId { get; set; }
+    public int SegmentIndex { get; set; }
+    public string? SentenceId { get; set; }
+    public Guid? EditSessionId { get; set; }
+    public string ResultIdentity { get; set; } = "";
+    public required NoteAsrTranscriptEditValue Before { get; set; }
+    public required NoteAsrTranscriptEditValue After { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public Guid LastOperationId { get; set; }
+}
+
+internal sealed class NoteAsrTranscriptEditHistoryPending
+{
+    public Guid OperationId { get; set; }
+    public string Fingerprint { get; set; } = "";
+    public string Action { get; set; } = "edit";
+    public NoteAsrTranscriptEditHistoryEntry? Entry { get; set; }
+    public Guid? EntryId { get; set; }
+    public Guid? CoalesceEntryId { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

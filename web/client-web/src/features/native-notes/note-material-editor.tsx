@@ -1629,6 +1629,36 @@ function LoadedEditor({
     }
   }
 
+  async function downloadCompleteBundle() {
+    if (!baseVersionId || downloading) return
+    let session: EditorUploadSession
+    try {
+      session = requireUploadSession()
+    } catch {
+      return
+    }
+    setDownloading(true)
+    setError('')
+    try {
+      const download = await api.downloadCompleteBundle(baseVersionId, session.controller.signal)
+      assertUploadSessionActive(session)
+      const url = URL.createObjectURL(download.blob)
+      try {
+        const link = document.createElement('a')
+        link.href = url
+        link.download = download.filename
+        link.click()
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
+      }
+      setMessage('已下载包含当前转写结果和原始材料的完整包。下载不修改笔记。')
+    } catch (failure) {
+      if (isUploadSessionActive(session)) setError(errorText(failure) + '。未创建下载；本机草稿保持不变。')
+    } finally {
+      if (isUploadSessionActive(session)) setDownloading(false)
+    }
+  }
+
   async function promote() {
     if (!baseVersionId || busy || promoteInFlight) return
     setError('')
@@ -1934,6 +1964,9 @@ function LoadedEditor({
           )}
           {showVersionDetails && baseVersionId && <Button size="sm" variant="secondary" disabled={downloading} loading={downloading} onClick={() => void downloadOriginalBundle()}>
             <Download className="size-4" aria-hidden />下载完整原始材料包
+          </Button>}
+          {showVersionDetails && baseVersionId && <Button size="sm" variant="secondary" disabled={downloading} loading={downloading} onClick={() => void downloadCompleteBundle()}>
+            <Download className="size-4" aria-hidden />下载完整包（含转写）
           </Button>}
           <Button size="sm" variant="ghost" disabled={busy || exporting || continuousInkOpen || inkPending} loading={exporting} onClick={() => void exportPackage()}>
             <Download className="size-4" aria-hidden />导出 Android 笔记包
