@@ -324,6 +324,7 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         {
             requestId = folderRequestId,
             name = "课程笔记",
+            parentFolderId,
         });
         Assert.False(folderCall.IsError, folderCall.Payload.GetRawText());
         var folder = folderCall.Payload.GetProperty("data").GetProperty("result");
