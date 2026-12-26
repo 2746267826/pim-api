@@ -3301,7 +3301,7 @@
   },
   {
     "name": "update_event",
-    "description": "Update a calendar event. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event. dtStart/dtEnd must be ISO 8601 strings with an explicit UTC offset or Z; date-only and offset-less values are rejected because MCP never guesses a server or device timezone for writes. timeZoneId is source metadata and must be a valid IANA id when supplied (UTC/GMT/Etc/UTC are accepted); omit it to preserve the existing source zone, or send null to clear it to unknown. Windows ids are not accepted. Outlook-bound events are transparently written through the controlled Outlook writeback path using the latest known outlookEtag; pass expectedEtag to require an exact version. A stale ETag returns 409 with latestEvent and is never silently retried. MCP writeback responses omit Outlook/Graph event IDs, binding IDs and change keys, while retaining latestEtag and the actionable conflict receipt. Pass an optional clientOperationId (UUID) to make retries idempotent. All-day writes validate allDayStartDate/allDayEndDateExclusive as a pair; timed events must omit both.",
+    "description": "Update only the event fields explicitly supplied; omitted fields keep their current values. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event. dtStart/dtEnd must be ISO 8601 strings with an explicit UTC offset or Z; date-only and offset-less values are rejected because MCP never guesses a server or device timezone for writes. timeZoneId is source metadata and must be a valid IANA id when supplied (UTC/GMT/Etc/UTC are accepted); omit it to preserve the existing source zone, or send null to clear it to unknown. Windows ids are not accepted. The current event version is sent as expectedUpdatedAt for optimistic concurrency, so an intervening local edit returns 409 instead of being overwritten. Outlook-bound events use outlookEtag; pass expectedEtag to require an exact provider version. A stale ETag returns 409 with latestEvent and is never silently retried. MCP writeback responses omit Outlook/Graph event IDs, binding IDs and change keys, while retaining latestEtag and the actionable conflict receipt. Pass an optional clientOperationId (UUID) to make retries idempotent. All-day writes validate allDayStartDate/allDayEndDateExclusive as a pair; timed events must omit both.",
     "inputSchema": {
       "properties": {
         "eventId": {
@@ -3547,14 +3547,23 @@
           ],
           "default": null,
           "title": "Expectedetag"
+        },
+        "expectedUpdatedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expectedupdatedat"
         }
       },
       "required": [
-        "eventId",
-        "calendarId",
-        "title",
-        "dtStart",
-        "dtEnd"
+        "eventId"
       ],
       "title": "update_eventArguments",
       "type": "object"

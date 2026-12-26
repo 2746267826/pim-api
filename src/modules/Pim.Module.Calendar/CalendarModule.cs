@@ -722,6 +722,7 @@ public class CalendarModule : IModule
             [FromQuery] Guid? originalEventId,
             [FromQuery] Guid? clientOperationId,
             [FromQuery] string? expectedEtag,
+            [FromQuery] DateTimeOffset? expectedUpdatedAt,
             [FromServices] CalendarService svc,
             [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
             [FromServices] ICurrentUserService currentUser,
@@ -753,7 +754,11 @@ public class CalendarModule : IModule
                     return MapOutlookWriteResult(outlookResult, created: false);
 
                 return Results.Ok(ApiResponse<EventResponse>.Ok(
-                    await svc.UpdateEventAsync(id, req, scope, originalEventId, ct)));
+                    await svc.UpdateEventAsync(id, req, scope, originalEventId, expectedUpdatedAt, ct)));
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                return Results.Conflict(ApiResponse<string>.Error(02098, "日程已在读取后发生变化，请刷新后重试。"));
             }
             catch (DomainException ex)
             {
@@ -761,6 +766,7 @@ public class CalendarModule : IModule
             }
         })
         .Produces<ApiResponse<EventResponse>>(200)
+        .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<OutlookWriteResult>>(403)
         .Produces<ApiResponse<OutlookWriteResult>>(404)
         .Produces<ApiResponse<OutlookWriteResult>>(409)

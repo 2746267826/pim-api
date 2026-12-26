@@ -185,6 +185,47 @@ public sealed class McpBugBoundaryTests
     }
 
     [Fact]
+    public void UpdateEvent_AllowsSupplyingOnlyFieldsToChange()
+    {
+        var args = new JsonObject { ["title"] = "Renamed" };
+
+        Assert.Null(McpToolInputPolicy.Apply("update_event", args));
+        Assert.Equal("Renamed", args["title"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"clientOperationId\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}")]
+    [InlineData("{\"scope\":\"Series\",\"expectedEtag\":\"etag\"}")]
+    public void UpdateEvent_RequiresAtLeastOneEventField(string json)
+    {
+        var error = McpToolInputPolicy.Apply("update_event", JsonNode.Parse(json)!.AsObject());
+
+        Assert.Equal(400, error!["code"]!.GetValue<int>());
+        Assert.Contains("at least one event field", error["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void UpdateEvent_NormalizesExpectedUpdatedAtAsExplicitUtcVersion()
+    {
+        var args = JsonNode.Parse("{\"title\":\"Renamed\",\"expectedUpdatedAt\":\"2026-09-01T17:00:00+08:00\"}")!.AsObject();
+
+        Assert.Null(McpToolInputPolicy.Apply("update_event", args));
+        Assert.Equal("2026-09-01T09:00:00Z", args["expectedUpdatedAt"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void CreateEvent_StillRequiresBothDates()
+    {
+        var error = McpToolInputPolicy.Apply(
+            "create_event",
+            new JsonObject { ["dtStart"] = "2026-09-01T09:00:00Z" });
+
+        Assert.Equal(400, error!["code"]!.GetValue<int>());
+        Assert.Contains("dtEnd is required", error["error"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void EventWrites_TreatExplicitNullTimeZoneAsUnknown()
     {
         var args = JsonNode.Parse("""

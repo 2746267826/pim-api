@@ -202,7 +202,8 @@ public record EventResponse(
     bool RequiresConfirmation = false,
     bool UndoAvailable = false,
     string? UserMessage = null,
-    bool Replayed = false
+    bool Replayed = false,
+    DateTimeOffset? UpdatedAt = null
 );
 
 /// <summary>

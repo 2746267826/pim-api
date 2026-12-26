@@ -93,6 +93,16 @@ def test_renamed_parameters_match_confirmed_contract():
             assert legacy not in required_names, tool
             assert (canonical in required_names) is required, tool
     assert set(published["get_habit_occurrences"]["required"]) == {"habitId", "start", "end"}
+    for tool_name, expected in {
+        "create_event": {"allDayStartDate", "allDayEndDateExclusive", "clientOperationId"},
+        "update_event": {"allDayStartDate", "allDayEndDateExclusive", "clientOperationId", "expectedEtag", "expectedUpdatedAt"},
+        "delete_event": {"clientOperationId", "expectedEtag"},
+    }.items():
+        for schemas in (confirmed, published):
+            assert expected.issubset(schemas[tool_name]["properties"])
+            assert set(schemas[tool_name]["properties"]) == set(confirmed[tool_name]["properties"])
+    assert set(confirmed["update_event"].get("required", [])) == {"eventId"}
+    assert set(published["update_event"].get("required", [])) == {"eventId"}
 
 
 @pytest.mark.parametrize("case", PARAMETER_CASES, ids=lambda case: case.tool)
@@ -189,6 +199,24 @@ def test_summarize_params_truncates():
     assert len(summary) <= 500
 
 
+def test_summarize_params_redacts_urls_and_nested_url_fields():
+    summary = s._summarize_params({
+        "onlineMeetingUrl": "https://meet.example.test/room?sig=meeting-secret&token=opaque-secret",
+        "externalLink": "https://files.example.test/item?signature=external-secret",
+        "nested": {"reference": "https://files.example.test/item?token=nested-secret"},
+        "context": "Follow https://files.example.test/item?token=embedded-secret for details",
+        "title": "Review",
+    })
+    assert summary is not None
+    assert "meeting-secret" not in summary
+    assert "opaque-secret" not in summary
+    assert "external-secret" not in summary
+    assert "nested-secret" not in summary
+    assert "embedded-secret" not in summary
+    assert "[redacted URL]" in summary
+    assert "Review" in summary
+
+
 def test_required_field_validation_returns_400():
     result = asyncio.run(
         s.create_event(calendarId="", title="", dtStart="", dtEnd="")
@@ -230,6 +258,108 @@ def test_create_reminder_passes_body(monkeypatch):
         relatedObjectType="task", relatedObjectId="1", title="t",
         scheduledAt="2026-09-01T00:00:00Z", body="note text"))
     assert captured["json_body"]["body"] == "note text"
+
+
+def test_calendar_event_write_tools_forward_idempotency_and_all_day_fields(monkeypatch):
+    captured = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        captured.append((method, path, params or {}, json_body or {}))
+        if method == "GET":
+            return {"code": 0, "data": {
+                "calendarId": "cal-1", "title": "Before",
+                "dtStart": "2026-09-01T00:00:00Z", "dtEnd": "2026-09-02T00:00:00Z",
+                "isAllDay": True, "allDayStartDate": "2026-09-01",
+                "allDayEndDateExclusive": "2026-09-02", "description": "keep",
+                "timeZoneId": None,
+                "outlookEtag": "W/\"etag-1\"",
+                "updatedAt": "2026-09-01T08:00:00Z",
+            }}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    asyncio.run(s.create_event(
+        calendarId="cal-1", title="All day", dtStart="2026-09-01T00:00:00Z",
+        dtEnd="2026-09-02T00:00:00Z", isAllDay=True,
+        allDayStartDate="2026-09-01", allDayEndDateExclusive="2026-09-02",
+        clientOperationId="11111111-1111-4111-8111-111111111111"))
+    asyncio.run(s.update_event(
+        eventId="e1", title="After",
+        clientOperationId="22222222-2222-4222-8222-222222222222"))
+    asyncio.run(s.delete_event(
+        eventId="e1", clientOperationId="33333333-3333-4333-8333-333333333333",
+        expectedEtag="W/\"etag-2\""))
+
+    create = captured[0]
+    assert create[0] == "POST"
+    assert create[2]["clientOperationId"] == "11111111-1111-4111-8111-111111111111"
+    assert create[3]["allDayStartDate"] == "2026-09-01"
+    assert create[3]["allDayEndDateExclusive"] == "2026-09-02"
+    read, update = captured[1:3]
+    assert read[0] == "GET"
+    assert update[0] == "PUT"
+    assert update[2]["clientOperationId"] == "22222222-2222-4222-8222-222222222222"
+    assert update[2]["expectedEtag"] == "W/\"etag-1\""
+    assert update[2]["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
+    assert update[3]["title"] == "After"
+    assert update[3]["description"] == "keep"
+    assert update[3]["allDayStartDate"] == "2026-09-01"
+    assert "timeZoneId" not in update[3]
+    assert captured[3][0] == "DELETE"
+    assert captured[3][2]["clientOperationId"] == "33333333-3333-4333-8333-333333333333"
+    assert captured[3][2]["expectedEtag"] == "W/\"etag-2\""
+
+
+def test_update_event_preserves_explicit_null_field(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, json_body))
+        if method == "GET":
+            return {"code": 0, "data": {
+                "calendarId": "cal-1", "title": "Before",
+                "dtStart": "2026-09-01T09:00:00Z", "dtEnd": "2026-09-01T10:00:00Z",
+                "description": "clear me",
+            }}
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    context_token = s._current_tool_arguments.set({"eventId": "e1", "description": None})
+    try:
+        asyncio.run(s.update_event(eventId="e1", description=None))
+    finally:
+        s._current_tool_arguments.reset(context_token)
+
+    assert calls[1][0] == "PUT"
+    assert calls[1][1]["description"] is None
+
+
+def test_update_event_does_not_write_when_current_event_cannot_be_read(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params, json_body))
+        return {"code": 503, "message": "calendar read unavailable"}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    result = asyncio.run(s.update_event(
+        eventId="e1", calendarId="cal-1", title="Renamed",
+        dtStart="2026-09-01T09:00:00Z", dtEnd="2026-09-01T10:00:00Z"))
+
+    assert result["code"] == 503
+    assert len(calls) == 1
+    assert calls[0][0] == "GET"
+
+
+def test_update_event_requires_an_event_field_before_reading(monkeypatch):
+    async def unexpected_call(*args, **kwargs):
+        pytest.fail("empty update must not read or write the event")
+
+    monkeypatch.setattr(s, "_call_api", unexpected_call)
+    result = asyncio.run(s.update_event(eventId="e1", clientOperationId="request-1"))
+
+    assert result["code"] == 400
+    assert "at least one event field" in result["error"]
 
 
 def test_get_token_http_mode_never_falls_back_to_env(monkeypatch):

@@ -344,19 +344,55 @@ public sealed class McpToolExecutor
     {
         var result = new JsonObject();
         foreach (var (key, value) in args)
-        {
-            if (key.EndsWith("Base64", StringComparison.OrdinalIgnoreCase))
-            {
-                var length = value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text)
-                    ? text.Length
-                    : 0;
-                result[key] = $"[redacted base64, {length} chars]";
-                continue;
-            }
-            result[key] = value?.DeepClone();
-        }
+            result[key] = SanitizeAuditValue(key, value);
         return result;
     }
+
+    private static JsonNode? SanitizeAuditValue(string key, JsonNode? value)
+    {
+        if (key.EndsWith("Base64", StringComparison.OrdinalIgnoreCase))
+        {
+            var length = value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var encoded)
+                ? encoded.Length
+                : 0;
+            return JsonValue.Create($"[redacted base64, {length} chars]");
+        }
+
+        if (IsUrlAuditField(key))
+            return value is null ? null : JsonValue.Create("[redacted URL]");
+
+        if (value is JsonObject objectValue)
+        {
+            var sanitized = new JsonObject();
+            foreach (var (childKey, childValue) in objectValue)
+                sanitized[childKey] = SanitizeAuditValue(childKey, childValue);
+            return sanitized;
+        }
+
+        if (value is JsonArray arrayValue)
+        {
+            var sanitized = new JsonArray();
+            foreach (var childValue in arrayValue)
+                sanitized.Add(SanitizeAuditValue(key, childValue));
+            return sanitized;
+        }
+
+        if (value is JsonValue scalar && scalar.TryGetValue<string>(out var text)
+            && ContainsUrl(text))
+        {
+            return JsonValue.Create("[redacted URL]");
+        }
+
+        return value?.DeepClone();
+    }
+
+    private static bool IsUrlAuditField(string key)
+        => key.Contains("url", StringComparison.OrdinalIgnoreCase)
+            || key.EndsWith("link", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContainsUrl(string value)
+        => value.Contains("http://", StringComparison.OrdinalIgnoreCase)
+            || value.Contains("https://", StringComparison.OrdinalIgnoreCase);
 
     private static string SummarizeForActivity(JsonObject sanitizedArgs)
     {
@@ -383,7 +419,8 @@ public sealed class McpToolExecutor
 
     private static bool IsRedacted(JsonNode? value)
         => value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text) &&
-           text.StartsWith("[redacted base64", StringComparison.Ordinal);
+           (text.StartsWith("[redacted base64", StringComparison.Ordinal)
+               || string.Equals(text, "[redacted URL]", StringComparison.Ordinal));
 
     // ===================== dispatch =====================
 
@@ -416,6 +453,8 @@ public sealed class McpToolExecutor
                 return await SearchAsync(spec, args, accessToken, ct);
             case McpToolKind.SchedulePreview:
                 return await CallAsync(spec, args, accessToken, redact: false, ct);
+            case McpToolKind.None when spec.Name == "update_event":
+                return await UpdateEventAsync(spec, args, accessToken, ct);
             case McpToolKind.ExportIcs:
                 return await ExportIcsAsync(spec, args, accessToken, ct);
             case McpToolKind.NativeNotePackage:
@@ -424,6 +463,76 @@ public sealed class McpToolExecutor
                 var redact = spec.RedactUrls && !(args.TryGetPropertyValue("redactUrls", out var redactArg) && redactArg is JsonValue redactValue && redactValue.TryGetValue<bool>(out var redactBool) && !redactBool);
                 return await CallAsync(spec, args, accessToken, redact, ct);
         }
+    }
+
+    private async Task<JsonNode?> UpdateEventAsync(
+        McpToolSpec spec,
+        JsonObject args,
+        string accessToken,
+        CancellationToken ct)
+    {
+        var eventId = GetString(args, "eventId");
+        if (string.IsNullOrWhiteSpace(eventId))
+            return Error("eventId is required", 400);
+
+        var readSpec = new McpToolSpec
+        {
+            Name = "get_event_for_update",
+            Method = "GET",
+            Route = "/api/v1/calendar/events/{eventId}",
+        };
+        var currentResponse = await CallAsync(
+            readSpec,
+            new JsonObject { ["eventId"] = eventId },
+            accessToken,
+            redact: false,
+            ct);
+        if (currentResponse is not JsonObject envelope
+            || envelope["code"] is not JsonValue codeValue
+            || !codeValue.TryGetValue<int>(out var code)
+            || code != 0
+            || envelope["data"] is not JsonObject current)
+        {
+            return currentResponse;
+        }
+
+        var mergedArgs = args.DeepClone().AsObject();
+        string[] bodyFields =
+        [
+            "calendarId", "title", "description", "location", "dtStart", "dtEnd",
+            "rRule", "uid", "isAllDay", "timeZoneId", "descriptionFormat",
+            "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+            "reminderMinutesBeforeStart", "organizer", "attendees", "isOnlineMeeting",
+            "onlineMeetingProvider", "onlineMeetingUrl", "externalLink",
+            "attachmentReferences", "isSeriesMaster", "isException", "seriesMasterId",
+            "recurrenceId", "isMuted", "allDayStartDate", "allDayEndDateExclusive",
+        ];
+        foreach (var field in bodyFields)
+        {
+            if (!mergedArgs.ContainsKey(field) && current.TryGetPropertyValue(field, out var value))
+                mergedArgs[field] = value?.DeepClone();
+        }
+        if (!args.ContainsKey("timeZoneId"))
+            mergedArgs.Remove("timeZoneId");
+
+        if ((!mergedArgs.TryGetPropertyValue("expectedEtag", out var expectedEtag) || expectedEtag is null)
+            && current["outlookEtag"] is JsonValue etagValue
+            && etagValue.TryGetValue<string>(out var currentEtag)
+            && !string.IsNullOrWhiteSpace(currentEtag))
+        {
+            mergedArgs["expectedEtag"] = currentEtag;
+        }
+
+        if ((!mergedArgs.TryGetPropertyValue("expectedUpdatedAt", out var expectedUpdatedAt)
+                || expectedUpdatedAt is null)
+            && current["updatedAt"] is JsonValue updatedAtValue
+            && updatedAtValue.TryGetValue<string>(out var currentUpdatedAt)
+            && !string.IsNullOrWhiteSpace(currentUpdatedAt))
+        {
+            mergedArgs["expectedUpdatedAt"] = currentUpdatedAt;
+        }
+
+        return await CallAsync(spec, mergedArgs, accessToken, redact: false, ct);
     }
 
     private async Task<JsonNode?> CallAsync(
@@ -1343,10 +1452,10 @@ public sealed class McpToolExecutor
             return result;
         foreach (var (key, value) in arguments)
         {
-            // update_event distinguishes an omitted zone (preserve) from explicit null (clear).
+            // update_event distinguishes omitted fields (preserve) from explicit null (clear).
             if (value.ValueKind == JsonValueKind.Undefined)
                 continue;
-            if (value.ValueKind == JsonValueKind.Null && !(toolName == "update_event" && key == "timeZoneId"))
+            if (value.ValueKind == JsonValueKind.Null && toolName != "update_event")
                 continue;
             result[key] = JsonNode.Parse(value.GetRawText());
         }

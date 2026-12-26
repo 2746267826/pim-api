@@ -156,7 +156,7 @@ public class CalendarService
         {
             entity.IsMuted = value;
             // 与单条更新保持一致：批量改了日程就要更新 updated_at（review M-1）
-            entity.UpdatedAt = now;
+            entity.UpdatedAt = NextEventUpdatedAt(entity);
         }
 
         await _db.SaveChangesAsync(ct);
@@ -609,6 +609,15 @@ public class CalendarService
         => await UpdateEventAsync(id, request, scope, null, ct);
 
     public async Task<EventResponse> UpdateEventAsync(Guid id, UpdateEventRequest request, string? scope, Guid? originalEventId, CancellationToken ct)
+        => await UpdateEventAsync(id, request, scope, originalEventId, null, ct);
+
+    public async Task<EventResponse> UpdateEventAsync(
+        Guid id,
+        UpdateEventRequest request,
+        string? scope,
+        Guid? originalEventId,
+        DateTimeOffset? expectedUpdatedAt,
+        CancellationToken ct)
     {
         request = EventFieldValidator.ValidateAndNormalize(request);
 
@@ -624,6 +633,8 @@ public class CalendarService
         entity ??= await _db.Set<EventEntity>()
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
+        if (expectedUpdatedAt is { } expected && entity.UpdatedAt != expected)
+            throw new DbUpdateConcurrencyException("The event changed after it was read. Refresh and retry the update.");
         // Fallback: if requested id is synthetic (not found) but originalEventId is master, entity already resolved
         // Normalize recurrenceId from request / query if needed will be handled by caller
         var syntheticSeriesOccurrence = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
@@ -716,7 +727,7 @@ public class CalendarService
                 entity.DtEnd = normalizedEnd;
                 ApplyAllDayFields(entity, requestedIsAllDay, allDayStart, allDayEnd);
                 ApplyTimeZoneFields(entity, normalizedTimeZone.Id, normalizedTimeZone.SourceId);
-                entity.UpdatedAt = _timeProvider.GetUtcNow();
+                entity.UpdatedAt = NextEventUpdatedAt(entity);
                 ApplyUnifiedFields(entity, request);
                 if (!string.IsNullOrEmpty(request.RecurrenceId))
                     entity.RecurrenceId = request.RecurrenceId;
@@ -760,7 +771,7 @@ public class CalendarService
                     existingException.DtEnd = normalizedEnd;
                     ApplyAllDayFields(existingException, requestedIsAllDay, allDayStart, allDayEnd);
                     ApplyTimeZoneFields(existingException, normalizedTimeZone.Id, normalizedTimeZone.SourceId);
-                    existingException.UpdatedAt = _timeProvider.GetUtcNow();
+                    existingException.UpdatedAt = NextEventUpdatedAt(existingException);
                     ApplyUnifiedFields(existingException, request);
                     existingException.RecurrenceId = request.RecurrenceId;
                     existingException.RRule = null;
@@ -917,7 +928,7 @@ public class CalendarService
             }
 
             masterEntity.RRule = request.RRule;
-            masterEntity.UpdatedAt = _timeProvider.GetUtcNow();
+            masterEntity.UpdatedAt = NextEventUpdatedAt(masterEntity);
 
             ApplyUnifiedFields(masterEntity, request);
 
@@ -993,7 +1004,7 @@ public class CalendarService
         entity.RRule = request.RRule;
         ApplyAllDayFields(entity, requestedIsAllDay, allDayStart, allDayEnd);
         ApplyTimeZoneFields(entity, normalizedTimeZone.Id, normalizedTimeZone.SourceId);
-        entity.UpdatedAt = _timeProvider.GetUtcNow();
+        entity.UpdatedAt = NextEventUpdatedAt(entity);
 
         ApplyUnifiedFields(entity, request);
 
@@ -2022,6 +2033,12 @@ public class CalendarService
             throw;
         }
         return EventResponseMapper.Map(target);
+    }
+
+    private DateTimeOffset NextEventUpdatedAt(EventEntity entity)
+    {
+        var now = _timeProvider.GetUtcNow();
+        return now > entity.UpdatedAt ? now : entity.UpdatedAt.AddMilliseconds(1);
     }
 
     private static void ApplyUnifiedFields(EventEntity entity, CreateEventRequest request)
