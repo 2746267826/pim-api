@@ -571,7 +571,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var manifestBytes = Encoding.UTF8.GetBytes(recording.ToJsonString());
             if (!expectedPaths.Add(manifestPath)) return null;
             manifestFiles.Add(new(manifestPath, "RecordingManifest",
-                NoteMaterialManifestValidator.Hash(manifestBytes), manifestBytes.LongLength, null,
+                Convert.ToHexString(SHA256.HashData(manifestBytes)).ToLowerInvariant(), manifestBytes.LongLength, null,
                 recordingId.ToString("D"), null, null, null, manifestBytes));
             foreach (var chunkNode in recording["chunks"]?.AsArray()
                          ?? throw new InvalidDataException("Invalid merged recording chunks"))
@@ -822,13 +822,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
         }
         foreach (var (id, block) in currentBlocks)
-            if (!baseBlocks.ContainsKey(id))
+            if (!baseBlocks.ContainsKey(id) && block is not null)
                 selected[id] = block.DeepClone().AsObject();
 
         var added = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (id, block) in candidateBlocks)
         {
             if (baseBlocks.ContainsKey(id) || currentBlocks.ContainsKey(id)) continue;
+            if (block is null) continue;
             selected[id] = block.DeepClone().AsObject();
             added.Add(id);
             changed = true;
@@ -1802,12 +1803,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     public async Task<NoteMaterialUploadDto> CompleteMemberSyncAsync(Guid userId, Guid versionId,
         CancellationToken ct = default)
     {
-        await using (var lease = await LockAsync(userId, ct))
+        await using (var inspectionLease = await LockAsync(userId, ct))
         {
-            var ledger = await LoadLedgerAsync(userId, ct);
-            var submitted = Find(ledger, versionId);
-            if (submitted.MergedVersionId is not null)
-                return await DescribeCurrentVersionAsync(userId, versionId, submitted, ledger, ct);
+            var inspectionLedger = await LoadLedgerAsync(userId, ct);
+            var previouslyMerged = Find(inspectionLedger, versionId);
+            if (previouslyMerged.MergedVersionId is not null)
+                return await DescribeCurrentVersionAsync(userId, versionId, previouslyMerged, inspectionLedger, ct);
         }
 
         var completed = await CompleteAsync(userId, versionId, ct);
