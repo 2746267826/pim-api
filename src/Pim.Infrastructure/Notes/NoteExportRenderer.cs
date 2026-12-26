@@ -44,9 +44,7 @@ internal static class NoteExportRenderer
             throw new InvalidDataException("所选内容引用的图片资源没有准备完整");
         foreach (var image in imageByPath.Values)
         {
-            using var decoded = SKBitmap.Decode(image.Bytes);
-            if (decoded is null)
-                throw new InvalidDataException("所选内容引用的图片资源无法解码");
+            using var decoded = DecodeImage(image.Bytes);
         }
 
         if (format == "markdown")
@@ -230,8 +228,7 @@ internal static class NoteExportRenderer
             }
             if (block.ImagePath is { } imagePath)
             {
-                using var decoded = SKBitmap.Decode(images[imagePath].Bytes)
-                    ?? throw new InvalidDataException("图片资源无法解码");
+                using var decoded = DecodeImage(images[imagePath].Bytes);
                 var maxWidth = PngWidth - 2 * Margin;
                 var maxHeight = Bottom - 250;
                 var scale = Math.Min(maxWidth / decoded.Width, maxHeight / decoded.Height);
@@ -265,6 +262,19 @@ internal static class NoteExportRenderer
         }
         SavePage();
         return output;
+    }
+
+    private static SKBitmap DecodeImage(byte[] bytes)
+    {
+        try
+        {
+            return SKBitmap.Decode(bytes)
+                ?? throw new InvalidDataException("所选内容引用的图片资源无法解码");
+        }
+        catch (ArgumentNullException error) when (error.ParamName == "codec")
+        {
+            throw new InvalidDataException("所选内容引用的图片资源无法解码", error);
+        }
     }
 
     private static void AddPdfText(IContainer container, ExportBlock block)

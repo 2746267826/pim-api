@@ -127,8 +127,8 @@ public sealed class NoteExportService(
         try
         {
             var status = await processing.GetAsync(noteId, version.Upload.VersionId, ct);
-            processingRevision = status.Asr.Revision;
-            processingTaskId = status.Asr.TaskId;
+            processingRevision = status.Asr.TaskCreated ? status.Asr.Revision : null;
+            processingTaskId = status.Asr.TaskCreated ? status.Asr.TaskId : null;
             asrTaskId = processingTaskId;
         }
         catch (DomainException error) when (error.ErrorCode == 40401)
@@ -202,12 +202,18 @@ public sealed class NoteExportService(
             catch (DomainException error) when (error.ErrorCode == 40401)
             {
             }
+            var currentProcessingTaskId = currentProcessing?.Asr.TaskCreated == true
+                ? currentProcessing.Asr.TaskId
+                : null;
+            var currentProcessingRevision = currentProcessing?.Asr.TaskCreated == true
+                ? currentProcessing.Asr.Revision
+                : null;
             if ((currentProcessing is not null) != snapshot.ProcessingSnapshotPresent ||
-                currentProcessing?.Asr.TaskId != snapshot.ProcessingTaskId ||
-                currentProcessing?.Asr.Revision != snapshot.ProcessingRevision)
+                currentProcessingTaskId != snapshot.ProcessingTaskId ||
+                currentProcessingRevision != snapshot.ProcessingRevision)
                 throw Changed();
 
-            var currentAsrTaskId = currentProcessing?.Asr.TaskId;
+            var currentAsrTaskId = currentProcessingTaskId;
             if (currentAsrTaskId is null)
                 currentAsrTaskId = (await asrTasks.TryReadInitialForVersionAsync(snapshot.Owner,
                     snapshot.Version.Upload.VersionId, ct))?.Request.TaskId;

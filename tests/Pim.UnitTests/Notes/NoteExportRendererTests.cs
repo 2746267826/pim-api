@@ -10,7 +10,7 @@ public sealed class NoteExportRendererTests
 {
     private static readonly Guid NoteId = Guid.Parse("b91e7d46-170b-4074-8970-4af663a3c149");
     private static readonly byte[] Png = Convert.FromBase64String(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
 
     [Fact]
     public void MarkdownWithoutImagesReturnsCompleteMarkdownFile()

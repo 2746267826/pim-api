@@ -2271,7 +2271,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
 
     private static byte[] PhotoBytes() =>
         Convert.FromBase64String(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
 
     /// <summary>
     /// 按真实材料协议构造版本，可带内容保存时钟、照片或录音，并能按旧写入端形状省略时钟。
@@ -2522,7 +2522,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             var recordings = recordingSamples.Select(_ => Guid.NewGuid()).ToArray();
             var photoBlock = Guid.NewGuid(); var photo = Guid.NewGuid(); var inkBlock = Guid.NewGuid();
             var opus = string.Equals(audioFormat, "opus", StringComparison.Ordinal);
-            var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
+            var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
             var ink = new { width = 320.0, height = 180.0, strokes = Array.Empty<object>() };
             var inkJson = JsonSerializer.Serialize(ink, Json); var inkPath = $"assets/{inkBlock:D}-{Hash(Encoding.UTF8.GetBytes(inkJson))}.png";
             var text = "## 研究方法\n\n保留全部课堂材料。";
