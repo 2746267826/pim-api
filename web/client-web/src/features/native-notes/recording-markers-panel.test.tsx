@@ -39,7 +39,7 @@ describe('recording markers panel', () => {
       online={false}
     />)
 
-    expect(await screen.findByText('已断网，联网后才能读取录音标记。')).toBeInTheDocument()
+    expect(await screen.findByText('已断网，联网后才能读取录音标记。')).toBeTruthy()
     expect(api.recordingMarkers).not.toHaveBeenCalled()
   })
 
@@ -64,7 +64,7 @@ describe('recording markers panel', () => {
     />)
 
     const input = await screen.findByRole('textbox', { name: '录音标记 1 文字' })
-    expect(input).toHaveValue('讲师给出的例子')
+    expect((input as HTMLInputElement).value).toBe('讲师给出的例子')
     await user.click(screen.getByRole('button', { name: '定位到标记 1' }))
     expect(markerPlayer.mock.calls[0]?.[0]).toEqual(expect.objectContaining({
       noteId: 'note-id', versionId: 'version-id', recordingId: 'recording-id', offsetSamples: 32_000,
@@ -80,6 +80,6 @@ describe('recording markers panel', () => {
     await waitFor(() => expect(api.deleteRecordingMarker).toHaveBeenCalledWith(
       'note-id', 'recording-id', 'marker-id',
     ))
-    expect(await screen.findByText('这条录音还没有标记。')).toBeInTheDocument()
+    expect(await screen.findByText('这条录音还没有标记。')).toBeTruthy()
   })
 })

@@ -57,8 +57,8 @@ describe('bulk operation dialog', () => {
     />)
 
     expect(await screen.findByText(/已断网，范围核对、目标操作和回执查询已暂停/)).toBeTruthy()
-    expect(screen.getByRole('button', { name: '重新核对' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '确认回收' })).toBeDisabled()
+    expect((screen.getByRole('button', { name: '重新核对' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '确认回收' }) as HTMLButtonElement).disabled).toBe(true)
     expect(bulkPreview).not.toHaveBeenCalled()
   })
 
@@ -97,7 +97,7 @@ describe('bulk operation dialog', () => {
     const dialog = await screen.findByRole('dialog', { name: '批量操作结果' })
     await user.click(within(dialog).getByRole('button', { name: '重新核对失败项' }))
     await user.click(within(dialog).getByRole('button', { name: '核对当前目标' }))
-    await within(dialog).findByText('目标：归档')
+    await within(dialog).findByText(/目标：归档/)
     expect(bulkPreview).toHaveBeenCalledWith({
       action: 'move',
       items: [{ kind: 'note', id: '55555555-5555-4555-8555-555555555555', newName: undefined }],

@@ -107,6 +107,7 @@ describe('native notes workspace-bound API', () => {
     apiGet.mockResolvedValue({ items: [], total: 0, offset: 0, folders: [], path: [] })
     apiPut.mockResolvedValue({ noteId: 'note-id', sessionId: 'recording-id', active: true })
     apiPost.mockResolvedValue({ folderIds: [], noteIds: [] })
+    apiDelete.mockResolvedValue('')
 
     await api.favorites(0, 50, 'recent_created', null)
     expect(apiGet).toHaveBeenCalledWith(

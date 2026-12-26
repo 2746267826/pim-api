@@ -1529,7 +1529,7 @@ function Workspace({
       // the active infinite query re-reads the first page with cursor=null.
       await qc.resetQueries({
         queryKey: ['native-notes', ownerId, serverBinding, 'directory',
-          currentFolderId, includeDescendants, currentTagId, order],
+          currentFolderId, includeDescendants, currentTagId, showingFavorites, order],
       })
     } finally {
       setReloadingList(false)

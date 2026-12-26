@@ -22,6 +22,7 @@ import { extractJsonValue } from './raw-json'
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(), notes: vi.fn(), directory: vi.fn(), folders: vi.fn(), tags: vi.fn(),
   current: vi.fn(), versions: vi.fn(), version: vi.fn(),
+  recordingMarkers: vi.fn(), updateRecordingMarker: vi.fn(), deleteRecordingMarker: vi.fn(),
   begin: vi.fn(), clone: vi.fn(), uploadPart: vi.fn(), complete: vi.fn(), promote: vi.fn(),
   fileBytes: vi.fn(), downloadBundle: vi.fn(),
 }))
@@ -177,6 +178,11 @@ describe('Android golden consumer canonical native-note reading', () => {
     nativeApi.current.mockResolvedValue(material)
     nativeApi.versions.mockResolvedValue([material.upload])
     nativeApi.version.mockResolvedValue(material)
+    nativeApi.recordingMarkers.mockImplementation(async (requestedNoteId: string, recordingId: string) => ({
+      noteId: requestedNoteId, recordingId, sampleRateHz: 16_000, items: [],
+    }))
+    nativeApi.updateRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记修改'))
+    nativeApi.deleteRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记删除'))
     nativeApi.fileBytes.mockImplementation(async (_sourceVersionId: string, index: number) => {
       const file = files[index]
       if (!file || (file.kind !== 'Photo' && file.kind !== 'InkPreview')) throw new Error(`unexpected canonical material read ${file?.path ?? index}`)

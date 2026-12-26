@@ -42,6 +42,9 @@ const nativeApi = vi.hoisted(() => ({
   asrTasks: vi.fn(),
   asrTask: vi.fn(),
   asrSegments: vi.fn(),
+  recordingMarkers: vi.fn(),
+  updateRecordingMarker: vi.fn(),
+  deleteRecordingMarker: vi.fn(),
   versions: vi.fn(),
   uploadSources: vi.fn(),
   version: vi.fn(),
@@ -496,6 +499,11 @@ beforeEach(() => {
     recordedAt: '2026-11-01T10:00:00Z',
   })
   nativeApi.current.mockResolvedValue({ ...material, upload: material.upload })
+  nativeApi.recordingMarkers.mockImplementation(async (requestedNoteId: string, recordingId: string) => ({
+    noteId: requestedNoteId, recordingId, sampleRateHz: 16_000, items: [],
+  }))
+  nativeApi.updateRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记修改'))
+  nativeApi.deleteRecordingMarker.mockRejectedValue(new Error('合成测试未配置录音标记删除'))
   nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
   nativeApi.asrTasks.mockResolvedValue([])
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
@@ -718,7 +726,7 @@ describe('NativeNotesPage', () => {
     await userEvent.click(within(dialog).getByRole('button', { name: '核对当前目标' }))
     await within(dialog).findByText('文件夹 · 项目')
     await userEvent.click(within(dialog).getByRole('button', { name: '确认移动' }))
-    await within(dialog).findByText('已完成，请检查每项结果')
+    await within(dialog).findByText(/已完成，请检查每项结果/)
 
     expect(nativeApi.bulkExecute).toHaveBeenCalledWith(expect.objectContaining({
       action: 'move',
@@ -4514,7 +4522,7 @@ describe('NativeNotesPage', () => {
     const oldOwner = authState.userId
     const origin = window.location.origin
     expect(client.getQueryData([
-      'native-notes', oldOwner, origin, 'directory', '', true, '', 'modified',
+      'native-notes', oldOwner, origin, 'directory', '', true, '', false, 'modified',
     ])).toBeTruthy()
 
     let releaseOther!: (value: { total: number; offset: number; items: typeof source[] }) => void
