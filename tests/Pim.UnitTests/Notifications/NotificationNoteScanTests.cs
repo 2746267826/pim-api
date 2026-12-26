@@ -17,7 +17,7 @@ public sealed class NotificationNoteScanTests
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     [SkippableFact]
-    public async Task Watermark_AdvancesAndOldTasksDoNotReplay_WhileNeedsAttentionIsNotifiedOnce()
+    public async Task SuccessfulAsrDoesNotCreateASecondEvent_AndNeedsAttentionIsNotifiedOnce()
     {
         var (temp, clock, user) = await NewDatabaseAsync();
         await using var _ = temp;
@@ -41,8 +41,7 @@ public sealed class NotificationNoteScanTests
                 var events = await db.NotificationEvents.IgnoreQueryFilters()
                     .Where(e => e.UserId == user)
                     .ToListAsync();
-                var notification = Assert.Single(events);
-                Assert.Equal(NotificationEventTypes.NoteTranscriptionCompleted, notification.EventType);
+                Assert.Empty(events);
                 Assert.True(File.Exists(WatermarkPath(storage)));
             }
 
@@ -63,9 +62,8 @@ public sealed class NotificationNoteScanTests
                     .Where(e => e.UserId == user)
                     .OrderBy(e => e.CreatedAt)
                     .ToListAsync();
-                Assert.Equal(2, events.Count);
-                var attentionEvent = Assert.Single(events.Where(e =>
-                    e.EventType == NotificationEventTypes.NoteTranscriptionAttention));
+                var attentionEvent = Assert.Single(events);
+                Assert.Equal(NotificationEventTypes.NoteTranscriptionAttention, attentionEvent.EventType);
                 Assert.Equal(
                     NotificationCategoryKeys.NotesTranscriptionAttention,
                     NotificationCategories.ForEventType(attentionEvent.EventType));
@@ -117,6 +115,48 @@ public sealed class NotificationNoteScanTests
     }
 
     [SkippableFact]
+    public async Task DerivedReceiptBecomingCompleteAfterWatermark_EmitsSummaryAndResolvesReview()
+    {
+        var (temp, clock, user) = await NewDatabaseAsync();
+        await using var _ = temp;
+        var storage = NewStorage();
+        try
+        {
+            var state = NotificationCategoryTests.DerivedState(user, "Succeeded", clock.UtcNow);
+            await WriteDerivedAsync(storage, state);
+
+            await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+            {
+                await NewScanner(db, storage, clock, receiptComplete: false)
+                    .ScanCompletedNotesAsync(CancellationToken.None);
+            }
+
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+            {
+                await NewScanner(db, storage, clock, receiptComplete: true)
+                    .ScanCompletedNotesAsync(CancellationToken.None);
+            }
+
+            await using var verify = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+            var events = await verify.NotificationEvents.IgnoreQueryFilters()
+                .Where(item => item.UserId == user)
+                .ToListAsync();
+            var review = Assert.Single(events.Where(item =>
+                item.EventType == NotificationEventTypes.NoteDerivedAttention));
+            var summary = Assert.Single(events.Where(item =>
+                item.EventType == NotificationEventTypes.NoteDerivedCompleted));
+            Assert.NotNull(review.ResolvedAt);
+            Assert.Equal(state.Request.TaskId, summary.SourceRunId);
+            Assert.Equal(NotificationCategoryKeys.NotesSummaryReady, summary.CategoryKey);
+        }
+        finally
+        {
+            Directory.Delete(storage, recursive: true);
+        }
+    }
+
+    [SkippableFact]
     public async Task FailedEnqueue_DoesNotAdvanceTheWatermark()
     {
         var (temp, clock, user) = await NewDatabaseAsync();
@@ -127,7 +167,7 @@ public sealed class NotificationNoteScanTests
         {
             await WriteAsrAsync(
                 storage,
-                NotificationCategoryTests.AsrState(user, "Succeeded", clock.UtcNow));
+                NotificationCategoryTests.AsrState(user, "Failed", clock.UtcNow));
 
             await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
             {
@@ -191,8 +231,7 @@ public sealed class NotificationNoteScanTests
             var events = await verify.NotificationEvents.IgnoreQueryFilters()
                 .Where(e => e.UserId == user)
                 .ToListAsync();
-            var notification = Assert.Single(events);
-            Assert.Equal(NotificationEventTypes.NoteTranscriptionCompleted, notification.EventType);
+            Assert.Empty(events);
             Assert.True(File.Exists(WatermarkPath(storage)));
         }
         finally
@@ -211,7 +250,7 @@ public sealed class NotificationNoteScanTests
         {
             await WriteAsrAsync(
                 storage,
-                NotificationCategoryTests.AsrState(user, "Succeeded", clock.UtcNow));
+                NotificationCategoryTests.AsrState(user, "Failed", clock.UtcNow));
 
             await using var firstDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
             await using var secondDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
@@ -243,7 +282,8 @@ public sealed class NotificationNoteScanTests
     private static NotificationEventScanner NewScanner(
         PimDbContext db,
         string storage,
-        ManualTimeProvider clock)
+        ManualTimeProvider clock,
+        bool receiptComplete = true)
     {
         var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage });
         return new NotificationEventScanner(
@@ -251,6 +291,8 @@ public sealed class NotificationNoteScanTests
             NotificationTestSupport.NewWriter(db, clock),
             new NoteAsrTaskStore(options),
             new NoteDerivedStore(options, clock),
+            NotificationTestSupport.DerivedReceiptVerifier(receiptComplete),
+            new NoteMaterialUploadStore(options),
             options,
             clock,
             NullLogger<NotificationEventScanner>.Instance);

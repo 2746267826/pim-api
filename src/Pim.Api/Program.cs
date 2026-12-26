@@ -145,6 +145,10 @@ builder.Services.Configure<NotificationDispatcherOptions>(
     builder.Configuration.GetSection("Notifications:Dispatcher"));
 builder.Services.Configure<WebPushOptions>(
     builder.Configuration.GetSection("Notifications:WebPush"));
+builder.Services.Configure<FcmOptions>(
+    builder.Configuration.GetSection("Notifications:FCM"));
+builder.Services.Configure<WnsOptions>(
+    builder.Configuration.GetSection("Notifications:WNS"));
 builder.Services.AddScoped<NotificationEventWriter>();
 builder.Services.AddScoped<NotificationPreferenceService>();
 builder.Services.AddScoped<NotificationSubscriptionService>();
@@ -161,6 +165,28 @@ builder.Services.AddSingleton<IWebPushTransport>(sp => new WebPushNotificationPr
     sp.GetRequiredService<IHttpClientFactory>().CreateClient("web-push"),
     sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<WebPushOptions>>(),
     sp.GetRequiredService<ILogger<WebPushNotificationProvider>>()));
+builder.Services.AddSingleton<INotificationPushTransport>(sp =>
+    sp.GetRequiredService<IWebPushTransport>());
+builder.Services.AddHttpClient("fcm-push", client =>
+    client.Timeout = Timeout.InfiniteTimeSpan)
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<FcmNotificationProvider>(sp => new FcmNotificationProvider(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("fcm-push"),
+    sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<FcmOptions>>(),
+    sp.GetRequiredService<ILogger<FcmNotificationProvider>>()));
+builder.Services.AddSingleton<INotificationPushTransport>(sp =>
+    sp.GetRequiredService<FcmNotificationProvider>());
+builder.Services.AddHttpClient("wns-push", client =>
+    client.Timeout = Timeout.InfiniteTimeSpan)
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<WnsNotificationProvider>(sp => new WnsNotificationProvider(
+    sp.GetRequiredService<IHttpClientFactory>().CreateClient("wns-push"),
+    sp.GetRequiredService<Microsoft.Extensions.Options.IOptions<WnsOptions>>(),
+    sp.GetRequiredService<ILogger<WnsNotificationProvider>>()));
+builder.Services.AddSingleton<INotificationPushTransport>(sp =>
+    sp.GetRequiredService<WnsNotificationProvider>());
 builder.Services.AddHostedService<NotificationDispatchBackgroundService>();
 
 // Q01 / e377：一次性 bootstrap token 只写独立私有启动日志，不进入 OpsLogsService
@@ -275,6 +301,8 @@ builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingTargetPolicySe
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingDispatchJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteAsrJob>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedJob>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.INoteDerivedNotificationReceiptVerifier>(
+    sp => sp.GetRequiredService<Pim.Infrastructure.Notes.NoteDerivedJob>());
 builder.Services.AddAggregateResultCaching();
 builder.Services.Configure<OpsOptions>(o =>
 {

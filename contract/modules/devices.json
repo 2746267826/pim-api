@@ -67,8 +67,7 @@
         "required": [
           "channel",
           "deviceId",
-          "endpoint",
-          "keys"
+          "endpoint"
         ],
         "type": "object"
       },
@@ -532,6 +531,9 @@
             },
             "type": "array"
           },
+          "fcmConfigured": {
+            "type": "boolean"
+          },
           "sseEnabled": {
             "type": "boolean"
           },
@@ -541,12 +543,17 @@
           "webPushPublicKey": {
             "nullable": true,
             "type": "string"
+          },
+          "wnsConfigured": {
+            "type": "boolean"
           }
         },
         "required": [
           "eventTypes",
+          "fcmConfigured",
           "sseEnabled",
-          "webPushConfigured"
+          "webPushConfigured",
+          "wnsConfigured"
         ],
         "type": "object"
       },
@@ -852,6 +859,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "isDeviceSuppressed": {
+            "type": "boolean"
+          },
           "isDismissed": {
             "type": "boolean"
           },
@@ -868,6 +878,26 @@
           },
           "resolvedAt": {
             "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "sourceNoteId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "sourceObjectId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "sourceRunId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "sourceVersionId": {
+            "format": "uuid",
             "nullable": true,
             "type": "string"
           },
@@ -1933,6 +1963,13 @@
       "get": {
         "parameters": [
           {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "in": "query",
             "name": "limit",
             "schema": {
@@ -2188,6 +2225,15 @@
     },
     "/api/v1/notifications/preferences": {
       "get": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -2216,6 +2262,15 @@
         ]
       },
       "put": {
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2297,6 +2352,13 @@
     "/api/v1/notifications/stream": {
       "get": {
         "parameters": [
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "in": "query",
             "name": "after",
@@ -2546,6 +2608,64 @@
         ]
       }
     },
+    "/api/v1/notifications/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotificationDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
     "/api/v1/notifications/{id}/clicked": {
       "post": {
         "parameters": [
@@ -2555,6 +2675,13 @@
             "required": true,
             "schema": {
               "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
               "type": "string"
             }
           }
@@ -2616,6 +2743,13 @@
             "required": true,
             "schema": {
               "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Pim-Device-Id",
+            "schema": {
               "type": "string"
             }
           }

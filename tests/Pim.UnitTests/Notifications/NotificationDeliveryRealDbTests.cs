@@ -319,7 +319,7 @@ public sealed class NotificationDeliveryRealDbTests
                 db,
                 new FixedCurrentUser(user),
                 NotificationTestSupport.Secrets,
-                fake,
+                [fake],
                 Microsoft.Extensions.Options.Options.Create(new WebPushOptions
                 {
                     AllowedEndpointHosts = ["fcm.googleapis.com"]
@@ -373,7 +373,7 @@ public sealed class NotificationDeliveryRealDbTests
             revokeDb,
             new FixedCurrentUser(user),
             NotificationTestSupport.Secrets,
-            fake,
+            [fake],
             Microsoft.Extensions.Options.Options.Create(new WebPushOptions
             {
                 AllowedEndpointHosts = ["fcm.googleapis.com"]
@@ -554,7 +554,7 @@ public sealed class NotificationDeliveryRealDbTests
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
                     NotificationEventDrafts.NoteDerivedAttention(
-                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
         }
 
@@ -577,11 +577,11 @@ public sealed class NotificationDeliveryRealDbTests
         var query = new NotificationQueryService(
             verify, new FixedCurrentUser(user), clock);
         var list = await query.ListAsync(20, null, CancellationToken.None, "device-attention");
-        Assert.Single(list.Items);
-        Assert.Equal(1, list.UnreadCount);
+        Assert.Empty(list.Items);
+        Assert.Equal(0, list.UnreadCount);
         var stream = await query.ReadStreamBatchAsync(
             user, 0, 20, CancellationToken.None, "device-attention");
-        Assert.Single(stream);
+        Assert.Empty(stream);
     }
 
     [SkippableFact]
@@ -787,6 +787,9 @@ public sealed class NotificationDeliveryRealDbTests
                 new NoteDerivedStore(
                     Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage }),
                     clock),
+                NotificationTestSupport.DerivedReceiptVerifier(),
+                new NoteMaterialUploadStore(
+                    Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage })),
                 Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage }),
                 clock,
                 NullLogger<NotificationEventScanner>.Instance);

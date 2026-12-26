@@ -68,7 +68,8 @@ public sealed class NoteDerivedJob(
     Func<string, CancellationToken, Task>? beforeSendProbe = null,
     Func<string, CancellationToken, Task>? afterSendClaimProbe = null,
     Func<string, CancellationToken, Task>? preProviderSendProbe = null,
-    Func<string, CancellationToken, Task>? beforeProviderDispatchProbe = null)
+    Func<string, CancellationToken, Task>? beforeProviderDispatchProbe = null) :
+    INoteDerivedNotificationReceiptVerifier
 {
     private static readonly TimeSpan UnknownWithoutReceiptAfter = TimeSpan.FromMinutes(15);
 
@@ -616,6 +617,9 @@ public sealed class NoteDerivedJob(
         return NoteDerivedReceipts.Build(state, actual.Images, source.CompletedLogIds,
             receiptContext, issues);
     }
+
+    public async Task<bool> HasCompleteReceiptAsync(Guid owner, Guid taskId, CancellationToken ct) =>
+        (await ReceiptAsync(owner, taskId, ct)).Complete;
 
     /// <summary>
     /// Search may consume recognized image text only through the same accepted evidence path the

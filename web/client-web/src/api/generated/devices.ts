@@ -536,7 +536,9 @@ export interface paths {
                     limit?: number;
                     before?: number;
                 };
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -803,7 +805,9 @@ export interface paths {
         get: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -831,7 +835,9 @@ export interface paths {
         put: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -931,7 +937,9 @@ export interface paths {
                 query?: {
                     after?: number;
                 };
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -1207,6 +1215,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications/{id}/clicked": {
         parameters: {
             query?: never;
@@ -1219,7 +1283,9 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
@@ -1282,7 +1348,9 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
@@ -1462,7 +1530,7 @@ export interface components {
             channel: string;
             deviceId: string;
             endpoint: string;
-            keys: components["schemas"]["NotificationSubscriptionKeysDto"];
+            keys?: components["schemas"]["NotificationSubscriptionKeysDto"];
         };
         DaemonHeartbeatDto: {
             activityWatchState: components["schemas"]["DaemonSourceState"];
@@ -1599,9 +1667,11 @@ export interface components {
         };
         NotificationCapabilitiesDto: {
             eventTypes: string[];
+            fcmConfigured: boolean;
             sseEnabled: boolean;
             webPushConfigured: boolean;
             webPushPublicKey?: string | null;
+            wnsConfigured: boolean;
         };
         NotificationCapabilitiesDtoApiResponse: {
             /** Format: int32 */
@@ -1699,6 +1769,7 @@ export interface components {
             detailUrl?: string | null;
             /** Format: uuid */
             id: string;
+            isDeviceSuppressed?: boolean;
             isDismissed?: boolean;
             isInvalidated?: boolean;
             isRead: boolean;
@@ -1706,6 +1777,14 @@ export interface components {
             readAt?: string | null;
             /** Format: date-time */
             resolvedAt?: string | null;
+            /** Format: uuid */
+            sourceNoteId?: string | null;
+            /** Format: uuid */
+            sourceObjectId?: string | null;
+            /** Format: uuid */
+            sourceRunId?: string | null;
+            /** Format: uuid */
+            sourceVersionId?: string | null;
             title: string;
             type: string;
         };

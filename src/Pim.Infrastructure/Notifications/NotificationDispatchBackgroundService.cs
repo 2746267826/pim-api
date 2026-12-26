@@ -22,6 +22,7 @@ public sealed class NotificationDispatchBackgroundService(
         var noteInterval = TimeSpan.FromSeconds(Math.Max(10, options.Value.NoteScanIntervalSeconds));
         var reminderInterval =
             TimeSpan.FromSeconds(Math.Max(5, options.Value.ReminderScanIntervalSeconds));
+        var nextRetentionSweep = DateTimeOffset.UtcNow;
         var nextNoteScan = DateTimeOffset.UtcNow.AddSeconds(5);
         var nextReminderScan = DateTimeOffset.UtcNow;
 
@@ -45,6 +46,11 @@ public sealed class NotificationDispatchBackgroundService(
                 {
                     await scanner.ScanCompletedNotesAsync(stoppingToken);
                     nextNoteScan = now.Add(noteInterval);
+                }
+                if (now >= nextRetentionSweep)
+                {
+                    await worker.PurgeExpiredEventsAsync(stoppingToken);
+                    nextRetentionSweep = now.AddHours(24);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

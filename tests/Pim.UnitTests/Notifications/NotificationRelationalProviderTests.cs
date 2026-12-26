@@ -31,6 +31,8 @@ public sealed class NotificationRelationalProviderTests
                 NotificationTestSupport.NewWriter(context.Db, clock),
                 new NoteAsrTaskStore(options),
                 new NoteDerivedStore(options, clock),
+                NotificationTestSupport.DerivedReceiptVerifier(),
+                new NoteMaterialUploadStore(options),
                 options,
                 clock,
                 NullLogger<NotificationEventScanner>.Instance);

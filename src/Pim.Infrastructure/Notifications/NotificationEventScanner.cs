@@ -15,6 +15,8 @@ public sealed class NotificationEventScanner(
     NotificationEventWriter writer,
     NoteAsrTaskStore asrTasks,
     NoteDerivedStore derivedTasks,
+    INoteDerivedNotificationReceiptVerifier derivedReceiptVerifier,
+    NoteMaterialUploadStore materials,
     IOptions<NoteMaterialUploadOptions> noteOptions,
     TimeProvider clock,
     ILogger<NotificationEventScanner> logger)
@@ -111,6 +113,9 @@ public sealed class NotificationEventScanner(
         var catchUpFloor = scanStartedAt.AddDays(-NoteCatchUpDays);
         if (watermark < catchUpFloor) watermark = catchUpFloor;
         var failed = false;
+        var transcriptionStates = new Dictionary<
+            (Guid UserId, Guid VersionId),
+            (NoteTranscriptionNotificationState State, DateTimeOffset UpdatedAt, Guid NoteId)>();
 
         foreach (var (owner, taskId) in asrTasks.Enumerate())
         {
@@ -118,9 +123,24 @@ public sealed class NotificationEventScanner(
             try
             {
                 var state = await asrTasks.ReadAsync(owner, taskId, ct);
-                if (NoteAsrTaskStore.Describe(state).Phase == "Succeeded")
-                    await writer.UpdateSummaryAfterTranscriptionAsync(owner, state.NoteId, ct);
-                var draft = NotificationScanPolicy.ForTranscription(state, watermark);
+                var phase = NoteAsrTaskStore.Describe(state).Phase;
+                var notificationState = phase switch
+                {
+                    "Succeeded" => NoteTranscriptionNotificationState.Succeeded,
+                    "NeedsAttention" => NoteTranscriptionNotificationState.NeedsAttention,
+                    _ => NoteTranscriptionNotificationState.Processing
+                };
+                var versionKey = (owner, state.Request.VersionId);
+                if (!transcriptionStates.TryGetValue(versionKey, out var previous) ||
+                    state.UpdatedAt > previous.UpdatedAt ||
+                    state.UpdatedAt == previous.UpdatedAt &&
+                    Priority(notificationState) > Priority(previous.State))
+                    transcriptionStates[versionKey] = (notificationState, state.UpdatedAt, state.NoteId);
+
+                var noteTitle = notificationState == NoteTranscriptionNotificationState.NeedsAttention
+                    ? await ReadNoteTitleAsync(owner, state.Request.VersionId, ct)
+                    : null;
+                var draft = NotificationScanPolicy.ForTranscription(state, watermark, noteTitle);
                 if (draft is null) continue;
                 var outcome = await writer.TryEnqueueAsync(owner, draft, ct);
                 failed |= outcome == NotificationEnqueueOutcome.Failed;
@@ -137,13 +157,45 @@ public sealed class NotificationEventScanner(
             }
         }
 
+        foreach (var (key, transcription) in transcriptionStates)
+        {
+            if (transcription.State != NoteTranscriptionNotificationState.Succeeded) continue;
+            await writer.ResolveTranscriptionAttentionAsync(
+                key.UserId, transcription.NoteId, key.VersionId, ct);
+        }
+
         foreach (var (owner, taskId) in derivedTasks.EnumerateTasks())
         {
             ct.ThrowIfCancellationRequested();
             try
             {
                 var state = await derivedTasks.ReadTaskAsync(owner, taskId, ct);
-                var draft = NotificationScanPolicy.ForDerived(state, watermark);
+                var transcriptionState = transcriptionStates.TryGetValue(
+                    (owner, state.Request.VersionId), out var transcription)
+                        ? transcription.State
+                        : NoteTranscriptionNotificationState.NotPresent;
+                var phase = NoteDerivedStore.DescribePhase(state);
+                var receiptComplete = phase != "Succeeded" ||
+                    await derivedReceiptVerifier.HasCompleteReceiptAsync(owner, taskId, ct);
+                var hadAttentionEvent = phase == "Succeeded" && receiptComplete &&
+                    await writer.HasDerivedAttentionAsync(
+                        owner, state.NoteId, state.Request.VersionId, taskId, ct);
+                if (phase == "Succeeded" && receiptComplete)
+                {
+                    await writer.ResolveDerivedAttentionAsync(
+                        owner, state.NoteId, state.Request.VersionId, taskId, ct);
+                    if (transcriptionState == NoteTranscriptionNotificationState.Succeeded)
+                    {
+                        await writer.UpdateSummaryAfterTranscriptionAsync(
+                            owner, state.NoteId, state.Request.VersionId, taskId, ct);
+                    }
+                }
+                var draft = NotificationScanPolicy.ForDerived(
+                    state,
+                    hadAttentionEvent ? DateTimeOffset.MinValue : watermark,
+                    transcriptionState,
+                    receiptComplete,
+                    state.Plan?.Input.NoteTitle);
                 if (draft is null) continue;
                 var outcome = await writer.TryEnqueueAsync(owner, draft, ct);
                 failed |= outcome == NotificationEnqueueOutcome.Failed;
@@ -163,6 +215,26 @@ public sealed class NotificationEventScanner(
         if (!failed)
             await WriteWatermarkAsync(scanStartedAt.Subtract(ScanOverlap), ct);
     }
+
+    private async Task<string?> ReadNoteTitleAsync(Guid owner, Guid versionId, CancellationToken ct)
+    {
+        try
+        {
+            return await materials.GetTitleAsync(owner, versionId, ct);
+        }
+        catch (DomainException error) when (error.ErrorCode == 40401)
+        {
+            return null;
+        }
+    }
+
+    private static int Priority(NoteTranscriptionNotificationState state) => state switch
+    {
+        NoteTranscriptionNotificationState.NeedsAttention => 3,
+        NoteTranscriptionNotificationState.Succeeded => 2,
+        NoteTranscriptionNotificationState.Processing => 1,
+        _ => 0
+    };
 
     private async Task<DateTimeOffset> ReadWatermarkAsync(
         DateTimeOffset scanStartedAt,

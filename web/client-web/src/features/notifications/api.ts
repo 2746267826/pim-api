@@ -19,6 +19,8 @@ export interface NotificationPreferences {
 export interface NotificationCapabilities {
   webPushConfigured: boolean
   webPushPublicKey: string | null
+  fcmConfigured: boolean
+  wnsConfigured: boolean
   sseEnabled: boolean
   eventTypes: string[]
 }
@@ -105,7 +107,7 @@ export const notificationApi = {
     deviceId: string
     channel: string
     endpoint: string
-    keys: { p256dh: string; auth: string }
+    keys?: { p256dh: string; auth: string }
   }) => apiPost<NotificationSubscription>('/api/v1/notifications/subscriptions', body),
   revoke: (id: string) =>
     apiDelete<NotificationSubscription>(`/api/v1/notifications/subscriptions/${encodeURIComponent(id)}`),
