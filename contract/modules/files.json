@@ -1368,6 +1368,126 @@
         },
         "type": "object"
       },
+      "StorageSnapshotDto": {
+        "additionalProperties": false,
+        "properties": {
+          "accountName": {
+            "type": "string"
+          },
+          "allocatableBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "breakdown": {
+            "$ref": "../shared.json#/components/schemas/StorageUsageBreakdown"
+          },
+          "driveBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "measurementScope": {
+            "type": "string"
+          },
+          "objectCount": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "objectQuota": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "overLimitBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "providerId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "quotaBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "quotaState": {
+            "nullable": true,
+            "type": "string"
+          },
+          "refreshedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "remainingBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "reservedBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "trashBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "usedBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "verificationIssue": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "accountName",
+          "measurementScope",
+          "provider",
+          "providerId",
+          "state"
+        ],
+        "type": "object"
+      },
+      "StorageSnapshotDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/StorageSnapshotDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "UploadSessionDto": {
         "additionalProperties": false,
         "properties": {
@@ -4150,7 +4270,6 @@
     },
     "/api/v1/files/providers/{id}/capacity": {
       "get": {
-        "description": "仅返回当前用户内置存储的 managed-blob-objects 快照，不包含旧 .part、未接收预留、目录/数据库元数据、服务器分享副本或物理卷可用量。",
         "parameters": [
           {
             "in": "path",
@@ -4268,6 +4387,68 @@
         ],
         "tags": [
           "FilesModule"
+        ]
+      }
+    },
+    "/api/v1/files/providers/{id}/storage": {
+      "get": {
+        "description": "当前登录用户指定文件来源的已用量、来源额度、尚未接收预留、计量范围和最后成功刷新时间。",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StorageSnapshotDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
         ]
       }
     },

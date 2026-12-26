@@ -28,7 +28,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     { MaxVersionBytes = 64L * 1024 * 1024 * 1024, MaxUserReservedBytes = 64L * 1024 * 1024 * 1024, MaxFiles = 100_000 };
     private readonly NoteMaterialUploadOptions _options = options.Value;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private readonly ManagedBinaryStore _binaries = binaries ?? new(Options.Create(new ManagedBinaryOptions { Root = Path.Combine(options.Value.StorageRoot, "binary") }));
+    private readonly ManagedBinaryStore _binaries = (binaries ?? new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+    {
+        Root = Path.Combine(options.Value.StorageRoot, "binary"),
+        MaxUserBytes = options.Value.MaxUserReservedBytes
+    }), options, clock)).UseNoteStorage(options.Value);
     private readonly NoteAudioDecoder _audioDecoder = new(options.Value);
     // Fixed stripes keep the process-local gate set bounded; a collision only serializes two
     // unrelated decodes, which is safe because the decoder already has a process-wide cap.
@@ -83,7 +87,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                     FailedAt = null,
                 };
                 ledger.Versions[key] = existing;
-                await SaveLedgerAsync(userId, ledger, ct);
+                await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
             }
             return await DescribeAsync(userId, request.VersionId, existing, ledger, files, ct);
         }
@@ -93,10 +97,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var total = files.Sum(file => file.SizeBytes);
         if (total > _options.MaxVersionBytes || files.Count > _options.MaxFiles)
             throw new DomainException(41301, "本次材料超过服务器单版本容量或数量上限");
-        var reserved = checked(total + Encoding.UTF8.GetByteCount(requestJson) + 1024L);
         if (ledger.Versions.Count >= _options.MaxVersionsPerUser ||
-            ledger.Versions.Values.Count(item => item.Phase == "Uploading") >= _options.MaxPendingVersions ||
-            reserved > _options.MaxUserReservedBytes - ledger.Versions.Values.Sum(item => item.SizeBytes))
+            ledger.Versions.Values.Count(item => item.Phase == "Uploading") >= _options.MaxPendingVersions)
             throw new DomainException(41301, "服务器笔记存储配额或待上传数量已达上限，请清理后重试；本机原稿保留");
         var folder = VersionFolder(userId, request.VersionId);
         Directory.CreateDirectory(folder);
@@ -110,10 +112,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         else await WriteAsync(header, request, ct);
         var now = _clock.GetUtcNow();
-        var entry = new StoredVersion(request.NoteId, request.BaseVersionId, fingerprint, reserved,
+        var entry = new StoredVersion(request.NoteId, request.BaseVersionId, fingerprint, total,
             now, now.AddHours(_options.UploadExpiryHours), "Uploading", RequestedFolderId: request.FolderId);
         ledger.Versions.Add(key, entry);
-        await SaveLedgerAsync(userId, ledger, ct);
+        await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
         return await DescribeAsync(userId, request.VersionId, entry, ledger, files, ct);
     }
 
@@ -541,10 +543,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
 
         var total = manifestFiles.Sum(file => file.SizeBytes);
-        var reserved = checked(total + Encoding.UTF8.GetByteCount(inputJson) + 1024L);
         if (total > _options.MaxVersionBytes || manifestFiles.Count > _options.MaxFiles ||
-            ledger.Versions.Count >= _options.MaxVersionsPerUser ||
-            reserved > _options.MaxUserReservedBytes - ledger.Versions.Values.Sum(item => item.SizeBytes))
+            ledger.Versions.Count >= _options.MaxVersionsPerUser)
             throw new DomainException(41301, "服务器笔记存储配额不足，无法写入兼容版本；双方原包仍保留");
 
         var manifestJson = JsonSerializer.Serialize(new
@@ -600,7 +600,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 await VerifyFileAsync(userId, newVersionId, index, mergedFiles[index], ct);
             var metadata = ReadMetadata(inputJson);
             var entry = new StoredVersion(candidateEntry.NoteId, currentVersionId.Value,
-                fingerprint, reserved, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
+                fingerprint, total, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
                 ContentSavedAtMillis: candidateEntry.ContentSavedAtMillis,
                 ContentFingerprint: metadata.ContentFingerprint,
                 ContentClockResolved: true,
@@ -908,19 +908,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (!ledger.Versions.TryGetValue(key, out var targetEntry))
         {
             var total = files.Sum(file => file.SizeBytes);
-            var reserved = checked(total + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(request, Json)) + 1024L);
             if (total > _options.MaxVersionBytes || files.Count > _options.MaxFiles ||
                 ledger.Versions.Count >= _options.MaxVersionsPerUser ||
-                ledger.Versions.Values.Count(item => item.Phase == "Uploading") >= _options.MaxPendingVersions ||
-                reserved > _options.MaxUserReservedBytes - ledger.Versions.Values.Sum(item => item.SizeBytes))
+                ledger.Versions.Values.Count(item => item.Phase == "Uploading") >= _options.MaxPendingVersions)
                 throw new DomainException(41301, "服务器笔记存储配额或待上传数量已达上限；本机原稿保留");
             var now = _clock.GetUtcNow();
-            targetEntry = new StoredVersion(request.NoteId, request.BaseVersionId, fingerprint, reserved, now,
+            targetEntry = new StoredVersion(request.NoteId, request.BaseVersionId, fingerprint, total, now,
                 now.AddHours(_options.UploadExpiryHours), "Uploading", RequestedFolderId: request.FolderId);
             Directory.CreateDirectory(VersionFolder(userId, request.VersionId));
             await WriteAsync(Path.Combine(VersionFolder(userId, request.VersionId), "request.json"), request, ct);
             ledger.Versions.Add(key, targetEntry);
-            await SaveLedgerAsync(userId, ledger, ct);
+            await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
         }
         else if (targetEntry.Fingerprint != fingerprint)
             throw Conflict("同一材料版本已经绑定到另一份固定输入，原版本保留");
@@ -938,7 +936,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 FailedAt = null,
             };
             ledger.Versions[key] = targetEntry;
-            await SaveLedgerAsync(userId, ledger, ct);
+            await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
         }
 
         for (var targetIndex = 0; targetIndex < files.Count; targetIndex++)
@@ -2524,7 +2522,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         catch (UnauthorizedAccessException) { }
     }
 
-    private Task<NoteMaterialUploadDto> DescribeAsync(Guid userId, Guid versionId, StoredVersion entry,
+    private async Task<NoteMaterialUploadDto> DescribeAsync(Guid userId, Guid versionId, StoredVersion entry,
         Ledger ledger, IReadOnlyList<NoteUploadedMaterial> files, CancellationToken ct)
     {
         var current = Current(ledger, entry.NoteId);
@@ -2538,15 +2536,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }).ToArray();
             return new NoteMaterialUploadFileDto(index, file.Path, file.Kind, file.Sha256, file.SizeBytes, PartCount(file), uploaded);
         }).ToArray();
-        return Task.FromResult(new NoteMaterialUploadDto(versionId, entry.NoteId, entry.BaseVersionId, current,
-            entry.Phase, entry.CreatedAt, entry.ExpiresAt, current == versionId, entry.HasConflict, Limits, described)
+        return new NoteMaterialUploadDto(versionId, entry.NoteId, entry.BaseVersionId, current,
+            entry.Phase, entry.CreatedAt, entry.ExpiresAt, current == versionId, entry.HasConflict,
+            await GetLimitsAsync(userId, ct), described)
         {
             LastModifiedAt = entry.ContentSavedAtMillis is { } millis
                 ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
                 : null,
             FailureReason = entry.FailureReason,
             FailedAt = entry.FailedAt,
-        });
+        };
     }
 
     private async Task PruneAsync(Guid userId, Ledger ledger, CancellationToken ct)
@@ -2587,12 +2586,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     {
         if (!_options.IsValid()) throw new DomainException(50301, "笔记存储配置无效，请联系管理员");
         var folder = UserFolder(userId);
-        Directory.CreateDirectory(folder);
+        try { Directory.CreateDirectory(folder); }
+        catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error)) { throw ManagedBinaryStore.DiskFull(); }
         var path = Path.Combine(folder, lockName);
         for (var attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error)) { throw ManagedBinaryStore.DiskFull(); }
             catch (IOException) when (attempt < 100) { await Task.Delay(50, ct); }
             catch (IOException) { throw new DomainException(50301, "本账号的材料操作尚在进行，请稍后重试"); }
         }
@@ -2675,7 +2676,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (!readOnly) await PurgeAsync(userId, ledger, ct);
         return ledger;
     }
-    private Task SaveLedgerAsync(Guid userId, Ledger value, CancellationToken ct) => WriteAsync(Path.Combine(UserFolder(userId), "ledger.json"), value, ct);
+    private Task SaveLedgerAsync(Guid userId, Ledger value, CancellationToken ct) =>
+        _binaries.CommitNoteLedgerAsync(userId,
+            () => WriteAsync(Path.Combine(UserFolder(userId), "ledger.json"), value, ct), ct);
     private static async Task<T> ReadAsync<T>(string path, CancellationToken ct)
     {
         await using var stream = File.OpenRead(path);
@@ -2685,13 +2688,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         WriteFileAsync(path, stream => JsonSerializer.SerializeAsync(stream, value, Json, ct), ct);
     private static async Task WriteFileAsync(string path, Func<FileStream, Task> write, CancellationToken ct)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             { await write(stream); await stream.FlushAsync(ct); stream.Flush(flushToDisk: true); }
             File.Move(temp, path, overwrite: true);
+        }
+        catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error))
+        {
+            throw ManagedBinaryStore.DiskFull();
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }

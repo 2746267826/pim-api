@@ -34,7 +34,9 @@ public sealed partial class LocalFileStore(ManagedBinaryStore binaries, TimeProv
         Func<Dictionary<string, LocalFileEntry>, Task<T>> action, bool write, CancellationToken ct)
     {
         if (providerId != LocalFileProvider.IdFor(userId)) throw new DomainException(40301, "内置存储身份不匹配");
-        var root = binaries.AccountDirectory(userId); Directory.CreateDirectory(root);
+        var root = binaries.AccountDirectory(userId);
+        try { Directory.CreateDirectory(root); }
+        catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error)) { throw ManagedBinaryStore.DiskFull(); }
         binaries.CheckPath(Path.Combine(root, "files.lock"));
         await using var lease = await AcquireAsync(Path.Combine(root, "files.lock"), ct);
         var path = Path.Combine(root, "files-catalog.json");
@@ -61,6 +63,10 @@ public sealed partial class LocalFileStore(ManagedBinaryStore binaries, TimeProv
                 stream.Flush(true);
             }
             File.Move(temp, path, overwrite: true);
+        }
+        catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error))
+        {
+            throw ManagedBinaryStore.DiskFull();
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
@@ -94,6 +100,10 @@ public sealed partial class LocalFileStore(ManagedBinaryStore binaries, TimeProv
     public Task<IReadOnlyList<LocalFileEntry>> ListAsync(Guid userId, Guid providerId, CancellationToken ct = default) =>
         TransactionAsync<IReadOnlyList<LocalFileEntry>>(userId, providerId,
             entries => Task.FromResult<IReadOnlyList<LocalFileEntry>>(entries.Values.Where(entry => !entry.Trashed).ToArray()), false, ct);
+
+    public Task<IReadOnlyList<LocalFileEntry>> ListAllEntriesAsync(Guid userId, Guid providerId, CancellationToken ct = default) =>
+        TransactionAsync<IReadOnlyList<LocalFileEntry>>(userId, providerId,
+            entries => Task.FromResult<IReadOnlyList<LocalFileEntry>>(entries.Values.ToArray()), false, ct);
 
     public Task<LocalFileEntry> CreateAsync(Guid userId, Guid providerId, string? parentId, string parentPath,
         string name, bool folder, Stream? content, string? mime, long maxBytes, CancellationToken ct = default) =>

@@ -7,6 +7,7 @@ import type {
   FileShare,
   FileTextSnapshot,
   ManagedStorageCapacity,
+  StorageSnapshot,
   ProviderBindingStart,
   ProviderBindingStatus,
   SyncStatus,
@@ -18,6 +19,8 @@ export const filesApi = {
   providers: () => apiGet<FileProvider[]>('/api/v1/files/providers'),
   capacity: (providerId: string) =>
     apiGet<ManagedStorageCapacity>('/api/v1/files/providers/' + providerId + '/capacity'),
+  storage: (providerId: string) =>
+    apiGet<StorageSnapshot>('/api/v1/files/providers/' + providerId + '/storage'),
   bindOneDrive: (clientId: string) =>
     apiPost<ProviderBindingStart>('/api/v1/files/providers/onedrive', { clientId }),
   /**

@@ -1,10 +1,10 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
+using Pim.Module.Files.Providers.Abstractions;
 
 namespace Pim.Module.Files.Providers;
 
@@ -116,11 +116,15 @@ public sealed class OneDriveGraphClient : IOneDriveGraphClient
     public async Task<OneDriveDriveInfo> GetDriveAsync(string accessToken, CancellationToken ct = default)
     {
         var json = await GetGraphJsonAsync($"{GraphBaseUrl}/me/drive", accessToken, ct);
+        json.TryGetProperty("quota", out var quota);
         return new OneDriveDriveInfo(
             ReadRequiredString(json, "id"),
-            ReadString(json, "driveType", "personal"),
-            json.TryGetProperty("quota", out var quota) ? ReadNullableLong(quota, "used") : null,
-            json.TryGetProperty("quota", out var quota2) ? ReadNullableLong(quota2, "total") : null);
+            ReadString(json, "driveType", "unknown"),
+            RemoteStorageUsage.ReadBytes(quota, "used"),
+            RemoteStorageUsage.ReadBytes(quota, "total"),
+            RemoteStorageUsage.ReadBytes(quota, "remaining"),
+            RemoteStorageUsage.ReadBytes(quota, "deleted"),
+            quota.ValueKind == JsonValueKind.Object ? ReadNullableString(quota, "state") : null);
     }
 
     public async Task<OneDriveAccountInfo> GetMeAsync(string accessToken, CancellationToken ct = default)
