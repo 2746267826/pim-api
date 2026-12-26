@@ -43,6 +43,8 @@ public sealed class NativeNoteRecycleService(
     public async Task ResumePendingFolderDeletesAsync(Guid owner,
         CancellationToken ct = default)
     {
+        foreach (var receipt in await materials.PendingBulkReceiptsAsync(owner, ct))
+            await ResumeBulkAsync(owner, receipt, ct);
         var pendingFolders = (await materials.ListDeletedFoldersAsync(owner, ct))
             .Where(folder => folder.Pending)
             .Select(folder => folder.FolderId)
@@ -63,6 +65,69 @@ public sealed class NativeNoteRecycleService(
                     "Unable to resume pending native-note folder deletion {FolderId}", folderId);
             }
         }
+    }
+
+    public async Task<NativeNoteBulkReceiptDto> ExecuteBulkAsync(Guid owner,
+        NativeNoteBulkExecuteRequest request, CancellationToken ct = default)
+    {
+        var receipt = await materials.ExecuteBulkAsync(owner, request, ct);
+        foreach (var item in receipt.Items.Where(item => item.Status == "failed"))
+            logger?.LogWarning(
+                "Native note bulk {Action} failed for {OwnerId} operation {OperationId} attempt {AttemptId} {Kind} {RootId}: {Reason}",
+                request.Action, owner, request.OperationId, request.AttemptId, item.Kind, item.Id, item.Message);
+        return await ResumeBulkAsync(owner, receipt, ct);
+    }
+
+    public async Task<NativeNoteBulkReceiptDto> GetBulkReceiptAsync(Guid owner,
+        Guid operationId, Guid attemptId, bool closeIfMissing, CancellationToken ct = default)
+    {
+        try
+        {
+            var receipt = await materials.ReadBulkReceiptAsync(owner, operationId, attemptId,
+                closeIfMissing, ct);
+            return await ResumeBulkAsync(owner, receipt, ct);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            logger?.LogWarning(
+                "Native note receipt lookup failed for {OwnerId} operation {OperationId} attempt {AttemptId} ({FailureType})",
+                owner, operationId, attemptId, error.GetType().Name);
+            throw;
+        }
+    }
+
+    private Task<NativeNoteBulkReceiptDto> ResumeBulkAsync(Guid owner,
+        NativeNoteBulkReceiptDto receipt, CancellationToken ct)
+    {
+        if (receipt.Status != "processing") return Task.FromResult(receipt);
+        return materials.ResumeBulkRecycleAsync(owner, receipt, async work =>
+        {
+            try
+            {
+                foreach (var (noteId, deletedAt) in work.Notes)
+                {
+                    await AdvisoryLock.RunAsync(db, LockKey(owner, noteId), async () =>
+                    {
+                        // A restore or purge may have won after the ledger commit. Never stop
+                        // new work belonging to a later generation of a restored note.
+                        var deleted = await materials.GetDeletedAsync(owner, noteId, ct);
+                        if (deleted?.DeletedAt == deletedAt) await StopQueuedWorkAsync(owner, noteId, ct);
+                        var correlation = $"{receipt.OperationId:N}/{receipt.AttemptId:N}";
+                        await AuditSoftDeleteAsync(owner, noteId, correlation, ct);
+                        return true;
+                    }, ct);
+                }
+                return true;
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger?.LogWarning(
+                    "Pending note recycle for {OwnerId} operation {OperationId} attempt {AttemptId} {Kind} {RootId} ({FailureType})",
+                    owner, receipt.OperationId, receipt.AttemptId, work.Kind, work.Id, error.GetType().Name);
+                db.ChangeTracker.Clear();
+                return false;
+            }
+        }, ct);
     }
 
     public async Task<NativeNoteFolderRecycleDto> SoftDeleteFolderAsync(Guid owner,
@@ -187,29 +252,23 @@ public sealed class NativeNoteRecycleService(
         var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, ct);
         var deleted = await materials.SoftDeleteAsync(owner, noteId, expectedRevision, ct);
         if (!string.Equals(before.Status, "Recycled", StringComparison.Ordinal))
-        {
-            audit.Enqueue(new CreateAuditLogRequest(
-                owner,
-                AuditActorType.User,
-                "recycle_bin.note.soft_delete",
-                "native_note",
-                noteId.ToString("D"),
-                "recycle-bin",
-                AuditResult.Success,
-                null,
-                null,
-                null,
-                new Dictionary<string, string>
-                {
-                    ["retained"] = "materials,asr,derived"
-                },
-                null,
-                null));
-            await db.SaveChangesAsync(ct);
-        }
-
+            await AuditSoftDeleteAsync(owner, noteId, null, ct);
         await StopQueuedWorkAsync(owner, noteId, ct);
         return deleted;
+    }
+
+    private async Task AuditSoftDeleteAsync(Guid owner, Guid noteId, string? correlation, CancellationToken ct)
+    {
+        const string action = "recycle_bin.note.soft_delete";
+        var resource = noteId.ToString("D");
+        if (correlation is not null && await db.AuditLogs.AsNoTracking().AnyAsync(row =>
+            row.UserId == owner && row.Action == action && row.ResourceId == resource &&
+            row.CorrelationId == correlation, ct)) return;
+        audit.Enqueue(new CreateAuditLogRequest(
+            owner, AuditActorType.User, action, "native_note", resource, "recycle-bin",
+            AuditResult.Success, null, null, correlation,
+            new Dictionary<string, string> { ["retained"] = "materials,asr,derived" }, null, null));
+        await db.SaveChangesAsync(ct);
     }
 
     private async Task StopQueuedWorkAsync(Guid owner, Guid noteId, CancellationToken ct)

@@ -19,7 +19,7 @@ using Xunit;
 
 namespace Pim.UnitTests.Notes;
 
-public sealed class NoteOrganizationEndpointsTests : IDisposable
+public sealed partial class NoteOrganizationEndpointsTests : IDisposable
 {
     private const string Root = "/api/v1/native-notes";
     private static readonly JsonSerializerOptions RequestJson = new(JsonSerializerDefaults.Web);

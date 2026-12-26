@@ -37,20 +37,24 @@ public sealed partial class NoteMaterialUploadStore
             !string.Equals(expectedPreviewToken,
                 FolderDeletePreviewToken(ledger, folderId, subtreeIds), StringComparison.Ordinal))
             throw Conflict("目录或其中笔记在预览后发生变化，请刷新删除预览后重试");
-        var folderRows = ledger.Folders.Values
-            .Where(folder => subtreeIds.Contains(folder.FolderId))
-            .ToArray();
         var noteFolders = ledger.NoteFolders
             .Where(pair => subtreeIds.Contains(pair.Value))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
-        var deletedAt = _clock.GetUtcNow();
-        var deleted = new StoredDeletedFolder(folderId, deletedAt, folderRows,
-            noteFolders, Pending: true);
-        foreach (var folder in folderRows)
-            ledger.Folders.Remove(Key(folder.FolderId));
-        ledger.DeletedFolders.Add(Key(folderId), deleted);
+        foreach (var noteKey in noteFolders.Keys)
+            RequireRecordingStopped(ledger, Guid.ParseExact(noteKey, "D"));
+        var deleted = StageFolderDeletion(ledger, folderId, subtreeIds, noteFolders);
         await SaveLedgerAsync(userId, ledger, ct);
         return DescribeDeletedFolder(deleted, changed: true);
+    }
+
+    private StoredDeletedFolder StageFolderDeletion(Ledger ledger, Guid folderId,
+        IReadOnlySet<Guid> subtreeIds, Dictionary<string, Guid> noteFolders, bool pending = true)
+    {
+        var folders = ledger.Folders.Values.Where(folder => subtreeIds.Contains(folder.FolderId)).ToArray();
+        var deleted = new StoredDeletedFolder(folderId, _clock.GetUtcNow(), folders, noteFolders, pending);
+        foreach (var folder in folders) ledger.Folders.Remove(Key(folder.FolderId));
+        ledger.DeletedFolders.Add(Key(folderId), deleted);
+        return deleted;
     }
 
     public async Task<IReadOnlyList<Guid>> GetDeletedFolderNoteIdsAsync(
@@ -290,6 +294,10 @@ public sealed partial class NoteMaterialUploadStore
         var noteKey = Key(noteId);
         ledger.NoteFolders.Remove(noteKey);
         ledger.NoteTags.Remove(noteKey);
+        ledger.PinnedNotes.Remove(noteId);
+        ledger.FavoriteNotes.Remove(noteId);
+        foreach (var session in ledger.RecordingLeases.Where(pair => pair.Value.NoteId == noteId).ToArray())
+            ledger.RecordingLeases.Remove(session.Key);
         ledger.ManualTagAssignments.Remove(noteKey);
         ledger.ManualTagAssignmentFingerprints.Remove(noteKey);
 
