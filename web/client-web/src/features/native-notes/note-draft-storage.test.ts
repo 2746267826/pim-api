@@ -340,11 +340,19 @@ describe('原生笔记本机草稿存储', () => {
   it('服务器确认后仍保留同上传版本下另一标签页的内容修改', () => {
     const versionId = '22222222-2222-4222-8222-222222222222'
     const submitted = saveNoteDraft(scope, {
-      ...snapshot('另一标签页的新内容'),
+      ...snapshot('本页刚保存的内容'),
       pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
     }, undefined, now)
     expect(submitted.ok).toBe(true)
     if (!submitted.ok) return
+
+    const otherTabWrite = saveNoteDraft(scope, {
+      ...snapshot('另一标签页的新内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, submitted.draft.localRevision, now)
+    expect(otherTabWrite.ok).toBe(true)
+    if (!otherTabWrite.ok) return
+    expect(otherTabWrite.draft.localWriteId).not.toBe(submitted.draft.localWriteId)
 
     const cleared = clearNoteDraftForConfirmedUpload(scope, {
       ...snapshot('本页刚保存的内容'),
