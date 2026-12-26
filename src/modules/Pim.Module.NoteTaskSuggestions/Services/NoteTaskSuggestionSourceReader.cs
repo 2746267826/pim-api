@@ -1,3 +1,4 @@
+using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
 
 namespace Pim.Module.NoteTaskSuggestions.Services;
@@ -10,7 +11,18 @@ internal sealed record NoteTaskSuggestionSource(
     string ContentSha256,
     string InputSha256,
     string ManifestSha256,
-    Guid? GenerationTaskId);
+    Guid? GenerationTaskId)
+{
+    public NoteDerivedArtifactKind ArtifactKind { get; init; }
+    public NoteDerivedVersionAuthor Author { get; init; }
+    public Guid? AiCallLogId { get; init; }
+    public Guid? ModelProfileId { get; init; }
+    public Guid? ModelRevision { get; init; }
+    public string? ModelEndpoint { get; init; }
+    public string PromptVersion { get; init; } = string.Empty;
+    public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
+    public string SourceReferenceCorpus { get; init; } = string.Empty;
+}
 
 internal interface INoteTaskSuggestionSourceReader
 {
@@ -25,6 +37,7 @@ internal sealed class DerivedNoteTaskSuggestionSourceReader(NoteDerivedService d
     {
         var version = await derived.GetVersionAsync(artifactId, versionId, ct);
         var artifact = await derived.GetArtifactAsync(artifactId, ct);
+        var sourceReferenceCorpus = await derived.GetSourceReferenceCorpusAsync(artifactId, versionId, ct);
         return new(
             artifact.NoteId,
             version.ArtifactId,
@@ -33,6 +46,17 @@ internal sealed class DerivedNoteTaskSuggestionSourceReader(NoteDerivedService d
             version.ContentSha256,
             version.InputSha256,
             version.ManifestSha256,
-            version.GenerationTaskId);
+            version.GenerationTaskId)
+        {
+            ArtifactKind = version.Kind,
+            Author = version.Author,
+            AiCallLogId = version.AiCallLogId,
+            ModelProfileId = version.ModelProfileId,
+            ModelRevision = version.ModelRevision,
+            ModelEndpoint = version.ModelEndpoint,
+            PromptVersion = version.PromptVersion,
+            Recommendations = version.Recommendations,
+            SourceReferenceCorpus = sourceReferenceCorpus
+        };
     }
 }

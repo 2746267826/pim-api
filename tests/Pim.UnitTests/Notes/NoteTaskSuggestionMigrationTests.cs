@@ -134,17 +134,23 @@ public sealed class NoteTaskSuggestionMigrationTests
         Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "time_zone_id"));
         Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "event_id"));
         Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "item_fingerprint"));
+        Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "stable_item_key"));
+        Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "source_reference"));
+        Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "resolution"));
+        Assert.True(await database.TableExistsAsync("note_task_suggestion_links"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestion_extractions_user_id_request_id"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_user_id_extraction_id_ordinal"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_user_id_confirm_request_id"));
-        Assert.True(await database.IsUniqueIndexAsync(
+        Assert.False(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_task_id"));
-        Assert.True(await database.IsUniqueIndexAsync(
+        Assert.False(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_event_id"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_note_fingerprint_confirmed"));
+        Assert.True(await database.IsUniqueIndexAsync(
+            "IX_note_task_suggestion_links_suggestion_id"));
     }
 }
