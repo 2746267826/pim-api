@@ -109,7 +109,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
     await openPage()
 
-    expect(screen.getByText('20.00 GiB / 20.00 GiB')).toBeTruthy()
+    expect(await screen.findByText('20.00 GiB / 20.00 GiB')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
     const dialog = screen.getByRole('dialog')
     expect(within(dialog).getByRole('button', { name: /内置存储/ })).toBeTruthy()
@@ -148,7 +148,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
     await openPage()
 
-    expect(screen.getByText('3.00 KiB / 不限制')).toBeTruthy()
+    expect(await screen.findByText('3.00 KiB / 不限制')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
     await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
     const dialog = screen.getByRole('dialog')
@@ -166,7 +166,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
     await openPage()
 
-    expect(await screen.findByText('暂无已确认数据。')).toBeTruthy()
+    expect(await screen.findByText('暂无已确认数据')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
     await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
     expect(await screen.findByText(/fixture: 容量暂时不可用/)).toBeTruthy()
