@@ -9,18 +9,17 @@ namespace Pim.UnitTests.Mcp;
 /// Equivalence contract tests: the embedded wire contract (dumped from the Python
 /// reference, extended by the keepalive phase-1 read tool; WO-PC-BACKEND-20261001 REQ-6 removed
 /// get_pc_aw_heatmap → 149 tools; J05 removed the obsolete AI gateway status tool → 148;
-/// R05 native-note MCP adds 19 → 167 tools) must match the .NET
+/// R05 native-note MCP tools and follow-up coverage add 38 → 186 tools) must match the .NET
 /// catalog and tool table exactly —
 /// names, counts, schemas.
 /// </summary>
 public sealed class McpToolContractTests
 {
     [Fact]
-    public void Contract_ContainsExactly167Tools()
+    public void Contract_ContainsExactly186Tools()
     {
         // WO-PC-BACKEND-20261001 REQ-6（#379）：150 → 149；J05 移除状态工具后为 148；
-        // R05：新增 8 个 native-note 读工具 + 11 个写工具，148 → 167。
-        Assert.Equal(167, McpToolExecutor.ToolContract.Count);
+        Assert.Equal(186, McpToolExecutor.ToolContract.Count);
     }
 
     [Fact]
@@ -32,9 +31,8 @@ public sealed class McpToolContractTests
         var writeNames = McpToolCatalog.WriteTools.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
 
         // WO-PC-BACKEND-20261001 REQ-6：读工具 101 → 100；J05 移除 AI 网关状态工具后为 99；
-        // R05：99 + 8 = 107。
-        Assert.Equal(107, readNames.Count);
-        Assert.Equal(60, writeNames.Count);
+        Assert.Equal(112, readNames.Count);
+        Assert.Equal(74, writeNames.Count);
         Assert.Equal(contractNames, readNames.Union(writeNames).ToHashSet(StringComparer.Ordinal));
         Assert.Empty(contractNames.Intersect(writeNames).Intersect(readNames));
     }
@@ -112,9 +110,9 @@ public sealed class McpToolContractTests
         {
             var isWrite = writeNames.Contains(tool.Name);
             var spec = McpToolTable.TryGet(tool.Name)!;
-            // Write tools map to POST/PUT/DELETE routes; read tools to GET or read-semantic POST.
+            // Write tools map to POST/PUT/PATCH/DELETE routes; reads use GET or read-semantic POST.
             if (isWrite)
-                Assert.True(spec.Method is "POST" or "PUT" or "DELETE", $"{tool.Name} must be a write route");
+                Assert.True(spec.Method is "POST" or "PUT" or "PATCH" or "DELETE", $"{tool.Name} must be a write route");
             else
                 Assert.True(spec.Method is "GET" or "POST", $"{tool.Name} must be a read route");
         }
@@ -261,21 +259,129 @@ public sealed class McpToolContractTests
     }
 
     [Fact]
-    public void Contract_NativeNoteRetryExposesOptionalExpectedRevisionCas()
+    public void Contract_NativeNoteRetryRequiresExpectedRevisionCas()
     {
         var retry = McpToolExecutor.ToolContract.Single(
             t => t.Name == "retry_native_note_processing");
         var properties = retry.InputSchema.GetProperty("properties");
         Assert.True(properties.TryGetProperty("expectedRevision", out var expectedRevision));
-        Assert.True(expectedRevision.GetProperty("anyOf").EnumerateArray()
-            .Any(item => item.GetProperty("type").GetString() == "null"));
+        Assert.Equal("string", expectedRevision.GetProperty("type").GetString());
         Assert.Contains("expectedRevision", retry.Description, StringComparison.Ordinal);
-        Assert.Contains("snapshot revision", retry.Description, StringComparison.Ordinal);
-        Assert.Contains("task revision", retry.Description, StringComparison.Ordinal);
-        Assert.DoesNotContain("expectedRevision",
+        Assert.Contains("note snapshot", retry.Description, StringComparison.Ordinal);
+        Assert.Contains("domain revision", retry.Description, StringComparison.Ordinal);
+        Assert.Contains("expectedRevision",
             retry.InputSchema.GetProperty("required").EnumerateArray()
                 .Select(item => item.GetString()));
-        Assert.DoesNotContain("expectedRevision",
+        Assert.Contains("expectedRevision",
             McpToolTable.TryGet("retry_native_note_processing")!.Required);
+        var stepKeys = properties.GetProperty("stepKeys").GetProperty("items");
+        Assert.Contains("photo_material_", stepKeys.GetProperty("pattern").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("recording_material_", stepKeys.GetProperty("pattern").GetString(),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Contract_NativeNoteProcessingExposesRecordingScope()
+    {
+        var start = McpToolExecutor.ToolContract.Single(
+            tool => tool.Name == "start_native_note_processing");
+        var properties = start.InputSchema.GetProperty("properties");
+        var scope = properties.GetProperty("recordingScope");
+        Assert.Equal(new[] { "new_recordings", "all_recordings" },
+            scope.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
+        Assert.Contains("currently returns 409", start.Description, StringComparison.Ordinal);
+        Assert.False(scope.TryGetProperty("default", out _));
+        Assert.Equal(new[] { "noteId", "recordingScope", "requestId" },
+            start.InputSchema.GetProperty("required").EnumerateArray()
+                .Select(value => value.GetString()).OrderBy(value => value, StringComparer.Ordinal));
+        Assert.Equal("null", properties.GetProperty("versionId")
+            .GetProperty("anyOf").EnumerateArray().Last().GetProperty("type").GetString());
+    }
+
+    [Fact]
+    public void Contract_NativeNoteLifecycleRequiresRevisionCas()
+    {
+        foreach (var name in new[] { "delete_native_note", "restore_native_note" })
+        {
+            var tool = McpToolExecutor.ToolContract.Single(item => item.Name == name);
+            var properties = tool.InputSchema.GetProperty("properties");
+            Assert.Equal("uuid", properties.GetProperty("expectedRevision")
+                .GetProperty("format").GetString());
+            Assert.Contains("expectedRevision", tool.InputSchema.GetProperty("required")
+                .EnumerateArray().Select(item => item.GetString()));
+        }
+    }
+
+    [Fact]
+    public void Contract_NativeNoteResultsBoundContentAndAllowVersionPaging()
+    {
+        var tool = McpToolExecutor.ToolContract.Single(item => item.Name == "get_native_note_results");
+        var properties = tool.InputSchema.GetProperty("properties");
+        Assert.Equal(50_000, properties.GetProperty("contentLimit")
+            .GetProperty("maximum").GetInt32());
+        Assert.Equal("uuid", properties.GetProperty("artifactId")
+            .GetProperty("format").GetString());
+        Assert.Equal("uuid", properties.GetProperty("versionId")
+            .GetProperty("format").GetString());
+        Assert.Contains("contentOffset", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("contentLimit", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("nextContentOffset", tool.Description, StringComparison.Ordinal);
+        Assert.Equal(new[] { "artifactId", "versionId", "contentOffset", "contentLimit" },
+            McpToolTable.TryGet("get_native_note_results")!.QueryParams);
+    }
+
+    [Fact]
+    public void Contract_NativeNoteBundleUploadUsesConditionalCasAndAlwaysPromotes()
+    {
+        var upload = McpToolExecutor.ToolContract.Single(
+            tool => tool.Name == "upload_native_note_package");
+        var properties = upload.InputSchema.GetProperty("properties");
+
+        Assert.False(properties.TryGetProperty("promote", out _));
+        Assert.Contains("expectedCurrentVersionId", upload.Description, StringComparison.Ordinal);
+        Assert.Contains("expectedRevision", upload.Description, StringComparison.Ordinal);
+        Assert.Contains("conflict candidate", upload.Description, StringComparison.Ordinal);
+        Assert.Equal(new[] { "noteId", "requestId", "packageBase64" },
+            upload.InputSchema.GetProperty("required").EnumerateArray()
+                .Select(value => value.GetString()).OrderBy(value => value, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void Contract_NativeNoteCreateAndPatchUseAllThirtyDayFolderLimits()
+    {
+        foreach (var name in new[] { "create_native_note_folder", "rename_native_note_folder" })
+        {
+            var tool = McpToolExecutor.ToolContract.Single(item => item.Name == name);
+            Assert.Equal(200, tool.InputSchema.GetProperty("properties")
+                .GetProperty("name").GetProperty("maxLength").GetInt32());
+        }
+
+        var restore = McpToolExecutor.ToolContract.Single(
+            item => item.Name == "restore_native_note_folder");
+        Assert.Equal(200, restore.InputSchema.GetProperty("properties")
+            .GetProperty("expectedRestoredName").GetProperty("anyOf").EnumerateArray()
+            .First(item => item.TryGetProperty("maxLength", out _))
+            .GetProperty("maxLength").GetInt32());
+    }
+
+    [Fact]
+    public void Contract_NativeNoteRetryExposesOptionalDomainSpecificSelectors()
+    {
+        var retry = McpToolExecutor.ToolContract.Single(
+            tool => tool.Name == "retry_native_note_processing");
+        var properties = retry.InputSchema.GetProperty("properties");
+        Assert.Equal(new[] { "expectedRevision", "noteId", "requestId" },
+            retry.InputSchema.GetProperty("required").EnumerateArray()
+                .Select(value => value.GetString()).OrderBy(value => value, StringComparer.Ordinal));
+        Assert.Equal(new[] { "asr", "organization" },
+            properties.GetProperty("domains").GetProperty("anyOf").EnumerateArray().First()
+                .GetProperty("items").GetProperty("enum").EnumerateArray()
+                .Select(value => value.GetString()));
+        foreach (var name in new[] { "segmentIndexes", "stepKeys", "consent", "asrConsent" })
+            Assert.True(properties.TryGetProperty(name, out _), $"{name} must be part of the retry contract");
+        Assert.False(retry.InputSchema.GetProperty("required").EnumerateArray()
+            .Any(value => value.GetString() is "segmentIndexes" or "stepKeys" or "consent" or "asrConsent"));
+        Assert.Contains("failed or pending work", retry.Description, StringComparison.Ordinal);
     }
 }

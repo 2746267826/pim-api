@@ -64,7 +64,8 @@ public sealed partial class NoteMaterialUploadStore
     }
 
     public async Task<NativeNoteFolderDto> RenameFolderAsync(Guid userId, Guid folderId,
-        RenameNativeNoteFolderRequest request, CancellationToken ct = default)
+        RenameNativeNoteFolderRequest request, CancellationToken ct = default,
+        DateTimeOffset? expectedUpdatedAt = null)
     {
         var name = NormalizeFolderName(request.Name);
         await using var lease = await LockAsync(userId, ct);
@@ -72,6 +73,8 @@ public sealed partial class NoteMaterialUploadStore
         await PruneAsync(userId, ledger, ct);
         if (!ledger.Folders.TryGetValue(Key(folderId), out var folder))
             throw new DomainException(40401, "目录不存在");
+        if (expectedUpdatedAt is { } expected && folder.UpdatedAt != expected)
+            throw Conflict("目录已变化，请刷新目录后重试");
         if (string.Equals(folder.Name, name, StringComparison.Ordinal))
             return DescribeFolder(folder);
         var parentFolderId = NormalizeParent(folder.ParentFolderId);
@@ -84,7 +87,8 @@ public sealed partial class NoteMaterialUploadStore
     }
 
     public async Task<NativeNoteFolderDto> MoveFolderAsync(Guid userId, Guid folderId,
-        MoveNativeNoteFolderRequest request, CancellationToken ct = default)
+        MoveNativeNoteFolderRequest request, CancellationToken ct = default,
+        DateTimeOffset? expectedUpdatedAt = null)
     {
         var parentFolderId = NormalizeParent(request.ParentFolderId);
         await using var lease = await LockAsync(userId, ct);
@@ -92,6 +96,8 @@ public sealed partial class NoteMaterialUploadStore
         await PruneAsync(userId, ledger, ct);
         if (!ledger.Folders.TryGetValue(Key(folderId), out var folder))
             throw new DomainException(40401, "目录不存在");
+        if (expectedUpdatedAt is { } expected && folder.UpdatedAt != expected)
+            throw Conflict("目录已变化，请刷新目录后重试");
         if (parentFolderId == folderId)
             throw Invalid("不能把目录移动到自身");
         RequireParent(ledger, parentFolderId);
@@ -111,13 +117,16 @@ public sealed partial class NoteMaterialUploadStore
     }
 
     public async Task<NativeNoteFolderAssignmentDto> MoveNoteToFolderAsync(Guid userId,
-        Guid noteId, MoveNativeNoteToFolderRequest request, CancellationToken ct = default)
+        Guid noteId, MoveNativeNoteToFolderRequest request, CancellationToken ct = default,
+        Guid? expectedRevision = null)
     {
         var folderId = NormalizeParent(request.FolderId);
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         RequireActive(ledger, noteId, "移动笔记");
+        if (expectedRevision is { } expected && RevisionOf(ledger, noteId) != expected)
+            throw Conflict("笔记目录归属已变化，请刷新笔记后重试");
         if (IsInDeletedFolder(ledger, noteId))
             throw Conflict("笔记所在文件夹正在回收，请刷新后重试");
         var currentVersionId = Current(ledger, noteId);

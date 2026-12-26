@@ -280,7 +280,8 @@ public sealed class NativeNoteRecycleService(
         // Finish those stops while the note still rejects new work, then publish Active.
         await StopQueuedWorkAsync(owner, noteId, ct);
         var restored = await materials.RestoreSoftDeletedAsync(
-            owner, noteId, deleted.DeletedAt, expectedRevision, ct);
+            owner, noteId, deleted.DeletedAt, expectedRevision,
+            preserveFolderAssignment, ct);
         if (!restored)
         {
             if (!await IsActiveNoteAsync(owner, noteId, ct))
@@ -304,9 +305,6 @@ public sealed class NativeNoteRecycleService(
                 null));
             await db.SaveChangesAsync(ct);
         }
-
-        if (!preserveFolderAssignment)
-            await materials.DetachRestoredNoteFromDeletedFolderAsync(owner, noteId, ct);
 
         await AbandonPendingIntentAsync(owner, noteId, deleted.DeletedAt, ct);
         if (processingService is not null)

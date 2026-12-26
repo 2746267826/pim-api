@@ -27,15 +27,23 @@ public static class McpReadEndpointMap
     {
         var map = new Dictionary<string, Regex[]>(StringComparer.Ordinal);
         Add(map, "get_native_notes", "/api/v1/native-notes/mcp/notes");
-        Add(map, "get_native_note", "/api/v1/native-notes/mcp/notes/{id}");
+        Add(map, "get_native_note", "/api/v1/native-notes/mcp/tool/notes/{id}");
         Add(map, "get_native_note_versions", "/api/v1/native-notes/mcp/notes/{id}/versions");
-        Add(map, "get_native_note_results", "/api/v1/native-notes/mcp/notes/{id}/results");
-        Add(map, "get_native_note_processing", "/api/v1/native-notes/mcp/notes/{id}/processing");
+        Add(map, "get_native_note_results", "/api/v1/native-notes/mcp/tool/notes/{id}/results");
+        Add(map, "get_native_note_processing", "/api/v1/native-notes/mcp/tool/notes/{id}/processing");
         Add(map, "get_native_note_operation",
             "/api/v1/native-notes/mcp/notes/{id}/operations/{requestId}");
         Add(map, "get_native_note_package", "/api/v1/native-notes/mcp/notes/{id}/package");
         Add(map, "get_native_note_suggestions",
-            "/api/v1/native-notes/mcp/notes/{id}/suggestions");
+            "/api/v1/native-notes/mcp/tool/notes/{id}/suggestions");
+        Add(map, "get_native_note_folders", "/api/v1/native-notes/mcp/folders");
+        Add(map, "get_native_note_tags", "/api/v1/native-notes/mcp/tags");
+        Add(map, "get_native_note_organization_recycle",
+            "/api/v1/native-notes/mcp/organization-recycle");
+        Add(map, "get_native_note_tag_rename_preview",
+            "/api/v1/native-notes/mcp/tags/{tagId}/rename-preview");
+        Add(map, "get_native_note_permanent_delete_preview",
+            "/api/v1/native-notes/mcp/notes/{id}/permanent-delete-preview");
         return map;
     }
 

@@ -101,7 +101,7 @@ public sealed class McpScopedTokenMiddlewareTests
         Assert.Equal(403, await RunAsync("get_native_notes", "GET",
             "/api/v1/native-notes/mcp/notes/note-1"));
         Assert.Equal(200, await RunAsync("get_native_note", "GET",
-            "/api/v1/native-notes/mcp/notes/note-1"));
+            "/api/v1/native-notes/mcp/tool/notes/note-1"));
         Assert.Equal(403, await RunAsync("get_native_note", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/versions"));
         Assert.Equal(200, await RunAsync("get_native_note_versions", "GET",
@@ -114,6 +114,12 @@ public sealed class McpScopedTokenMiddlewareTests
             "/api/v1/native-notes/mcp/notes/note-1/operations/request-1"));
         Assert.Equal(403, await RunAsync("get_native_note", "GET",
             "/api/v1/native-notes/mcp/notes/note-1/unmapped"));
+        Assert.Equal(200, await RunAsync("get_native_note_results", "GET",
+            "/api/v1/native-notes/mcp/tool/notes/note-1/results"));
+        Assert.Equal(200, await RunAsync("get_native_note_processing", "GET",
+            "/api/v1/native-notes/mcp/tool/notes/note-1/processing"));
+        Assert.Equal(200, await RunAsync("get_native_note_suggestions", "GET",
+            "/api/v1/native-notes/mcp/tool/notes/note-1/suggestions"));
     }
 
     [Fact]

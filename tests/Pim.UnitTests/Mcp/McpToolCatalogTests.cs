@@ -8,14 +8,14 @@ namespace Pim.UnitTests.Mcp;
 public sealed class McpToolCatalogTests
 {
     [Fact]
-    public void Catalog_Has107ReadAnd60Write()
+    public void Catalog_Has112ReadAnd74Write()
     {
         // P4：read_file_text 加入读工具（OneDrive 文件模块 v2，设计 §12）
         // WO-ANDROID-KEEPALIVE-20260923 阶段一：get_mobile_liveness_summary 加入读工具（REQ-11）
         // WO-PC-BACKEND-20261001 REQ-6（#379）：get_pc_aw_heatmap 随遗留端点 pc/aw/heatmap 下线，
-        // 读工具 101 → 100（AC-6.3：工具表必须与最终行为一致）；R05 增加 8 读 + 11 写。
-        Assert.Equal(107, McpToolCatalog.ReadTools.Count);
-        Assert.Equal(60, McpToolCatalog.WriteTools.Count);
+        // R05 adds 13 native-note read and 25 write tools across the confirmed follow-up slices.
+        Assert.Equal(112, McpToolCatalog.ReadTools.Count);
+        Assert.Equal(74, McpToolCatalog.WriteTools.Count);
     }
 
     /// <summary>
@@ -75,10 +75,8 @@ public sealed class McpToolCatalogTests
         Assert.All(McpToolCatalog.ReadTools.Where(tool => tool.Group == "native-notes"),
             tool => Assert.False(permissions["read"][tool.Name], tool.Name));
         Assert.True(permissions["write"].All(kv => !kv.Value));
-        // WO-PC-BACKEND-20261001 REQ-6：读工具随 get_pc_aw_heatmap 下线变为 100；
-        // J05 移除状态工具后为 99；R05 增加 8 读 + 11 写。
-        Assert.Equal(107, permissions["read"].Count);
-        Assert.Equal(60, permissions["write"].Count);
+        Assert.Equal(112, permissions["read"].Count);
+        Assert.Equal(74, permissions["write"].Count);
         Assert.False(McpToolCatalog.IsEnabledByDefault("get_native_note"));
         Assert.False(McpToolCatalog.IsEnabledByDefault("get_native_notes"));
         Assert.True(McpToolCatalog.IsEnabledByDefault("get_tasks"));
@@ -102,6 +100,9 @@ public sealed class McpToolCatalogTests
             "get_native_note_results", "get_native_note_processing",
             "get_native_note_operation",
             "get_native_note_package", "get_native_note_suggestions",
+            "get_native_note_folders", "get_native_note_tags",
+            "get_native_note_organization_recycle", "get_native_note_tag_rename_preview",
+            "get_native_note_permanent_delete_preview",
         };
         var writes = new[]
         {
@@ -111,6 +112,13 @@ public sealed class McpToolCatalogTests
             "retry_native_note_processing", "adopt_native_note_result",
             "extract_native_note_suggestions", "confirm_native_note_suggestion",
             "dismiss_native_note_suggestion",
+            "create_native_note", "update_native_note",
+            "discard_native_note_version", "permanently_delete_native_note",
+            "create_native_note_folder", "rename_native_note_folder",
+            "move_native_note_folder", "delete_native_note_folder",
+            "restore_native_note_folder", "set_native_note_tags",
+            "rename_native_note_tag", "delete_native_note_tag",
+            "restore_native_note_tag", "update_native_note_suggestion",
         };
 
         foreach (var name in reads)
@@ -131,7 +139,7 @@ public sealed class McpToolCatalogTests
             Assert.Contains(McpToolCatalog.WriteTools, tool => tool.Name == name);
             Assert.True(McpToolCatalog.IsWrite(name));
             var spec = McpToolTable.TryGet(name)!;
-            Assert.Equal("POST", spec.Method);
+            Assert.True(spec.Method is "POST" or "PUT" or "PATCH", name);
             Assert.StartsWith("/api/v1/native-notes/mcp/", spec.Route);
             Assert.True(McpWriteEndpointMap.IsAllowedForTool(name, spec.Method,
                 System.Text.RegularExpressions.Regex.Replace(spec.Route, @"\{[^}]+\}", "dummy-id")));
@@ -160,13 +168,18 @@ public sealed class McpToolCatalogTests
         var expected = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["get_native_notes"] = "/api/v1/native-notes/mcp/notes",
-            ["get_native_note"] = "/api/v1/native-notes/mcp/notes/note-1",
+            ["get_native_note"] = "/api/v1/native-notes/mcp/tool/notes/note-1",
             ["get_native_note_versions"] = "/api/v1/native-notes/mcp/notes/note-1/versions",
-            ["get_native_note_results"] = "/api/v1/native-notes/mcp/notes/note-1/results",
-            ["get_native_note_processing"] = "/api/v1/native-notes/mcp/notes/note-1/processing",
+            ["get_native_note_results"] = "/api/v1/native-notes/mcp/tool/notes/note-1/results",
+            ["get_native_note_processing"] = "/api/v1/native-notes/mcp/tool/notes/note-1/processing",
             ["get_native_note_operation"] = "/api/v1/native-notes/mcp/notes/note-1/operations/request-1",
             ["get_native_note_package"] = "/api/v1/native-notes/mcp/notes/note-1/package",
-            ["get_native_note_suggestions"] = "/api/v1/native-notes/mcp/notes/note-1/suggestions",
+            ["get_native_note_suggestions"] = "/api/v1/native-notes/mcp/tool/notes/note-1/suggestions",
+            ["get_native_note_folders"] = "/api/v1/native-notes/mcp/folders",
+            ["get_native_note_tags"] = "/api/v1/native-notes/mcp/tags",
+            ["get_native_note_organization_recycle"] = "/api/v1/native-notes/mcp/organization-recycle",
+            ["get_native_note_tag_rename_preview"] = "/api/v1/native-notes/mcp/tags/tag-1/rename-preview",
+            ["get_native_note_permanent_delete_preview"] = "/api/v1/native-notes/mcp/notes/note-1/permanent-delete-preview",
         };
 
         foreach (var (tool, path) in expected)

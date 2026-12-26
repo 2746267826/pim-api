@@ -67,8 +67,8 @@ public sealed class McpClientServiceTests : IDisposable
         Assert.All(McpToolCatalog.ReadTools.Where(tool => tool.Group == "native-notes"),
             tool => Assert.False(stored.Permissions["read"][tool.Name], tool.Name));
         Assert.True(stored.Permissions["write"].Values.All(v => !v));
-        Assert.Equal(107, stored.Permissions["read"].Count);
-        Assert.Equal(60, stored.Permissions["write"].Count);
+        Assert.Equal(112, stored.Permissions["read"].Count);
+        Assert.Equal(74, stored.Permissions["write"].Count);
     }
 
     [Fact]
@@ -265,13 +265,12 @@ public sealed class McpClientServiceTests : IDisposable
             ["write"] = new() { ["create_task"] = true },
         };
         var dto = await _service.UpdateAsync(created.Client.Id, null, writeOnly, _owner);
-        // R05：读工具在 AW 下线后的 100 个基础上新增 8 个 native-note 读取工具。
-        Assert.Equal(107, dto.Permissions["read"].Count);
+        Assert.Equal(112, dto.Permissions["read"].Count);
         Assert.False(dto.Permissions["read"]["get_native_note"]);
         Assert.True(dto.Permissions["read"]["get_tasks"]);
         Assert.True(dto.Permissions["write"]["create_task"]);
         // Unlisted write tools keep their previous value (not wiped).
-        Assert.Equal(60, dto.Permissions["write"].Count);
+        Assert.Equal(74, dto.Permissions["write"].Count);
     }
 
     [Fact]
@@ -285,8 +284,7 @@ public sealed class McpClientServiceTests : IDisposable
         var dto = await _service.UpdateAsync(created.Client.Id, null, singleKey, _owner);
         Assert.False(dto.Permissions["read"]["get_events"]);
         Assert.True(dto.Permissions["read"]["get_tasks"]);
-        // R05：读工具在 AW 下线后的 100 个基础上新增 8 个 native-note 读取工具。
-        Assert.Equal(107, dto.Permissions["read"].Count);
+        Assert.Equal(112, dto.Permissions["read"].Count);
         Assert.False(dto.Permissions["read"]["get_native_note"]);
     }
 

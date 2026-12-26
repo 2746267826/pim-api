@@ -1,4 +1,6 @@
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
+using Pim.Core.Ai;
 
 namespace Pim.Core.Notes;
 
@@ -86,6 +88,100 @@ public sealed record NativeNoteMcpDetailDto(
     IReadOnlyList<NativeNoteMcpResultArtifactDto> DerivedArtifacts,
     NativeNoteMcpReceiptDto Receipt);
 
+/// <summary>Expanded aggregate returned only by the MCP tool's hidden internal route.</summary>
+public sealed record NativeNoteMcpToolDetailDto(
+    Guid NoteId,
+    string Title,
+    string Status,
+    Guid Revision,
+    Guid? CurrentVersionId,
+    bool HasConflict,
+    int TotalVersions,
+    DateTimeOffset UpdatedAt,
+    NoteMaterialUploadDto? Current,
+    IReadOnlyList<NoteMaterialUploadDto> Versions,
+    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates,
+    NativeNoteMcpToolProcessingDto? Processing,
+    IReadOnlyList<NativeNoteMcpResultArtifactDto> DerivedArtifacts,
+    NativeNoteMcpReceiptDto Receipt,
+    DateTimeOffset? CreatedAt = null,
+    DateTimeOffset? LastModifiedAt = null,
+    NativeNoteMcpContentDto? Content = null,
+    NativeNoteMcpFolderViewDto? Folder = null,
+    IReadOnlyList<NativeNoteTagSummaryDto>? Tags = null,
+    IReadOnlyList<NativeNoteMcpTranscriptDto>? Transcripts = null,
+    IReadOnlyList<NativeNoteMcpResultContentDto>? ResultContents = null,
+    IReadOnlyList<NativeNoteMcpToolSuggestionDto>? Suggestions = null,
+    IReadOnlyList<NativeNoteMcpToolSuggestionExtractionDto>? SuggestionExtractions = null,
+    bool ResultContentsTruncated = false);
+
+public sealed record NativeNoteMcpContentDto(
+    string Markdown,
+    IReadOnlyList<NativeNoteMcpBlockDto> Blocks,
+    IReadOnlyList<NativeNoteMcpRecordingDto> Recordings);
+
+public sealed record NativeNoteMcpBlockDto(
+    Guid BlockId,
+    string Kind,
+    string? Text,
+    Guid? AssetId,
+    Guid? RecordingId,
+    string? MimeType,
+    string? Sha256,
+    NativeNoteMcpMaterialDto? Material,
+    JsonElement? LogicalMetadata = null);
+
+public sealed record NativeNoteMcpRecordingDto(
+    Guid RecordingId,
+    DateTimeOffset? CreatedAt,
+    string? State,
+    int SegmentCount,
+    long SampleCount,
+    long DurationMilliseconds,
+    long SizeBytes,
+    IReadOnlyList<NativeNoteMcpMaterialDto> Materials,
+    string? Error);
+
+public sealed record NativeNoteMcpMaterialDto(
+    Guid VersionId,
+    int FileIndex,
+    string Path,
+    string Kind,
+    string Sha256,
+    long SizeBytes,
+    string? ContentType,
+    string ReadTool);
+
+public sealed record NativeNoteMcpFolderViewDto(
+    Guid? FolderId,
+    IReadOnlyList<NativeNoteFolderPathSegmentDto> Path);
+
+public sealed record NativeNoteMcpTranscriptDto(
+    Guid RecordingId,
+    int RecordingSegment,
+    int ChunkIndex,
+    int SegmentIndex,
+    long OffsetMilliseconds,
+    long DurationMilliseconds,
+    string State,
+    string? Text,
+    string? Error);
+
+public sealed record NativeNoteMcpResultContentDto(
+    Guid ArtifactId,
+    string Kind,
+    Guid VersionId,
+    string Author,
+    string ContentMarkdown,
+    string ContentSha256,
+    bool IsHead,
+    bool HasConflict,
+    DateTimeOffset CreatedAt,
+    int ContentOffset = 0,
+    int TotalContentCharacters = 0,
+    bool HasMoreContent = false,
+    int? NextContentOffset = null);
+
 public sealed record NativeNoteMcpVersionsDto(
     Guid NoteId,
     Guid Revision,
@@ -103,12 +199,40 @@ public sealed record NativeNoteMcpResultsDto(
     IReadOnlyList<NativeNoteMcpResultArtifactDto> Artifacts,
     NativeNoteMcpReceiptDto Receipt);
 
+public sealed record NativeNoteMcpToolResultsDto(
+    Guid NoteId,
+    Guid Revision,
+    NativeNoteMcpToolProcessingDto? Processing,
+    IReadOnlyList<NativeNoteMcpResultArtifactDto> Artifacts,
+    NativeNoteMcpReceiptDto Receipt,
+    IReadOnlyList<NativeNoteMcpResultContentDto> Contents,
+    bool ContentsTruncated = false);
+
 public sealed record NativeNoteMcpPackageRequest(
     Guid RequestId,
     [property: Required] string PackageBase64,
     Guid? ExpectedCurrentVersionId,
     Guid? ExpectedRevision,
+    // Retained for source compatibility with older callers. MCP bundle uploads always
+    // publish when the conditional baseline still matches, so this value is ignored.
     bool Promote = true);
+
+public sealed record NativeNoteMcpCreateRequest(
+    Guid RequestId,
+    [property: Required, MaxLength(500)] string Title,
+    [property: Required, MaxLength(8_388_608)] string Markdown,
+    Guid? FolderId = null,
+    IReadOnlyList<string>? Tags = null);
+
+public sealed record NativeNoteMcpUpdateRequest(
+    Guid RequestId,
+    Guid ExpectedCurrentVersionId,
+    Guid ExpectedRevision,
+    [property: MaxLength(500)] string? Title = null,
+    [property: MaxLength(8_388_608)] string? Markdown = null,
+    Guid? FolderId = null,
+    bool ClearFolder = false,
+    IReadOnlyList<string>? Tags = null);
 
 public sealed record NativeNoteMcpPackageUploadDto(
     NoteMaterialUploadDto Upload,
@@ -141,7 +265,7 @@ public sealed record NativeNoteMcpCancelUploadDto(
 
 public sealed record NativeNoteMcpRecycleRequest(
     Guid RequestId,
-    Guid? ExpectedRevision);
+    Guid ExpectedRevision);
 
 public sealed record NativeNoteMcpRecycleDto(
     string Status,
@@ -153,6 +277,12 @@ public sealed record NativeNoteMcpProcessingStartRequest(
     Guid VersionId,
     Guid? ExpectedRevision);
 
+public sealed record NativeNoteMcpToolProcessingStartRequest(
+    Guid RequestId,
+    Guid? VersionId,
+    Guid? ExpectedRevision,
+    [property: Required] string RecordingScope);
+
 public sealed record NativeNoteMcpProcessingRetryRequest(
     Guid RequestId,
     Guid? VersionId,
@@ -163,6 +293,17 @@ public sealed record NativeNoteMcpProcessingRetryRequest(
     [property: Required] IReadOnlyList<string> StepKeys,
     [property: Required] NoteDerivedGenerationConsent Consent,
     bool AcknowledgePossibleDuplicateCharge);
+
+public sealed record NativeNoteMcpToolProcessingRetryRequest(
+    Guid RequestId,
+    Guid? VersionId,
+    Guid? ExpectedRevision,
+    IReadOnlyList<string>? Domains,
+    IReadOnlyList<int>? SegmentIndexes,
+    NoteDerivedGenerationConsent? Consent,
+    bool AcknowledgePossibleDuplicateCharge,
+    AiAsrDestinationConsent? AsrConsent = null,
+    IReadOnlyList<string>? StepKeys = null);
 
 /// <summary>
 /// External, owner-scoped processing view. Internal task/attempt/step/request/log identifiers
@@ -186,6 +327,26 @@ public sealed record NativeNoteMcpProcessingDto(
     IReadOnlyList<NativeNoteMcpIssueDto> Issues,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt);
+
+public sealed record NativeNoteMcpToolProcessingDto(
+    Guid NoteId,
+    Guid VersionId,
+    string State,
+    bool AutoProcessingEnabled,
+    bool AutoStarted,
+    bool ManualStartAvailable,
+    bool RecycleStopped,
+    bool ResumePending,
+    string Scope,
+    bool IncrementalScopeSupported,
+    string? PendingReason,
+    NativeNoteMcpProcessingChainDto Asr,
+    NativeNoteMcpProcessingChainDto Organization,
+    IReadOnlyList<NativeNoteMcpProcessingArtifactDto> Artifacts,
+    IReadOnlyList<NativeNoteMcpIssueDto> Issues,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    NativeNoteMcpRecommendationStatusDto? Recommendations = null);
 
 /// <summary>
 /// External processing chain view. <see cref="Revision"/> is the opaque task revision used as
@@ -215,6 +376,15 @@ public sealed record NativeNoteMcpIssueDto(
     string Message,
     string? Domain);
 
+public sealed record NativeNoteMcpRecommendationStatusDto(
+    string State,
+    Guid? SourceVersionId,
+    int TaskSuggestionCount,
+    int EventSuggestionCount,
+    string? ErrorCode,
+    string? ErrorMessage,
+    IReadOnlyList<NativeNoteMcpToolSuggestionDto> Items);
+
 /// <summary>Logical derived-result view with no generation task, request or log identifiers.</summary>
 public sealed record NativeNoteMcpResultArtifactDto(
     Guid ArtifactId,
@@ -235,10 +405,22 @@ public sealed record NativeNoteMcpResultVersionDto(
 
 public sealed record NativeNoteMcpRetryDto(NativeNoteMcpProcessingDto Processing);
 
+public sealed record NativeNoteMcpToolRetryDto(
+    NativeNoteMcpToolProcessingDto Processing,
+    IReadOnlyList<NativeNoteMcpRetryFailureDto>? Failures = null);
+
+public sealed record NativeNoteMcpRetryFailureDto(string Domain, int ErrorCode, string Message);
+
 public sealed record NativeNoteMcpAdoptRequest(
     Guid RequestId,
     Guid VersionId,
     Guid ExpectedHeadRevision);
+
+public sealed record NativeNoteMcpToolAdoptRequest(
+    Guid RequestId,
+    Guid VersionId,
+    Guid ExpectedHeadRevision,
+    [property: Required, MinLength(64), MaxLength(64)] string ExpectedContentSha256);
 
 public sealed record NativeNoteMcpAdoptDto(
     NativeNoteMcpResultArtifactDto Artifact,
@@ -252,6 +434,107 @@ public sealed record NativeNoteMcpSuggestionConfirmRequest(
 public sealed record NativeNoteMcpSuggestionDismissRequest(
     Guid RequestId,
     Guid ExpectedRevision);
+
+public sealed record NativeNoteMcpSuggestionUpdateRequest(
+    Guid RequestId,
+    Guid ExpectedRevision,
+    [property: Required, MaxLength(255)] string Title,
+    [property: MaxLength(20_000)] string? Description,
+    int Priority,
+    DateTimeOffset? Due,
+    Guid? TaskBookId,
+    Guid? CalendarId,
+    DateTimeOffset? Start = null,
+    DateTimeOffset? End = null,
+    [property: MaxLength(100)] string? TimeZoneId = null);
+
+public sealed record NativeNoteMcpPurgeRequest(
+    Guid RequestId,
+    Guid ExpectedRevision,
+    DateTimeOffset ExpectedDeletedAt,
+    bool Confirm);
+
+public sealed record NativeNoteMcpPurgePreviewDto(
+    Guid NoteId,
+    Guid Revision,
+    DateTimeOffset DeletedAt,
+    int MaterialVersions,
+    int AsrTasks,
+    int DerivedTasks,
+    int SuggestedObjects,
+    bool CanPurge);
+
+public sealed record NativeNoteMcpPurgeResultDto(
+    Guid NoteId,
+    int MaterialVersions,
+    int AsrTasks,
+    int DerivedTasks,
+    int AiCalls,
+    int AiImages,
+    int AiAudio);
+
+public sealed record NativeNoteMcpDiscardVersionRequest(
+    Guid RequestId,
+    Guid ExpectedRevision,
+    Guid ExpectedCurrentVersionId);
+
+public sealed record NativeNoteMcpDiscardVersionDto(
+    Guid DiscardedVersionId,
+    Guid? CurrentVersionId,
+    Guid Revision,
+    bool Discarded);
+
+public sealed record NativeNoteMcpCreateFolderRequest(
+    Guid RequestId,
+    string Name,
+    Guid? ParentFolderId = null);
+
+public sealed record NativeNoteMcpFolderMutationRequest(
+    Guid RequestId,
+    Guid? ParentFolderId = null,
+    string? Name = null,
+    DateTimeOffset? ExpectedUpdatedAt = null,
+    string? ExpectedPreviewToken = null,
+    DateTimeOffset? ExpectedDeletedAt = null,
+    bool ConfirmRootFallback = false,
+    string? ExpectedRestoredName = null);
+
+public sealed record NativeNoteMcpTagMutationRequest(
+    Guid RequestId,
+    string? Name = null,
+    DateTimeOffset? ExpectedUpdatedAt = null,
+    bool MergeExisting = false,
+    Guid? ExpectedTargetTagId = null,
+    string? ExpectedPreviewToken = null,
+    DateTimeOffset? ExpectedDeletedAt = null,
+    bool ConfirmExistingTag = false);
+
+public sealed record NativeNoteMcpTagAssignmentRequest(
+    Guid RequestId,
+    Guid ExpectedRevision,
+    IReadOnlyList<string> Names);
+
+public sealed record NativeNoteMcpOrganizationRecycleDto(
+    IReadOnlyList<NativeNoteFolderRestoreEntryDto> Folders,
+    IReadOnlyList<NativeNoteTagRestoreEntryDto> Tags);
+
+public sealed record NativeNoteFolderRestoreEntryDto(
+    NativeNoteFolderRecycleDto Folder,
+    NativeNoteFolderRestorePreviewDto? Preview);
+
+public sealed record NativeNoteTagRestoreEntryDto(
+    NativeNoteTagRecycleDto Tag,
+    NativeNoteTagRestorePreviewDto? Preview);
+
+public sealed record NativeNoteMcpFolderCatalogItemDto(
+    NativeNoteFolderDto Folder,
+    NativeNoteFolderDeletePreviewDto DeletePreview);
+
+public sealed record NativeNoteMcpFolderCatalogDto(
+    IReadOnlyList<NativeNoteMcpFolderCatalogItemDto> Items);
+
+public sealed record NativeNoteMcpTagCatalogDto(
+    IReadOnlyList<NativeNoteTagDto> Items);
 
 public sealed record NativeNoteMcpSuggestionExtractionRequest(
     Guid RequestId,
@@ -288,7 +571,46 @@ public sealed record NativeNoteMcpSuggestionListDto(
     int Total,
     IReadOnlyList<NativeNoteMcpSuggestionDto> Items);
 
+public sealed record NativeNoteMcpToolSuggestionDto(
+    Guid Id,
+    int Ordinal,
+    Guid SourceVersionId,
+    string Title,
+    string Kind,
+    string? Description,
+    int Priority,
+    DateTimeOffset? Due,
+    DateTimeOffset? Start,
+    DateTimeOffset? End,
+    string? TimeZoneId,
+    Guid? TaskBookId,
+    Guid? CalendarId,
+    string Status,
+    Guid Revision,
+    Guid? TaskId,
+    Guid? EventId,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? ConfirmedAt,
+    DateTimeOffset? DismissedAt);
+
+public sealed record NativeNoteMcpToolSuggestionListDto(
+    int Total,
+    IReadOnlyList<NativeNoteMcpToolSuggestionDto> Items);
+
 public sealed record NativeNoteMcpSuggestionExtractionDto(
+    string Status,
+    int AttemptCount,
+    int SuggestionCount,
+    string? ErrorCode,
+    string? ErrorMessage,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? FinishedAt);
+
+public sealed record NativeNoteMcpToolSuggestionExtractionDto(
+    Guid SourceVersionId,
     string Status,
     int AttemptCount,
     int SuggestionCount,

@@ -16,7 +16,7 @@ namespace Pim.Api.Endpoints;
 /// MCP-verified JWT and only exposes the current account's notes; the MCP write-token scope
 /// additionally binds each tool to exactly one of these mutations.
 /// </summary>
-public static class NoteMcpEndpoints
+public static partial class NoteMcpEndpoints
 {
     private const string GroupRoute = "/api/v1/native-notes/mcp";
     private const long MaxPackageRequestBytes = 96L * 1024 * 1024;
@@ -25,6 +25,8 @@ public static class NoteMcpEndpoints
     {
         var group = endpoints.MapGroup(GroupRoute).RequireAuthorization()
             .WithTags("Native notes MCP");
+
+        MapToolEndpoints(group);
 
         group.MapGet("/notes", async (string? status, int? offset, int? limit,
             NativeNoteMcpService service, CancellationToken ct) =>
@@ -35,7 +37,8 @@ public static class NoteMcpEndpoints
         group.MapGet("/notes/{noteId:guid}", async (Guid noteId, bool? includeResults,
             int? versionLimit, NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpDetailDto>.Ok(
-                await service.GetAsync(noteId, includeResults ?? true, versionLimit ?? 20, ct))))
+                await service.GetAsync(noteId, includeResults ?? true,
+                    versionLimit ?? 20, ct))))
             .Produces<ApiResponse<NativeNoteMcpDetailDto>>().Produces(400).Produces(401)
             .Produces<ApiResponse<string>>(404);
 
@@ -350,10 +353,39 @@ public static class NoteMcpEndpoints
         NoteTaskSuggestionListDto list)
         => new(list.Total, list.Items.Select(MapSuggestion).ToArray());
 
+    internal static NativeNoteMcpToolSuggestionListDto MapToolSuggestions(
+        NoteTaskSuggestionListDto list)
+        => new(list.Total, list.Items.Select(MapToolSuggestion).ToArray());
+
     internal static NativeNoteMcpSuggestionDto MapSuggestion(NoteTaskSuggestionDto suggestion)
         => new(
             suggestion.Id,
             suggestion.Ordinal,
+            suggestion.Title,
+            suggestion.Kind.ToString(),
+            suggestion.Description,
+            suggestion.Priority,
+            suggestion.Due,
+            suggestion.Start,
+            suggestion.End,
+            suggestion.TimeZoneId,
+            suggestion.TaskBookId,
+            suggestion.CalendarId,
+            suggestion.Status.ToString(),
+            suggestion.Revision,
+            suggestion.TaskId,
+            suggestion.EventId,
+            suggestion.CreatedAt,
+            suggestion.UpdatedAt,
+            suggestion.ConfirmedAt,
+            suggestion.DismissedAt);
+
+    internal static NativeNoteMcpToolSuggestionDto MapToolSuggestion(
+        NoteTaskSuggestionDto suggestion)
+        => new(
+            suggestion.Id,
+            suggestion.Ordinal,
+            suggestion.VersionId,
             suggestion.Title,
             suggestion.Kind.ToString(),
             suggestion.Description,
@@ -380,11 +412,52 @@ public static class NoteMcpEndpoints
             extraction.AttemptCount,
             extraction.SuggestionCount,
             extraction.ErrorCode,
-            extraction.ErrorMessage,
+            NoteErrorSanitizer.SanitizeOperationMessage(extraction.ErrorMessage, 40901),
             extraction.CreatedAt,
             extraction.UpdatedAt,
             extraction.StartedAt,
             extraction.FinishedAt);
+
+    internal static NativeNoteMcpToolSuggestionExtractionDto MapToolExtraction(
+        NoteTaskSuggestionExtractionDto extraction)
+        => new(
+            extraction.VersionId,
+            extraction.Status.ToString(),
+            extraction.AttemptCount,
+            extraction.SuggestionCount,
+            extraction.ErrorCode,
+            NoteErrorSanitizer.SanitizeOperationMessage(extraction.ErrorMessage, 40901),
+            extraction.CreatedAt,
+            extraction.UpdatedAt,
+            extraction.StartedAt,
+            extraction.FinishedAt);
+
+    private static async Task<NativeNoteMcpRecommendationStatusDto> GetRecommendationStatusAsync(
+        Guid noteId, NoteTaskSuggestionService suggestions, CancellationToken ct)
+    {
+        var list = MapToolSuggestions(await suggestions.ListForMcpAsync(noteId, null, ct));
+        var extractions = await suggestions.ListExtractionsAsync(noteId, ct);
+        var latest = extractions.FirstOrDefault();
+        var state = latest?.Status switch
+        {
+            NoteTaskSuggestionExtractionStatusDto.Queued => "queued",
+            NoteTaskSuggestionExtractionStatusDto.Running => "running",
+            NoteTaskSuggestionExtractionStatusDto.Succeeded => "succeeded",
+            NoteTaskSuggestionExtractionStatusDto.Failed when list.Total > 0 => "partial",
+            NoteTaskSuggestionExtractionStatusDto.Failed => "needs_action",
+            _ when list.Total > 0 => "succeeded",
+            _ => "idle",
+        };
+        return new NativeNoteMcpRecommendationStatusDto(
+            state,
+            latest?.VersionId,
+            list.Items.Count(item => item.Kind == "Task" && item.Status == "Draft"),
+            list.Items.Count(item => item.Kind == "Event" && item.Status == "Draft"),
+            latest?.ErrorCode,
+            latest is null ? null : NoteErrorSanitizer.SanitizeOperationMessage(
+                latest.ErrorMessage, 40901),
+            list.Items);
+    }
 
     private static async Task<string> HashStreamAsync(FileStream stream, CancellationToken ct)
     {
