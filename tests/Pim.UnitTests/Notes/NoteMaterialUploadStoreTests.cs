@@ -224,6 +224,51 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task MaterialPromotionOperationCanBeReplayedAfterTheHeadMoves()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.True(conflict.HasConflict);
+
+        var operationId = Guid.NewGuid();
+        var promoted = await store.PromoteAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId);
+        Assert.True(promoted.IsCurrent);
+        Assert.Equal(candidate.Request.VersionId, promoted.CurrentVersionId);
+
+        var replay = await store.PromoteAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId);
+        Assert.True(replay.IsCurrent);
+        Assert.Equal(candidate.Request.VersionId, replay.CurrentVersionId);
+        await Error(40901, () => store.PromoteAsync(_user, current.Request.VersionId,
+            candidate.Request.VersionId, operationId: operationId));
+
+        var next = NextVersion(candidate, 3, 2, "下一次正文");
+        await store.BeginAsync(_user, next.Request);
+        await UploadAll(store, next);
+        var completionId = Guid.NewGuid();
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId,
+            makeCurrent: true, operationId: completionId);
+        var completionReplay = await store.CompleteAsync(_user, next.Request.VersionId,
+            makeCurrent: true, operationId: completionId);
+        Assert.True(completed.IsCurrent);
+        Assert.Equal(completed.CurrentVersionId, completionReplay.CurrentVersionId);
+        Assert.Equal(next.Request.VersionId, completionReplay.CurrentVersionId);
+    }
+
+    [Fact]
     public async Task NewVersionBasedOnCurrentCanPublishWithoutChangingTheFrozenOldInput()
     {
         var first = Fixture.Create();

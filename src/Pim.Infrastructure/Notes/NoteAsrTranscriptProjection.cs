@@ -157,7 +157,9 @@ internal static class NoteAsrTranscriptProjection
             return [];
         }
 
-        var identity = resultIdentity?.ToString("N") ?? sourceRequestId?.ToString("N") ?? "legacy";
+        // Evidence and log identities may become available at different times while a
+        // legacy result is hydrated. The frozen provider request is stable across both.
+        var identity = sourceRequestId?.ToString("N") ?? resultIdentity?.ToString("N") ?? "legacy";
         var requestIds = AdaptiveRequestIds(coverageJson, parsed.Segments, step.Samples,
             requireAdaptiveCoverage, out var invalidAdaptiveCoverage);
         if (invalidAdaptiveCoverage)

@@ -16,6 +16,7 @@ import {
   type NodeViewProps,
 } from '@tiptap/react'
 import {
+  Extension as TiptapExtension,
   Node as TiptapNode,
   createNodeFromContent,
   type Editor,
@@ -124,6 +125,12 @@ interface ContinuousMaterialEditorProps {
   onBlocksChange?: (blocks: MaterialDraftBlock[]) => void
   recordings?: unknown[]
   onError: (message: string) => void
+  sharedHistoryCanUndo?: boolean
+  sharedHistoryCanRedo?: boolean
+  sharedHistoryEnabled?: boolean
+  sharedHistoryBusy?: boolean
+  onSharedHistoryUndo?: () => void
+  onSharedHistoryRedo?: () => void
   searchHitBlockId?: string | null
   searchMaterial?: MaterialSearchDecoration | null
 }
@@ -372,6 +379,12 @@ export const ContinuousMaterialEditor = forwardRef<
   onBlocksChange,
   recordings = [],
   onError,
+  sharedHistoryCanUndo = false,
+  sharedHistoryCanRedo = false,
+  sharedHistoryEnabled = false,
+  sharedHistoryBusy = false,
+  onSharedHistoryUndo,
+  onSharedHistoryRedo,
   searchHitBlockId = null,
   searchMaterial = null,
 }: ContinuousMaterialEditorProps, ref) {
@@ -395,6 +408,18 @@ export const ContinuousMaterialEditor = forwardRef<
   const materialSearchRef = useRef<MaterialSearchDecoration | null>(searchMaterial)
   const materialSearchListenersRef = useRef(new Set<() => void>())
   const lastSelectionRef = useRef<EditorSelectionPoint>({ from: 1, to: 1 })
+  const historyActionRef = useRef({ undo: () => false, redo: () => false })
+  const historyShortcuts = useMemo(() => TiptapExtension.create({
+    name: 'sharedNoteHistoryShortcuts',
+    priority: 1000,
+    addKeyboardShortcuts() {
+      return {
+        'Mod-z': () => historyActionRef.current.undo(),
+        'Mod-y': () => historyActionRef.current.redo(),
+        'Mod-Shift-z': () => historyActionRef.current.redo(),
+      }
+    },
+  }), [])
   const mountedRef = useRef(false)
   const [inkEditor, setInkEditor] = useState<ActiveInkEditor | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
@@ -494,6 +519,7 @@ export const ContinuousMaterialEditor = forwardRef<
           })
         },
       }),
+      historyShortcuts,
     ],
     content: '',
     editable,
@@ -540,6 +566,35 @@ export const ContinuousMaterialEditor = forwardRef<
       lastSelectionRef.current = selectionPoint(updated)
     },
   }, [publishBlocks])
+
+  historyActionRef.current = {
+    undo: () => {
+      if (!bodyEditable || !editor) return false
+      if (sharedHistoryEnabled) {
+        if (sharedHistoryBusy || !sharedHistoryCanUndo) return true
+        onSharedHistoryUndo?.()
+        return true
+      }
+      if (editor.can().undo()) {
+        editor.chain().focus().undo().run()
+        return true
+      }
+      return false
+    },
+    redo: () => {
+      if (!bodyEditable || !editor) return false
+      if (sharedHistoryEnabled) {
+        if (sharedHistoryBusy || !sharedHistoryCanRedo) return true
+        onSharedHistoryRedo?.()
+        return true
+      }
+      if (editor.can().redo()) {
+        editor.chain().focus().redo().run()
+        return true
+      }
+      return false
+    },
+  }
 
   useEffect(() => {
     if (!editor || editor.options.editable === bodyEditable) return
@@ -690,10 +745,14 @@ export const ContinuousMaterialEditor = forwardRef<
       <Button size="sm" variant="ghost" aria-label="引用" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleBlockquote().run()}>
         <Quote className="size-4" aria-hidden />
       </Button>
-      <Button size="sm" variant="ghost" aria-label="撤销" disabled={!bodyEditable || !editor?.can().undo()} onClick={() => editor?.chain().focus().undo().run()}>
+      <Button size="sm" variant="ghost" aria-label="撤销" disabled={!bodyEditable ||
+        (sharedHistoryEnabled ? sharedHistoryBusy || !sharedHistoryCanUndo : !editor?.can().undo())}
+        onClick={() => historyActionRef.current.undo()}>
         <Undo2 className="size-4" aria-hidden />
       </Button>
-      <Button size="sm" variant="ghost" aria-label="重做" disabled={!bodyEditable || !editor?.can().redo()} onClick={() => editor?.chain().focus().redo().run()}>
+      <Button size="sm" variant="ghost" aria-label="重做" disabled={!bodyEditable ||
+        (sharedHistoryEnabled ? sharedHistoryBusy || !sharedHistoryCanRedo : !editor?.can().redo())}
+        onClick={() => historyActionRef.current.redo()}>
         <Redo2 className="size-4" aria-hidden />
       </Button>
       <span className="mx-1 h-5 w-px bg-divider" />

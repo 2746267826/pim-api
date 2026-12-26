@@ -1363,8 +1363,24 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Equal("adaptive", segment.ReceiptKind);
         Assert.Equal("合成分片转写 2\n合成分片转写 3", segment.Transcript);
         Assert.DoesNotContain("丢弃的截断尾段", segment.Transcript);
-        Assert.Empty(segment.Sentences ?? []);
-        Assert.NotNull(segment.SentenceTimelineIssue);
+        Assert.Collection(segment.Sentences ?? [],
+            sentence =>
+            {
+                Assert.Equal(0, sentence.StartSeconds);
+                Assert.Equal(1, sentence.EndSeconds);
+                Assert.Equal("合成分片转写 2", sentence.Text);
+                Assert.True(sentence.TimestampEstimated);
+                Assert.NotNull(sentence.SourceRequestId);
+            },
+            sentence =>
+            {
+                Assert.Equal(30, sentence.StartSeconds);
+                Assert.Equal(31, sentence.EndSeconds);
+                Assert.Equal("合成分片转写 3", sentence.Text);
+                Assert.True(sentence.TimestampEstimated);
+                Assert.NotNull(sentence.SourceRequestId);
+            });
+        Assert.Null(segment.SentenceTimelineIssue);
         Assert.Equal(3, segment.Attempts.Count);
         Assert.Equal(3, segment.Attempts.Select(x => x.LogId).Distinct().Count(x => x.HasValue));
         await Run(task.TaskId);
@@ -2021,37 +2037,41 @@ public sealed class NoteAsrTests : IAsyncLifetime
 
         var roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
         var create = new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, "老师");
-        task = await FailCheckpointOnceThenRetryAsync(tasks, create.OperationId,
+        task = await FailCheckpointOnceThenRetryAsync(tasks, create.OperationId, "create speaker",
             () => _client.PostAsJsonAsync(speakersPath, create));
         roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
         var teacherId = Assert.Single(roster.Items).SpeakerId;
+        segment = Assert.Single((await Segments(task.TaskId)).Items);
 
         var assignExistingTeacher = new NoteAsrSpeakerAssignmentRequest(Guid.NewGuid(), _owner,
             task.Revision, roster.Revision, Name: " 老师 ");
         task = await FailCheckpointOnceThenRetryAsync(tasks, assignExistingTeacher.OperationId,
+            "assign existing speaker",
             () => _client.PostAsJsonAsync(
                 $"{speakersPath}/segments/0/sentences/{segment.Sentences![0].Id}/speaker",
                 assignExistingTeacher));
         var assignedSegment = Assert.Single((await Segments(task.TaskId)).Items);
-        Assert.Equal(teacherId, Assert.Single(assignedSegment.Sentences!).SpeakerId);
+        Assert.Equal(teacherId, assignedSegment.Sentences![0].SpeakerId);
+        Assert.Null(assignedSegment.Sentences[1].SpeakerId);
+        segment = assignedSegment;
         roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
 
         var assignStudent = new NoteAsrSpeakerAssignmentRequest(Guid.NewGuid(), _owner, task.Revision,
             roster.Revision, Name: "学生");
-        task = await FailCheckpointOnceThenRetryAsync(tasks, assignStudent.OperationId,
+        task = await FailCheckpointOnceThenRetryAsync(tasks, assignStudent.OperationId, "create and assign speaker",
             () => _client.PostAsJsonAsync(
                 $"{speakersPath}/segments/0/sentences/{segment.Sentences![1].Id}/speaker", assignStudent));
         roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
         var studentId = Assert.Single(roster.Items, speaker => speaker.Name == "学生").SpeakerId;
 
         var rename = new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, "讲师");
-        task = await FailCheckpointOnceThenRetryAsync(tasks, rename.OperationId,
+        task = await FailCheckpointOnceThenRetryAsync(tasks, rename.OperationId, "rename speaker",
             () => _client.PutAsJsonAsync($"{speakersPath}/{teacherId}", rename));
         roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
 
         var merge = new NoteAsrSpeakerMergeRequest(Guid.NewGuid(), _owner, task.Revision,
             roster.Revision, teacherId);
-        task = await FailCheckpointOnceThenRetryAsync(tasks, merge.OperationId,
+        task = await FailCheckpointOnceThenRetryAsync(tasks, merge.OperationId, "merge speakers",
             () => _client.PostAsJsonAsync($"{speakersPath}/{studentId}/merge", merge));
 
         var finalRoster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
@@ -2221,7 +2241,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
         => await UploadAs(_owner, fixture);
 
     private async Task<NoteAsrTaskDto> FailCheckpointOnceThenRetryAsync(NoteAsrTaskStore tasks,
-        Guid operationId, Func<Task<HttpResponseMessage>> send)
+        Guid operationId, string operationName, Func<Task<HttpResponseMessage>> send)
     {
         var injected = 0;
         tasks.CheckpointWriteFailureForTests = state => state.SegmentOperations.ContainsKey(operationId) &&
@@ -2230,7 +2250,10 @@ public sealed class NoteAsrTests : IAsyncLifetime
         try
         {
             using var failedResponse = await send();
-            Assert.Equal(HttpStatusCode.InternalServerError, failedResponse.StatusCode);
+            var failureBody = await failedResponse.Content.ReadAsStringAsync();
+            Assert.True(failedResponse.StatusCode == HttpStatusCode.InternalServerError,
+                $"Expected the injected checkpoint failure during {operationName}, but received " +
+                $"{(int)failedResponse.StatusCode} {failedResponse.StatusCode}: {failureBody}");
         }
         finally
         {

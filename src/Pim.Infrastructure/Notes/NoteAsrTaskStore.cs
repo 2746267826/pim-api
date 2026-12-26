@@ -820,15 +820,18 @@ internal sealed class NoteAsrTranscriptEditHistory
 internal sealed class NoteAsrTranscriptEditHistoryEntry
 {
     public Guid Id { get; set; } = Guid.NewGuid();
+    public string Kind { get; set; } = "transcript";
     public Guid TaskId { get; set; }
     public int SegmentIndex { get; set; }
     public string? SentenceId { get; set; }
     public Guid? EditSessionId { get; set; }
     public string ResultIdentity { get; set; } = "";
-    public required NoteAsrTranscriptEditValue Before { get; set; }
-    public required NoteAsrTranscriptEditValue After { get; set; }
+    public NoteAsrTranscriptEditValue? Before { get; set; }
+    public NoteAsrTranscriptEditValue? After { get; set; }
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     public Guid LastOperationId { get; set; }
+    public Guid? BeforeVersionId { get; set; }
+    public Guid? AfterVersionId { get; set; }
 }
 
 internal sealed class NoteAsrTranscriptEditHistoryPending
@@ -839,5 +842,8 @@ internal sealed class NoteAsrTranscriptEditHistoryPending
     public NoteAsrTranscriptEditHistoryEntry? Entry { get; set; }
     public Guid? EntryId { get; set; }
     public Guid? CoalesceEntryId { get; set; }
+    public Guid? ExpectedVersionId { get; set; }
+    public Guid? TargetVersionId { get; set; }
+    public string? MaterialFingerprint { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

@@ -48,6 +48,21 @@ public static class NoteMaterialEndpoints
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetCurrentAsync(UserId(user), noteId, ct))))
             .Produces<ApiResponse<NoteMaterialVersionDto>>().Produces(401).Produces<ApiResponse<string>>(404);
+        group.MapGet("/{noteId:guid}/edit-history", async (Guid noteId, NoteAsrService asr,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.NoteEditHistoryAsync(noteId, ct))))
+            .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(401).Produces<ApiResponse<string>>(404)
+            .Produces<ApiResponse<string>>(409);
+        group.MapPost("/{noteId:guid}/edit-history/undo", async (Guid noteId,
+            NoteAsrTranscriptHistoryOperationRequest request, NoteAsrService asr, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.UndoNoteEditAsync(noteId, request, ct))))
+            .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(403).Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+        group.MapPost("/{noteId:guid}/edit-history/redo", async (Guid noteId,
+            NoteAsrTranscriptHistoryOperationRequest request, NoteAsrService asr, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.RedoNoteEditAsync(noteId, request, ct))))
+            .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(403).Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapPost("/versions/{sourceVersionId:guid}/clone", async (Guid sourceVersionId,
             CloneNoteMaterialVersionRequest request, NoteMaterialUploadStore store, ICurrentUserService user,
             CancellationToken ct) =>
@@ -123,11 +138,11 @@ public static class NoteMaterialEndpoints
             .Produces<ApiResponse<string>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(413);
         group.MapPost("/versions/{versionId:guid}/complete", async (Guid versionId,
-            NoteMaterialUploadStore store, NoteProcessingService processing,
+            NoteAsrService asr, NoteProcessingService processing,
             ICurrentUserService user, CancellationToken ct) =>
         {
             var owner = UserId(user);
-            var completed = await store.CompleteAsync(owner, versionId, ct);
+            var completed = await asr.CompleteMaterialVersionAsync(versionId, ct);
             if (completed.Phase == "Uploaded" && completed.IsCurrent)
                 _ = await processing.TryAutoStartAfterCompletionAsync(owner, versionId, ct);
             return Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(completed));
@@ -142,15 +157,15 @@ public static class NoteMaterialEndpoints
         }).Produces<ApiResponse<string>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapPost("/versions/{versionId:guid}/promote", async (Guid versionId, PromoteNoteMaterialVersionRequest request,
-            NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
-            Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.PromoteAsync(UserId(user), versionId, request.ExpectedCurrentVersionId, ct))))
+            NoteAsrService asr, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await asr.PromoteMaterialVersionAsync(
+                versionId, request.ExpectedCurrentVersionId, request.OperationId, ct))))
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapPost("/versions/{versionId:guid}/resolve-conflict", async (Guid versionId,
-            ResolveNoteMaterialConflictRequest request, NoteMaterialUploadStore store,
-            ICurrentUserService user, CancellationToken ct) =>
-            Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await store.ResolveConflictAsync(
-                UserId(user), versionId, request.ExpectedCurrentVersionId, ct))))
+            ResolveNoteMaterialConflictRequest request, NoteAsrService asr, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialUploadDto>.Ok(await asr.ResolveMaterialConflictAsync(
+                versionId, request.ExpectedCurrentVersionId, request.OperationId, ct))))
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapGet("/versions/{versionId:guid}/files/{fileIndex:int}", async (Guid versionId, int fileIndex,

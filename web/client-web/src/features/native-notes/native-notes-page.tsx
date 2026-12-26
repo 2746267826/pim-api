@@ -1877,6 +1877,9 @@ function Workspace({
                 promoteInFlight={promoteInFlight}
                 promotingVersionId={promotingVersionId}
                 onPromoteVersion={promoteVersion}
+                onEditHistoryChanged={async () => {
+                  await refreshVersionState()
+                }}
                 onRecoverDraft={openLocalDraft}
                 onLocalDraftChange={() => setLocalDraftLibraryVersion((current) => current + 1)}
               />}
