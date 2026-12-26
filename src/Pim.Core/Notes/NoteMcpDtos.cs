@@ -72,6 +72,21 @@ public sealed record NativeNoteMcpSnapshotDto(
     IReadOnlyList<NoteMaterialUploadDto> Versions,
     IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates);
 
+/// <summary>Material-version view that omits upload-session limits and chunk state.</summary>
+public sealed record NativeNoteMcpMaterialVersionDto(
+    Guid VersionId,
+    Guid NoteId,
+    Guid? BaseVersionId,
+    Guid? CurrentVersionId,
+    string Phase,
+    DateTimeOffset CreatedAt,
+    bool IsCurrent,
+    bool HasConflict,
+    DateTimeOffset? LastModifiedAt,
+    string? FailureReason,
+    DateTimeOffset? FailedAt,
+    IReadOnlyList<NativeNoteMcpMaterialDto> Files);
+
 public sealed record NativeNoteMcpDetailDto(
     Guid NoteId,
     string Title,
@@ -81,9 +96,9 @@ public sealed record NativeNoteMcpDetailDto(
     bool HasConflict,
     int TotalVersions,
     DateTimeOffset UpdatedAt,
-    NoteMaterialUploadDto? Current,
-    IReadOnlyList<NoteMaterialUploadDto> Versions,
-    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates,
+    NativeNoteMcpMaterialVersionDto? Current,
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> Versions,
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates,
     NativeNoteMcpProcessingDto? Processing,
     IReadOnlyList<NativeNoteMcpResultArtifactDto> DerivedArtifacts,
     NativeNoteMcpReceiptDto Receipt);
@@ -98,9 +113,9 @@ public sealed record NativeNoteMcpToolDetailDto(
     bool HasConflict,
     int TotalVersions,
     DateTimeOffset UpdatedAt,
-    NoteMaterialUploadDto? Current,
-    IReadOnlyList<NoteMaterialUploadDto> Versions,
-    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates,
+    NativeNoteMcpMaterialVersionDto? Current,
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> Versions,
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates,
     NativeNoteMcpToolProcessingDto? Processing,
     IReadOnlyList<NativeNoteMcpResultArtifactDto> DerivedArtifacts,
     NativeNoteMcpReceiptDto Receipt,
@@ -188,8 +203,8 @@ public sealed record NativeNoteMcpVersionsDto(
     Guid? CurrentVersionId,
     int Total,
     bool HasConflict,
-    IReadOnlyList<NoteMaterialUploadDto> Versions,
-    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates,
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> Versions,
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates,
     NativeNoteMcpReceiptDto Receipt);
 
 public sealed record NativeNoteMcpResultsDto(
@@ -235,11 +250,13 @@ public sealed record NativeNoteMcpUpdateRequest(
     IReadOnlyList<string>? Tags = null);
 
 public sealed record NativeNoteMcpPackageUploadDto(
-    NoteMaterialUploadDto Upload,
+    NativeNoteMcpMaterialVersionDto Upload,
     Guid? CurrentVersionId,
     Guid Revision,
     bool HasConflict,
-    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates);
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates,
+    long? PackageBytes = null,
+    string? PackageSha256 = null);
 
 public sealed record NativeNoteMcpPromoteRequest(
     Guid RequestId,
@@ -248,10 +265,10 @@ public sealed record NativeNoteMcpPromoteRequest(
     Guid? ExpectedRevision);
 
 public sealed record NativeNoteMcpVersionMutationDto(
-    NoteMaterialUploadDto Upload,
+    NativeNoteMcpMaterialVersionDto Upload,
     Guid? CurrentVersionId,
     Guid Revision,
-    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates);
+    IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates);
 
 public sealed record NativeNoteMcpCancelUploadRequest(
     Guid RequestId,
@@ -288,7 +305,7 @@ public sealed record NativeNoteMcpProcessingRetryRequest(
     Guid? VersionId,
     // Optional optimistic-concurrency anchor: accept either the note material snapshot
     // revision (get_native_note_versions) or the organization task revision
-    // (get_native_note_processing.organization.revision). A stale value must not retry.
+    // (get_note_processing.organization.revision). A stale value must not retry.
     Guid? ExpectedRevision,
     [property: Required] IReadOnlyList<string> StepKeys,
     [property: Required] NoteDerivedGenerationConsent Consent,

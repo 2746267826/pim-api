@@ -62,12 +62,12 @@ public sealed partial class NativeNoteMcpService(
             snapshot.HasConflict,
             snapshot.TotalVersions,
             snapshot.UpdatedAt,
-            current,
-            snapshot.Versions,
-            snapshot.ConflictCandidates,
+            current is null ? null : MapMaterialVersion(current),
+            snapshot.Versions.Select(MapMaterialVersion).ToArray(),
+            snapshot.ConflictCandidates.Select(MapMaterialVersion).ToArray(),
             processingStatus is null ? null : MapProcessing(processingStatus),
             artifacts.Select(MapArtifact).ToArray(),
-            ReadReceipt("get_native_note", noteId, snapshot.Revision, "已读取笔记版本摘要"));
+            ReadReceipt("get_note", noteId, snapshot.Revision, "已读取笔记版本摘要"));
     }
 
     public async Task<NativeNoteMcpToolDetailDto> GetToolDetailAsync(Guid noteId,
@@ -139,8 +139,8 @@ public sealed partial class NativeNoteMcpService(
             snapshot.CurrentVersionId,
             snapshot.TotalVersions,
             snapshot.HasConflict,
-            snapshot.Versions,
-            snapshot.ConflictCandidates,
+            snapshot.Versions.Select(MapMaterialVersion).ToArray(),
+            snapshot.ConflictCandidates.Select(MapMaterialVersion).ToArray(),
             ReadReceipt("get_native_note_versions", noteId, snapshot.Revision,
                 "已读取当前版本与冲突候选"));
     }
@@ -156,7 +156,7 @@ public sealed partial class NativeNoteMcpService(
                 ? MapProcessing(await processing.GetForMcpAsync(noteId, currentVersion, ct))
                 : null,
             (await derived.ListArtifactsAsync(noteId, ct)).Select(MapArtifact).ToArray(),
-            ReadReceipt("get_native_note_results", noteId, snapshot.Revision,
+            ReadReceipt("get_note_result", noteId, snapshot.Revision,
                 "已读取处理状态、结果与回执"));
     }
 
@@ -175,7 +175,7 @@ public sealed partial class NativeNoteMcpService(
                 ? MapToolProcessing(await processing.GetForMcpAsync(noteId, currentVersion, ct))
                 : null,
             artifacts.Select(MapArtifact).ToArray(),
-            ReadReceipt("get_native_note_results", noteId, snapshot.Revision,
+            ReadReceipt("get_note_result", noteId, snapshot.Revision,
                 "已读取处理状态、结果与回执"),
             resultPage.Contents,
             resultPage.Truncated);
@@ -193,7 +193,7 @@ public sealed partial class NativeNoteMcpService(
             throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
         var status = await processing.GetForMcpAsync(noteId, targetVersionId, ct);
         return new NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>(
-            ReadReceipt("get_native_note_processing", noteId, snapshot.Revision,
+            ReadReceipt("get_note_processing", noteId, snapshot.Revision,
                 "已读取处理任务、结果链条与回执状态"),
             MapProcessing(status));
     }
@@ -210,7 +210,7 @@ public sealed partial class NativeNoteMcpService(
             throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
         var status = await processing.GetForMcpAsync(noteId, targetVersionId, ct);
         return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
-            ReadReceipt("get_native_note_processing", noteId, snapshot.Revision,
+            ReadReceipt("get_note_processing", noteId, snapshot.Revision,
                 "已读取处理任务、结果链条与回执状态"),
             MapToolProcessing(status));
     }
@@ -242,22 +242,24 @@ public sealed partial class NativeNoteMcpService(
         UploadPackageAsync(Guid noteId, NativeNoteMcpPackageRequest request, CancellationToken ct)
     {
         var owner = Owner;
-        var packageSha = Hash(Encoding.UTF8.GetBytes(request.PackageBase64 ?? string.Empty));
+        var packageBytes = DecodePackageBase64(request.PackageBase64 ?? string.Empty);
+        var packageSha = Hash(packageBytes);
         return await operations.RunAsync(
             owner,
             request.RequestId,
             noteId,
-            "upload_native_note_package",
+            "upload_note_bundle",
             new
             {
                 noteId,
                 packageSha256 = packageSha,
+                packageByteLength = packageBytes.LongLength,
                 ExpectedCurrentVersionId = request.ExpectedCurrentVersionId,
                 ExpectedRevision = request.ExpectedRevision,
             },
             async lockedCt =>
             {
-                var package = ParsePackage(noteId, request.PackageBase64 ?? string.Empty,
+                var package = ParsePackage(noteId, packageBytes,
                     StableVersionId(owner, noteId, request.RequestId));
                 NativeNoteMcpSnapshotDto? snapshot = null;
                 try
@@ -310,8 +312,8 @@ public sealed partial class NativeNoteMcpService(
                         var offset = part * begun.Limits.PartSizeBytes;
                         var length = Math.Min(begun.Limits.PartSizeBytes, bytes.Length - offset);
                         var chunk = bytes.AsSpan(offset, length).ToArray();
-                        await materials.UploadPartAsync(owner, begun.VersionId, file.Index, part,
-                            Hash(chunk), new MemoryStream(chunk, writable: false), lockedCt);
+                        await UploadPackagePartWithRetryAsync(owner, begun.VersionId, file.Index,
+                            part, chunk, lockedCt);
                     }
                 }
                 var completed = await materials.CompleteMcpPackageAsync(owner, begun.VersionId,
@@ -322,16 +324,18 @@ public sealed partial class NativeNoteMcpService(
                 var conflict = upload.HasConflict || upload.Phase == "Conflict";
                 var isCurrent = after.CurrentVersionId == begun.VersionId;
                 var result = new NativeNoteMcpPackageUploadDto(
-                    upload,
+                    MapMaterialVersion(upload),
                     after.CurrentVersionId,
                     after.Revision,
                     conflict,
-                    after.ConflictCandidates);
+                    after.ConflictCandidates.Select(MapMaterialVersion).ToArray(),
+                    packageBytes.LongLength,
+                    packageSha);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpPackageUploadDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "upload_native_note_package", request.RequestId),
-                        "upload_native_note_package",
+                            "upload_note_bundle", request.RequestId),
+                        "upload_note_bundle",
                         noteId,
                         after.Revision,
                         conflict ? "conflict" : "applied",
@@ -355,7 +359,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "promote_native_note_version",
+            "promote_note_version",
             new
             {
                 noteId,
@@ -383,15 +387,15 @@ public sealed partial class NativeNoteMcpService(
                     request.ExpectedCurrentVersionId, lockedCt);
                 var after = await materials.GetMcpSnapshotAsync(owner, noteId, 100, lockedCt);
                 var result = new NativeNoteMcpVersionMutationDto(
-                    promoted,
+                    MapMaterialVersion(promoted),
                     after.CurrentVersionId,
                     after.Revision,
-                    after.ConflictCandidates);
+                    after.ConflictCandidates.Select(MapMaterialVersion).ToArray());
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpVersionMutationDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "promote_native_note_version", request.RequestId),
-                        "promote_native_note_version",
+                            "promote_note_version", request.RequestId),
+                        "promote_note_version",
                         noteId,
                         after.Revision,
                         "applied",
@@ -460,7 +464,7 @@ public sealed partial class NativeNoteMcpService(
     public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>>
         RecycleAsync(Guid noteId, NativeNoteMcpRecycleRequest request, CancellationToken ct)
     {
-        const string operation = "delete_native_note";
+        const string operation = "delete_note";
         var owner = Owner;
         return operations.RunAsync(
             owner,
@@ -502,7 +506,7 @@ public sealed partial class NativeNoteMcpService(
     public Task<NativeNoteMcpOperationResultDto<NativeNoteMcpRecycleDto>>
         RestoreAsync(Guid noteId, NativeNoteMcpRecycleRequest request, CancellationToken ct)
     {
-        const string operation = "restore_native_note";
+        const string operation = "restore_note";
         var owner = Owner;
         return operations.RunAsync(
             owner,
@@ -561,7 +565,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "start_native_note_processing",
+            "process_note",
             new { noteId, request.VersionId, ExpectedRevision = request.ExpectedRevision },
             async lockedCt =>
             {
@@ -578,8 +582,8 @@ public sealed partial class NativeNoteMcpService(
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "start_native_note_processing", request.RequestId),
-                        "start_native_note_processing",
+                            "process_note", request.RequestId),
+                        "process_note",
                         noteId,
                         snapshot.Revision,
                         "applied",
@@ -600,7 +604,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "start_native_note_processing",
+            "process_note",
             new
             {
                 noteId,
@@ -613,8 +617,8 @@ public sealed partial class NativeNoteMcpService(
                 var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 EnsureActive(snapshot, "发起笔记处理");
                 CheckRevision(snapshot, request.ExpectedRevision);
-                if (request.RecordingScope is not ("new_recordings" or "all_recordings"))
-                    throw new DomainException(40001, "recordingScope 只支持 new_recordings 或 all_recordings");
+                if (request.RecordingScope != "all_recordings")
+                    throw new DomainException(40001, "当前只支持 all_recordings；new_recordings 需要增量 ASR 能力");
                 var versionId = request.VersionId ?? snapshot.CurrentVersionId
                     ?? throw new DomainException(40401, "当前完整笔记不存在，无法发起处理");
                 var version = await materials.GetAsync(owner, versionId, lockedCt);
@@ -622,16 +626,13 @@ public sealed partial class NativeNoteMcpService(
                     throw new DomainException(40401, "材料版本不存在或不属于当前笔记");
                 if (version.Upload.Phase == "Uploading")
                     throw new DomainException(40901, "请先完成整包材料上传，再发起处理");
-                if (request.RecordingScope == "new_recordings" && HasRecordings(version.InputJson))
-                    throw new DomainException(40901,
-                        "当前处理服务只支持全部固定材料范围，尚不支持仅处理新增录音；请显式选择 all_recordings");
                 var status = await processing.StartWithStandingAuthorizationAsync(
                     noteId, versionId, lockedCt);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "start_native_note_processing", request.RequestId),
-                        "start_native_note_processing",
+                            "process_note", request.RequestId),
+                        "process_note",
                         noteId,
                         snapshot.Revision,
                         "applied",
@@ -653,7 +654,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "retry_native_note_processing",
+            "retry_note_processing",
             new
             {
                 noteId,
@@ -688,7 +689,7 @@ public sealed partial class NativeNoteMcpService(
                     var matchesTask = expectedRevision == task.Revision;
                     if (!matchesSnapshot && !matchesTask)
                         throw new DomainException(40901,
-                            "笔记或处理任务版本已变化，请先重新读取 get_native_note_versions 或 get_native_note_processing 后再试");
+                            "笔记或处理任务版本已变化，请先重新读取 get_native_note_versions 或 get_note_processing 后再试");
                 }
                 var expectedTaskRevision = request.ExpectedRevision is { } expected &&
                                            expected == task.Revision
@@ -708,8 +709,8 @@ public sealed partial class NativeNoteMcpService(
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpRetryDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "retry_native_note_processing", request.RequestId),
-                        "retry_native_note_processing",
+                            "retry_note_processing", request.RequestId),
+                        "retry_note_processing",
                         noteId,
                         snapshot.Revision,
                         "applied",
@@ -736,7 +737,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "retry_native_note_processing",
+            "retry_note_processing",
             new
             {
                 noteId,
@@ -803,7 +804,7 @@ public sealed partial class NativeNoteMcpService(
                             .OrderByDescending(item => item.UpdatedAt)
                             .FirstOrDefault()
                             ?? throw new DomainException(40901,
-                                "该版本尚无 ASR 任务，请先调用 start_native_note_processing");
+                                "该版本尚无 ASR 任务，请先调用 process_note");
                         var expectedAsrRevision = request.ExpectedRevision == snapshot.Revision
                             ? currentStatus.Asr.Revision ?? asrTask.Revision
                             : request.ExpectedRevision.Value;
@@ -901,8 +902,8 @@ public sealed partial class NativeNoteMcpService(
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolRetryDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "retry_native_note_processing", request.RequestId),
-                        "retry_native_note_processing",
+                            "retry_note_processing", request.RequestId),
+                        "retry_note_processing",
                         noteId,
                         snapshot.Revision,
                         receiptStatus,
@@ -923,7 +924,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "adopt_native_note_result",
+            "adopt_note_result",
             new { noteId, artifactId, request.VersionId,
                 ExpectedHeadRevision = request.ExpectedHeadRevision },
             async lockedCt =>
@@ -939,8 +940,8 @@ public sealed partial class NativeNoteMcpService(
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "adopt_native_note_result", request.RequestId),
-                        "adopt_native_note_result",
+                            "adopt_note_result", request.RequestId),
+                        "adopt_note_result",
                         noteId,
                         snapshot.Revision,
                         "applied",
@@ -962,7 +963,7 @@ public sealed partial class NativeNoteMcpService(
             owner,
             request.RequestId,
             noteId,
-            "adopt_native_note_result",
+            "adopt_note_result",
             new
             {
                 noteId,
@@ -990,8 +991,8 @@ public sealed partial class NativeNoteMcpService(
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpAdoptDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
-                            "adopt_native_note_result", request.RequestId),
-                        "adopt_native_note_result",
+                            "adopt_note_result", request.RequestId),
+                        "adopt_note_result",
                         noteId,
                         snapshot.Revision,
                         "applied",
@@ -1018,13 +1019,6 @@ public sealed partial class NativeNoteMcpService(
     {
         if (snapshot.Status == "Active") return;
         throw new DomainException(40901, $"笔记在回收站，请先恢复后再{operation}");
-    }
-
-    private static bool HasRecordings(string inputJson)
-    {
-        using var document = JsonDocument.Parse(inputJson);
-        return document.RootElement.TryGetProperty("recordings", out var recordings) &&
-               recordings.ValueKind == JsonValueKind.Array && recordings.GetArrayLength() > 0;
     }
 
     internal static NativeNoteMcpProcessingDto MapProcessing(NoteProcessingStatusDto status)
@@ -1204,6 +1198,30 @@ public sealed partial class NativeNoteMcpService(
         return true;
     }
 
+    private static NativeNoteMcpMaterialVersionDto MapMaterialVersion(
+        NoteMaterialUploadDto upload)
+        => new(
+            upload.VersionId,
+            upload.NoteId,
+            upload.BaseVersionId,
+            upload.CurrentVersionId,
+            upload.Phase,
+            upload.CreatedAt,
+            upload.IsCurrent,
+            upload.HasConflict,
+            upload.LastModifiedAt,
+            upload.FailureReason,
+            upload.FailedAt,
+            upload.Files.Select(file => new NativeNoteMcpMaterialDto(
+                upload.VersionId,
+                file.Index,
+                file.Path,
+                file.Kind,
+                file.Sha256,
+                file.SizeBytes,
+                NoteMaterialUploadStore.ContentType(file.Path),
+                MaterialReadTool)).ToArray());
+
     internal static NativeNoteMcpResultArtifactDto MapArtifact(NoteDerivedArtifactDto artifact)
         => new(
             artifact.ArtifactId,
@@ -1231,21 +1249,31 @@ public sealed partial class NativeNoteMcpService(
     private static bool IsSha256(string? value)
         => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
-    internal static PackageContents ParsePackage(Guid noteId, string packageBase64, Guid versionId)
+    private async Task UploadPackagePartWithRetryAsync(Guid owner, Guid versionId, int fileIndex,
+        int partIndex, byte[] chunk, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(packageBase64))
-            throw new DomainException(40001, "材料包为空");
-        if (packageBase64.Length > MaxBase64Characters)
-            throw new DomainException(41301, "材料包超过 MCP 单次 64 MB 上限，请改用 REST 分块上传");
-        byte[] zipBytes;
-        try
+        var sha256 = Hash(chunk);
+        for (var attempt = 1; attempt <= 3; attempt++)
         {
-            zipBytes = Convert.FromBase64String(packageBase64);
+            try
+            {
+                await materials.UploadPartAsync(owner, versionId, fileIndex, partIndex, sha256,
+                    new MemoryStream(chunk, writable: false), ct);
+                return;
+            }
+            catch (Exception error) when (attempt < 3 &&
+                error is (IOException or HttpRequestException or TimeoutException))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(attempt * 100), ct);
+            }
         }
-        catch (FormatException)
-        {
-            throw new DomainException(40001, "packageBase64 不是有效的 Base64 材料包");
-        }
+    }
+
+    internal static PackageContents ParsePackage(Guid noteId, string packageBase64, Guid versionId)
+        => ParsePackage(noteId, DecodePackageBase64(packageBase64), versionId);
+
+    internal static PackageContents ParsePackage(Guid noteId, byte[] zipBytes, Guid versionId)
+    {
         if (zipBytes.Length == 0) throw new DomainException(40001, "材料包为空");
         if (zipBytes.Length > MaxPackageBytes)
             throw new DomainException(41301, "材料包超过 MCP 单次 64 MB 上限，请改用 REST 分块上传");
@@ -1346,6 +1374,27 @@ public sealed partial class NativeNoteMcpService(
         {
             throw new DomainException(40001, "材料包元数据格式无效");
         }
+    }
+
+    private static byte[] DecodePackageBase64(string packageBase64)
+    {
+        if (string.IsNullOrWhiteSpace(packageBase64))
+            throw new DomainException(40001, "材料包为空");
+        if (packageBase64.Length > MaxBase64Characters)
+            throw new DomainException(41301, "材料包超过 MCP 单次 64 MB 上限，请改用 REST 分块上传");
+        byte[] zipBytes;
+        try
+        {
+            zipBytes = Convert.FromBase64String(packageBase64);
+        }
+        catch (FormatException)
+        {
+            throw new DomainException(40001, "packageBase64 不是有效的 Base64 材料包");
+        }
+        if (zipBytes.Length == 0) throw new DomainException(40001, "材料包为空");
+        if (zipBytes.Length > MaxPackageBytes)
+            throw new DomainException(41301, "材料包超过 MCP 单次 64 MB 上限，请改用 REST 分块上传");
+        return zipBytes;
     }
 
     private static string RewriteInputVersionId(string inputText, Guid versionId)

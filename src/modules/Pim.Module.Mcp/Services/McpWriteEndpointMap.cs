@@ -68,21 +68,21 @@ public static class McpWriteEndpointMap
         Add(map, "delete_quick_note_attachment", "DELETE", "/api/v1/quick-notes/attachments/{id}");
 
         // NativeNotes
-        Add(map, "upload_native_note_package", "POST", "/api/v1/native-notes/mcp/notes/{id}/package");
-        Add(map, "promote_native_note_version", "POST", "/api/v1/native-notes/mcp/notes/{id}/promote");
+        Add(map, "upload_note_bundle", "POST", "/api/v1/native-notes/mcp/notes/{id}/package");
+        Add(map, "promote_note_version", "POST", "/api/v1/native-notes/mcp/notes/{id}/promote");
         Add(map, "cancel_native_note_upload", "POST", "/api/v1/native-notes/mcp/notes/{id}/cancel-upload");
-        Add(map, "restore_native_note", "POST", "/api/v1/native-notes/mcp/notes/{id}/restore");
-        Add(map, "delete_native_note", "POST", "/api/v1/native-notes/mcp/notes/{id}/recycle");
-        Add(map, "start_native_note_processing", "POST", "/api/v1/native-notes/mcp/tool/notes/{id}/processing/start");
-        Add(map, "retry_native_note_processing", "POST", "/api/v1/native-notes/mcp/tool/notes/{id}/processing/retry");
-        Add(map, "adopt_native_note_result", "POST", "/api/v1/native-notes/mcp/tool/notes/{id}/results/{artifactId}/adopt");
-        Add(map, "extract_native_note_suggestions", "POST", "/api/v1/native-notes/mcp/notes/{id}/suggestions/extractions");
-        Add(map, "confirm_native_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{id}/suggestions/{suggestionId}/confirm");
-        Add(map, "dismiss_native_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{id}/suggestions/{suggestionId}/dismiss");
-        Add(map, "create_native_note", "POST", "/api/v1/native-notes/mcp/notes");
-        Add(map, "update_native_note", "PATCH", "/api/v1/native-notes/mcp/notes/{id}/content");
-        Add(map, "discard_native_note_version", "POST", "/api/v1/native-notes/mcp/notes/{id}/versions/{versionId}/discard");
-        Add(map, "permanently_delete_native_note", "POST", "/api/v1/native-notes/mcp/notes/{id}/purge");
+        Add(map, "restore_note", "POST", "/api/v1/native-notes/mcp/notes/{id}/restore");
+        Add(map, "delete_note", "POST", "/api/v1/native-notes/mcp/notes/{id}/recycle");
+        Add(map, "process_note", "POST", "/api/v1/native-notes/mcp/tool/notes/{id}/processing/start");
+        Add(map, "retry_note_processing", "POST", "/api/v1/native-notes/mcp/tool/notes/{id}/processing/retry");
+        Add(map, "adopt_note_result", "POST", "/api/v1/native-notes/mcp/tool/notes/{id}/results/{artifactId}/adopt");
+        Add(map, "generate_note_suggestions", "POST", "/api/v1/native-notes/mcp/notes/{id}/suggestions/extractions");
+        Add(map, "confirm_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{id}/suggestions/{suggestionId}/confirm");
+        Add(map, "dismiss_note_suggestion", "POST", "/api/v1/native-notes/mcp/notes/{id}/suggestions/{suggestionId}/dismiss");
+        Add(map, "create_note", "POST", "/api/v1/native-notes/mcp/notes");
+        Add(map, "update_note", "PATCH", "/api/v1/native-notes/mcp/notes/{id}/content");
+        Add(map, "discard_note_version", "POST", "/api/v1/native-notes/mcp/notes/{id}/versions/{versionId}/discard");
+        Add(map, "permanently_delete_note", "POST", "/api/v1/native-notes/mcp/notes/{id}/purge");
         Add(map, "create_native_note_folder", "POST", "/api/v1/native-notes/mcp/folders");
         Add(map, "rename_native_note_folder", "PATCH", "/api/v1/native-notes/mcp/folders/{folderId}");
         Add(map, "move_native_note_folder", "POST", "/api/v1/native-notes/mcp/folders/{folderId}/move");
@@ -92,7 +92,7 @@ public static class McpWriteEndpointMap
         Add(map, "rename_native_note_tag", "PATCH", "/api/v1/native-notes/mcp/tags/{tagId}");
         Add(map, "delete_native_note_tag", "POST", "/api/v1/native-notes/mcp/tags/{tagId}/recycle");
         Add(map, "restore_native_note_tag", "POST", "/api/v1/native-notes/mcp/tags/{tagId}/restore");
-        Add(map, "update_native_note_suggestion", "PATCH", "/api/v1/native-notes/mcp/notes/{id}/suggestions/{suggestionId}");
+        Add(map, "update_note_suggestion", "PATCH", "/api/v1/native-notes/mcp/notes/{id}/suggestions/{suggestionId}");
 
         // Files
         Add(map, "upload_file", "POST", "/api/v1/files/items/upload");

@@ -2383,7 +2383,7 @@
     }
   },
   {
-    "name": "get_native_note",
+    "name": "get_note",
     "description": "Get one native note aggregate (current version, conflict candidates, processing and derived results) with a user-visible receipt.",
     "inputSchema": {
       "properties": {
@@ -2432,7 +2432,7 @@
     }
   },
   {
-    "name": "get_native_note_results",
+    "name": "get_note_result",
     "description": "Get native-note processing state and result summaries. By default, return adopted result content and the newest conflict candidate within a bounded response. Supply artifactId and versionId together to read one version in contentOffset/contentLimit pages. When hasMoreContent is true, pass nextContentOffset from that version's content response as the next contentOffset.",
     "inputSchema": {
       "properties": {
@@ -2464,7 +2464,7 @@
           "default": 10000
         }
       },
-      "title": "get_native_note_resultsArguments",
+      "title": "get_note_resultArguments",
       "type": "object",
       "required": [
         "noteId"
@@ -2472,7 +2472,7 @@
     }
   },
   {
-    "name": "get_native_note_processing",
+    "name": "get_note_processing",
     "description": "Get the high-level processing status for one native note version (or the current version when omitted).",
     "inputSchema": {
       "properties": {
@@ -2493,7 +2493,7 @@
           "title": "Version Id"
         }
       },
-      "title": "get_native_note_processingArguments",
+      "title": "get_note_processingArguments",
       "type": "object",
       "required": [
         "noteId"
@@ -2567,7 +2567,7 @@
     }
   },
   {
-    "name": "get_native_note_suggestions",
+    "name": "list_note_suggestions",
     "description": "List task/calendar suggestions extracted from one native note with their status and revision.",
     "inputSchema": {
       "properties": {
@@ -2593,7 +2593,7 @@
           "title": "Status"
         }
       },
-      "title": "get_native_note_suggestionsArguments",
+      "title": "list_note_suggestionsArguments",
       "type": "object",
       "required": [
         "noteId"
@@ -5129,8 +5129,8 @@
     }
   },
   {
-    "name": "upload_native_note_package",
-    "description": "Requires write permission upload_native_note_package. Upload a complete native-note material package (base64 ZIP). New notes become current. Existing notes require expectedCurrentVersionId and expectedRevision, then become current if both still match at commit; a concurrent change preserves the full package as a conflict candidate.",
+    "name": "upload_note_bundle",
+    "description": "Requires write permission upload_note_bundle. Upload a complete native-note material package (base64 ZIP). New notes become current. Existing notes require expectedCurrentVersionId and expectedRevision, then become current if both still match at commit; a concurrent change preserves the full package as a conflict candidate.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5170,7 +5170,7 @@
           "title": "Expected Revision"
         }
       },
-      "title": "upload_native_note_packageArguments",
+      "title": "upload_note_bundleArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5180,8 +5180,8 @@
     }
   },
   {
-    "name": "promote_native_note_version",
-    "description": "Requires write permission promote_native_note_version. Explicitly choose a verified native-note material version as current; the previous head and conflict candidates stay on disk.",
+    "name": "promote_note_version",
+    "description": "Requires write permission promote_note_version. Explicitly choose a verified native-note material version as current; the previous head and conflict candidates stay on disk.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5221,7 +5221,7 @@
           "title": "Expected Revision"
         }
       },
-      "title": "promote_native_note_versionArguments",
+      "title": "promote_note_versionArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5270,8 +5270,8 @@
     }
   },
   {
-    "name": "restore_native_note",
-    "description": "Requires write permission restore_native_note. Restore a recycled native note to Active; processing stays stopped until the user explicitly continues. expectedRevision is required and must match the latest note revision.",
+    "name": "restore_note",
+    "description": "Requires write permission restore_note. Restore a recycled native note to Active; processing stays stopped until the user explicitly continues. expectedRevision is required and must match the latest note revision.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5288,7 +5288,7 @@
           "format": "uuid"
         }
       },
-      "title": "restore_native_noteArguments",
+      "title": "restore_noteArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5298,8 +5298,8 @@
     }
   },
   {
-    "name": "delete_native_note",
-    "description": "Requires write permission delete_native_note. Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored. expectedRevision is required and must match the latest note revision.",
+    "name": "delete_note",
+    "description": "Requires write permission delete_note. Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored. expectedRevision is required and must match the latest note revision.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5316,7 +5316,7 @@
           "format": "uuid"
         }
       },
-      "title": "delete_native_noteArguments",
+      "title": "delete_noteArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5326,8 +5326,8 @@
     }
   },
   {
-    "name": "start_native_note_processing",
-    "description": "Start native-note organization and ASR for one complete version. recordingScope is required. new_recordings currently returns 409 for notes containing recordings because incremental ASR is not supported. Use all_recordings only when full-version transcription is intended.",
+    "name": "process_note",
+    "description": "Start native-note organization and ASR for one complete version. Currently only all_recordings is supported. Incremental new_recordings requires additional ASR task planning and reuse support.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5366,12 +5366,11 @@
           "title": "Recording Scope",
           "type": "string",
           "enum": [
-            "new_recordings",
             "all_recordings"
           ]
         }
       },
-      "title": "start_native_note_processingArguments",
+      "title": "process_noteArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5381,7 +5380,7 @@
     }
   },
   {
-    "name": "retry_native_note_processing",
+    "name": "retry_note_processing",
     "description": "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent. Organization stepKeys accepts the logical selectors complete_record, independent_analysis, photo_material, and recording_material. Material selectors use photo_material_<batch> or recording_material_<batch>, matching the keys returned by the processing read tool.",
     "inputSchema": {
       "properties": {
@@ -5427,7 +5426,7 @@
           "items": {
             "type": "string",
             "pattern": "^(complete_record|independent_analysis|photo_material_[1-9][0-9]*|recording_material_[1-9][0-9]*)$",
-            "description": "Logical selector returned by get_native_note_processing. Numbered material selectors identify one visible batch."
+            "description": "Logical selector returned by get_note_processing. Numbered material selectors identify one visible batch."
           }
         },
         "consent": {
@@ -5554,7 +5553,7 @@
           "title": "Asr Consent"
         }
       },
-      "title": "retry_native_note_processingArguments",
+      "title": "retry_note_processingArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5564,8 +5563,8 @@
     }
   },
   {
-    "name": "adopt_native_note_result",
-    "description": "Requires write permission adopt_native_note_result. Adopt one derived result version as the artifact head using expected-head-revision and the content SHA-256 returned by get_native_note_results.",
+    "name": "adopt_note_result",
+    "description": "Requires write permission adopt_note_result. Adopt one derived result version as the artifact head using expected-head-revision and the content SHA-256 returned by get_note_result.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5595,7 +5594,7 @@
           "maxLength": 64
         }
       },
-      "title": "adopt_native_note_resultArguments",
+      "title": "adopt_note_resultArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5608,8 +5607,8 @@
     }
   },
   {
-    "name": "extract_native_note_suggestions",
-    "description": "Requires write permission extract_native_note_suggestions. Queue task/calendar suggestion extraction from one fixed derived result version with explicit consent.",
+    "name": "generate_note_suggestions",
+    "description": "Requires write permission generate_note_suggestions. Queue task/calendar suggestion extraction from one fixed derived result version with explicit consent.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5666,7 +5665,7 @@
           "default": false
         }
       },
-      "title": "extract_native_note_suggestionsArguments",
+      "title": "generate_note_suggestionsArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5679,8 +5678,8 @@
     }
   },
   {
-    "name": "confirm_native_note_suggestion",
-    "description": "Requires write permission confirm_native_note_suggestion. Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent.",
+    "name": "confirm_note_suggestion",
+    "description": "Requires write permission confirm_note_suggestion. Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5700,7 +5699,7 @@
           "type": "string"
         }
       },
-      "title": "confirm_native_note_suggestionArguments",
+      "title": "confirm_note_suggestionArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -5711,8 +5710,8 @@
     }
   },
   {
-    "name": "dismiss_native_note_suggestion",
-    "description": "Requires write permission dismiss_native_note_suggestion. Dismiss a draft task/calendar suggestion; requestId is idempotent.",
+    "name": "dismiss_note_suggestion",
+    "description": "Requires write permission dismiss_note_suggestion. Dismiss a draft task/calendar suggestion; requestId is idempotent.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5732,7 +5731,7 @@
           "type": "string"
         }
       },
-      "title": "dismiss_native_note_suggestionArguments",
+      "title": "dismiss_note_suggestionArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -6105,8 +6104,8 @@
     }
   },
   {
-    "name": "create_native_note",
-    "description": "Create a native note with a title, Markdown body, optional folder and tags. Processing is not started automatically. Requires write permission create_native_note.",
+    "name": "create_note",
+    "description": "Create a native note with a title, Markdown body, optional folder and tags. Processing is not started automatically. Requires write permission create_note.",
     "inputSchema": {
       "properties": {
         "requestId": {
@@ -6148,7 +6147,7 @@
           "maxItems": 50
         }
       },
-      "title": "create_native_noteArguments",
+      "title": "create_noteArguments",
       "type": "object",
       "required": [
         "requestId",
@@ -6158,7 +6157,7 @@
     }
   },
   {
-    "name": "update_native_note",
+    "name": "update_note",
     "description": "Patch a native note title, Markdown body, folder or tags with material-version and note-revision CAS. Omitted fields and original photos, handwriting and recordings stay intact. Processing is not started automatically.",
     "inputSchema": {
       "properties": {
@@ -6238,7 +6237,7 @@
           "maxItems": 50
         }
       },
-      "title": "update_native_noteArguments",
+      "title": "update_noteArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -6249,7 +6248,7 @@
     }
   },
   {
-    "name": "discard_native_note_version",
+    "name": "discard_note_version",
     "description": "Discard an explicitly selected conflict candidate after checking the current note revision and version. The current version cannot be discarded.",
     "inputSchema": {
       "properties": {
@@ -6279,7 +6278,7 @@
           "format": "uuid"
         }
       },
-      "title": "discard_native_note_versionArguments",
+      "title": "discard_note_versionArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -6291,7 +6290,7 @@
     }
   },
   {
-    "name": "permanently_delete_native_note",
+    "name": "permanently_delete_note",
     "description": "Permanently delete a recycled native note after a fresh preview, delete-generation check and explicit confirmation. This operation is idempotent by requestId.",
     "inputSchema": {
       "properties": {
@@ -6320,7 +6319,7 @@
           "type": "boolean"
         }
       },
-      "title": "permanently_delete_native_noteArguments",
+      "title": "permanently_delete_noteArguments",
       "type": "object",
       "required": [
         "noteId",
@@ -6718,7 +6717,7 @@
     }
   },
   {
-    "name": "update_native_note_suggestion",
+    "name": "update_note_suggestion",
     "description": "Replace task or calendar-event suggestion draft fields using its current revision. Send all fields, using null to clear optional values.",
     "inputSchema": {
       "properties": {
@@ -6765,8 +6764,11 @@
         "priority": {
           "title": "Priority",
           "type": "integer",
-          "minimum": 1,
-          "maximum": 9
+          "enum": [
+            1,
+            5,
+            9
+          ]
         },
         "due": {
           "anyOf": [
@@ -6853,7 +6855,7 @@
           "title": "Time Zone Id"
         }
       },
-      "title": "update_native_note_suggestionArguments",
+      "title": "update_note_suggestionArguments",
       "type": "object",
       "required": [
         "noteId",

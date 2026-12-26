@@ -1219,7 +1219,7 @@ public sealed class McpToolExecutorTests : IDisposable
         const string title = "private-note-title-82da";
         const string markdown = "private-note-body-91fe";
 
-        var result = await CallTool("create_native_note", new Dictionary<string, JsonElement>
+        var result = await CallTool("create_note", new Dictionary<string, JsonElement>
         {
             ["requestId"] = Json("\"9b4a78ef-0be3-4a0b-b9f2-bfb5125e8f0b\""),
             ["title"] = Json("\"private-note-title-82da\""),
@@ -1228,12 +1228,12 @@ public sealed class McpToolExecutorTests : IDisposable
 
         Assert.Equal(0, result!["code"]!.GetValue<int>());
         var activity = McpToolExecutor.GetRecentActivity(_owner)
-            .Single(entry => entry.ToolName == "create_native_note");
+            .Single(entry => entry.ToolName == "create_note");
         Assert.DoesNotContain(title, activity.ArgumentsSummary, StringComparison.Ordinal);
         Assert.DoesNotContain(markdown, activity.ArgumentsSummary, StringComparison.Ordinal);
         Assert.Contains("[redacted note text", activity.ArgumentsSummary, StringComparison.Ordinal);
         var verificationAudit = _db.AuditLogs.Single(log =>
-            log.Action == "mcp.write.create_native_note");
+            log.Action == "mcp.write.create_note");
         Assert.DoesNotContain(title, verificationAudit.MetadataJson, StringComparison.Ordinal);
         Assert.DoesNotContain(markdown, verificationAudit.MetadataJson, StringComparison.Ordinal);
     }
@@ -1247,7 +1247,7 @@ public sealed class McpToolExecutorTests : IDisposable
         const string title = "private-note-title-case-variant-7d2c";
         const string markdown = "private-note-body-case-variant-14a9";
 
-        var result = await CallTool("create_native_note", new Dictionary<string, JsonElement>
+        var result = await CallTool("create_note", new Dictionary<string, JsonElement>
         {
             ["requestId"] = Json("\"9b4a78ef-0be3-4a0b-b9f2-bfb5125e8f0b\""),
             ["title"] = Json("\"required title\""),
@@ -1258,12 +1258,12 @@ public sealed class McpToolExecutorTests : IDisposable
 
         Assert.Equal(0, result!["code"]!.GetValue<int>());
         var activity = McpToolExecutor.GetRecentActivity(_owner)
-            .Single(entry => entry.ToolName == "create_native_note");
+            .Single(entry => entry.ToolName == "create_note");
         Assert.DoesNotContain(title, activity.ArgumentsSummary, StringComparison.Ordinal);
         Assert.DoesNotContain(markdown, activity.ArgumentsSummary, StringComparison.Ordinal);
         Assert.Contains("[redacted note text", activity.ArgumentsSummary, StringComparison.Ordinal);
         var verificationAudit = _db.AuditLogs.Single(log =>
-            log.Action == "mcp.write.create_native_note");
+            log.Action == "mcp.write.create_note");
         Assert.DoesNotContain(title, verificationAudit.MetadataJson, StringComparison.Ordinal);
         Assert.DoesNotContain(markdown, verificationAudit.MetadataJson, StringComparison.Ordinal);
     }
@@ -1395,7 +1395,7 @@ public sealed class McpToolExecutorTests : IDisposable
             new(200, "{\"code\":0,\"data\":{}}");
         const string endpoint = "https://ai.example.test/v1?api_key=private-consent-8e21";
 
-        var result = await CallTool("retry_native_note_processing", new Dictionary<string, JsonElement>
+        var result = await CallTool("retry_note_processing", new Dictionary<string, JsonElement>
         {
             ["noteId"] = Json($"\"{noteId:D}\""),
             ["requestId"] = Json("\"9b4a78ef-0be3-4a0b-b9f2-bfb5125e8f0b\""),
@@ -1407,11 +1407,11 @@ public sealed class McpToolExecutorTests : IDisposable
 
         Assert.Equal(0, result!["code"]!.GetValue<int>());
         var activity = McpToolExecutor.GetRecentActivity(_owner)
-            .Single(entry => entry.ToolName == "retry_native_note_processing");
+            .Single(entry => entry.ToolName == "retry_note_processing");
         Assert.DoesNotContain(endpoint, activity.ArgumentsSummary, StringComparison.Ordinal);
         Assert.Contains("[redacted endpoint]", activity.ArgumentsSummary, StringComparison.Ordinal);
         var verificationAudit = _db.AuditLogs.Single(log =>
-            log.Action == "mcp.write.retry_native_note_processing");
+            log.Action == "mcp.write.retry_note_processing");
         Assert.DoesNotContain(endpoint, verificationAudit.MetadataJson, StringComparison.Ordinal);
         Assert.Contains("[redacted endpoint]", verificationAudit.MetadataJson, StringComparison.Ordinal);
     }

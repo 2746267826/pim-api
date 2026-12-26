@@ -383,13 +383,13 @@ public sealed class McpToolExecutor
     }
 
     private static bool IsNativeNoteConsentField(string toolName, string key)
-        => (toolName is "retry_native_note_processing" or "extract_native_note_suggestions") &&
+        => (toolName is "retry_note_processing" or "generate_note_suggestions") &&
            (key.Equals("consent", StringComparison.OrdinalIgnoreCase) ||
             key.Equals("asrConsent", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsNativeNoteTextField(string toolName, string key)
     {
-        if (toolName is "create_native_note" or "update_native_note")
+        if (toolName is "create_note" or "update_note")
             return key.Equals("title", StringComparison.OrdinalIgnoreCase) ||
                    key.Equals("markdown", StringComparison.OrdinalIgnoreCase) ||
                    key.Equals("tags", StringComparison.OrdinalIgnoreCase);
@@ -400,7 +400,7 @@ public sealed class McpToolExecutor
             return key.Equals("expectedRestoredName", StringComparison.OrdinalIgnoreCase);
         if (toolName == "set_native_note_tags")
             return key.Equals("names", StringComparison.OrdinalIgnoreCase);
-        return toolName == "update_native_note_suggestion" &&
+        return toolName == "update_note_suggestion" &&
                (key.Equals("title", StringComparison.OrdinalIgnoreCase) ||
                 key.Equals("description", StringComparison.OrdinalIgnoreCase));
     }

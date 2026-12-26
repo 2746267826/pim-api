@@ -123,7 +123,7 @@ public sealed class McpClientServiceTests : IDisposable
             stored.Permissions["read"].Remove(nativeTool.Name);
         await _db.SaveChangesAsync();
 
-        foreach (var tool in new[] { "get_native_notes", "get_native_note",
+        foreach (var tool in new[] { "get_native_notes", "get_note",
                      "get_native_note_versions", "get_native_note_package" })
         {
             var denied = await _service.VerifyAsync(created.Token, tool, null);
@@ -148,9 +148,9 @@ public sealed class McpClientServiceTests : IDisposable
         };
         await _db.SaveChangesAsync();
 
-        var nativeDenied = await _service.VerifyAsync(created.Token, "get_native_note", null);
+        var nativeDenied = await _service.VerifyAsync(created.Token, "get_note", null);
         Assert.Equal(403, nativeDenied.HttpStatus);
-        Assert.Equal("permission denied: get_native_note", nativeDenied.Error);
+        Assert.Equal("permission denied: get_note", nativeDenied.Error);
 
         var ordinaryAllowed = await _service.VerifyAsync(created.Token, "get_tasks", null);
         Assert.Equal(0, ordinaryAllowed.HttpStatus);
@@ -266,7 +266,7 @@ public sealed class McpClientServiceTests : IDisposable
         };
         var dto = await _service.UpdateAsync(created.Client.Id, null, writeOnly, _owner);
         Assert.Equal(112, dto.Permissions["read"].Count);
-        Assert.False(dto.Permissions["read"]["get_native_note"]);
+        Assert.False(dto.Permissions["read"]["get_note"]);
         Assert.True(dto.Permissions["read"]["get_tasks"]);
         Assert.True(dto.Permissions["write"]["create_task"]);
         // Unlisted write tools keep their previous value (not wiped).
@@ -285,7 +285,7 @@ public sealed class McpClientServiceTests : IDisposable
         Assert.False(dto.Permissions["read"]["get_events"]);
         Assert.True(dto.Permissions["read"]["get_tasks"]);
         Assert.Equal(112, dto.Permissions["read"].Count);
-        Assert.False(dto.Permissions["read"]["get_native_note"]);
+        Assert.False(dto.Permissions["read"]["get_note"]);
     }
 
     private sealed class StubHostEnvironment : IHostEnvironment

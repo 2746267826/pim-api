@@ -79,7 +79,9 @@ public sealed class NativeNoteMcpResultContentPagingTests
             ["complete_record"], NoteProcessingChainState.Running,
             NoteProcessingChainState.Running);
 
-        Assert.Equal(["asr", "organization"], domains);
+        Assert.Collection(domains,
+            domain => Assert.Equal("asr", domain),
+            domain => Assert.Equal("organization", domain));
     }
 
     [Fact]
@@ -88,7 +90,7 @@ public sealed class NativeNoteMcpResultContentPagingTests
         var domains = NativeNoteMcpService.ResolveToolRetryDomains([], null, [],
             NoteProcessingChainState.Succeeded, NoteProcessingChainState.NeedsAttention);
 
-        Assert.Equal(["organization"], domains);
+        Assert.Collection(domains, domain => Assert.Equal("organization", domain));
     }
 
     private static NoteDerivedVersionDto CreateVersion(string content) => new(
