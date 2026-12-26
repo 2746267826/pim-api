@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Pim.Infrastructure.Data;
+using Pim.Infrastructure.Data.Entities;
 
 namespace Pim.Infrastructure.Ai;
 
@@ -53,6 +54,9 @@ public sealed class AiProviderRequestRecoveryWorker(
         }
         var now = Now;
         await AiCallRecovery.RecoverExpiredNormalProviderRequestsWithIdsAsync(db, now, ct, logger);
+        await CleanupVisionRowsAsync(
+            await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct));
+
         // Source and purpose exclusions are pushed into SQL by the helper. The helper then
         // advances through ordered pages instead of repeatedly filtering only the first 200
         // rows in memory, so unrelated formats cannot starve ordinary text and vision calls.
@@ -89,28 +93,33 @@ public sealed class AiProviderRequestRecoveryWorker(
         // Re-read cleanup candidates after queued rows are closed. A malformed vision
         // request can become cleanup-eligible during this pass and should not wait for
         // another worker interval before its saved remote materials are reclaimed.
-        var cleanupRows = await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct);
-        if (cleanupRows.Count == 0) return;
+        if (candidates.Count > 0)
+            await CleanupVisionRowsAsync(
+                await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct));
 
-        var materials = scope.ServiceProvider.GetService<AiVisionMaterialService>();
-        if (materials is null)
+        async Task CleanupVisionRowsAsync(IReadOnlyList<AiRequestLogEntity> cleanupRows)
         {
-            logger.LogError("普通Provider请求恢复 worker 缺少 AiVisionMaterialService 注册");
-            return;
-        }
-        foreach (var cleanup in cleanupRows)
-        {
-            try
+            if (cleanupRows.Count == 0) return;
+            var materials = scope.ServiceProvider.GetService<AiVisionMaterialService>();
+            if (materials is null)
             {
-                await materials.CleanupUnsentForOwnerAsync(cleanup.UserId!.Value, cleanup.Id, ct);
+                logger.LogError("普通Provider请求恢复 worker 缺少 AiVisionMaterialService 注册");
+                return;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            foreach (var cleanup in cleanupRows)
             {
-                throw;
-            }
-            catch (Exception error)
-            {
-                logger.LogWarning(error, "普通Provider请求恢复 worker 清理视觉材料失败 {RequestLogId}", cleanup.Id);
+                try
+                {
+                    await materials.CleanupUnsentForOwnerAsync(cleanup.UserId!.Value, cleanup.Id, ct);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    logger.LogWarning(error, "普通Provider请求恢复 worker 清理视觉材料失败 {RequestLogId}", cleanup.Id);
+                }
             }
         }
     }
