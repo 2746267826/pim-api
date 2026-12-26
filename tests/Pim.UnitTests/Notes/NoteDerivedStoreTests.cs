@@ -250,7 +250,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
         const string transcript = "成功转写中确认了时间";
         const string generatedOnly = "模型总结中新增的措辞";
         var input = new NoteDerivedInputSnapshot(_owner, _noteId, _sourceVersionId, null, null,
-            "input-sha", "manifest-sha", "合成笔记", "",
+            "input-sha", "manifest-sha", "合成笔记", string.Empty,
             [new(0, Guid.NewGuid(), textBlock)],
             [new(0, 0, Guid.NewGuid(), 1, 1, 0, "recordings/test.wav", "source-sha", 0, 10,
                 transcript, Guid.NewGuid())], [], []);
@@ -264,13 +264,24 @@ public sealed class NoteDerivedStoreTests : IDisposable
         var versionId = Guid.NewGuid();
         await store.AppendGeneratedAsync(_owner, task.CompleteRecordArtifactId,
             Draft(versionId, generatedOnly) with { GenerationTaskId = taskId }, default);
+        var analysisVersionId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, task.IndependentAnalysisArtifactId,
+            Draft(analysisVersionId, "独立分析正文", NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                SourceCompleteRecordVersionId = versionId,
+                GenerationTaskId = taskId
+            }, default);
 
         var corpus = await store.GetSourceReferenceCorpusAsync(_owner,
             task.CompleteRecordArtifactId, versionId, default);
+        var analysisCorpus = await store.GetSourceReferenceCorpusAsync(_owner,
+            task.IndependentAnalysisArtifactId, analysisVersionId, default);
 
         Assert.Contains(textBlock, corpus, StringComparison.Ordinal);
         Assert.Contains(transcript, corpus, StringComparison.Ordinal);
         Assert.DoesNotContain(generatedOnly, corpus, StringComparison.Ordinal);
+        Assert.Equal(corpus, analysisCorpus);
+        Assert.DoesNotContain("独立分析正文", analysisCorpus, StringComparison.Ordinal);
     }
 
     private NoteDerivedPlan Plan(int stepCount)

@@ -428,15 +428,19 @@ internal static class NoteDerivedPrompts
     internal const string AudioBatchPurpose = "note.derived.audio-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v5";
+    internal const string PromptVersion = "note-derived-prompts-v6";
 
     internal static string PromptVersionForPlan(string planVersion) =>
         planVersion switch
         {
             "note-derived-v2" => "note-derived-prompts-v2",
             "note-derived-v3" => "note-derived-prompts-v4",
+            "note-derived-v4" => "note-derived-prompts-v5",
             _ => PromptVersion
         };
+
+    internal static bool IncludesRecommendations(string planVersion) =>
+        planVersion is not ("note-derived-v2" or "note-derived-v3" or "note-derived-v4");
 
     private const string VisionSystem =
         "你是笔记材料的视觉证据提取器。逐张查看输入原图，准确记录文字、图表、公式、手写内容和版面关系。" +
@@ -513,7 +517,7 @@ internal static class NoteDerivedPrompts
 
     internal static string Analysis(NoteDerivedInputSnapshot input, Guid completeRecordVersionId,
         string completeRecordMarkdown, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false)
+        bool audioBatched = false, bool includeRecommendations = true)
     {
         ArgumentNullException.ThrowIfNull(completeRecordMarkdown);
         var text = new StringBuilder();
@@ -536,7 +540,13 @@ internal static class NoteDerivedPrompts
             AppendSourceMaterial(text, input, evidence, true, true, false);
         }
         text.AppendLine();
-        if (input.StructuredOutput)
+        if (input.StructuredOutput && includeRecommendations)
+        {
+            text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules、recommendations。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");
+            text.AppendLine("recommendations 是最多 10 条的数组，每条严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
+            text.AppendLine("每条 recommendation 必须显式包含全部九个字段，description、due、start、end、timeZoneId 可用 null 表示缺少信息。sourceReference 必须是本次输入原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从完整记录或分析文字生成来源引用。应用会在固定源正文中核验引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。没有有来源支持的事项时返回空数组。");
+        }
+        else if (input.StructuredOutput)
             text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");
         else
             text.AppendLine("输出：只输出笔记概览 Markdown，包含结论、说明和按材料选择的模块速览；用简洁标题组织要点，避免逐段复述。");

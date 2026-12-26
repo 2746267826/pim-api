@@ -14,7 +14,8 @@ internal sealed record NoteDerivedStructuredRecord(
 
 internal sealed record NoteDerivedStructuredOverview(
     string Markdown,
-    IReadOnlyList<NoteDerivedOverviewModuleDto> Modules);
+    IReadOnlyList<NoteDerivedOverviewModuleDto> Modules,
+    IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations);
 
 internal static class NoteDerivedStructuredOutput
 {
@@ -49,11 +50,16 @@ internal static class NoteDerivedStructuredOutput
         return new(title, tags, summary, suggestions);
     }
 
-    public static NoteDerivedStructuredOverview ParseOverview(string response)
+    public static NoteDerivedStructuredOverview ParseOverview(string response,
+        bool requireRecommendations = true)
     {
         using var document = ParseDocument(response, "概览");
         var root = RequireObject(document.RootElement, "概览输出");
-        RequireProperties(root, "概览输出", "headline", "introduction", "modules");
+        if (requireRecommendations)
+            RequireProperties(root, "概览输出", "headline", "introduction", "modules",
+                "recommendations");
+        else
+            RequireProperties(root, "概览输出", "headline", "introduction", "modules");
         var headline = RequiredString(root, "headline", "概览结论").Trim();
         var introduction = RequiredString(root, "introduction", "概览说明").Trim();
         if (headline.Length is < 1 or > 200 || introduction.Length is < 1 or > 4_000 ||
@@ -97,7 +103,8 @@ internal static class NoteDerivedStructuredOutput
         var content = markdown.ToString().TrimEnd();
         if (content.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
             throw new InvalidDataException("概览正文超过派生产物长度上限");
-        return new(content, modules);
+        var recommendations = requireRecommendations ? ReadSuggestions(root) : null;
+        return new(content, modules, recommendations);
     }
 
     private static JsonDocument ParseDocument(string response, string name)

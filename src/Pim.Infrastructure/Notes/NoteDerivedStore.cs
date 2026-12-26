@@ -681,8 +681,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         Guid versionId, CancellationToken ct)
     {
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
-        if (artifact.Kind != NoteDerivedArtifactKind.CompleteRecord)
-            throw Invalid("来源引用正文只能读取完整记录产物");
+        if (artifact.Kind is not (NoteDerivedArtifactKind.CompleteRecord or
+            NoteDerivedArtifactKind.IndependentAnalysis))
+            throw Invalid("来源引用正文只能读取完整记录或独立分析产物");
 
         var version = await TryReadVersionAsync(owner, artifact, versionId, ct)
             ?? throw new DomainException(40401, "派生版本不存在");
@@ -695,8 +696,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 version.GenerationTaskId is { } taskId)
             {
                 var task = await ReadTaskAsync(owner, taskId, ct);
-                if (task.NoteId != artifact.NoteId ||
-                    task.CompleteRecordArtifactId != artifact.ArtifactId ||
+                var taskArtifactId = artifact.Kind == NoteDerivedArtifactKind.CompleteRecord
+                    ? task.CompleteRecordArtifactId : task.IndependentAnalysisArtifactId;
+                if (task.NoteId != artifact.NoteId || taskArtifactId != artifact.ArtifactId ||
                     task.Request.VersionId != version.SourceVersionId)
                     throw new InvalidDataException("Derived source task does not match its version");
                 return SourceReferenceCorpus(task.Plan.Input);
