@@ -4570,6 +4570,7 @@ describe('NativeNotesPage', () => {
       '',
       true,
       '',
+      false,
       'modified',
     ])?.pages[0]?.items[0]?.title).toBe('另一账号的笔记'))
     expect(nativeApi.notes).toHaveBeenCalledTimes(3)
