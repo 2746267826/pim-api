@@ -14,6 +14,7 @@ public partial class ModuleRegistry
         endpoints.MapNoteAsrReprocessEndpoints();
         endpoints.MapNoteAsrRoutingEndpoints();
         endpoints.MapNoteDerivedEndpoints();
+        endpoints.MapNoteExportEndpoints();
         endpoints.MapNoteProcessingEndpoints();
         endpoints.MapNoteMcpEndpoints();
         endpoints.MapRecycleBinEndpoints();
