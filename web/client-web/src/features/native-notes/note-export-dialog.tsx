@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Download, Share2 } from 'lucide-react'
 import { ApiError, apiGet, fetchBoundedDownload } from '@/api/client'
+import type { components } from '@/api/generated/native-notes'
 import { Button, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, Label, Select } from '@/components/ui'
 import { diagnosticQueue } from '@/features/diagnostics/queue'
 import { strFromU8, unzipSync } from 'fflate'
@@ -8,22 +9,11 @@ import { strFromU8, unzipSync } from 'fflate'
 type ExportSection = 'original' | 'summary' | 'overview' | 'transcript'
 type ExportFormat = 'pdf' | 'png' | 'markdown'
 
-interface ExportSectionOption {
+type ExportSectionOption = Omit<components['schemas']['NoteExportSectionOptionDto'], 'section'> & {
   section: ExportSection
-  available: boolean
-  unavailableReason: string | null
-  versionId: string | null
-  partial: boolean
-  itemCount: number
-  completedItems: number
-  totalItems: number
 }
 
-interface ExportOptions {
-  noteId: string
-  title: string
-  sourceVersionId: string
-  snapshotId: string
+type ExportOptions = Omit<components['schemas']['NoteExportOptionsDto'], 'sections'> & {
   sections: ExportSectionOption[]
 }
 
@@ -215,10 +205,15 @@ export function NoteExportDialog({ noteId, defaultSection }: {
     setFailureStatus(null)
     try {
       const path = '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/exports'
+      const request: components['schemas']['NoteExportRequest'] = {
+        snapshotId: options.snapshotId,
+        sections: orderedSelected,
+        format,
+      }
       const result = await fetchBoundedDownload(path, undefined, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ snapshotId: options.snapshotId, sections: orderedSelected, format }),
+        body: JSON.stringify(request),
         allowedContentTypes: ['application/pdf', 'image/png', 'application/zip', 'text/markdown'],
         maxBytes: 128 * 1024 * 1024,
         refreshOn401: true,

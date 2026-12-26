@@ -4,6 +4,7 @@ import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { zipSync } from 'fflate'
 import { ApiError } from '@/api/client'
+import type { components } from '@/api/generated/native-notes'
 
 const apiGet = vi.hoisted(() => vi.fn())
 const fetchBoundedDownload = vi.hoisted(() => vi.fn())
@@ -30,12 +31,24 @@ const options = {
     { section: 'overview', available: true, unavailableReason: null, versionId: 'overview-version', partial: false, itemCount: 0, completedItems: 0, totalItems: 0 },
     { section: 'transcript', available: false, unavailableReason: '尚未生成可导出的转写内容', versionId: null, partial: false, itemCount: 0, completedItems: 0, totalItems: 0 },
   ],
-}
+} satisfies components['schemas']['NoteExportOptionsDto']
 
 beforeEach(() => {
   apiGet.mockReset().mockResolvedValue(options)
   fetchBoundedDownload.mockReset()
   enqueueDiagnostic.mockReset()
+  Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', {
+    configurable: true,
+    value: () => false,
+  })
+  Object.defineProperty(HTMLElement.prototype, 'setPointerCapture', {
+    configurable: true,
+    value: () => undefined,
+  })
+  Object.defineProperty(HTMLElement.prototype, 'releasePointerCapture', {
+    configurable: true,
+    value: () => undefined,
+  })
   Object.defineProperty(URL, 'createObjectURL', {
     configurable: true,
     value: vi.fn(() => 'blob:note-export-preview'),
@@ -46,6 +59,9 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  Reflect.deleteProperty(HTMLElement.prototype, 'hasPointerCapture')
+  Reflect.deleteProperty(HTMLElement.prototype, 'setPointerCapture')
+  Reflect.deleteProperty(HTMLElement.prototype, 'releasePointerCapture')
   Reflect.deleteProperty(URL, 'createObjectURL')
   Reflect.deleteProperty(URL, 'revokeObjectURL')
   Reflect.deleteProperty(navigator, 'share')
@@ -309,8 +325,9 @@ describe('note export dialog', () => {
     const overviewCheckbox = screen.getByRole('checkbox', { name: '概览' }) as HTMLInputElement
     expect(overviewCheckbox.checked).toBe(true)
     expect(overviewCheckbox.disabled).toBe(false)
-    expect(screen.getByRole('button', { name: '生成预览' })).toBeDisabled()
+    const generateButton = screen.getByRole('button', { name: '生成预览' }) as HTMLButtonElement
+    expect(generateButton.disabled).toBe(true)
     await user.click(overviewCheckbox)
-    expect(screen.getByRole('button', { name: '生成预览' })).toBeEnabled()
+    expect(generateButton.disabled).toBe(false)
   })
 })
