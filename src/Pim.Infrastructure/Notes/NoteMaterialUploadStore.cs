@@ -1864,6 +1864,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return await DeletedItemAsync(userId, noteId, ledger, ct)
                 ?? throw new DomainException(40401, "笔记不存在或已永久删除");
 
+        RequireRecordingStopped(ledger, noteId);
         var now = NextLifecycleTime(ledger, noteId);
         var stored = await ReadDeletionAsync(userId, noteId, ledger, now, ct)
             ?? throw new DomainException(40401, "笔记不存在或上传已过期");
@@ -2070,6 +2071,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var targetStatus = recycled ? "Recycled" : "Active";
         if (currentStatus == targetStatus)
             return new NativeNoteMcpRecycleDto(currentStatus, RevisionOf(ledger, noteId), UpdatedAtOf(ledger, noteId));
+        if (recycled) RequireRecordingStopped(ledger, noteId);
 
         var now = NextLifecycleTime(ledger, noteId);
         if (!recycled && NoteDeletedAt(ledger, noteId) is { } deletedAt)

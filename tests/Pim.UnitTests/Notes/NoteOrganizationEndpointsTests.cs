@@ -419,6 +419,29 @@ public sealed class NoteOrganizationEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task FolderRecycleBlocksAnActiveRecordingUntilThatSessionEnds()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            _factory, "folder-recording-lease-owner");
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var folder = await store.CreateFolderAsync(owner.UserId, new("录音占用目录"));
+        var request = await CreateNoteAsync(store, owner.UserId, folder.FolderId);
+        using var input = JsonDocument.Parse(request.InputJson);
+        var recordingId = input.RootElement.GetProperty("recordings")[0]
+            .GetProperty("id").GetGuid();
+
+        await store.SetRecordingLeaseAsync(owner.UserId, request.NoteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, true, "Windows"));
+        await Assert.ThrowsAsync<DomainException>(() =>
+            store.DeleteFolderTreeAsync(owner.UserId, folder.FolderId));
+
+        await store.SetRecordingLeaseAsync(owner.UserId, request.NoteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, false));
+        var deleted = await store.DeleteFolderTreeAsync(owner.UserId, folder.FolderId);
+        Assert.True(deleted.Changed);
+    }
+
+    [Fact]
     public async Task RestoringOneNoteFromDeletedFolderMovesItToRootAndLeavesOtherItemsForFolderRestore()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "folder-single-restore-owner");

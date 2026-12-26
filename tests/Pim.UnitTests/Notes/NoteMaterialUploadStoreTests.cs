@@ -92,6 +92,26 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ActiveRecordingBlocksRecycleUntilTheSameSessionEnds()
+    {
+        var noteId = Guid.NewGuid();
+        var store = Store();
+        var material = Fixture.Create(noteId: noteId);
+        await UploadVersion(store, material);
+        var recordingId = ReadRecordingId(material.Request.InputJson);
+
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, true, "Windows"));
+        await Error(40901, () => store.SoftDeleteAsync(_user, noteId));
+        await Error(40901, () => store.RecycleAsync(_user, noteId, null));
+
+        await store.SetRecordingLeaseAsync(_user, noteId,
+            new SetNativeNoteRecordingLeaseRequest(recordingId, false));
+        var deleted = await store.SoftDeleteAsync(_user, noteId);
+        Assert.Equal(noteId, deleted.NoteId);
+    }
+
+    [Fact]
     public async Task OnlineMarkerUsesFinalizedRecordingEffectiveSampleUpperBound()
     {
         var noteId = Guid.NewGuid();

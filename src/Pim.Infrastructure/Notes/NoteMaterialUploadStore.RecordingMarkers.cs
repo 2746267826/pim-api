@@ -36,6 +36,16 @@ public sealed partial class NoteMaterialUploadStore
         return new(noteId, request.SessionId, request.Active, activeDevice);
     }
 
+    private static string? RecordingDevice(Ledger ledger, Guid noteId) =>
+        ledger.RecordingLeases.Values.FirstOrDefault(session =>
+            session.NoteId == noteId && session.DeviceName is not null)?.DeviceName;
+
+    private static void RequireRecordingStopped(Ledger ledger, Guid noteId)
+    {
+        if (RecordingDevice(ledger, noteId) is { } device)
+            throw Conflict($"“{device}”正在录音，请在录音设备上停止并保存后再回收");
+    }
+
     public async Task<NativeNoteRecordingMarkersDto> GetRecordingMarkersAsync(Guid userId,
         Guid noteId, Guid recordingId, CancellationToken ct = default)
     {
