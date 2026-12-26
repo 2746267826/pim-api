@@ -174,6 +174,8 @@ export function broadcastUnauthorized(): void {
 }
 
 export interface FetchOptions {
+  /** Additional request headers merged with the generated JSON and auth headers. */
+  headers?: HeadersInit
   /** 是否携带 Bearer（默认 true；匿名端点可显式 false） */
   auth?: boolean
   /** Require this browser request to stay on the service and credential source that owns it. */
@@ -273,6 +275,7 @@ async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promis
     await waitForCompleteCredentialPair(opts.browserSession, opts.signal)
   }
   const headers = new Headers(init.headers)
+  new Headers(opts.headers).forEach((value, name) => headers.set(name, value))
   const isForm = init.bodyKind === 'form' ||
     (init.bodyKind == null && typeof FormData !== 'undefined' && init.body instanceof FormData)
   const isBinary = init.bodyKind === 'binary'
@@ -766,6 +769,36 @@ export async function apiFetch<T>(
     if (timer !== null) clearTimeout(timer)
     merged.cleanup()
   }
+}
+
+/**
+ * 读取长连接响应而不解包 JSON。它复用普通 API 请求的认证、共享刷新和会话
+ * 保护语义，但把成功的 Response 交给 SSE 解析器消费。
+ */
+export async function fetchEventStream(
+  path: string,
+  opts: FetchOptions & { headers?: Record<string, string> } = {},
+): Promise<Response> {
+  const requestSession = (opts.auth ?? true) ? captureAuthSession(opts.browserSession) : undefined
+  const init: RawInit = { method: 'GET', headers: opts.headers }
+  let response = await rawFetch(path, init, opts)
+  assertRequestActive(opts)
+
+  if (response.status === 401 && (opts.auth ?? true)) {
+    discardDownloadBody(response)
+    const refreshed = await refreshOnce(requestSession ?? captureAuthSession(), opts.signal)
+    assertRequestActive(opts)
+    if (refreshed.status !== 'ok') throwRefreshFailure(refreshed)
+    if (!sessionStillCurrent(refreshed.session)) throwRefreshFailure(refreshed)
+    response = await rawFetch(path, init, opts)
+    assertRequestActive(opts)
+  }
+
+  if (!response.ok) {
+    discardDownloadBody(response)
+    throw new ApiError('请求失败（HTTP ' + response.status + '）', -1, response.status)
+  }
+  return response
 }
 
 export function apiGet<T>(path: string, opts?: FetchOptions): Promise<T> {

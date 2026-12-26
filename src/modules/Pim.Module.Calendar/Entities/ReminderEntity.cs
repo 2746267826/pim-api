@@ -25,6 +25,7 @@ public class ReminderEntity : ISoftDeletable, IUserOwnedEntity
 
     [Column("dnd_end")][MaxLength(16)] public string? DoNotDisturbEnd { get; set; }
     [Column("scheduled_at")] public DateTimeOffset ScheduledAt { get; set; }
+    [Column("notified_scheduled_at")] public DateTimeOffset? NotifiedScheduledAt { get; set; }
     [Column("status")][MaxLength(40)] public string Status { get; set; } = "Open";
     [Column("restore_delivery_state")][MaxLength(16)]
     public RestoredReminderDeliveryState? RestoreDeliveryState { get; set; }

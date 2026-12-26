@@ -523,6 +523,924 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    limit?: number;
+                    before?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationListResponseApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationCapabilitiesDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    limit?: number;
+                    status?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationDeliveryListResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/deliveries/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationDeliveryDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/events/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/preferences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationPreferenceDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["UpdateNotificationPreferencesRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationPreferenceDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/read-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationReadAllResponseApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    after?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationSubscriptionDtoIReadOnlyListApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CreateNotificationSubscriptionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationSubscriptionDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/subscriptions/revoke-current": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["RevokeCurrentNotificationSubscriptionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationSubscriptionRevokeResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/subscriptions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationSubscriptionDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationTestResponseApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/{id}/clicked": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationClickedResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/{id}/dismiss": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationDismissResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/{id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationReadResponseApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/{id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationResolveResponseApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -539,6 +1457,12 @@ export interface components {
             shellWindowsVersion?: string | null;
             windowsUrl?: string | null;
             windowsVersion?: string | null;
+        };
+        CreateNotificationSubscriptionRequest: {
+            channel: string;
+            deviceId: string;
+            endpoint: string;
+            keys: components["schemas"]["NotificationSubscriptionKeysDto"];
         };
         DaemonHeartbeatDto: {
             activityWatchState: components["schemas"]["DaemonSourceState"];
@@ -673,6 +1597,262 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        NotificationCapabilitiesDto: {
+            eventTypes: string[];
+            sseEnabled: boolean;
+            webPushConfigured: boolean;
+            webPushPublicKey?: string | null;
+        };
+        NotificationCapabilitiesDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationCapabilitiesDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationClickedResponse: {
+            /** Format: date-time */
+            clickedAt: string;
+            deviceId: string;
+            /** Format: uuid */
+            id: string;
+        };
+        NotificationClickedResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationClickedResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationDeliveryDto: {
+            /** Format: int32 */
+            attemptCount: number;
+            channel: string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            deadLetteredAt?: string | null;
+            /** Format: date-time */
+            deliveredAt?: string | null;
+            deviceId: string;
+            /** Format: uuid */
+            id: string;
+            lastErrorCode?: string | null;
+            lastErrorMessage?: string | null;
+            /** Format: date-time */
+            nextAttemptAt: string;
+            /** Format: uuid */
+            notificationId: string;
+            status: string;
+            title: string;
+            type: string;
+        };
+        NotificationDeliveryDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationDeliveryDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationDeliveryListResponse: {
+            items: components["schemas"]["NotificationDeliveryDto"][];
+        };
+        NotificationDeliveryListResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationDeliveryListResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationDismissResponse: {
+            deviceId: string;
+            /** Format: date-time */
+            dismissedAt: string;
+            /** Format: uuid */
+            id: string;
+        };
+        NotificationDismissResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationDismissResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationDndWindowDto: {
+            /** Format: int32 */
+            dayOfWeek: number;
+            end: string;
+            start: string;
+        };
+        NotificationDto: {
+            body: string;
+            categoryKey?: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: int64 */
+            cursor: number;
+            detailUrl?: string | null;
+            /** Format: uuid */
+            id: string;
+            isDismissed?: boolean;
+            isInvalidated?: boolean;
+            isRead: boolean;
+            /** Format: date-time */
+            readAt?: string | null;
+            /** Format: date-time */
+            resolvedAt?: string | null;
+            title: string;
+            type: string;
+        };
+        NotificationDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationListResponse: {
+            items: components["schemas"]["NotificationDto"][];
+            /** Format: int32 */
+            unreadCount: number;
+        };
+        NotificationListResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationListResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationPreferenceDto: {
+            calendarReminder: boolean;
+            categories?: {
+                [key: string]: boolean;
+            } | null;
+            deviceId?: string;
+            dndSchedule?: components["schemas"]["NotificationDndWindowDto"][] | null;
+            inAppEnabled: boolean;
+            noteDerivedCompleted: boolean;
+            noteTranscriptionCompleted: boolean;
+            pushEnabled: boolean;
+            systemPermissionGranted?: boolean;
+            taskCompleted: boolean;
+            timeZoneId?: string;
+            /** Format: date-time */
+            updatedAt: string;
+        };
+        NotificationPreferenceDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationPreferenceDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationReadAllResponse: {
+            /** Format: int32 */
+            updated: number;
+        };
+        NotificationReadAllResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationReadAllResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationReadResponse: {
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            readAt?: string | null;
+        };
+        NotificationReadResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationReadResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationResolveResponse: {
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            resolvedAt: string;
+        };
+        NotificationResolveResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationResolveResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationSubscriptionDto: {
+            channel: string;
+            /** Format: date-time */
+            createdAt: string;
+            deviceId: string;
+            endpointHost: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            lastSeenAt?: string | null;
+            /** Format: date-time */
+            revokedAt?: string | null;
+            status: string;
+        };
+        NotificationSubscriptionDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationSubscriptionDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationSubscriptionDtoIReadOnlyListApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationSubscriptionDto"][] | null;
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationSubscriptionKeysDto: {
+            auth: string;
+            p256Dh: string;
+        };
+        NotificationSubscriptionRevokeResponse: {
+            /** Format: int32 */
+            revoked: number;
+        };
+        NotificationSubscriptionRevokeResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationSubscriptionRevokeResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationTestResponse: {
+            enqueued: boolean;
+            message: string;
+        };
+        NotificationTestResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationTestResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         PlannedOfflineRequest: {
             daemonKind: string;
             deviceId: string;
@@ -680,7 +1860,25 @@ export interface components {
             occurredAt?: string | null;
             reason?: string | null;
         };
+        RevokeCurrentNotificationSubscriptionRequest: {
+            deviceId?: string | null;
+            endpoint?: string | null;
+        };
         StringApiResponse: SharedComponents["schemas"]["StringApiResponse"];
+        UpdateNotificationPreferencesRequest: {
+            calendarReminder?: boolean | null;
+            categories?: {
+                [key: string]: boolean;
+            } | null;
+            dndSchedule?: components["schemas"]["NotificationDndWindowDto"][] | null;
+            inAppEnabled?: boolean | null;
+            noteDerivedCompleted?: boolean | null;
+            noteTranscriptionCompleted?: boolean | null;
+            pushEnabled?: boolean | null;
+            systemPermissionGranted?: boolean | null;
+            taskCompleted?: boolean | null;
+            timeZoneId?: string | null;
+        };
     };
     responses: {
         /** @description HTTPS required. Production-like environments reject cleartext requests to protected endpoints with HTTP 426 and envelope code 42600 unless a trusted reverse proxy supplies X-Forwarded-Proto: https. Exempt operations are listed in x-pim-transport-security.exemptPaths. */
