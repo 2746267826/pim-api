@@ -410,6 +410,46 @@ describe('原生笔记本机草稿存储', () => {
     expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now)).toEqual([])
   })
 
+  it('读取过期草稿时保留另一标签页已经写入的新草稿', () => {
+    const key = noteDraftStorageKey(scope)!
+    saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
+    let replaced = false
+    const nativeGetItem = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (storageKey) {
+      const raw = nativeGetItem.call(this, storageKey)
+      if (storageKey === key && !replaced) {
+        replaced = true
+        saveNoteDraft(scope, snapshot('另一标签页的新草稿'), 1, now)
+      }
+      return raw
+    })
+
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { title: '另一标签页的新草稿' },
+    })
+    expect(getString(key)).toContain('另一标签页的新草稿')
+  })
+
+  it('列出过期草稿时保留另一标签页已经写入的新草稿', () => {
+    const key = noteDraftStorageKey(scope)!
+    saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
+    let replaced = false
+    const nativeGetItem = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (storageKey) {
+      const raw = nativeGetItem.call(this, storageKey)
+      if (storageKey === key && !replaced) {
+        replaced = true
+        saveNoteDraft(scope, snapshot('另一标签页的新草稿'), 1, now)
+      }
+      return raw
+    })
+
+    expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now).map(({ draft }) => draft.title))
+      .toEqual(['另一标签页的新草稿'])
+    expect(getString(key)).toContain('另一标签页的新草稿')
+  })
+
   it('损坏 JSON 不被自动覆盖，恢复副本可保留并释放草稿键', () => {
     const key = noteDraftStorageKey(scope)!
     setString(key, '{not-json')

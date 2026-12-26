@@ -361,6 +361,27 @@ function readDraft(
   return { status: 'ok', draft: normalized }
 }
 
+function readNonExpiredDraft(
+  scope: NoteDraftScope,
+  key: string,
+  now: Date,
+): NoteDraftLoadResult {
+  const raw = safeGet(key)
+  if (raw == null) return { status: 'none' }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') return loaded
+  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS >= now.getTime()) return loaded
+
+  // Re-read before removing an expired draft so a newer write from another tab survives.
+  const currentRaw = safeGet(key)
+  if (currentRaw == null) return { status: 'none' }
+  const current = readDraft(scope, key, currentRaw)
+  if (current.status !== 'ok' ||
+      current.draft.localRevision !== loaded.draft.localRevision ||
+      current.draft.localWriteId !== loaded.draft.localWriteId) return current
+  return safeRemove(key) ? { status: 'none' } : loaded
+}
+
 export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraftLoadResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
@@ -370,15 +391,7 @@ export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraf
       error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能读取本机草稿。' },
     }
   }
-  const raw = safeGet(key)
-  if (raw == null) return { status: 'none' }
-  const loaded = readDraft(scope, key, raw)
-  if (loaded.status !== 'ok') return loaded
-  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
-    safeRemove(key)
-    return { status: 'none' }
-  }
-  return loaded
+  return readNonExpiredDraft(scope, key, now)
 }
 
 function scopedDraftPrefix(ownerId: string, serverBinding: string): string | null {
@@ -411,14 +424,8 @@ export function listNoteDrafts(
     }
     const scope = { ownerId, serverBinding, noteId }
     if (noteDraftStorageKey(scope) !== key) continue
-    const raw = safeGet(key)
-    if (raw == null) continue
-    const loaded = readDraft(scope, key, raw)
+    const loaded = readNonExpiredDraft(scope, key, now)
     if (loaded.status !== 'ok') continue
-    if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
-      safeRemove(key)
-      continue
-    }
     summaries.push({ draft: loaded.draft, storageKey: key })
   }
   return summaries.sort((left, right) =>
