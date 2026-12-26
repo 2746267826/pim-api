@@ -6,6 +6,7 @@ using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Storage;
+using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
 using Pim.Module.Files.Providers.Local;
 
