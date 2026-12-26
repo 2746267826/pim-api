@@ -1244,6 +1244,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(submitted.HasConflict);
         Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "$note");
         Assert.Equal(cloud.Request.VersionId, (await store.GetCurrentAsync(_user, noteId)).Upload.VersionId);
+        var cloudBundleBeforeResolve = await BundleAsync(store, cloud.Request.VersionId);
+        var offlineBundleBeforeResolve = await BundleAsync(store, offline.Request.VersionId);
+        Assert.NotEmpty(cloudBundleBeforeResolve);
+        Assert.NotEmpty(offlineBundleBeforeResolve);
         await AssertMaterialsReadable(cloud);
         await AssertMaterialsReadable(offline);
 
@@ -1253,6 +1257,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal("Uploaded",
             (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).Upload.Phase);
         Assert.Equal(cloud.Request.VersionId, (await store.GetCurrentAsync(_user, noteId)).Upload.VersionId);
+        Assert.Equal(cloudBundleBeforeResolve, await BundleAsync(store, cloud.Request.VersionId));
+        Assert.Equal(offlineBundleBeforeResolve, await BundleAsync(store, offline.Request.VersionId));
         await AssertMaterialsReadable(cloud);
         await AssertMaterialsReadable(offline);
 
