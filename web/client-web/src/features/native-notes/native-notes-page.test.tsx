@@ -3065,17 +3065,18 @@ describe('NativeNotesPage', () => {
     page()
     await userEvent.click(screen.getByRole('button', { name: /新建笔记/ }))
 
-    async function addInkStroke(x: number) {
+    async function addInkStroke(x: number, expectedCount: number) {
       await userEvent.click(screen.getByRole('button', { name: '添加手写卡片' }))
       const canvas = screen.getByTestId('ink-canvas')
       fireEvent.pointerDown(canvas, { pointerId: x, pointerType: 'pen', isPrimary: true, clientX: x, clientY: 20, pressure: 0.5 })
       fireEvent.pointerMove(canvas, { pointerId: x, pointerType: 'pen', isPrimary: true, clientX: x + 20, clientY: 40, pressure: 0.8 })
       fireEvent.pointerUp(canvas, { pointerId: x, pointerType: 'pen', isPrimary: true })
       await userEvent.click(screen.getByRole('button', { name: '保存手写' }))
+      await waitFor(() => expect(screen.getAllByRole('button', { name: /编辑手写卡片/ })).toHaveLength(expectedCount))
     }
 
-    await addInkStroke(20)
-    await addInkStroke(60)
+    await addInkStroke(20, 1)
+    await addInkStroke(60, 2)
     const editButtons = screen.getAllByRole('button', { name: /编辑手写卡片/ })
     expect(editButtons).toHaveLength(2)
 
@@ -3513,8 +3514,21 @@ describe('NativeNotesPage', () => {
 
   it('clears the page draft only after the server save receipt', async () => {
     let resolveComplete!: (upload: NoteMaterialUpload) => void
-    nativeApi.complete.mockImplementationOnce(() => new Promise<NoteMaterialUpload>((resolve) => {
-      resolveComplete = resolve
+    nativeApi.complete.mockImplementationOnce((id: string) => new Promise<NoteMaterialUpload>((resolve) => {
+      resolveComplete = (upload) => {
+        const begin = nativeApi.begin.mock.calls.at(-1)?.[0] as { inputJson: string; manifestJson: string } | undefined
+        const savedMaterial = {
+          ...material,
+          ...(begin ? { inputJson: begin.inputJson, manifestJson: begin.manifestJson } : {}),
+          upload,
+        }
+        nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ ...source, currentVersionId: id }] })
+        nativeApi.versions.mockResolvedValue([upload])
+        nativeApi.current.mockResolvedValue(savedMaterial)
+        nativeApi.version.mockImplementation(async (requestedId: string) =>
+          requestedId === id ? savedMaterial : requestedId === conflictVersionId ? conflictMaterial : material)
+        resolve(upload)
+      }
     }))
     page()
     await userEvent.click((await screen.findByText('课堂笔记')).closest('button')!)
@@ -3543,7 +3557,9 @@ describe('NativeNotesPage', () => {
     resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
     await waitFor(() => expect(loadNoteDraft(scope)).toEqual({ status: 'none' }))
 
-    await userEvent.type(screen.getByLabelText('笔记标题'), '再次编辑')
+    await waitFor(() => expect((screen.getByLabelText('笔记标题') as HTMLInputElement).disabled).toBe(false))
+    const refreshedTitle = screen.getByLabelText('笔记标题') as HTMLInputElement
+    await userEvent.type(refreshedTitle, '再次编辑')
     const nextUnload = new Event('beforeunload', { cancelable: true })
     window.dispatchEvent(nextUnload)
     expect(nextUnload.defaultPrevented).toBe(true)
@@ -3601,7 +3617,7 @@ describe('NativeNotesPage', () => {
       status: 'ok',
       draft: {
         title: '上传期间继续编辑',
-        baseVersionId: versionId,
+        baseVersionId: nativeApi.begin.mock.calls.at(-1)?.[0].versionId,
       },
     })
     expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)

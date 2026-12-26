@@ -1229,8 +1229,35 @@ describe('native note material model', () => {
 
     const ink = parsed.blocks.find((block) => block.kind === 'ink')!
     const badPath = { ...parsed, blocks: parsed.blocks.map((block) => block === ink ? { ...block, path: `${block.path}.bad` } : block) }
-    await expect(hydrateParsedPhotos(badPath, material, async (_versionId, index) => new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path))))).rejects.toThrow('路径不一致')
-    await expect(hydrateParsedPhotos(parsed, material, async (_versionId, index) => { const bytes = new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path))); if (manifest.files[index]!.kind === 'InkPreview') bytes[0] ^= 1; return bytes })).rejects.toThrow('预览图原字节摘要')
+    const recoveredBadPath = await hydrateParsedPhotos(
+      badPath,
+      material,
+      async (_versionId, index) => new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path))),
+      async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 8]),
+    )
+    expect(recoveredBadPath.find((block) => block.kind === 'ink')).toMatchObject({
+      kind: 'ink',
+      recoveryStage: 'original',
+      recoveryReadOnly: true,
+      recoveryError: expect.stringContaining('路径不一致'),
+    })
+
+    const recoveredBadPreview = await hydrateParsedPhotos(
+      parsed,
+      material,
+      async (_versionId, index) => {
+        const bytes = new Uint8Array(readFileSync(path.join(fixtureDirectory, manifest.files[index]!.path)))
+        if (manifest.files[index]!.kind === 'InkPreview') bytes[0] ^= 1
+        return bytes
+      },
+      async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]),
+    )
+    expect(recoveredBadPreview.find((block) => block.kind === 'ink')).toMatchObject({
+      kind: 'ink',
+      previewNeedsSync: true,
+      recoveryReadOnly: false,
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]),
+    })
   })
 
   it('treats uppercase colors and stroke IDs as unchanged source and keeps the original preview path', async () => {
