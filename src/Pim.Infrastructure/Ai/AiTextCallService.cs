@@ -490,16 +490,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             int updated;
             if (db.Database.IsRelational())
             {
-                var updateQuery = db.AiRequestLogs
-                    .Where(x => x.Id == current.Id && x.Status == "queued" &&
+                updated = await db.AiRequestLogs
+                    .Where(x => x.Id == current.Id && x.Status == "queued" && x.ProviderConnectionId == connectionId &&
                         x.AttemptNumber == expectedAttemptNumber &&
                         x.ExecutionExpiresAt == expectedExecutionExpiresAt &&
                         x.SourceObjectType == current.SourceObjectType && x.Purpose == current.Purpose &&
-                        x.InitiatedAt == current.InitiatedAt && x.MetadataJson == expectedMetadata);
-                updateQuery = connectionId is { } providerConnectionId
-                    ? updateQuery.Where(x => x.ProviderConnectionId == providerConnectionId)
-                    : updateQuery.Where(x => x.ProviderConnectionId == null);
-                updated = await updateQuery
+                        x.InitiatedAt == current.InitiatedAt && x.MetadataJson == expectedMetadata)
                     .ExecuteUpdateAsync(update => update
                         .SetProperty(x => x.Status, finalStatus)
                         .SetProperty(x => x.ErrorCode, finalCode)
@@ -526,12 +522,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             row.FinishedAt = now;
             row.ExecutionExpiresAt = null;
             row.MetadataJson = metadata;
-            if (connectionId is { } providerConnectionId)
-                await AiCallRecovery.SettleStandardLeasesAsync(db, row.Id, providerConnectionId, now, actualAttempted, ct);
+            if (connectionId.HasValue)
+                await AiCallRecovery.SettleStandardLeasesAsync(db, row.Id, connectionId.Value, now, actualAttempted, ct);
             return true;
         }
-        if (connectionId is { } providerConnectionId)
-            await AiCallRecovery.WithDispatchLockAsync(db, providerConnectionId, CloseAsync, ct);
+        if (connectionId.HasValue)
+            await AiCallRecovery.WithDispatchLockAsync(db, connectionId.Value, CloseAsync, ct);
         else
             await AiCallRecovery.WithRequestLockAsync(row.Id, CloseAsync, ct);
     }

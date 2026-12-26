@@ -169,7 +169,7 @@ public sealed class AiProviderDispatchScheduler(
                 ?? throw new DomainException(40401, "AI服务连接不存在");
             var now = Now;
             var expired = await db.AiProviderDispatchLeases
-                .Where(x => x.ConnectionId == connectionId && x.Status == "running" &&
+                .Where(x => x.ConnectionId == connectionId && x.Kind == kind && x.Status == "running" &&
                             x.LeaseExpiresAt != null && x.LeaseExpiresAt < now)
                 .ToListAsync(ct);
             foreach (var row in expired)
@@ -195,9 +195,8 @@ public sealed class AiProviderDispatchScheduler(
             if (own is null) throw new DomainException(40401, "调度请求不存在");
             if (own.Status == "running")
                 return ToLease(own);
-            if (own.Status is "unknown" or "released" or "cancelled")
-                throw new DomainException(40901, "本次Provider调度租约已终结，未发送新的模型请求");
-            if (own.Status != "queued") return null;
+            if (own.Status != "queued")
+                throw new DomainException(40901, "调度请求已终结，请先核对原Provider结果");
 
             var limit = kind == AiProviderDispatchKinds.Batch
                 ? connection.BatchConcurrencyLimit : connection.StandardConcurrencyLimit;

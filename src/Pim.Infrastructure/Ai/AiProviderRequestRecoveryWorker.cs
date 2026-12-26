@@ -57,10 +57,9 @@ public sealed class AiProviderRequestRecoveryWorker(
         // advances through ordered pages instead of repeatedly filtering only the first 200
         // rows in memory, so unrelated formats cannot starve ordinary text and vision calls.
         var candidates = await AiCallRecovery.ReadQueuedGenericCandidatesAsync(db, 50, ct, now);
-        AiTextCallService? calls = null;
         if (candidates.Count > 0)
         {
-            calls = scope.ServiceProvider.GetService<AiTextCallService>();
+            var calls = scope.ServiceProvider.GetService<AiTextCallService>();
             if (calls is null)
             {
                 logger.LogError("普通Provider请求恢复 worker 缺少 AiTextCallService 注册");
@@ -93,17 +92,17 @@ public sealed class AiProviderRequestRecoveryWorker(
         var cleanupRows = await AiCallRecovery.ReadVisionPreparationCleanupCandidatesAsync(db, 50, ct);
         if (cleanupRows.Count == 0) return;
 
-        calls ??= scope.ServiceProvider.GetService<AiTextCallService>();
-        if (calls is null)
+        var materials = scope.ServiceProvider.GetService<AiVisionMaterialService>();
+        if (materials is null)
         {
-            logger.LogError("普通Provider请求恢复 worker 缺少 AiTextCallService 注册");
+            logger.LogError("普通Provider请求恢复 worker 缺少 AiVisionMaterialService 注册");
             return;
         }
         foreach (var cleanup in cleanupRows)
         {
             try
             {
-                await calls.CleanupUnsentForOwnerAsync(cleanup.UserId!.Value, cleanup.Id, ct);
+                await materials.CleanupUnsentForOwnerAsync(cleanup.UserId!.Value, cleanup.Id, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

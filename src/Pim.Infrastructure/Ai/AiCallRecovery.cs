@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Linq.Expressions;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -13,6 +12,7 @@ namespace Pim.Infrastructure.Ai;
 
 public static class AiCallRecovery
 {
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private const long DispatchLockSalt = 0x4730365F53434844L; // "G06_SCHD"
     private const int ScanPageSize = 200;
     private const int RecoveryBatchSize = 200;
@@ -454,29 +454,18 @@ public static class AiCallRecovery
                 var expectedStatus = row.Status;
                 var expectedMetadata = row.MetadataJson;
                 var expectedExecutionExpiresAt = row.ExecutionExpiresAt;
-                Expression<Func<AiRequestLogEntity, bool>> expiresCondition = expectedStatus == "running"
-                    ? x => x.ExecutionExpiresAt == expectedExecutionExpiresAt &&
-                        (x.ExecutionExpiresAt == null || x.ExecutionExpiresAt < now)
-                    : x => x.ExecutionExpiresAt == expectedExecutionExpiresAt &&
-                        (x.ExecutionExpiresAt == null || x.ExecutionExpiresAt < now);
-
-                int updated;
                 if (db.Database.IsRelational())
                 {
                     await using var transaction = db.Database.CurrentTransaction is null
                         ? await db.Database.BeginTransactionAsync(ct)
                         : null;
-                    var updateQuery = db.AiRequestLogs
-                        .Where(x => x.Id == row.Id &&
+                    var updated = await db.AiRequestLogs
+                        .Where(x => x.Id == row.Id && x.ProviderConnectionId == connectionId &&
                             x.SourceObjectType == row.SourceObjectType && x.Purpose == row.Purpose &&
                             x.Status == expectedStatus && x.AttemptNumber == row.AttemptNumber &&
                             x.MetadataJson == expectedMetadata &&
-                            x.InitiatedAt == row.InitiatedAt);
-                    updateQuery = connectionId is { } providerConnectionId
-                        ? updateQuery.Where(x => x.ProviderConnectionId == providerConnectionId)
-                        : updateQuery.Where(x => x.ProviderConnectionId == null);
-                    updated = await updateQuery
-                        .Where(expiresCondition)
+                            x.InitiatedAt == row.InitiatedAt && x.ExecutionExpiresAt == expectedExecutionExpiresAt &&
+                            (x.ExecutionExpiresAt == null || x.ExecutionExpiresAt < now))
                         .ExecuteUpdateAsync(update => update
                             .SetProperty(x => x.Status, status)
                             .SetProperty(x => x.ErrorCode, errorCode)
@@ -485,8 +474,8 @@ public static class AiCallRecovery
                             .SetProperty(x => x.ExecutionExpiresAt, (DateTimeOffset?)null)
                             .SetProperty(x => x.MetadataJson, metadata), ct);
                     if (updated != 1) return false;
-                    if (connectionId is { } providerConnectionId)
-                        await SettleStandardLeasesAsync(db, row.Id, providerConnectionId, now, outcomeUnknown, ct);
+                    if (connectionId.HasValue)
+                        await SettleStandardLeasesAsync(db, row.Id, connectionId.Value, now, outcomeUnknown, ct);
                     if (transaction is not null) await transaction.CommitAsync(ct);
                     return true;
                 }
@@ -506,11 +495,9 @@ public static class AiCallRecovery
                     current.Status = status; current.ErrorCode = errorCode; current.ErrorMessage = errorMessage;
                     current.FinishedAt = now; current.ExecutionExpiresAt = null; current.MetadataJson = metadata;
                     await db.SaveChangesAsync(ct);
-                    updated = 1;
                 }
-                if (updated != 1) return false;
-                if (connectionId is { } providerConnectionId)
-                    await SettleStandardLeasesAsync(db, row.Id, providerConnectionId, now, outcomeUnknown, ct);
+                if (connectionId.HasValue)
+                    await SettleStandardLeasesAsync(db, row.Id, connectionId.Value, now, outcomeUnknown, ct);
                 return true;
             }
             try
