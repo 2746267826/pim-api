@@ -252,9 +252,6 @@ public sealed class NoteAsrRoutingConcurrencyTests
                 lease.FencingToken, "segment", "Succeeded", 0, "local-handle-0", null, null, "第一段"),
                 CancellationToken.None);
             await service.AcknowledgeAsync(attemptId, new NoteAsrAckRequest(lease.LeaseId, lease.LeaseToken,
-                lease.FencingToken, "segment", "Succeeded", 1, "local-handle-1-old", null, null, "旧第二段"),
-                CancellationToken.None);
-            await service.AcknowledgeAsync(attemptId, new NoteAsrAckRequest(lease.LeaseId, lease.LeaseToken,
                 lease.FencingToken, "fail", "Failed", 0, null, "engine_failed", "synthetic failure"),
                 CancellationToken.None);
         }
@@ -269,8 +266,6 @@ public sealed class NoteAsrRoutingConcurrencyTests
             var failedView = await service.SegmentsAsync(taskId, 0, 20, CancellationToken.None);
             Assert.Equal("第一段", failedView.Items[0].Transcript);
             Assert.Equal("Succeeded", failedView.Items[0].Status);
-            Assert.Equal("旧第二段", failedView.Items[1].Transcript);
-            Assert.Equal("Succeeded", failedView.Items[1].Status);
         }
         // A repeated unchanged GET must not rotate Revision, otherwise Retry's ExpectedRevision is stale.
         await using (var db = NewDb(owner))
@@ -288,6 +283,10 @@ public sealed class NoteAsrRoutingConcurrencyTests
                 new RetryNoteAsrRequest(Guid.NewGuid(), owner, Guid.NewGuid(), [1], null, false),
                 CancellationToken.None));
             Assert.Equal(40901, staleRev.ErrorCode);
+            var completedSegment = await Assert.ThrowsAsync<DomainException>(() => service.RetryAsync(taskId,
+                new RetryNoteAsrRequest(Guid.NewGuid(), owner, staleRevision, [0], null, false),
+                CancellationToken.None));
+            Assert.Equal(40901, completedSegment.ErrorCode);
             var afterReject = await tasks.ReadAsync(owner, taskId, CancellationToken.None);
             Assert.Equal(beforeReject.Revision, afterReject.Revision);
             Assert.Empty(afterReject.Retries);
@@ -318,7 +317,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
             Assert.Equal(40901, error.ErrorCode);
             var lease = second.Lease!;
             await service.AcknowledgeAsync(attemptId, new NoteAsrAckRequest(lease.LeaseId, lease.LeaseToken,
-                lease.FencingToken, "segment", "Succeeded", 1, "local-handle-1", null, null, "新第二段"),
+                lease.FencingToken, "segment", "Succeeded", 1, "local-handle-1", null, null, "第二段"),
                 CancellationToken.None);
             await service.AcknowledgeAsync(attemptId, new NoteAsrAckRequest(lease.LeaseId, lease.LeaseToken,
                 lease.FencingToken, "segment", "Succeeded", 2, "local-handle-2", null, null, "第三段"),
@@ -335,7 +334,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
             Assert.Equal("Succeeded", done.Phase);
             Assert.False(done.StopRequested);
             var segments = await service.SegmentsAsync(taskId, 0, 20, CancellationToken.None);
-            Assert.Equal(new[] { "第一段", "新第二段", "第三段" }, segments.Items.Select(x => x.Transcript).ToArray());
+            Assert.Equal(new[] { "第一段", "第二段", "第三段" }, segments.Items.Select(x => x.Transcript).ToArray());
             Assert.All(segments.Items, x => Assert.Equal("Succeeded", x.Status));
             var again = await service.GetAsync(taskId, CancellationToken.None);
             Assert.Equal("Succeeded", again.Phase);
@@ -346,7 +345,7 @@ public sealed class NoteAsrRoutingConcurrencyTests
             var attempt = await check.NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == attemptId);
             Assert.Equal("Succeeded", attempt.State);
             Assert.Equal(2L, attempt.FencingToken);
-            Assert.Equal(4, await check.NoteAsrSegmentEvidence.CountAsync(x => x.OwnerId == owner && x.AttemptId == attemptId));
+            Assert.Equal(3, await check.NoteAsrSegmentEvidence.CountAsync(x => x.OwnerId == owner && x.AttemptId == attemptId));
         }
         await CleanupAsync(owner);
     }
