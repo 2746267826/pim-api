@@ -473,9 +473,9 @@ public sealed class NoteDerivedReceiptTests
         log.OutputHash = Hash(response);
         step.Current.ResultSha256 = Hash(response);
 
-        Assert.Contains(NoteDerivedReceipts.ValidateSynthesisReceipt(
-                fixture.State, step, log, response, log.InputHash),
-            issue => issue.Code == "synthesis_result_mismatch");
+        var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
+            new HashSet<Guid>(), fixture.Context, []);
+        Assert.Contains(receipt.Issues, issue => issue.Code == "synthesis_result_mismatch");
     }
 
     [Fact]

@@ -320,8 +320,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var analysisVersion = Assert.Single(analysisArtifact.Versions);
             Assert.NotEqual(recordVersion.VersionId, analysisVersion.VersionId);
             Assert.NotEqual(recordArtifact.ArtifactId, analysisArtifact.ArtifactId);
-            Assert.Null(recordArtifact.HeadVersionId);
-            Assert.Null(analysisArtifact.HeadVersionId);
+            Assert.Equal(recordVersion.VersionId, recordArtifact.HeadVersionId);
+            Assert.Equal(analysisVersion.VersionId, analysisArtifact.HeadVersionId);
             var analysis = await store.GetVersionAsync(_owner, analysisArtifact.ArtifactId,
                 analysisVersion.VersionId, default);
             Assert.Equal(recordVersion.VersionId, analysis.SourceCompleteRecordVersionId);
