@@ -72,6 +72,14 @@ public class GoogleDriveProviderTests
         /// <summary>POST /files 新建目录时返回的 id。</summary>
         public string CreatedFolderId { get; set; } = "created-folder-id";
 
+        public object StorageQuota { get; set; } = new
+        {
+            usage = "456",
+            limit = "1000",
+            usageInDrive = "350",
+            usageInDriveTrash = "12",
+        };
+
         /// <summary>让所有 Drive 调用回 404，用来验证远端不存在的幂等语义。</summary>
         public bool NotFoundForEverything { get; set; }
 
@@ -95,6 +103,7 @@ public class GoogleDriveProviderTests
                 return Json(200, new
                 {
                     user = new { permissionId = "google-sub-1", displayName = "Google User", emailAddress = "g@example.test" },
+                    storageQuota = StorageQuota,
                 });
             }
 
@@ -328,6 +337,51 @@ public class GoogleDriveProviderTests
         Assert.Equal("google", result.Account.ProviderKey);
         Assert.Equal("google-sub-1", result.Account.AccountId);
         Assert.Equal("google-refresh-1", result.RefreshToken);
+    }
+
+    [Fact]
+    public async Task AboutStorage_ParsesAccountAndDriveBreakdownAsInt64Strings()
+    {
+        var api = new StubGoogleApi();
+        using var harness = CreateHarness(CreateDb(), api);
+
+        var usage = await harness.Get<GoogleDriveClient>().GetAboutStorageAsync("access-token");
+
+        Assert.Equal(456, usage.UsedBytes);
+        Assert.Equal(1000, usage.QuotaBytes);
+        Assert.Equal(544, usage.RemainingBytes);
+        Assert.Equal(350, usage.DriveBytes);
+        Assert.Equal(12, usage.TrashBytes);
+        Assert.Contains("storageQuota(usage,limit,usageInDrive,usageInDriveTrash)", api.Requests.Single(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StorageCapabilityReadsAboutWithoutOpeningTheDirectorySession()
+    {
+        var api = new StubGoogleApi();
+        using var harness = CreateHarness(CreateDb(), api);
+        var context = new FileProviderContext(Guid.NewGuid(), UserId, "google", "google-client-id", null,
+            "google-sub-1", _ => Task.FromResult("access-token"));
+
+        var reader = harness.Providers.Get("google").CreateStorageReader(context);
+        Assert.NotNull(reader);
+        var snapshot = await reader.ReadStorageAsync(context, CancellationToken.None);
+
+        Assert.Equal(456, snapshot.UsedBytes);
+        Assert.Equal(1000, snapshot.QuotaBytes);
+        Assert.Equal("google-account", snapshot.MeasurementScope);
+        Assert.Single(api.Requests);
+        Assert.Contains("/about?fields=storageQuota", api.Requests[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AboutStorage_RejectsNegativeQuotaStringsAsUnverifiable()
+    {
+        var api = new StubGoogleApi { StorageQuota = new { usage = "-1", limit = "1000" } };
+        using var harness = CreateHarness(CreateDb(), api);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            harness.Get<GoogleDriveClient>().GetAboutStorageAsync("access-token"));
     }
 
     /// <summary>

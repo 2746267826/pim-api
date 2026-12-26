@@ -14,6 +14,7 @@ public sealed class LocalFileProvider(LocalFileStore store, LocalFileGrants gran
     public FileProviderAuthorizationMode AuthorizationMode => FileProviderAuthorizationMode.None;
     public bool SupportsIncrementalSync => false;
     public bool SupportsSharing => false;
+    public IStorageUsageProvider? CreateStorageReader(FileProviderContext context) => null;
     public Task<IFileProviderSession> OpenSessionAsync(FileProviderContext context, CancellationToken ct = default)
     {
         if (context.ProviderKey != Key || context.UserId == Guid.Empty || context.ProviderRowId != IdFor(context.UserId))

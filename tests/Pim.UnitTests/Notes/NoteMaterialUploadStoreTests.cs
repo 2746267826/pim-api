@@ -10,6 +10,7 @@ using Microsoft.Extensions.Options;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Storage;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -32,6 +33,154 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var status = await Store().GetMcpNoteStatusAsync(_user, Guid.NewGuid());
 
         Assert.Equal("Active", status);
+    }
+
+    [Fact]
+    public async Task UnifiedStorageCountsAndContinuesReadingLegacyPartFiles()
+    {
+        var fixture = Fixture.Create();
+        var binaries = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+        {
+            Root = Path.Combine(_root, "binary"),
+            MaxUserBytes = 64 * 1024 * 1024,
+        }), Options.Create(_options));
+        var store = new NoteMaterialUploadStore(Options.Create(_options), binaries: binaries);
+        await store.BeginAsync(_user, fixture.Request);
+        for (var fileIndex = 0; fileIndex < fixture.Content.Count; fileIndex++)
+        {
+            var path = Path.Combine(_root, _user.ToString("D"), fixture.Request.VersionId.ToString("D"),
+                "parts", fileIndex.ToString(CultureInfo.InvariantCulture), "0.part");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllBytesAsync(path, fixture.Content[fileIndex]);
+        }
+
+        var usage = await binaries.GetAccountUsageAsync(_user);
+
+        Assert.Equal(fixture.Content.Sum(bytes => (long)bytes.Length), usage.UsedBytes);
+        Assert.Equal(usage.UsedBytes, usage.Breakdown.TransferBytes);
+        Assert.Equal(0, usage.ReservedBytes);
+        Assert.Null(usage.VerificationIssue);
+        var completed = await store.CompleteAsync(_user, fixture.Request.VersionId);
+        Assert.Equal("Uploaded", completed.Phase);
+        usage = await binaries.GetAccountUsageAsync(_user);
+        Assert.Equal(usage.UsedBytes, usage.Breakdown.LegacyNoteBytes);
+        Assert.Equal(0, usage.Breakdown.TransferBytes);
+        using var read = new MemoryStream();
+        await store.ReadFileAsync(_user, fixture.Request.VersionId, 0, read);
+        Assert.Equal(fixture.Content[0], read.ToArray());
+    }
+
+    [Fact]
+    public async Task ResumingFailedLegacyUploadDoesNotReserveBytesAlreadyPresentInPartFiles()
+    {
+        var fixture = Fixture.Create();
+        var total = fixture.Content.Sum(bytes => (long)bytes.Length);
+        var binaries = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+        {
+            Root = Path.Combine(_root, "binary"),
+            MaxUserBytes = total,
+        }), Options.Create(_options));
+        var store = new NoteMaterialUploadStore(Options.Create(_options), binaries: binaries);
+        await store.BeginAsync(_user, fixture.Request);
+        for (var fileIndex = 0; fileIndex < fixture.Content.Count; fileIndex++)
+        {
+            var path = Path.Combine(_root, _user.ToString("D"), fixture.Request.VersionId.ToString("D"),
+                "parts", fileIndex.ToString(CultureInfo.InvariantCulture), "0.part");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllBytesAsync(path, fixture.Content[fileIndex]);
+        }
+        await store.FailAsync(_user, fixture.Request.VersionId, "离线后暂停");
+
+        var resumed = await store.BeginAsync(_user, fixture.Request);
+        var usage = await binaries.GetAccountUsageAsync(_user);
+
+        Assert.Equal("Uploading", resumed.Phase);
+        Assert.Equal(total, usage.UsedBytes);
+        Assert.Equal(total, usage.Breakdown.TransferBytes);
+        Assert.Equal(0, usage.ReservedBytes);
+        Assert.Equal(0, usage.AllocatableBytes);
+        Assert.Null(usage.VerificationIssue);
+    }
+
+    [Fact]
+    public async Task FailedUploadKeepsItsValidReservationWhenAccountQuotaIsReduced()
+    {
+        var fixture = Fixture.Create();
+        var total = fixture.Content.Sum(bytes => (long)bytes.Length);
+        var binaries = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+        {
+            Root = Path.Combine(_root, "binary"),
+            MaxUserBytes = total,
+        }), Options.Create(_options));
+        var store = new NoteMaterialUploadStore(Options.Create(_options), binaries: binaries);
+        await store.BeginAsync(_user, fixture.Request);
+        await store.FailAsync(_user, fixture.Request.VersionId, "暂时无法连接来源");
+
+        var confirmed = await binaries.GetAccountUsageAsync(_user);
+        Assert.Equal(total, confirmed.ReservedBytes);
+        var change = new StorageQuotaChange(Guid.NewGuid(), confirmed.Revision, confirmed.QuotaBytes,
+            confirmed.UsedBytes, confirmed.ReservedBytes, confirmed.ObjectCount, confirmed.ObjectQuota,
+            1, false, true);
+        await binaries.ManageQuotaAsync(_user, Guid.NewGuid(), change.OperationId, change,
+            _ => Task.CompletedTask);
+
+        var resumed = await store.BeginAsync(_user, fixture.Request);
+        var usage = await binaries.GetAccountUsageAsync(_user);
+
+        Assert.Equal("Uploading", resumed.Phase);
+        Assert.Equal(1, usage.QuotaBytes);
+        Assert.Equal(total, usage.ReservedBytes);
+        Assert.Equal(0, usage.AllocatableBytes);
+        Assert.Null(usage.VerificationIssue);
+    }
+
+    [Fact]
+    public async Task LegacyPartBytesRemainVisibleWhenTheMaterialLedgerCannotBeRead()
+    {
+        var fixture = Fixture.Create();
+        var binaries = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+        {
+            Root = Path.Combine(_root, "binary"),
+            MaxUserBytes = 64 * 1024 * 1024,
+        }), Options.Create(_options));
+        var store = new NoteMaterialUploadStore(Options.Create(_options), binaries: binaries);
+        await store.BeginAsync(_user, fixture.Request);
+        var legacyPath = Path.Combine(_root, _user.ToString("D"), fixture.Request.VersionId.ToString("D"),
+            "parts", "0", "0.part");
+        Directory.CreateDirectory(Path.GetDirectoryName(legacyPath)!);
+        await File.WriteAllBytesAsync(legacyPath, fixture.Content[0]);
+        await File.WriteAllTextAsync(Path.Combine(_root, _user.ToString("D"), "ledger.json"), "invalid");
+
+        var usage = await binaries.GetAccountUsageAsync(_user);
+
+        Assert.Equal(fixture.Content[0].LongLength, usage.UsedBytes);
+        Assert.Equal(fixture.Content[0].LongLength, usage.Breakdown.OtherBytes);
+        Assert.NotNull(usage.VerificationIssue);
+        Assert.Null(usage.AllocatableBytes);
+    }
+
+    [Fact]
+    public async Task UnifiedQuotaMovesReceivedNoteBytesFromReservationIntoUsedBytes()
+    {
+        var fixture = Fixture.Create();
+        var reserved = fixture.Content.Sum(bytes => (long)bytes.Length);
+        var binaries = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+        {
+            Root = Path.Combine(_root, "binary"),
+            MaxUserBytes = reserved,
+        }), Options.Create(_options));
+        var store = new NoteMaterialUploadStore(Options.Create(_options), binaries: binaries);
+        await store.BeginAsync(_user, fixture.Request);
+        var before = await binaries.GetAccountUsageAsync(_user);
+        Assert.Equal(0, before.UsedBytes);
+        Assert.Equal(reserved, before.ReservedBytes);
+
+        await UploadPart(store, fixture, 0, 0);
+        var after = await binaries.GetAccountUsageAsync(_user);
+
+        Assert.Equal(fixture.Content[0].LongLength, after.UsedBytes);
+        Assert.Equal(reserved - fixture.Content[0].LongLength, after.ReservedBytes);
+        Assert.Equal(0, after.AllocatableBytes);
     }
 
     [Fact]
@@ -1285,10 +1434,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     [Fact]
     public async Task ConcurrentReservationsCannotExceedTheAccountQuota()
     {
-        var a = Fixture.Create(); var b = Fixture.Create();
+        // Leave room for one recording and its legacy accounting overhead, never two recordings.
+        var a = Fixture.Create(audioSamples: 16_000); var b = Fixture.Create(audioSamples: 16_000);
         var capacity = a.Content.Sum(bytes => (long)bytes.Length);
         _options.MaxVersionBytes = capacity;
         _options.MaxUserReservedBytes = capacity + JsonSerializer.SerializeToUtf8Bytes(a.Request, new JsonSerializerOptions(JsonSerializerDefaults.Web)).Length + 1024;
+        Assert.True(_options.MaxUserReservedBytes < 2 * capacity);
         async Task<int> Begin(Fixture value)
         {
             try { await Store().BeginAsync(_user, value.Request); return 0; }

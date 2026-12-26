@@ -18,6 +18,7 @@ import { buildCalendarDataEventsPath, buildCalendarDataWindow } from '@/features
 import { cn } from '@/lib/utils'
 
 import { initialMcpPermissions } from './mcp-permission-state'
+import { StorageQuotaDialog } from './storage-quota-dialog'
 
 /* ── /settings/data-reliability 数据可信度 ─────────────────── */
 
@@ -1094,6 +1095,7 @@ function AdminUsersList({ server, userId }: { server: string; userId: string }) 
   const [error, setError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
   const [resetTarget, setResetTarget] = useState<AdminUser | null>(null)
+  const [quotaTarget, setQuotaTarget] = useState<AdminUser | null>(null)
 
   const invalidate = () => void qc.invalidateQueries({ queryKey: ['admin', 'users', server, userId] })
 
@@ -1143,6 +1145,7 @@ function AdminUsersList({ server, userId }: { server: string; userId: string }) 
                   </div>
                 </div>
                 <div className="flex gap-1.5">
+                  <Button variant="secondary" size="sm" onClick={() => setQuotaTarget(u)}>存储额度</Button>
                   <Button variant="secondary" size="sm" onClick={() => setResetTarget(u)}>
                     重置密码
                   </Button>
@@ -1172,6 +1175,15 @@ function AdminUsersList({ server, userId }: { server: string; userId: string }) 
       </div>
 
       <CreateUserDialog open={createOpen} onOpenChange={setCreateOpen} />
+      {quotaTarget && (
+        <StorageQuotaDialog
+          target={quotaTarget}
+          administratorId={userId}
+          server={server}
+          onOpenChange={(open) => { if (!open) setQuotaTarget(null) }}
+          onSaved={invalidate}
+        />
+      )}
       {resetTarget && (
         <ResetPasswordDialog
           target={resetTarget}

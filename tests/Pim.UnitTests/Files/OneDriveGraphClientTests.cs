@@ -269,7 +269,8 @@ public class OneDriveGraphClientTests
             {
                 id = "drive-1",
                 driveType = "personal",
-                quota = new { used = 378_000_000_000, total = 1_100_000_000_000 },
+                quota = new { used = "378000000000", total = "1100000000000",
+                    remaining = "722000000000", deleted = "12000000000", state = "normal" },
             }),
         };
         var client = CreateClient(handler);
@@ -279,9 +280,30 @@ public class OneDriveGraphClientTests
         Assert.Equal("drive-1", drive.DriveId);
         Assert.Equal("personal", drive.DriveType);
         Assert.Equal(378_000_000_000, drive.QuotaUsed);
+        Assert.Equal(1_100_000_000_000, drive.QuotaTotal);
+        Assert.Equal(722_000_000_000, drive.QuotaRemaining);
+        Assert.Equal(12_000_000_000, drive.QuotaDeleted);
+        Assert.Equal("normal", drive.QuotaState);
         var request = Assert.Single(handler.Requests);
         Assert.Equal("https://graph.microsoft.com/v1.0/me/drive", request.Url);
         Assert.Equal("Bearer at", request.Authorization);
+    }
+
+    [Fact]
+    public async Task GetDrive_RejectsNegativeQuotaStringsAsUnverifiable()
+    {
+        var handler = new StubHttpHandler
+        {
+            Responder = _ => StubHttpHandler.Json(200, new
+            {
+                id = "drive-1",
+                driveType = "business",
+                quota = new { used = "-1", total = "100" },
+            }),
+        };
+        var client = CreateClient(handler);
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.GetDriveAsync("at"));
     }
 
     [Fact]

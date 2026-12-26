@@ -58,7 +58,7 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
             if (await CleanupUploadsAsync(userId, ct) >= 10) throw new DomainException(41301, "未完成上传会话达到 10 个，请完成或等待过期后重试");
             var uploadId = Guid.NewGuid(); var expiry = Now.AddHours(24);
             var directory = UploadDirectory(userId, uploadId); Directory.CreateDirectory(directory);
-            await LocalFileStore.SaveJsonAsync(Path.Combine(directory, "state.json"), new UploadState(resolved.Id, parent.Path, name, expiry.ToUnixTimeSeconds()), ct);
+            await LocalFileStore.SaveJsonAsync(Path.Combine(directory, "state.json"), new LocalUploadState(resolved.Id, parent.Path, name, expiry.ToUnixTimeSeconds()), ct);
             var token = _uploads.Protect(JsonSerializer.Serialize(new LocalUploadGrant(userId, providerId, uploadId, expiry.ToUnixTimeSeconds()), Json));
             return new RemoteUploadSession(Prefix + "/api/v1/files/local/uploads/" + uploadId.ToString("D") + "?ticket=" + Uri.EscapeDataString(token), expiry);
         }, false, ct);
@@ -90,7 +90,7 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
         await using var lease = await LockAsync(Path.Combine(directory, "session.lock"), ct);
         var statePath = Path.Combine(directory, "state.json");
         if (!File.Exists(statePath)) throw new DomainException(40401, "上传会话不存在");
-        var state = JsonSerializer.Deserialize<UploadState>(await File.ReadAllTextAsync(statePath, ct), Json) ?? throw new InvalidDataException("Invalid local upload state");
+        var state = JsonSerializer.Deserialize<LocalUploadState>(await File.ReadAllTextAsync(statePath, ct), Json) ?? throw new InvalidDataException("Invalid local upload state");
         if (state.Expires <= Now.ToUnixTimeSeconds()) throw InvalidGrant();
         if (state.Total is not null && state.Total != total) throw new DomainException(40901, "上传会话不能改变文件大小");
         if (state.SealedHash is not null)
@@ -108,10 +108,14 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
                 throw new DomainException(40901, "上传结果已被修改，请刷新文件列表");
             return new(state.CompletedId, null);
         }
-        state = state with { Total = total };
+        if (state.Total is null)
+        {
+            state = state with { Total = total };
+            await store.Binaries.ReserveUploadAsync(grant.UserId, grant.UploadId, total,
+                () => LocalFileStore.SaveJsonAsync(statePath, state, ct), ct);
+        }
         if (state.SealedHash is null)
         {
-            await LocalFileStore.SaveJsonAsync(statePath, state, ct);
             var received = await store.Binaries.AppendUploadAsync(grant.UserId, grant.UploadId, start, buffer.ToArray(), ct);
             if (received < total) return new(null, [$"{received}-"]);
             var source = store.Binaries.ObjectPath(grant.UserId, ManagedBinaryStore.Uploads, grant.UploadId, ManagedBinaryStore.UploadKey);
@@ -141,7 +145,7 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
         foreach (var name in new[] { "state.json", "session.lock" }) store.Binaries.CheckPath(Path.Combine(path, name));
         return path;
     }
-    private static async IAsyncEnumerable<(Guid Id, string Directory, UploadState State)> UploadsAsync(
+    private static async IAsyncEnumerable<(Guid Id, string Directory, LocalUploadState State)> UploadsAsync(
         ManagedBinaryStore binaries, Guid userId, [EnumeratorCancellation] CancellationToken ct)
     {
         var root = Path.Combine(binaries.AccountDirectory(userId), "uploads");
@@ -153,7 +157,7 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
             var statePath = Path.Combine(directory, "state.json");
             binaries.CheckPath(statePath);
             if (!File.Exists(statePath)) continue;
-            var state = JsonSerializer.Deserialize<UploadState>(await File.ReadAllTextAsync(statePath, ct), Json) ?? throw new InvalidDataException("Invalid upload state");
+            var state = JsonSerializer.Deserialize<LocalUploadState>(await File.ReadAllTextAsync(statePath, ct), Json) ?? throw new InvalidDataException("Invalid upload state");
             yield return (id, directory, state);
         }
     }
@@ -203,7 +207,5 @@ public sealed partial class LocalFileGrants(IDataProtectionProvider protection, 
             catch (IOException) { throw new DomainException(50301, "该上传会话正在处理，请稍后重试"); }
         }
     }
-    private sealed record UploadState(string ParentId, string ParentPath, string Name, long Expires,
-        long? Total = null, string? SealedHash = null, string? CompletedId = null);
     [GeneratedRegex("\\Abytes ([0-9]+)-([0-9]+)/([0-9]+)\\z")] private static partial Regex RangePattern();
 }

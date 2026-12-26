@@ -4,11 +4,11 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
-import type { FileItem, FileProvider } from '../types'
+import type { FileItem, FileProvider, StorageSnapshot } from '../types'
 import { STORAGE_KEYS } from '@/lib/storage'
 
 const api = vi.hoisted(() => ({
-  providers: vi.fn(), capacity: vi.fn(), listItems: vi.fn(), syncStatus: vi.fn(), search: vi.fn(),
+  providers: vi.fn(), capacity: vi.fn(), storage: vi.fn(), listItems: vi.fn(), syncStatus: vi.fn(), search: vi.fn(),
   uploadSimple: vi.fn(), createUploadSession: vi.fn(), completeUploadSession: vi.fn(), setDefault: vi.fn(),
 }))
 vi.mock('../api', () => ({ filesApi: api }))
@@ -35,6 +35,20 @@ function item(providerId: string, path: string, size: number): FileItem {
   }
 }
 
+function storageSnapshot(providerId: string, overrides: Partial<StorageSnapshot> = {}): StorageSnapshot {
+  const provider = providerId === 'builtin' ? 'local' : providerId === 'account-b' ? 'google' : 'onedrive'
+  return {
+    providerId, provider, accountName: providerId,
+    measurementScope: provider === 'local' ? 'pim-server-account' : 'onedrive-drive-personal',
+    usedBytes: 3, quotaBytes: 10, remainingBytes: 7, reservedBytes: 0, allocatableBytes: 7,
+    objectCount: 1, objectQuota: 10, refreshedAt: new Date().toISOString(),
+    breakdown: { fileBytes: 3, noteBytes: 0, recycledBytes: 0, shareBytes: 0,
+      sharedBytes: 0, transferBytes: 0, legacyNoteBytes: 0, otherBytes: 0 },
+    state: 'connected', verificationIssue: null, overLimitBytes: 0,
+    driveBytes: null, trashBytes: null, quotaState: null, ...overrides,
+  }
+}
+
 async function openPage(ready = true) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } })
   render(<MemoryRouter><QueryClientProvider client={client}><FilesPage /></QueryClientProvider></MemoryRouter>)
@@ -51,14 +65,7 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     uploadEngine.clearFinished()
     stored = []
     api.providers.mockResolvedValue(accounts)
-    api.capacity.mockResolvedValue({
-      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 3, quotaBytes: 10,
-      quotaRemainingBytes: 7, objectCount: 1, objectQuota: 10, objectQuotaRemaining: 9,
-      refreshedAt: new Date().toISOString(), excludedScopes: [
-        'legacy-note-parts', 'unreceived-reservations', 'directory-and-database-metadata',
-        'server-share-copies', 'physical-volume-availability',
-      ],
-    })
+    api.storage.mockImplementation(async (providerId: string) => storageSnapshot(providerId))
     api.syncStatus.mockResolvedValue({ syncStatus: 'idle', syncedItemCount: 0 })
     api.listItems.mockImplementation(async ({ providerId, path, type }) => {
       const items = type === 'folder' ? [] : stored.filter((i) => i.providerId === providerId && i.path.slice(0, i.path.lastIndexOf('/')) === (path === '/' ? '' : path))
@@ -74,12 +81,11 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
 
   it('没有第三方云盘时可直接在内置存储上传', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
-    api.capacity.mockImplementation(async () => ({
-      providerId: 'builtin', measurementScope: 'managed-blob-objects',
-      usedBytes: stored.reduce((total, file) => total + (file.size ?? 0), 0), quotaBytes: 10,
-      quotaRemainingBytes: 10, objectCount: stored.length, objectQuota: 10,
-      objectQuotaRemaining: 10 - stored.length, refreshedAt: new Date().toISOString(), excludedScopes: [],
-    }))
+    api.storage.mockImplementation(async () => {
+      const usedBytes = stored.reduce((total, file) => total + (file.size ?? 0), 0)
+      return storageSnapshot('builtin', { usedBytes, remainingBytes: 10 - usedBytes,
+        allocatableBytes: 10 - usedBytes, objectCount: stored.length })
+    })
     await openPage()
     expect(screen.getByText('服务器持久化存储 · 无需连接云盘')).toBeTruthy()
     const file = new File(['本地附件'], 'note.txt', { type: 'text/plain' })
@@ -87,57 +93,82 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     await waitFor(() => expect(api.uploadSimple).toHaveBeenCalled())
     expect(api.uploadSimple.mock.calls.at(-1)?.[0]).toBe('builtin')
     await waitFor(() => expect(screen.getByText('note.txt')).toBeTruthy())
-    await waitFor(() => expect(api.capacity.mock.calls.length).toBeGreaterThan(1))
+    await waitFor(() => expect(api.storage.mock.calls.length).toBeGreaterThan(1))
     expect(await screen.findByText(`${file.size} B / 10 B`)).toBeTruthy()
   })
 
-  it('内置来源显示受限容量、超额值和明确的排除范围', async () => {
+  it('容量窗口先列出来源，进入明细后显示范围、互斥分类和超额', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
-    api.capacity.mockResolvedValue({
-      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 20 * 1024 ** 3 + 2, quotaBytes: 20 * 1024 ** 3,
-      quotaRemainingBytes: 0, objectCount: 2, objectQuota: 1, objectQuotaRemaining: 0,
-      refreshedAt: new Date().toISOString(), excludedScopes: [
-        'legacy-note-parts', 'unreceived-reservations', 'directory-and-database-metadata',
-        'server-share-copies', 'physical-volume-availability',
-      ],
-    })
+    api.storage.mockResolvedValue(storageSnapshot('builtin', {
+      usedBytes: 20 * 1024 ** 3 + 2, quotaBytes: 20 * 1024 ** 3, remainingBytes: 0,
+      reservedBytes: 1024, allocatableBytes: 0, objectCount: 2, objectQuota: 1, overLimitBytes: 2,
+      breakdown: { fileBytes: 0, noteBytes: 0, recycledBytes: 0, shareBytes: 0,
+        sharedBytes: 20 * 1024 ** 3 + 2, transferBytes: 0, legacyNoteBytes: 0, otherBytes: 0 },
+    }))
 
     await openPage()
 
-    expect(await screen.findByText('范围 managed-blob-objects')).toBeTruthy()
     expect(screen.getByText('20.00 GiB / 20.00 GiB')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByRole('button', { name: /内置存储/ })).toBeTruthy()
+    await userEvent.click(within(dialog).getByRole('button', { name: /内置存储/ }))
+    expect(within(dialog).getByText('PIM 服务器账号')).toBeTruthy()
     expect(screen.getByText('已超出 2 B')).toBeTruthy()
-    expect(screen.getByText('对象 2 / 1，剩余 0')).toBeTruthy()
-    expect(screen.getByText(/不含\s*旧 \.part 材料、未接收预留、目录\/数据库元数据、服务器分享副本、物理卷可用量/)).toBeTruthy()
-    expect(screen.getByRole('progressbar', { name: '内置存储容量使用比例' })).toBeTruthy()
+    await userEvent.click(within(dialog).getByText('分类明细'))
+    expect(within(dialog).getByText('共用对象')).toBeTruthy()
+    expect(within(dialog).getByText('对象数')).toBeTruthy()
+    expect(within(dialog).getByRole('progressbar', { name: '来源容量使用比例' })).toBeTruthy()
   })
 
   it('容量字段未知时保持未知且不绘制比例条', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
-    api.capacity.mockResolvedValue({
-      providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: null, quotaBytes: null,
-      quotaRemainingBytes: null, objectCount: null, objectQuota: null, objectQuotaRemaining: null,
-      refreshedAt: null, excludedScopes: [],
-    })
+    api.storage.mockResolvedValue(storageSnapshot('builtin', {
+      usedBytes: null, quotaBytes: null, remainingBytes: null, reservedBytes: null, allocatableBytes: null,
+      objectCount: null, objectQuota: null, refreshedAt: null, breakdown: null,
+    }))
 
     await openPage()
 
     expect(await screen.findByText('未知 / 未知')).toBeTruthy()
-    expect(screen.getByText('对象 未知 / 未知，剩余 未知')).toBeTruthy()
-    expect(screen.queryByRole('progressbar', { name: '内置存储容量使用比例' })).toBeNull()
-    expect(screen.getByText('剩余 未知')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
+    await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
+    expect(screen.getByText('剩余')).toBeTruthy()
+    expect(screen.getByRole('dialog').textContent).toContain('未知')
+    expect(screen.queryByRole('progressbar', { name: '来源容量使用比例' })).toBeNull()
+  })
+
+  it('内置存储取消账号额度后显示不限制且保留对象数量边界', async () => {
+    api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
+    api.storage.mockResolvedValue(storageSnapshot('builtin', {
+      usedBytes: 3_072, quotaBytes: null, remainingBytes: null, reservedBytes: 512,
+      allocatableBytes: null, objectCount: 12, objectQuota: 100_000,
+    }))
+
+    await openPage()
+
+    expect(screen.getByText('3.00 KiB / 不限制')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
+    await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText('剩余').parentElement?.textContent).toContain('不限制')
+    expect(within(dialog).getByText('可分配').parentElement?.textContent).toContain('不限制')
+    expect(within(dialog).getByText('对象数').parentElement?.textContent).toContain('100,000')
+    expect(within(dialog).queryByRole('progressbar', { name: '来源容量使用比例' })).toBeNull()
   })
 
   it('容量读取失败时目录仍然可浏览', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
-    api.capacity.mockRejectedValue(new Error('fixture: 容量暂时不可用'))
+    api.storage.mockRejectedValue(new Error('fixture: 容量暂时不可用'))
     const visible = item('builtin', '/readme.txt', 5)
     api.listItems.mockResolvedValue({ result: { items: [visible], totalCount: 1, totalPages: 1, page: 1, pageSize: 100 } })
 
     await openPage()
 
     expect(await screen.findByText('暂无已确认数据。')).toBeTruthy()
-    expect(await screen.findByText('fixture: 容量暂时不可用')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
+    await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
+    expect(await screen.findByText(/fixture: 容量暂时不可用/)).toBeTruthy()
     const fileList = screen.getByRole('region', { name: '文件列表，可拖放或粘贴文件上传' })
     expect(within(within(fileList).getByRole('table')).getByRole('button', { name: 'readme.txt' })).toBeTruthy()
     expect(api.listItems).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'builtin', path: '/' }))
@@ -146,23 +177,44 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
   it('手动刷新失败时保留上次成功的用量和时间', async () => {
     api.providers.mockResolvedValue([{ ...account('builtin', 'onedrive'), provider: 'local', accountName: '内置存储（服务器）', isDefault: true }])
     const refreshedAt = '2026-11-20T12:34:00.000Z'
-    api.capacity
+    api.storage
       .mockResolvedValueOnce({
-        providerId: 'builtin', measurementScope: 'managed-blob-objects', usedBytes: 2_048, quotaBytes: 10_240,
-        quotaRemainingBytes: 8_192, objectCount: 2, objectQuota: 10, objectQuotaRemaining: 8,
-        refreshedAt, excludedScopes: [],
+        ...storageSnapshot('builtin'), measurementScope: 'pim-server-account', usedBytes: 2_048, quotaBytes: 10_240,
+        remainingBytes: 8_192, reservedBytes: 0, allocatableBytes: 8_192, refreshedAt,
       })
-      .mockRejectedValueOnce(new Error('fixture: 刷新请求失败'))
+      .mockResolvedValueOnce(storageSnapshot('builtin', {
+        usedBytes: null, quotaBytes: null, remainingBytes: null, reservedBytes: null, allocatableBytes: null,
+        objectCount: null, objectQuota: null, refreshedAt: null, state: 'error',
+        verificationIssue: 'fixture: 刷新请求失败', breakdown: null,
+      }))
 
     await openPage()
-    expect(await screen.findByText('2.00 KiB / 10.00 KiB')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：内置存储（服务器）' }))
+    await userEvent.click(screen.getByRole('button', { name: /内置存储/ }))
+    expect(await screen.findByText('2.00 KiB')).toBeTruthy()
     const displayedAt = new Date(refreshedAt).toLocaleString('zh-CN')
 
     await userEvent.click(screen.getByRole('button', { name: '刷新' }))
 
     expect(await screen.findByText('fixture: 刷新请求失败')).toBeTruthy()
-    expect(screen.getByText('2.00 KiB / 10.00 KiB')).toBeTruthy()
-    expect(screen.getByText(`刷新于 ${displayedAt}`)).toBeTruthy()
+    expect(screen.getByText('2.00 KiB')).toBeTruthy()
+    expect(screen.getByText(displayedAt)).toBeTruthy()
+  })
+
+  it('存储空间窗口列出每个已连接来源，切换容量明细不切换文件浏览来源', async () => {
+    await openPage()
+
+    await userEvent.click(screen.getByRole('button', { name: '查看存储空间：account-a' }))
+    const dialog = screen.getByRole('dialog')
+    const oneDrive = within(dialog).getByRole('button', { name: /OneDrive · account-a/ })
+    const google = within(dialog).getByRole('button', { name: /Google Drive · account-b/ })
+    expect(oneDrive).toBeTruthy()
+    expect(google).toBeTruthy()
+
+    await userEvent.click(google)
+
+    expect(within(dialog).getByRole('heading', { name: 'Google Drive · account-b' })).toBeTruthy()
+    expect((screen.getByRole('combobox', { name: '选择网盘账号' }) as HTMLSelectElement).value).toBe('account-a')
   })
 
   it('默认云盘失效时保留选择，只有手动切换后才允许上传到内置盘', async () => {

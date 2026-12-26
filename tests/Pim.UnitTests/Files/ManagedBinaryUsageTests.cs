@@ -70,6 +70,70 @@ public sealed class ManagedBinaryUsageTests : IDisposable
     }
 
     [Fact]
+    public async Task PutAtAccountQuotaCountsItsTemporaryFileOnlyOnceAndRemovesRejectedBytes()
+    {
+        _options.MaxUserBytes = 4;
+        var collection = Guid.NewGuid();
+
+        await _store.PutAsync(_user, ManagedBinaryStore.Files, collection, new MemoryStream([1, 2, 3, 4]), 4);
+        var full = await _store.GetAccountUsageAsync(_user);
+        Assert.Equal(4, full.UsedBytes);
+        Assert.Equal(1, full.ObjectCount);
+
+        var rejected = await Assert.ThrowsAsync<DomainException>(() =>
+            _store.PutAsync(_user, ManagedBinaryStore.Files, collection, new MemoryStream([5]), 1));
+
+        Assert.Equal(41301, rejected.ErrorCode);
+        var after = await _store.GetAccountUsageAsync(_user);
+        Assert.Equal(4, after.UsedBytes);
+        Assert.Equal(1, after.ObjectCount);
+    }
+
+    [Fact]
+    public async Task RecheckingAnExistingUploadReservationDoesNotReserveItTwice()
+    {
+        _options.MaxUserBytes = 10;
+        var uploadId = Guid.NewGuid();
+        var statePath = Path.Combine(_store.AccountDirectory(_user), ManagedBinaryStore.Uploads,
+            uploadId.ToString("D"), "state.json");
+        var state = new LocalUploadState("root", "/", "upload.bin", DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds(), 8);
+
+        await _store.ReserveUploadAsync(_user, uploadId, 8,
+            () => WriteStateAsync(statePath, state), CancellationToken.None);
+        await _store.ReserveUploadAsync(_user, uploadId, 8,
+            () => WriteStateAsync(statePath, state), CancellationToken.None);
+
+        var usage = await _store.GetAccountUsageAsync(_user);
+        Assert.Equal(8, usage.ReservedBytes);
+        Assert.Equal(2, usage.AllocatableBytes);
+    }
+
+    [Fact]
+    public async Task QuotaChangeRejectsAChangedObjectCountEvenWhenByteUsageIsUnchanged()
+    {
+        var confirmed = await _store.GetAccountUsageAsync(_user);
+        var change = new StorageQuotaChange(Guid.NewGuid(), confirmed.Revision, confirmed.QuotaBytes,
+            confirmed.UsedBytes, confirmed.ReservedBytes, confirmed.ObjectCount, confirmed.ObjectQuota,
+            512, false, false);
+
+        await _store.PutAsync(_user, ManagedBinaryStore.Files, Guid.NewGuid(),
+            new MemoryStream(Array.Empty<byte>()), 0);
+
+        var conflict = await Assert.ThrowsAsync<DomainException>(() => _store.ManageQuotaAsync(
+            _user, Guid.NewGuid(), change.OperationId, change, _ => Task.CompletedTask));
+
+        Assert.Equal(40901, conflict.ErrorCode);
+        Assert.Equal(DefaultQuotaBytes, (await _store.GetAccountUsageAsync(_user)).QuotaBytes);
+    }
+
+    private static async Task WriteStateAsync(string path, LocalUploadState state)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await File.WriteAllTextAsync(path, System.Text.Json.JsonSerializer.Serialize(state,
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)));
+    }
+
+    [Fact]
     public async Task UsageIsIsolatedByAccount()
     {
         var other = Guid.NewGuid();

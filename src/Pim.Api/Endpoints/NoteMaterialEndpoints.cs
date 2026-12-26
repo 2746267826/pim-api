@@ -15,7 +15,8 @@ public static class NoteMaterialEndpoints
     public static IEndpointRouteBuilder MapNoteMaterialEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup("/api/v1/native-notes").RequireAuthorization().WithTags("Native notes");
-        group.MapGet("/upload-limits", (NoteMaterialUploadStore store) => Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(store.Limits)))
+        group.MapGet("/upload-limits", async (NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(await store.GetLimitsAsync(UserId(user), ct))))
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
             ICurrentUserService user, HttpContext context, ILoggerFactory loggerFactory, CancellationToken ct,

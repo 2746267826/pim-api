@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { createPortal } from 'react-dom'
-import { useQueryClient } from '@tanstack/react-query'
+import { useQueries, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronRight,
   Download,
@@ -20,6 +20,9 @@ import {
 } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { fetchBlob } from '@/api/client'
+import { useAuth } from '@/features/auth/auth-context'
+import { apiUrl } from '@/lib/apiBase'
+import { Dialog, DialogBody, DialogContent, DialogHeader } from '@/components/ui'
 import { filesApi } from '../api'
 import { FolderTree } from '../components/folder-tree'
 import { TransferPanel } from '../components/transfer-panel'
@@ -29,7 +32,8 @@ import {
   useFileItems,
   useFileMutations,
   useFileSearch,
-  useManagedCapacity,
+  filesKeys,
+  storageSnapshotQuery,
   useProviders,
   useSyncStatus,
   useTransferQueue,
@@ -39,9 +43,9 @@ import { formatBytes } from '../upload-chunk-plan'
 import { STORAGE_KEYS, getJSON, setJSON } from '@/lib/storage'
 import { notifySuccess, notifyError } from '@/lib/notify'
 import { useCachedBlobUrl } from '@/lib/object-url-cache'
-import { Button, Card, Chip, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
+import { Button, Card, Chip, EmptyState, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { cn } from '@/lib/utils'
-import { providerLabel, type FileItem } from '../types'
+import { providerLabel, type FileItem, type FileProvider, type StorageSnapshot } from '../types'
 
 interface BrowserMemory {
   path: string
@@ -57,6 +61,7 @@ const DEFAULT_MEMORY: BrowserMemory = { path: '/', sort: 'name', order: 'asc', v
 
 /** 文件页（02 §files：多网盘三栏浏览器，可在账号间切换） */
 export function FilesPage() {
+  const { user } = useAuth()
   const [memory, setMemory] = useState<BrowserMemory>(() => ({ ...DEFAULT_MEMORY, ...getJSON<Partial<BrowserMemory>>(STORAGE_KEYS.fileBrowserMemory, {}) }))
   const [q, setQ] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -122,7 +127,6 @@ export function FilesPage() {
   const total = isGlobalSearch ? (globalQuery.data?.totalCount ?? 0) : (folderQuery.data?.result.totalCount ?? 0)
 
   const syncStatus = useSyncStatus(providerId)
-  const managedCapacity = useManagedCapacity(providerId, provider?.provider === 'local')
   const mutations = useFileMutations()
 
   /* 持久化浏览器记忆 */
@@ -294,7 +298,12 @@ export function FilesPage() {
       {provider && !providerReady && <div role="alert" className="mx-3 mb-3 rounded-card border border-border bg-surface px-3 py-2 text-sm text-text-2">
         当前文件来源不可用。请重新连接，或手动选择内置存储；不会自动更换上传位置。
       </div>}
-      {provider?.provider === 'local' && providerReady && <ManagedCapacitySummary query={managedCapacity} />}
+      {accounts.length > 0 && <ProviderStorageSummary
+        providers={accounts}
+        currentProviderId={provider?.id}
+        server={new URL(apiUrl('/'), window.location.origin).href}
+        userId={user?.id ?? ''}
+      />}
 
       {/* 同步状态横幅（条件轮询） */}
       {syncStatus.data?.syncStatus === 'syncing' && (
@@ -573,14 +582,6 @@ export function FilesPage() {
   )
 }
 
-const CAPACITY_EXCLUSION_LABELS: Record<string, string> = {
-  'legacy-note-parts': '旧 .part 材料',
-  'unreceived-reservations': '未接收预留',
-  'directory-and-database-metadata': '目录/数据库元数据',
-  'server-share-copies': '服务器分享副本',
-  'physical-volume-availability': '物理卷可用量',
-}
-
 function capacityMetric(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value) || value < 0) return '未知'
   if (value < 1024) return `${value} B`
@@ -596,6 +597,19 @@ function capacityMetric(value: number | null | undefined): string {
   return `${scaled.toFixed(2)} ${units[unitIndex]}`
 }
 
+function capacityQuota(data: Pick<StorageSnapshot, 'provider' | 'usedBytes' | 'quotaBytes'>): string {
+  return data.provider === 'local' && data.usedBytes != null && data.quotaBytes == null
+    ? '不限制'
+    : capacityMetric(data.quotaBytes)
+}
+
+function capacityBalance(data: Pick<StorageSnapshot, 'provider' | 'usedBytes' | 'quotaBytes' | 'remainingBytes' | 'allocatableBytes' | 'verificationIssue'>, field: 'remainingBytes' | 'allocatableBytes'): string {
+  if (data.provider === 'local' && data.usedBytes != null && data.quotaBytes == null) {
+    return data.verificationIssue ? '待核对' : '不限制'
+  }
+  return capacityMetric(data[field])
+}
+
 function capacityCount(value: number | null | undefined): string {
   return value == null ? '未知' : new Intl.NumberFormat('zh-CN').format(value)
 }
@@ -605,74 +619,176 @@ function capacityPercent(used: number | null | undefined, quota: number | null |
   return Math.min(100, Math.max(0, (used / quota) * 100))
 }
 
-function ManagedCapacitySummary({ query }: { query: ReturnType<typeof useManagedCapacity> }) {
-  const data = query.data
-  const percent = capacityPercent(data?.usedBytes, data?.quotaBytes)
-  const overage = data?.usedBytes != null && data.quotaBytes != null && data.usedBytes > data.quotaBytes
-    ? data.usedBytes - data.quotaBytes
-    : null
-  const excludedScopes = data?.excludedScopes ?? []
+function ProviderStorageSummary({ providers, currentProviderId, server, userId }: {
+  providers: FileProvider[]
+  currentProviderId: string | undefined
+  server: string
+  userId: string
+}) {
+  const [open, setOpen] = useState(false)
+  const [detailProviderId, setDetailProviderId] = useState<string | null>(null)
+  const results = useQueries({
+    queries: providers.map((source) => ({
+      ...storageSnapshotQuery(source.id, server, userId),
+      enabled: userId.length > 0 && source.status === 'connected' && (open || source.id === currentProviderId),
+    })),
+  })
+  const currentIndex = providers.findIndex((source) => source.id === currentProviderId)
+  const currentProvider = currentIndex < 0 ? undefined : providers[currentIndex]
+  const currentQuery = currentIndex < 0 ? undefined : results[currentIndex]
+  const currentData = currentQuery?.data
+  const currentPercent = capacityPercent(currentData?.usedBytes, currentData?.quotaBytes)
+  const detailIndex = providers.findIndex((source) => source.id === detailProviderId)
+  const detailProvider = detailIndex < 0 ? undefined : providers[detailIndex]
+  const detailQuery = detailIndex < 0 ? undefined : results[detailIndex]
+
+  function setDialogOpen(nextOpen: boolean) {
+    setOpen(nextOpen)
+    setDetailProviderId(null)
+  }
 
   return (
-    <section aria-label="内置存储容量" className="mx-3 mb-3 rounded-card border border-border bg-surface px-3 py-2.5">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
-        <span className="font-medium text-text-1">已核实的托管对象用量</span>
-        {query.isLoading && <span className="text-text-3">正在读取…</span>}
-        {data && (
-          <span className="tnum text-text-2">
-            {capacityMetric(data.usedBytes)} / {capacityMetric(data.quotaBytes)}
-          </span>
-        )}
-        <Button
-          variant="ghost"
-          size="sm"
-          className="ml-auto"
-          loading={query.isFetching}
-          onClick={() => void query.refetch()}
-        >
-          <RefreshCw className="size-3.5" aria-hidden /> 刷新
-        </Button>
-      </div>
-
-      {query.isError && (
-        <InlineAlert tone="crit" title="容量读取失败" className="mt-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {!data && <span>暂无已确认数据。</span>}
-            <span>{query.error instanceof Error ? query.error.message : '无法取得当前容量快照'}</span>
-            <Button variant="ghost" size="sm" onClick={() => void query.refetch()}>重试</Button>
-          </div>
-        </InlineAlert>
-      )}
-
-      {data && (
-        <>
-          <div className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-text-3 sm:grid-cols-4">
-            <span>剩余 {capacityMetric(data.quotaRemainingBytes)}</span>
-            <span>对象 {capacityCount(data.objectCount)} / {capacityCount(data.objectQuota)}，剩余 {capacityCount(data.objectQuotaRemaining)}</span>
-            <span>刷新于 {data.refreshedAt ? new Date(data.refreshedAt).toLocaleString('zh-CN') : '未知'}</span>
-            <span>范围 {data.measurementScope || '未知'}</span>
-          </div>
-          {percent != null && (
-            <div
-              className="mt-2 h-1.5 overflow-hidden rounded-full bg-surface-2"
-              role="progressbar"
-              aria-label="内置存储容量使用比例"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={percent}
-            >
-              <div className={cn('h-full rounded-full', overage != null ? 'bg-crit' : 'bg-primary')} style={{ width: String(percent) + '%' }} />
+    <>
+      {currentProvider && (
+        <section aria-label="当前来源存储空间" className="mx-3 mb-3 rounded-card border border-border bg-surface px-3 py-2">
+          <button type="button" aria-haspopup="dialog"
+            aria-label={'查看存储空间：' + (currentProvider.accountName ?? providerLabel(currentProvider.provider))}
+            onClick={() => setDialogOpen(true)}
+            className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 text-left text-[13px] outline-none focus-visible:ring-2 focus-visible:ring-primary-ring">
+            <span className="font-medium text-text-1">存储空间</span>
+            <span className="min-w-0 flex-1 truncate text-text-3">
+              {providerLabel(currentProvider.provider)} · {currentProvider.accountName ?? '账号容量'}
+            </span>
+            <span className="tnum text-text-2">
+              {currentData ? capacityMetric(currentData.usedBytes) + ' / ' + capacityQuota(currentData) :
+                currentProvider.status !== 'connected' ? '授权不可用' : currentQuery?.isError ? '暂无已确认数据' : '正在读取…'}
+            </span>
+          </button>
+          {currentPercent != null && (
+            <div className="mt-1 h-1 overflow-hidden rounded-full bg-surface-2" aria-hidden="true">
+              <div className={cn('h-full', currentData?.overLimitBytes ? 'bg-crit' : 'bg-primary')} style={{ width: String(currentPercent) + '%' }} />
             </div>
           )}
-          {overage != null && <p className="mt-1 text-xs text-crit">已超出 {capacityMetric(overage)}</p>}
-          <p className="mt-2 text-xs text-text-3">
-            这是受限的 managed-blob-objects 统计，不代表完整服务器容量。当前不含{' '}
-            {excludedScopes.map((scope) => CAPACITY_EXCLUSION_LABELS[scope] ?? scope).join('、') || '未知范围'}。
-          </p>
-        </>
+        </section>
       )}
-    </section>
+
+      <Dialog open={open} onOpenChange={setDialogOpen}>
+        <DialogContent className="max-w-[620px]">
+          <DialogHeader title="存储空间" description="查看各文件来源的容量；切换明细不会改变当前浏览位置。" />
+          <DialogBody className="space-y-3">
+            {detailProviderId == null ? (
+              <div className="space-y-2">
+                {providers.map((source, index) => {
+                  const query = results[index]
+                  const data = query.data
+                  const usage = data ? capacityMetric(data.usedBytes) + ' / ' + capacityQuota(data) :
+                    source.status !== 'connected' ? '授权不可用' : query.isLoading ? '正在读取…' : '暂无已确认数据'
+                  return (
+                    <button key={source.id} type="button" onClick={() => setDetailProviderId(source.id)}
+                      className="flex w-full items-center gap-3 rounded-ctl border border-border bg-surface px-3 py-2 text-left outline-none hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary-ring">
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium text-text-1">
+                          {providerLabel(source.provider)} · {source.accountName ?? '账号容量'}
+                        </span>
+                        <span className="mt-0.5 block text-xs text-text-3">{usage}</span>
+                      </span>
+                      <ChevronRight className="size-4 shrink-0 text-text-4" aria-hidden />
+                    </button>
+                  )
+                })}
+              </div>
+            ) : detailProvider ? (
+              <>
+                <Button variant="ghost" size="sm" onClick={() => setDetailProviderId(null)}>
+                  <ChevronRight className="size-3.5 rotate-180" aria-hidden /> 所有来源
+                </Button>
+                <div className="rounded-ctl border border-border bg-surface px-3 py-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="min-w-0 flex-1 text-sm font-semibold text-text-1">
+                      {providerLabel(detailProvider.provider)} · {detailProvider.accountName ?? '账号容量'}
+                    </h3>
+                    <Button variant="ghost" size="sm" loading={detailQuery?.isFetching}
+                      disabled={detailProvider.status !== 'connected'} onClick={() => void detailQuery?.refetch()}>
+                      <RefreshCw className="size-3.5" aria-hidden /> 刷新
+                    </Button>
+                  </div>
+                  {detailQuery?.data ? (
+                    <StorageSnapshotDetails data={detailQuery.data} queryError={detailQuery.isError ? detailQuery.error : undefined} />
+                  ) : detailQuery?.isLoading ? (
+                    <p role="status" className="mt-3 text-sm text-text-3">正在读取容量…</p>
+                  ) : (
+                    <p role="status" className="mt-3 text-sm text-crit">
+                      暂无已确认数据。{detailQuery?.error instanceof Error ? detailQuery.error.message : '当前来源授权不可用。'}
+                    </p>
+                  )}
+                </div>
+              </>
+            ) : null}
+          </DialogBody>
+        </DialogContent>
+      </Dialog>
+    </>
   )
+}
+
+function StorageSnapshotDetails({ data, queryError }: { data: StorageSnapshot; queryError: unknown }) {
+  const percent = capacityPercent(data.usedBytes, data.quotaBytes)
+  return (
+    <div className="mt-3 space-y-2 text-sm">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span className="tnum font-semibold text-text-1">{capacityMetric(data.usedBytes)}</span>
+        <span className="text-text-3">已用 / {capacityQuota(data)} 总额</span>
+      </div>
+      {percent != null && (
+        <div className="h-2 overflow-hidden rounded-full bg-surface-2" role="progressbar"
+          aria-label="来源容量使用比例" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
+          <div className={cn('h-full', data.overLimitBytes ? 'bg-crit' : 'bg-primary')} style={{ width: String(percent) + '%' }} />
+        </div>
+      )}
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-text-3 sm:grid-cols-3">
+        <div><dt>剩余</dt><dd className="tnum text-text-2">{capacityBalance(data, 'remainingBytes')}</dd></div>
+        {data.reservedBytes != null && <div><dt>未收预留</dt><dd className="tnum text-text-2">{capacityMetric(data.reservedBytes)}</dd></div>}
+        {(data.allocatableBytes != null || data.provider === 'local' && data.quotaBytes == null) && <div><dt>可分配</dt><dd className="tnum text-text-2">{capacityBalance(data, 'allocatableBytes')}</dd></div>}
+        <div><dt>计量范围</dt><dd className="text-text-2">{storageScopeLabel(data.measurementScope)}</dd></div>
+        <div><dt>最后成功刷新</dt><dd className="text-text-2">{data.refreshedAt ? new Date(data.refreshedAt).toLocaleString('zh-CN') : '未知'}</dd></div>
+      </dl>
+      {data.driveBytes != null && <p className="text-xs text-text-3">Drive 用量 {capacityMetric(data.driveBytes)}</p>}
+      {data.trashBytes != null && <p className="text-xs text-text-3">回收站 {capacityMetric(data.trashBytes)}</p>}
+      {data.overLimitBytes != null && data.overLimitBytes > 0 &&
+        <p role="status" className="text-xs text-crit">已超出 {capacityMetric(data.overLimitBytes)}</p>}
+      {(data.verificationIssue || queryError) && (
+        <p role="status" className="text-xs text-warn">
+          {data.verificationIssue ?? (queryError instanceof Error ? queryError.message : '容量刷新失败，保留本机上次确认数据。')}
+        </p>
+      )}
+      {data.breakdown && (
+        <details className="border-t border-divider pt-2 text-xs text-text-3">
+          <summary className="cursor-pointer">分类明细</summary>
+          <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-3">
+            <div><dt>普通文件</dt><dd>{capacityMetric(data.breakdown.fileBytes)}</dd></div>
+            <div><dt>笔记材料</dt><dd>{capacityMetric(data.breakdown.noteBytes)}</dd></div>
+            <div><dt>回收内容</dt><dd>{capacityMetric(data.breakdown.recycledBytes)}</dd></div>
+            <div><dt>分享副本</dt><dd>{capacityMetric(data.breakdown.shareBytes)}</dd></div>
+            <div><dt>共用对象</dt><dd>{capacityMetric(data.breakdown.sharedBytes)}</dd></div>
+            <div><dt>传输暂存</dt><dd>{capacityMetric(data.breakdown.transferBytes)}</dd></div>
+            <div><dt>旧笔记材料</dt><dd>{capacityMetric(data.breakdown.legacyNoteBytes)}</dd></div>
+            <div><dt>其他</dt><dd>{capacityMetric(data.breakdown.otherBytes)}</dd></div>
+            <div><dt>对象数</dt><dd>{capacityCount(data.objectCount)} / {capacityCount(data.objectQuota)}</dd></div>
+          </dl>
+        </details>
+      )}
+    </div>
+  )
+}
+
+function storageScopeLabel(scope: string): string {
+  if (scope === 'pim-server-account') return 'PIM 服务器账号'
+  if (scope === 'google-account') return 'Google 账号'
+  if (scope === 'onedrive-drive-personal') return 'OneDrive 个人盘'
+  if (scope === 'onedrive-drive-business') return 'OneDrive 工作盘'
+  if (scope === 'onedrive-drive-documentLibrary') return 'SharePoint 文档库'
+  if (scope.startsWith('onedrive-drive-')) return 'OneDrive 盘（类型未知：' + scope.slice('onedrive-drive-'.length) + '）'
+  return scope || '未知'
 }
 
 /* ── 行 / 缩略图 / 排序头 ─────────────────────────────────── */

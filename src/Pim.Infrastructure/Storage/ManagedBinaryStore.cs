@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 using Pim.Core.Exceptions;
+using Pim.Infrastructure.Notes;
 
 namespace Pim.Infrastructure.Storage;
 
@@ -17,11 +18,13 @@ public sealed class ManagedBinaryOptions
 public sealed record ManagedBinaryObject(string Key, string Sha256, long SizeBytes);
 
 /// <summary>Bounded immutable bytes shared by file providers and managed note materials.</summary>
-public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> options)
+public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> options,
+    IOptions<NoteMaterialUploadOptions>? noteOptions = null, TimeProvider? clock = null)
 {
     public const string Files = "files";
     public const string NoteParts = "note-parts";
     public const string Uploads = "file-uploads";
+    public const string Shares = "share-copies";
     public static string UploadKey => new string('0', 64);
     private readonly ManagedBinaryOptions _options = options.Value;
 
@@ -34,7 +37,7 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
 
     public string ObjectPath(Guid userId, string scope, Guid collectionId, string key)
     {
-        if (scope is not (Files or NoteParts or Uploads) || collectionId == Guid.Empty || !Digest().IsMatch(key))
+        if (scope is not (Files or NoteParts or Uploads or Shares) || collectionId == Guid.Empty || !Digest().IsMatch(key))
             throw new DomainException(40001, "存储对象标识无效");
         var path = Path.Combine(AccountDirectory(userId), scope, collectionId.ToString("D"), key + ".blob");
         CheckPath(path); return path;
@@ -58,7 +61,8 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
             usedBytes = checked(usedBytes + info.Length);
             objectCount = checked(objectCount + 1);
         }
-        var quotaBytes = _options.MaxUserBytes;
+        // Keep the original blob-only API and its non-nullable byte limit compatible.
+        var quotaBytes = EffectiveQuota(await ReadQuotaAsync(userId, ct)) ?? long.MaxValue;
         var objectQuota = _options.MaxUserObjects;
         return new ManagedBinaryUsage(
             usedBytes,
@@ -77,14 +81,11 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
         _ = ObjectPath(userId, scope, collectionId, key ?? new string('0', 64));
         await using var lease = await LockAsync(userId, ct);
         var folder = Path.Combine(AccountDirectory(userId), scope, collectionId.ToString("D"));
-        Directory.CreateDirectory(folder);
         var temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
-        var objects = Objects(userId).Select(path => new FileInfo(path)).ToList();
-        var used = objects.Sum(item => item.Length);
-        var available = Math.Max(0, _options.MaxUserBytes - used);
         long length = 0;
         try
         {
+            Directory.CreateDirectory(folder);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             {
@@ -110,11 +111,17 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
             }
             else
             {
-                if (length > available || objects.Count >= _options.MaxUserObjects) throw new DomainException(41301, "内置存储容量或对象数量达到上限");
+                var inventory = await InventoryAsync(userId, null, ct);
+                if (inventory.ObjectCount >= _options.MaxUserObjects)
+                    throw new DomainException(41301, "内置存储对象数量达到上限");
+                var reserved = scope == NoteParts ? inventory.ReservedParts.GetValueOrDefault((collectionId, objectKey)) : 0;
+                await CheckAllocationAsync(userId, inventory, length - reserved, ct,
+                    temporaryBytes: length, reservationToConsume: reserved);
                 File.Move(temp, target);
             }
             return new(objectKey, digest, length);
         }
+        catch (IOException ex) when (IsDiskFull(ex)) { throw DiskFull(); }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
@@ -122,24 +129,39 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
     {
         var path = ObjectPath(userId, Uploads, uploadId, UploadKey);
         await using var lease = await LockAsync(userId, ct);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        if (!File.Exists(path) && Objects(userId).Take(_options.MaxUserObjects).Count() >= _options.MaxUserObjects)
-            throw new DomainException(41301, "内置存储对象数量达到上限");
-        await using var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        if (start > stream.Length) return stream.Length;
-        if (start < stream.Length)
+        try
         {
-            var overlap = checked((int)Math.Min(bytes.Length, stream.Length - start));
-            stream.Position = start; var old = new byte[overlap]; await stream.ReadExactlyAsync(old, ct);
-            if (!old.AsSpan().SequenceEqual(bytes.AsSpan(0, overlap))) throw new DomainException(40901, "已确认分片不能替换为不同内容");
-            if (overlap == bytes.Length) return stream.Length;
-            bytes = bytes[overlap..];
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var inventory = await InventoryAsync(userId, null, ct);
+            var existed = File.Exists(path);
+            if (!existed && inventory.ObjectCount >= _options.MaxUserObjects)
+                throw new DomainException(41301, "内置存储对象数量达到上限");
+            if (!existed && start > 0) return 0;
+            if (!existed)
+                await CheckAllocationAsync(userId, inventory, bytes.LongLength - inventory.UploadReservations.GetValueOrDefault(uploadId), ct);
+            await using var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            if (start > stream.Length) return stream.Length;
+            if (start < stream.Length)
+            {
+                var overlap = checked((int)Math.Min(bytes.Length, stream.Length - start));
+                stream.Position = start; var old = new byte[overlap]; await stream.ReadExactlyAsync(old, ct);
+                if (!old.AsSpan().SequenceEqual(bytes.AsSpan(0, overlap))) throw new DomainException(40901, "已确认分片不能替换为不同内容");
+                if (overlap == bytes.Length) return stream.Length;
+                bytes = bytes[overlap..];
+            }
+            if (existed)
+                await CheckAllocationAsync(userId, inventory, bytes.LongLength - inventory.UploadReservations.GetValueOrDefault(uploadId), ct);
+            stream.Position = stream.Length;
+            await stream.WriteAsync(bytes, ct);
+            await stream.FlushAsync(ct);
+            stream.Flush(true);
+            return stream.Length;
         }
-        var used = Objects(userId).Sum(file => new FileInfo(file).Length);
-        if (bytes.LongLength > _options.MaxUserBytes - used) throw new DomainException(41301, "内置存储空间不足，已收分片保留");
-        stream.Position = stream.Length; await stream.WriteAsync(bytes, ct); await stream.FlushAsync(ct); stream.Flush(true);
-        return stream.Length;
+        catch (IOException ex) when (IsDiskFull(ex)) { throw DiskFull(); }
     }
+
+    internal static bool IsDiskFull(IOException exception) => (exception.HResult & 0xffff) is 28 or 39 or 112;
+    internal static DomainException DiskFull() => new(50301, "服务器磁盘空间不足，已收材料保留，请联系管理员释放磁盘空间后重试");
 
     private IEnumerable<string> Objects(Guid userId) => Directory.EnumerateFiles(AccountDirectory(userId), "*.blob",
         new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false });
@@ -170,12 +192,16 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
             if (stream.Length != size || Convert.ToHexString(await SHA256.HashDataAsync(stream, ct)).ToLowerInvariant() != digest)
                 throw new DomainException(40001, "上传内容校验失败");
         }
-        if (File.Exists(target)) { await Verify(target); if (File.Exists(source)) File.Delete(source); }
-        else
+        try
         {
-            await Verify(source); Directory.CreateDirectory(Path.GetDirectoryName(target)!); File.Move(source, target);
+            if (File.Exists(target)) { await Verify(target); if (File.Exists(source)) File.Delete(source); }
+            else
+            {
+                await Verify(source); Directory.CreateDirectory(Path.GetDirectoryName(target)!); File.Move(source, target);
+            }
+            return new(digest, digest, size);
         }
-        return new(digest, digest, size);
+        catch (IOException ex) when (IsDiskFull(ex)) { throw DiskFull(); }
     }
 
     public async Task DeleteAsync(Guid userId, string scope, Guid collectionId, string key, CancellationToken ct = default)
@@ -195,12 +221,14 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
     {
         var root = AccountDirectory(userId);
         ct.ThrowIfCancellationRequested();
-        Directory.CreateDirectory(root);
+        try { Directory.CreateDirectory(root); }
+        catch (IOException error) when (IsDiskFull(error)) { throw DiskFull(); }
         CheckPath(Path.Combine(root, "binary.lock"));
         for (var attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             try { return new FileStream(Path.Combine(root, "binary.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when (IsDiskFull(error)) { throw DiskFull(); }
             catch (IOException) when (attempt < 200) { await Task.Delay(50, ct); }
             catch (IOException) { throw new DomainException(50301, "内置存储正在处理文件，请稍后重试"); }
         }

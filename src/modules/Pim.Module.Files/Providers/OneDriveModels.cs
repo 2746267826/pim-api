@@ -5,7 +5,8 @@ public sealed record OneDriveDeviceCodeStart(string DeviceCode, string UserCode,
 
 public sealed record OneDriveTokenResult(string AccessToken, string? RefreshToken, int ExpiresIn, string? Scope);
 
-public sealed record OneDriveDriveInfo(string DriveId, string DriveType, long? QuotaUsed, long? QuotaTotal);
+public sealed record OneDriveDriveInfo(string DriveId, string DriveType, long? QuotaUsed, long? QuotaTotal,
+    long? QuotaRemaining = null, long? QuotaDeleted = null, string? QuotaState = null);
 
 public sealed record OneDriveAccountInfo(string AccountId, string? DisplayName);
 

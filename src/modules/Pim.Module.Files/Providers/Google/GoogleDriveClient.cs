@@ -41,6 +41,8 @@ public sealed record GoogleTokenResult(string AccessToken, string? RefreshToken,
 /// <c>about.user.permissionId</c> 是该用户在 Drive 上的稳定身份，scope 也够用。
 /// </summary>
 public sealed record GoogleUserInfo(string Subject, string? DisplayName);
+public sealed record GoogleStorageInfo(long? UsedBytes, long? QuotaBytes, long? RemainingBytes,
+    long? DriveBytes = null, long? TrashBytes = null);
 
 /// <summary>Drive 文件资源（只取 PIM 需要的字段）。</summary>
 public sealed record GoogleDriveFile(
@@ -173,6 +175,23 @@ public sealed class GoogleDriveClient(IHttpClientFactory httpClientFactory)
             ReadString(user, "permissionId")
                 ?? throw new GoogleDriveException(200, null, null, "Google about.get 未返回 user.permissionId"),
             ReadString(user, "displayName") ?? ReadString(user, "emailAddress"));
+    }
+
+    public async Task<GoogleStorageInfo> GetAboutStorageAsync(string accessToken, CancellationToken ct = default)
+    {
+        var json = await GetJsonAsync(
+            $"{ApiBase}/about?fields=storageQuota(usage,limit,usageInDrive,usageInDriveTrash)", accessToken, ct);
+        if (!json.TryGetProperty("storageQuota", out var quota) || quota.ValueKind == JsonValueKind.Null)
+            return new(null, null, null);
+        if (quota.ValueKind != JsonValueKind.Object)
+            throw new GoogleDriveException(200, null, null, "Google storageQuota 格式无效");
+        var used = RemoteStorageUsage.ReadBytes(quota, "usage");
+        var total = RemoteStorageUsage.ReadBytes(quota, "limit");
+        var drive = RemoteStorageUsage.ReadBytes(quota, "usageInDrive");
+        var trash = RemoteStorageUsage.ReadBytes(quota, "usageInDriveTrash");
+        return new(used, total,
+            used is { } current && total is { } maximum ? Math.Max(0, maximum - current) : null,
+            drive, trash);
     }
 
     private async Task<GoogleTokenResult> PostTokenAsync(

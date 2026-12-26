@@ -88,6 +88,9 @@ public interface IFileProvider
     /// <summary>是否支持分享。</summary>
     bool SupportsSharing { get; }
 
+    /// <summary>直接读取来源容量，不打开文件会话或触发目录初始化。</summary>
+    IStorageUsageProvider? CreateStorageReader(FileProviderContext context);
+
     /// <summary>打开一个**账号作用域**会话。同一会话内的所有调用共享同一 access token。</summary>
     Task<IFileProviderSession> OpenSessionAsync(FileProviderContext context, CancellationToken ct = default);
 }
@@ -112,6 +115,7 @@ public interface IFileProviderSession
 
     /// <summary>增量变更流能力；不支持时为 null。</summary>
     IIncrementalChangeSource? Changes { get; }
+
 }
 
 /// <summary>打开会话所需的账号上下文；access token 由模块的令牌服务按账号提供。</summary>
