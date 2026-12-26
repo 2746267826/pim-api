@@ -1082,6 +1082,37 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Contains("\"recordings\":[", saved.InputJson);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CloneAllowsEditedPhotoDisplayWhenOriginalSourceIsPreserved(bool sourceHasOriginal)
+    {
+        var existingOriginal = PhotoBytes().Concat(new byte[] { 0x44 }).ToArray();
+        var source = sourceHasOriginal
+            ? WithPhotoOriginal(Fixture.Create(), existingOriginal)
+            : Fixture.Create();
+        var expectedOriginalBytes = sourceHasOriginal ? existingOriginal : source.Content[2];
+        var next = ReplacePhotoDisplay(CloneFixture(source), PhotoBytes().Concat(new byte[] { 0x55 }).ToArray());
+        var store = Store();
+        await UploadVersion(store, source);
+
+        var cloned = await store.CloneAsync(_user, source.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(source.Request.VersionId, next.Request));
+        Assert.Equal(next.Request.VersionId, cloned.VersionId);
+        await UploadAll(store, next);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+
+        var originalFile = Assert.Single(completed.Files.Where(file => file.Kind == "PhotoOriginal"));
+        using var originalBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, originalFile.Index, originalBytes);
+        Assert.Equal(expectedOriginalBytes, originalBytes.ToArray());
+        var displayFile = Assert.Single(completed.Files.Where(file => file.Kind == "Photo"));
+        using var displayBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, displayFile.Index, displayBytes);
+        Assert.Equal(PhotoBytes().Concat(new byte[] { 0x55 }), displayBytes.ToArray());
+    }
+
     [Fact]
     public async Task PhotoOriginalUploadMustMatchItsDeclaredImageSignature()
     {
@@ -2715,6 +2746,79 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
         content[0] = noteBytes;
         content[1] = markdownBytes;
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture ReplacePhotoDisplay(Fixture fixture, byte[] displayBytes)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var photo = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        var blockId = photo["id"]!.GetValue<string>();
+        var previousAssetId = photo["assetId"]!.GetValue<string>();
+        var previousMimeType = photo["mimeType"]!.GetValue<string>();
+        var previousExtension = previousMimeType switch
+        {
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => throw new InvalidOperationException("Unsupported photo MIME type in fixture"),
+        };
+        var previousSha256 = photo["sha256"]!.GetValue<string>();
+        var previousPhotoPath = PhotoPath(fixture);
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var photoIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Photo").index;
+        var originalPhotoBytes = fixture.Content[photoIndex].ToArray();
+        var hasOriginal = photo.ContainsKey("originalAssetId");
+        if (!hasOriginal)
+        {
+            photo["originalAssetId"] = previousAssetId;
+            photo["originalMimeType"] = previousMimeType;
+            photo["originalSha256"] = previousSha256;
+            files.Add(new JsonObject
+            {
+                ["path"] = $"originals/{previousAssetId}.{previousExtension}",
+                ["kind"] = "PhotoOriginal",
+                ["sha256"] = previousSha256,
+                ["sizeBytes"] = originalPhotoBytes.LongLength,
+                ["blockId"] = blockId,
+            });
+        }
+
+        var nextAssetId = Guid.NewGuid().ToString("D");
+        var nextPhotoPath = $"assets/{nextAssetId}.png";
+        photo["assetId"] = nextAssetId;
+        photo["mimeType"] = "image/png";
+        photo["sha256"] = Hash(displayBytes);
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        files[photoIndex]!["path"] = nextPhotoPath;
+        files[photoIndex]!["sha256"] = Hash(displayBytes);
+        files[photoIndex]!["sizeBytes"] = displayBytes.LongLength;
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        var markdownBytes = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(fixture.Content[markdownIndex])
+            .Replace(previousPhotoPath, nextPhotoPath, StringComparison.Ordinal));
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        files[markdownIndex]!["sha256"] = Hash(markdownBytes);
+        files[markdownIndex]!["sizeBytes"] = markdownBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[markdownIndex] = markdownBytes;
+        content[photoIndex] = displayBytes.ToArray();
+        if (!hasOriginal) content.Add(originalPhotoBytes);
         return fixture with
         {
             Request = fixture.Request with

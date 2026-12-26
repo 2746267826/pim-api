@@ -175,6 +175,20 @@ public sealed class NoteMaterialManifestValidatorTests
             file.Sha256 == original.OriginalSha256 && file.BlockId == original.BlockId.ToString("D"));
     }
 
+    [Theory]
+    [InlineData(79)]
+    [InlineData(2049)]
+    public void RejectsPhotoDisplayWidthOutsideTheSupportedRange(int displayWidth)
+    {
+        var request = BuildPhotoRequest(new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(),
+            new string('a', 64), DisplayWidth: displayWidth));
+
+        var error = Assert.Throws<DomainException>(() => NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("照片显示宽度无效", error.Message);
+    }
+
     [Fact]
     public void AcceptsCopiedPhotoBlocksThatShareOnePhotoAndOriginalFile()
     {

@@ -173,6 +173,32 @@ describe('D04 ink document', () => {
     ])
   })
 
+  it('erases the visible edge of pressure-wide strokes in partial and whole modes', () => {
+    const pressuredInk = parseInkDocument({
+      width: 320,
+      height: 240,
+      strokeIds: [STROKE_1],
+      strokes: [{
+        width: 10,
+        color: RED_COLOR,
+        pressureEnabled: true,
+        points: [
+          { x: 40, y: 100, pressure: 1 },
+          { x: 280, y: 100, pressure: 1 },
+        ],
+      }],
+    })
+    const eraserPoint = [{ x: 160, y: 118, pressure: 1 }]
+
+    const partial = eraseInk(pressuredInk, 'partial', eraserPoint)
+    expect(partial.changed).toBe(true)
+    expect(partial.ink.strokes).toHaveLength(2)
+
+    const whole = eraseInk(pressuredInk, 'whole', eraserPoint)
+    expect(whole.changed).toBe(true)
+    expect(whole.ink.strokes).toHaveLength(0)
+  })
+
   it('retains style extensions when an existing stroke changes color and width', () => {
     const ink = styleDocument()
     const next = replaceInkStrokes(

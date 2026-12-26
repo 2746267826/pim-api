@@ -2,12 +2,23 @@ import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, ty
 import { Check, Crop, Pencil, X } from 'lucide-react'
 import { Button, InlineAlert } from '@/components/ui'
 import type { SupportedPhotoMime } from './material-model'
+import {
+  createNativeNoteDiagnosticCorrelationId,
+  type NativeNoteDiagnosticOutcome,
+} from './native-note-diagnostics'
 
 interface PhotoImageEditorProps {
   bytes: Uint8Array
   mimeType: SupportedPhotoMime
   onCancel: () => void
   onSave: (bytes: Uint8Array, mimeType: SupportedPhotoMime) => void
+  onDiagnostic?: (event: {
+    stage: string
+    outcome: NativeNoteDiagnosticOutcome
+    attempt: number
+    correlationId: string
+    error?: string
+  }) => void
 }
 
 interface CropRect {
@@ -31,7 +42,7 @@ type ActiveDrag =
 const MIN_CROP_SIZE = 32
 const MAX_PHOTO_BYTES = 32 * 1024 * 1024
 
-export function PhotoImageEditor({ bytes, mimeType, onCancel, onSave }: PhotoImageEditorProps) {
+export function PhotoImageEditor({ bytes, mimeType, onCancel, onSave, onDiagnostic }: PhotoImageEditorProps) {
   const [sourceUrl, setSourceUrl] = useState('')
   const [imageSize, setImageSize] = useState({ width: 0, height: 0 })
   const [crop, setCrop] = useState<CropRect | null>(null)
@@ -42,6 +53,8 @@ export function PhotoImageEditor({ bytes, mimeType, onCancel, onSave }: PhotoIma
   const overlayRef = useRef<SVGSVGElement | null>(null)
   const dragRef = useRef<ActiveDrag | null>(null)
   const marksRef = useRef<PhotoMark[]>([])
+  const diagnosticAttemptRef = useRef(0)
+  const diagnosticCorrelationIdRef = useRef<string | null>(null)
 
   useEffect(() => {
     const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }))
@@ -129,15 +142,20 @@ export function PhotoImageEditor({ bytes, mimeType, onCancel, onSave }: PhotoIma
     if (!sourceUrl || !crop || saving) return
     setSaving(true)
     setError('')
+    let stage = 'source-decode'
+    const attempt = diagnosticAttemptRef.current + 1
+    diagnosticAttemptRef.current = attempt
     try {
       const image = new Image()
       image.src = sourceUrl
       await image.decode()
+      stage = 'canvas-prepare'
       const canvas = document.createElement('canvas')
       canvas.width = Math.max(1, Math.round(crop.width))
       canvas.height = Math.max(1, Math.round(crop.height))
       const context = canvas.getContext('2d')
       if (!context) throw new Error('浏览器无法创建照片编辑画布')
+      stage = 'photo-render'
       context.drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, canvas.width, canvas.height)
       context.strokeStyle = '#e11d48'
       context.fillStyle = '#e11d48'
@@ -163,18 +181,39 @@ export function PhotoImageEditor({ bytes, mimeType, onCancel, onSave }: PhotoIma
         }
       }
       context.restore()
+      stage = 'photo-encode'
       const output = await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((result) => result ? resolve(result) : reject(new Error('照片编辑结果生成失败')), mimeType,
           mimeType === 'image/png' ? undefined : 0.92)
       })
+      stage = 'output-validate'
       if (!output.size || output.size > MAX_PHOTO_BYTES) throw new Error('编辑后的照片为空或超过 32 MiB')
       const outputMime = output.type as SupportedPhotoMime
       if (outputMime !== 'image/jpeg' && outputMime !== 'image/png' && outputMime !== 'image/webp') {
         throw new Error('浏览器生成了不支持的照片格式')
       }
+      stage = 'material-publish'
       onSave(new Uint8Array(await output.arrayBuffer()), outputMime)
+      if (diagnosticCorrelationIdRef.current) {
+        onDiagnostic?.({
+          stage: 'retry-complete',
+          outcome: 'retry-succeeded',
+          attempt,
+          correlationId: diagnosticCorrelationIdRef.current,
+        })
+        diagnosticCorrelationIdRef.current = null
+      }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '照片编辑失败，原图保持不变。')
+      const reason = failure instanceof Error ? failure.message : '照片编辑失败，原图保持不变。'
+      diagnosticCorrelationIdRef.current ??= createNativeNoteDiagnosticCorrelationId()
+      onDiagnostic?.({
+        stage,
+        outcome: 'failed',
+        attempt,
+        correlationId: diagnosticCorrelationIdRef.current,
+        error: reason,
+      })
+      setError(reason)
     } finally {
       setSaving(false)
     }

@@ -52,6 +52,7 @@ export interface ExistingInkInput {
   recoveryError?: string
   recoveryStage?: 'original' | 'preview'
   recoveryReadOnly?: boolean
+  previewNeedsSync?: boolean
   source?: Record<string, unknown>
 }
 
@@ -292,6 +293,9 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
         block.originalBytes !== undefined || block.originalSha256 !== undefined
       if (hasOriginal && (!block.originalAssetId || !block.originalMimeType || !block.originalBytes?.length)) {
         throw new Error('照片原图信息不完整，未创建新版本')
+      }
+      if (block.originalBytes && block.originalBytes.length > 32 * 1024 * 1024) {
+        throw new Error('照片原图不能超过 32 MiB')
       }
       const originalExtension = block.originalMimeType ? photoExtensions[block.originalMimeType] : undefined
       if (block.originalMimeType && !originalExtension) throw new Error('照片原图格式不受支持')
@@ -959,6 +963,7 @@ export async function hydrateInkMaterialBlock(
       bytes: rebuiltPreview,
       previewSha256: await sha256Hex(rebuiltPreview),
       rawInkJson,
+      previewNeedsSync: true,
       recoveryError: undefined,
       recoveryStage: undefined,
       recoveryReadOnly: false,

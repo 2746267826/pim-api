@@ -3542,6 +3542,15 @@ describe('NativeNotesPage', () => {
     expect(loadNoteDraft(scope)).toMatchObject({ status: 'ok', draft: { title: '保存成功后清理本机草稿' } })
     resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
     await waitFor(() => expect(loadNoteDraft(scope)).toEqual({ status: 'none' }))
+
+    await userEvent.type(screen.getByLabelText('笔记标题'), '再次编辑')
+    const nextUnload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(nextUnload)
+    expect(nextUnload.defaultPrevented).toBe(true)
+    expect(loadNoteDraft(scope)).toMatchObject({
+      status: 'ok',
+      draft: { title: '保存成功后清理本机草稿再次编辑' },
+    })
   })
 
   it('keeps editing enabled and preserves changes made while upload is pending', async () => {
@@ -3559,12 +3568,42 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
     expect(title.disabled).toBe(false)
+    const body = await screen.findByLabelText('笔记正文')
+    expect(body.getAttribute('contenteditable')).toBe('true')
+    body.focus()
+    await userEvent.keyboard('上传期间正文继续编辑')
     await userEvent.clear(title)
     await userEvent.type(title, '上传期间继续编辑')
+    const scope = {
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }
+    const unload = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(unload)
+    expect(unload.defaultPrevented).toBe(true)
+    await waitFor(() => expect(loadNoteDraft(scope)).toMatchObject({
+      status: 'ok',
+      draft: {
+        title: '上传期间继续编辑',
+        blocks: expect.arrayContaining([
+          expect.objectContaining({ kind: 'markdown', text: expect.stringContaining('上传期间正文继续编辑') }),
+        ]),
+      },
+    }))
+
     resolveComplete(completeMaterialUpload(nativeApi.complete.mock.calls[0]![0] as string))
 
     await waitFor(() => expect(screen.getByText('本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')).toBeTruthy())
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('上传期间继续编辑')
+    expect(body.textContent).toContain('上传期间正文继续编辑')
+    expect(loadNoteDraft(scope)).toMatchObject({
+      status: 'ok',
+      draft: {
+        title: '上传期间继续编辑',
+        baseVersionId: versionId,
+      },
+    })
     expect((screen.getAllByRole('button', { name: '保存笔记' })[0]! as HTMLButtonElement).disabled).toBe(false)
   })
 

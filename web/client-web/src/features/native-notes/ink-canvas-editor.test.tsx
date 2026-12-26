@@ -555,6 +555,70 @@ describe('InkCanvasEditor', () => {
     expect(ink.strokeStyles).toEqual([{ color: BLUE, width: 1.8, platformStyle: { keep: 'blue' } }])
   })
 
+  it('shows the eraser radius while the pointer hovers and clears it on leave', async () => {
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} />)
+    const canvas = screen.getByTestId('ink-canvas')
+    await userEvent.click(screen.getByRole('button', { name: '橡皮' }))
+
+    fireEvent.pointerMove(canvas, {
+      pointerId: 90, pointerType: 'mouse', isPrimary: true, buttons: 0, clientX: 74, clientY: 86,
+    })
+    expect(canvas.querySelector('circle[stroke-dasharray="4 3"]')?.getAttribute('cx')).toBe('74')
+    expect(canvas.querySelector('circle[stroke-dasharray="4 3"]')?.getAttribute('cy')).toBe('86')
+
+    fireEvent.pointerLeave(canvas)
+    expect(canvas.querySelector('circle[stroke-dasharray="4 3"]')).toBeNull()
+  })
+
+  it('exposes move, zoom, actual-size and fit controls for the canvas view', async () => {
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} />)
+    const canvas = screen.getByTestId('ink-canvas')
+
+    await userEvent.click(screen.getByRole('button', { name: '缩小手写卡片' }))
+    expect(canvas.getAttribute('viewBox')).toBe('32 24 256 192')
+    await userEvent.click(screen.getByRole('button', { name: '放大手写卡片' }))
+    expect(canvas.getAttribute('viewBox')).toBe('0 0 320 240')
+    await userEvent.click(screen.getByRole('button', { name: '手写卡片 100%' }))
+    expect(canvas.getAttribute('viewBox')).toBe('0 0 320 240')
+
+    await userEvent.click(screen.getByRole('button', { name: '移动手写卡片' }))
+    fireEvent.pointerDown(canvas, {
+      pointerId: 91, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1, clientX: 100, clientY: 100,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 91, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 1, clientX: 70, clientY: 80,
+    })
+    fireEvent.pointerUp(canvas, { pointerId: 91, pointerType: 'mouse', isPrimary: true, button: 0, buttons: 0 })
+    expect(canvas.getAttribute('viewBox')).toBe('30 20 320 240')
+
+    await userEvent.click(screen.getByRole('button', { name: '适宽显示手写卡片' }))
+    expect(canvas.getAttribute('viewBox')).toBe('0 0 320 240')
+  })
+
+  it('keeps touch navigation available from the move tool when finger writing is enabled', async () => {
+    localStorage.setItem(FINGER_WRITING_KEY, 'true')
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} />)
+    const canvas = screen.getByTestId('ink-canvas')
+    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+      x: 0, y: 0, left: 0, top: 0, right: 320, bottom: 240, width: 320, height: 240,
+      toJSON: () => ({}),
+    } as DOMRect)
+
+    await userEvent.click(screen.getByRole('button', { name: '移动手写卡片' }))
+    fireEvent.pointerDown(canvas, {
+      pointerId: 92, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 160, clientY: 120,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 92, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 120, clientY: 100,
+    })
+    fireEvent.pointerUp(canvas, {
+      pointerId: 92, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0, clientX: 120, clientY: 100,
+    })
+
+    expect(canvas.getAttribute('viewBox')).toBe('-40 -20 320 240')
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(0)
+  })
+
   it('applies the first partial erase hit on pointer down/up without movement and restores style fields with undo', async () => {
     stubPngCanvas()
     localStorage.setItem(FINGER_WRITING_KEY, 'true')

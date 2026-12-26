@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { Check, Eraser, PenLine, Undo2, X } from 'lucide-react'
+import { Check, Eraser, Move, PenLine, Undo2, ZoomIn, ZoomOut, X } from 'lucide-react'
 import { Button, Card, InlineAlert } from '@/components/ui'
 import { STORAGE_KEYS, getJSON, setJSON } from '@/lib/storage'
 import {
@@ -20,6 +20,7 @@ import {
   THIN_WIDTH,
   createStrokeId,
   eraseInk,
+  inkStrokeRadius,
   parseInkDocument,
   replaceInkStrokes,
   type InkDocument,
@@ -51,7 +52,7 @@ interface ViewBox {
   height: number
 }
 
-type InkTool = 'brush' | 'eraser'
+type InkTool = 'brush' | 'eraser' | 'move'
 
 type ActiveGesture =
   | {
@@ -267,6 +268,44 @@ export function InkCanvasEditor({
     setViewBox(next)
   }
 
+  function zoomView(multiplier: number) {
+    const current = viewBoxRef.current
+    const nextWidth = clamp(
+      current.width / multiplier,
+      Math.min(MIN_ZOOM_WIDTH, inkRef.current.width),
+      inkRef.current.width * MAX_ZOOM_MULTIPLE,
+    )
+    const scale = nextWidth / current.width
+    const nextHeight = current.height * scale
+    const centerX = current.x + current.width / 2
+    const centerY = current.y + current.height / 2
+    applyViewBox({
+      x: centerX - nextWidth / 2,
+      y: centerY - nextHeight / 2,
+      width: nextWidth,
+      height: nextHeight,
+    })
+  }
+
+  function showActualSize() {
+    const current = viewBoxRef.current
+    const bounds = svgRef.current?.getBoundingClientRect()
+    const nextWidth = clamp(
+      bounds?.width || inkRef.current.width,
+      Math.min(MIN_ZOOM_WIDTH, inkRef.current.width),
+      inkRef.current.width * MAX_ZOOM_MULTIPLE,
+    )
+    const nextHeight = nextWidth * inkRef.current.height / inkRef.current.width
+    const centerX = current.x + current.width / 2
+    const centerY = current.y + current.height / 2
+    applyViewBox({
+      x: centerX - nextWidth / 2,
+      y: centerY - nextHeight / 2,
+      width: nextWidth,
+      height: nextHeight,
+    })
+  }
+
   function recordUndo(previous: InkDocument) {
     if (!editedRef.current) {
       editedRef.current = true
@@ -342,6 +381,7 @@ export function InkCanvasEditor({
   }
 
   function beginPan(event: ReactPointerEvent<SVGSVGElement>) {
+    setEraserPoint(null)
     const bounds = event.currentTarget.getBoundingClientRect()
     gestureRef.current = {
       kind: 'pan',
@@ -382,6 +422,7 @@ export function InkCanvasEditor({
       event.currentTarget.setPointerCapture?.(event.pointerId)
       touchPointsRef.current.set(event.pointerId, { clientX: event.clientX, clientY: event.clientY })
       const active = gestureRef.current
+      setEraserPoint(null)
       if ((active?.kind === 'draw' && active.pointerType === 'pen') ||
         (active?.kind === 'erase' && active.pointerType === 'pen')) return
       if (active?.kind === 'touchNavigation') {
@@ -395,13 +436,13 @@ export function InkCanvasEditor({
         return
       }
       if (active) return
-      if (fingerWritingRef.current) {
+      if (tool === 'move' || !fingerWritingRef.current) {
+        startTouchNavigation()
+      } else {
         setBrushPanelOpen(false)
         setEraserPanelOpen(false)
         if (tool === 'eraser') beginErase(event)
         else beginDraw(event)
-      } else {
-        startTouchNavigation()
       }
       return
     }
@@ -428,6 +469,7 @@ export function InkCanvasEditor({
     event.preventDefault()
     event.currentTarget.setPointerCapture?.(event.pointerId)
     if (tool === 'eraser') beginErase(event)
+    else if (tool === 'move') beginPan(event)
     else beginDraw(event)
   }
 
@@ -436,6 +478,14 @@ export function InkCanvasEditor({
       touchPointsRef.current.set(event.pointerId, { clientX: event.clientX, clientY: event.clientY })
     }
     const gesture = gestureRef.current
+    if (!gesture) {
+      if (tool === 'eraser' && event.pointerType !== 'touch') {
+        setEraserPoint(pointerPoint(event))
+      } else if (event.pointerType === 'touch') {
+        setEraserPoint(null)
+      }
+      return
+    }
     if (gesture?.kind === 'touchNavigation') {
       if (event.pointerType === 'touch' && gesture.pointerIds.includes(event.pointerId)) {
         event.preventDefault()
@@ -510,7 +560,9 @@ export function InkCanvasEditor({
     gestureRef.current = null
     setGestureActive(false)
     setActivePoints([])
-    setEraserPoint(null)
+    setEraserPoint(gesture.kind === 'erase' && gesture.pointerType !== 'touch'
+      ? gesture.points.at(-1) ?? null
+      : null)
     if (gesture.kind === 'draw' || gesture.kind === 'erase') {
       pendingChangeRef.current?.(false)
     }
@@ -778,6 +830,7 @@ export function InkCanvasEditor({
           aria-expanded={brushPanelOpen}
           onClick={() => {
             setTool('brush')
+            setEraserPoint(null)
             setBrushPanelOpen((open) => !open)
             setEraserPanelOpen(false)
           }}
@@ -849,6 +902,7 @@ export function InkCanvasEditor({
           aria-expanded={eraserPanelOpen}
           onClick={() => {
             setTool('eraser')
+            setEraserPoint(null)
             setEraserPanelOpen((open) => !open)
             setBrushPanelOpen(false)
           }}
@@ -922,6 +976,9 @@ export function InkCanvasEditor({
       style={{ pointerEvents: disabled ? 'none' : undefined, cursor: 'crosshair' }}
       onPointerDown={beginGesture}
       onPointerMove={continueGesture}
+      onPointerLeave={() => {
+        if (gestureRef.current?.kind !== 'erase') setEraserPoint(null)
+      }}
       onPointerUp={handleSvgPointerUp}
       onPointerCancel={handleSvgPointerCancel}
       onLostPointerCapture={handleSvgPointerLostCapture}
@@ -959,15 +1016,24 @@ export function InkCanvasEditor({
       <span>{ink.strokes.length} 笔</span>
       <span aria-hidden>·</span>
       <span>中键拖动平移，滚轮缩放</span>
-      <Button
-        size="sm"
-        variant="ghost"
-        className="ml-auto"
-        disabled={viewBox.x === 0 && viewBox.y === 0 && viewBox.width === ink.width && viewBox.height === ink.height}
-        onClick={() => applyViewBox({ x: 0, y: 0, width: ink.width, height: ink.height })}
-      >
-        复位视图
-      </Button>
+      <div className="ml-auto flex flex-wrap items-center gap-1" role="toolbar" aria-label="手写卡片查看工具">
+        <Button size="sm" variant={tool === 'move' ? 'secondary' : 'ghost'}
+          aria-pressed={tool === 'move'} aria-label="移动手写卡片" disabled={!activeSession || saving || gestureActive}
+          onClick={() => { setTool('move'); setEraserPoint(null); setBrushPanelOpen(false); setEraserPanelOpen(false) }}>
+          <Move className="size-4" aria-hidden />移动
+        </Button>
+        <Button size="sm" variant="ghost" aria-label="缩小手写卡片"
+          disabled={!activeSession || saving || gestureActive}
+          onClick={() => zoomView(1.25)}><ZoomOut className="size-4" aria-hidden />缩小</Button>
+        <Button size="sm" variant="ghost" aria-label="放大手写卡片"
+          disabled={!activeSession || saving || gestureActive}
+          onClick={() => zoomView(0.8)}><ZoomIn className="size-4" aria-hidden />放大</Button>
+        <Button size="sm" variant="ghost" aria-label="手写卡片 100%"
+          disabled={!activeSession || saving || gestureActive} onClick={showActualSize}>100%</Button>
+        <Button size="sm" variant="ghost" aria-label="适宽显示手写卡片"
+          disabled={!activeSession || saving || gestureActive}
+          onClick={() => applyViewBox({ x: 0, y: 0, width: ink.width, height: ink.height })}>适宽</Button>
+      </div>
     </div>
 
     {parsed.error && <InlineAlert tone="crit" title="手写数据无法安全编辑">{parsed.error}</InlineAlert>}
@@ -995,13 +1061,13 @@ export function InkStrokeView({ stroke, strokeId }: { stroke: InkStroke; strokeI
   if (stroke.points.length === 1) {
     if (stroke.pressureEnabled) return <circle
       data-stroke-id={strokeId} cx={first.x} cy={first.y}
-      r={strokeRadius(stroke, first.pressure)} fill={stroke.color}
+      r={inkStrokeRadius(stroke, first.pressure)} fill={stroke.color}
     />
     return <circle
       data-stroke-id={strokeId}
       cx={first.x}
       cy={first.y}
-      r={stroke.width / 2}
+      r={inkStrokeRadius(stroke, first.pressure)}
       fill={stroke.color}
     />
   }
@@ -1023,23 +1089,19 @@ export function InkStrokeView({ stroke, strokeId }: { stroke: InkStroke; strokeI
       const dx = point.x - previous.x
       const dy = point.y - previous.y
       const distance = Math.hypot(dx, dy)
-      if (!distance) return <circle key={index} cx={point.x} cy={point.y} r={strokeRadius(stroke, point.pressure)} />
+      if (!distance) return <circle key={index} cx={point.x} cy={point.y} r={inkStrokeRadius(stroke, point.pressure)} />
       const nx = -dy / distance
       const ny = dx / distance
-      const firstRadius = strokeRadius(stroke, previous.pressure)
-      const secondRadius = strokeRadius(stroke, point.pressure)
+      const firstRadius = inkStrokeRadius(stroke, previous.pressure)
+      const secondRadius = inkStrokeRadius(stroke, point.pressure)
       const outline = 'M ' + (previous.x + nx * firstRadius) + ' ' + (previous.y + ny * firstRadius) +
         ' L ' + (point.x + nx * secondRadius) + ' ' + (point.y + ny * secondRadius) +
         ' L ' + (point.x - nx * secondRadius) + ' ' + (point.y - ny * secondRadius) +
         ' L ' + (previous.x - nx * firstRadius) + ' ' + (previous.y - ny * firstRadius) + ' Z'
       return <path key={index} d={outline} />
     })}
-    {stroke.points.map((point, index) => <circle key={'cap-' + index} cx={point.x} cy={point.y} r={strokeRadius(stroke, point.pressure)} />)}
+    {stroke.points.map((point, index) => <circle key={'cap-' + index} cx={point.x} cy={point.y} r={inkStrokeRadius(stroke, point.pressure)} />)}
   </g>
-}
-
-function strokeRadius(stroke: InkStroke, pressure: number) {
-  return stroke.width * (0.4 + 1.2 * clamp(pressure, 0, 1)) / 2
 }
 
 function parseInk(value?: Record<string, unknown>): { ink: InkDocument; error: string } {
@@ -1070,7 +1132,7 @@ function readFingerWriting(): boolean {
 }
 
 function maximumStrokeRadius(stroke: InkStroke) {
-  return stroke.pressureEnabled ? stroke.width * 0.8 : stroke.width / 2
+  return inkStrokeRadius(stroke, 1)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

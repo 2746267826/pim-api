@@ -10,6 +10,7 @@ import {
 } from 'react'
 import {
   EditorContent,
+  NodeViewContent,
   NodeViewWrapper,
   ReactNodeViewRenderer,
   useEditor,
@@ -70,6 +71,10 @@ import {
   type MaterialDraftBlock,
   type SupportedPhotoMime,
 } from './material-model'
+import {
+  createNativeNoteDiagnosticCorrelationId,
+  recordNativeNoteDiagnostic,
+} from './native-note-diagnostics'
 
 const PHOTO_MIMES = new Set<string>(['image/jpeg', 'image/png', 'image/webp'])
 const MAX_PHOTO_BYTES = 32 * 1024 * 1024
@@ -146,6 +151,7 @@ interface MarkdownStorage {
 export interface ContinuousMaterialEditorHandle {
   getBlocks: () => MaterialDraftBlock[]
   getMarkdownPreview: () => string
+  markInkPreviewsSynced: (savedBlocks: MaterialDraftBlock[]) => void
   focus: () => void
 }
 
@@ -179,6 +185,11 @@ const MarkdownBlock = TiptapNode.create({
         parseHTML: (element) => element.getAttribute('data-pim-markdown-block-id'),
         renderHTML: (attributes) => ({ 'data-pim-markdown-block-id': attributes.blockId }),
       },
+      sourceMode: {
+        default: false,
+        parseHTML: (element) => element.getAttribute('data-pim-markdown-source') === 'true',
+        renderHTML: (attributes) => attributes.sourceMode ? { 'data-pim-markdown-source': 'true' } : {},
+      },
     }
   },
   parseHTML() {
@@ -186,6 +197,9 @@ const MarkdownBlock = TiptapNode.create({
   },
   renderHTML({ HTMLAttributes }) {
     return ['div', { ...HTMLAttributes, class: 'native-note-markdown-block' }, 0]
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(MarkdownBlockView)
   },
   addStorage() {
     return {
@@ -200,6 +214,25 @@ const MarkdownBlock = TiptapNode.create({
     }
   },
 })
+
+function MarkdownBlockView({ node }: NodeViewProps) {
+  const sourceMode = node.attrs.sourceMode === true
+  return <NodeViewWrapper
+    className={cn('native-note-markdown-block', sourceMode && 'rounded-ctl border border-info-border bg-info-soft/30 px-3 py-2')}
+    data-pim-markdown-block-id={String(node.attrs.blockId ?? '')}
+    data-pim-markdown-source={sourceMode ? 'true' : undefined}
+  >
+    {sourceMode && <div contentEditable={false} className="mb-2 text-[11px] font-medium text-text-3">
+      Markdown 源码保留模式
+    </div>}
+    <NodeViewContent
+      as="div"
+      aria-label={sourceMode ? 'Markdown 源码保留块' : undefined}
+      data-testid={sourceMode ? 'markdown-source-block' : undefined}
+      className={sourceMode ? 'whitespace-pre-wrap break-words [&>p]:my-1' : undefined}
+    />
+  </NodeViewWrapper>
+}
 
 const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
   name: 'nativeNoteMaterial',
@@ -285,6 +318,9 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
   const imageUrl = useObjectUrl(block)
   const vectorPreview = block?.kind === 'ink' && block.recoveryStage === 'preview'
     ? safeInkPreview(block.ink)
+    : null
+  const unavailableInkDimensions = block?.kind === 'ink'
+    ? safeInkDimensions(block.ink)
     : null
   const editable = options.isEditorEditable() &&
     (!activeInkEditor || activeInkEditor.blockId === blockId)
@@ -434,7 +470,16 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
               strokeId={vectorPreview.strokeIds[index]}
             />)}
           </svg>
-        : <div className="grid min-h-32 place-items-center bg-surface text-xs text-text-3">材料预览不可用，原稿仍保留</div>}
+        : <div
+            data-testid={block.kind === 'ink' ? 'ink-preview-unavailable' : undefined}
+            className={cn(
+              'grid max-w-full place-items-center bg-surface text-xs text-text-3',
+              !unavailableInkDimensions && 'min-h-32',
+            )}
+            style={unavailableInkDimensions
+              ? { width: displayWidth, aspectRatio: unavailableInkDimensions.width / unavailableInkDimensions.height }
+              : undefined}
+          >材料预览不可用，原稿仍保留</div>}
     <div className="flex flex-wrap items-center gap-2 border-t border-divider px-3 py-2">
       <div className="min-w-0">
         <p className="text-xs font-medium text-text-1">{block.kind === 'photo' ? '正文照片' : '手写卡片'}</p>
@@ -443,7 +488,11 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
         )}
       </div>
       <StatusBadge className="ml-auto" tone={block.kind === 'photo' ? 'info' : 'neutral'} dot={false}>
-        {block.kind === 'photo' ? (isPersisted ? '原始照片' : '待保存照片') : (isPersisted ? '可编辑手写原稿' : '待保存手写')}
+        {block.kind === 'photo'
+          ? (isPersisted ? '原始照片' : '待保存照片')
+          : block.previewNeedsSync
+            ? '预览待同步'
+            : (isPersisted ? '可编辑手写原稿' : '待保存手写')}
       </StatusBadge>
       {block.kind === 'ink' && (
         <Button
@@ -476,7 +525,7 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
           setMenuOpen(false)
         }}><Trash2 className="size-3.5" aria-hidden />删除</Button>
         <label className="flex items-center gap-2 px-2 text-xs text-text-2">显示宽度
-          <input aria-label="照片显示宽度" type="range" min="160" max="2048" step="20"
+          <input aria-label="照片显示宽度" type="range" min="80" max="2048" step="20"
             value={displayWidth}
             onPointerDown={() => { sizingRef.current = true; setWidthEditing(true); widthAtStartRef.current = storedWidth }}
             onFocus={() => { sizingRef.current = true; setWidthEditing(true); widthAtStartRef.current = storedWidth }}
@@ -545,6 +594,11 @@ function MaterialNodeView({ node, extension, editor, updateAttributes, selected 
       bytes={block.bytes}
       mimeType={block.mimeType}
       onCancel={() => setPhotoEditOpen(false)}
+      onDiagnostic={(event) => recordNativeNoteDiagnostic({
+        materialId: block.id,
+        operation: 'photo-edit',
+        ...event,
+      })}
       onSave={(bytes, mimeType) => {
         options.onPhotoAction({ type: 'edit', blockId: block.id, bytes, mimeType })
         setPhotoEditOpen(false)
@@ -572,6 +626,14 @@ function safeInkPreview(value: Record<string, unknown>): InkDocument | null {
   } catch {
     return null
   }
+}
+
+function safeInkDimensions(value: Record<string, unknown>): { width: number; height: number } | null {
+  const width = value.width
+  const height = value.height
+  if (typeof width !== 'number' || !Number.isFinite(width) || width < 80 || width > 2048 ||
+      typeof height !== 'number' || !Number.isFinite(height) || height < 80 || height > 4096) return null
+  return { width, height }
 }
 
 function useObjectUrl(block: MaterialDraftBlock | undefined) {
@@ -638,6 +700,8 @@ export const ContinuousMaterialEditor = forwardRef<
   const editorRef = useRef<Editor | null>(null)
   const copiedPhotoRef = useRef<Extract<MaterialDraftBlock, { kind: 'photo' }> | null>(null)
   const hasCopiedPhotoRef = useRef(false)
+  const clipboardInFlightRef = useRef(new Set<string>())
+  const clipboardFailuresRef = useRef(new Map<string, { attempts: number; correlationId: string }>())
   const inkEditorRef = useRef<ActiveInkEditor | null>(null)
   const inkEditorListenersRef = useRef(new Set<() => void>())
   const [inkEditor, setInkEditor] = useState<ActiveInkEditor | null>(null)
@@ -779,9 +843,41 @@ export const ContinuousMaterialEditor = forwardRef<
             return
           }
           if (action.type === 'clipboard') {
-            void copyPhotoToSystemClipboard(block.bytes, block.mimeType).catch((failure: unknown) => {
-              errorCallbackRef.current(`图片剪贴板不可用：${failure instanceof Error ? failure.message : '浏览器未授权'}`)
-            })
+            if (clipboardInFlightRef.current.has(block.id)) return
+            clipboardInFlightRef.current.add(block.id)
+            void copyPhotoToSystemClipboard(block.bytes, block.mimeType)
+              .then(() => {
+                const previousFailure = clipboardFailuresRef.current.get(block.id)
+                if (!previousFailure) return
+                recordNativeNoteDiagnostic({
+                  materialId: block.id,
+                  operation: 'photo-clipboard',
+                  stage: 'clipboard-write',
+                  outcome: 'retry-succeeded',
+                  attempt: previousFailure.attempts + 1,
+                  correlationId: previousFailure.correlationId,
+                })
+                clipboardFailuresRef.current.delete(block.id)
+              })
+              .catch((failure: unknown) => {
+                const previousFailure = clipboardFailuresRef.current.get(block.id) ?? {
+                  attempts: 0,
+                  correlationId: createNativeNoteDiagnosticCorrelationId(),
+                }
+                const diagnostic = { ...previousFailure, attempts: previousFailure.attempts + 1 }
+                clipboardFailuresRef.current.set(block.id, diagnostic)
+                recordNativeNoteDiagnostic({
+                  materialId: block.id,
+                  operation: 'photo-clipboard',
+                  stage: 'clipboard-write',
+                  outcome: 'failed',
+                  attempt: diagnostic.attempts,
+                  correlationId: diagnostic.correlationId,
+                  error: failure instanceof Error ? failure.message : '浏览器未授权',
+                })
+                errorCallbackRef.current('图片剪贴板不可用：' + (failure instanceof Error ? failure.message : '浏览器未授权'))
+              })
+              .finally(() => clipboardInFlightRef.current.delete(block.id))
             return
           }
           if (action.type === 'resize') {
@@ -837,6 +933,7 @@ export const ContinuousMaterialEditor = forwardRef<
           const nextRevision = createMaterialId()
           rememberBlock(recovered, nextRevision)
           updateMaterialNodeAttributes(activeEditor, blockId, { contentRevision: nextRevision }, { addToHistory: false })
+          if (recovered.previewNeedsSync) dirtyCallbackRef.current()
           return recovered
         },
         onInkPendingChange: (pending: boolean) => inkPendingCallbackRef.current(pending),
@@ -869,6 +966,33 @@ export const ContinuousMaterialEditor = forwardRef<
         role: 'textbox',
         spellcheck: 'true',
         'data-testid': 'continuous-note-editor',
+      },
+      handleKeyDown: (view, event) => {
+        if (event.key !== 'Enter') return false
+        const resolved = view.state.doc.resolve(view.state.selection.from)
+        const depth = findMarkdownContainerDepth(resolved)
+        if (depth === null || resolved.node(depth).attrs.sourceMode !== true) return false
+        event.preventDefault()
+        view.dispatch(view.state.tr.insertText('\n', view.state.selection.from, view.state.selection.to))
+        return true
+      },
+      handleTextInput: (view, from, to, text) => {
+        const depth = findMarkdownContainerDepth(view.state.doc.resolve(from))
+        if (depth === null || view.state.doc.resolve(from).node(depth).attrs.sourceMode !== true) return false
+        view.dispatch(view.state.tr.insertText(text, from, to))
+        return true
+      },
+      handlePaste: (view, event) => {
+        const resolved = view.state.doc.resolve(view.state.selection.from)
+        const depth = findMarkdownContainerDepth(resolved)
+        if (depth === null || resolved.node(depth).attrs.sourceMode !== true) return false
+        const clipboardData = event.clipboardData
+        if (!clipboardData || clipboardData.files.length > 0) return false
+        const text = clipboardData.getData('text/plain')
+        if (text === undefined) return false
+        event.preventDefault()
+        view.dispatch(view.state.tr.insertText(text, view.state.selection.from, view.state.selection.to))
+        return true
       },
     },
     onBeforeCreate: ({ editor: created }) => {
@@ -917,11 +1041,43 @@ export const ContinuousMaterialEditor = forwardRef<
     )
   }, [editor, initialBlocks, resolveBlock])
 
+  const markInkPreviewsSynced = useCallback((savedBlocks: MaterialDraftBlock[]) => {
+    if (!editor) return
+    const savedInkById = new Map(savedBlocks.flatMap((block) =>
+      block.kind === 'ink' && block.previewNeedsSync ? [[block.id, block] as const] : []))
+    if (!savedInkById.size) return
+
+    const transaction = editor.state.tr
+    editor.state.doc.descendants((node, position) => {
+      if (node.type.name !== MaterialNode.name) return
+      const blockId = String(node.attrs.blockId ?? '')
+      const savedBlock = savedInkById.get(blockId)
+      if (!savedBlock) return
+      const contentRevision = String(node.attrs.contentRevision ?? 'initial')
+      const currentBlock = resolveBlock(blockId, contentRevision)
+      if (currentBlock !== savedBlock || currentBlock.kind !== 'ink') return
+
+      const syncedBlock = { ...currentBlock }
+      delete syncedBlock.previewNeedsSync
+      const nextRevision = createMaterialId()
+      rememberBlock(syncedBlock, nextRevision)
+      transaction.setNodeMarkup(position, undefined, {
+        ...node.attrs,
+        contentRevision: nextRevision,
+      })
+    })
+
+    if (!transaction.docChanged) return
+    transaction.setMeta('addToHistory', false)
+    editor.view.dispatch(transaction)
+  }, [editor, resolveBlock])
+
   useImperativeHandle(ref, () => ({
     getBlocks,
     getMarkdownPreview: () => projectMaterialMarkdown(getBlocks()),
+    markInkPreviewsSynced,
     focus: () => editor?.commands.focus(),
-  }), [editor, getBlocks])
+  }), [editor, getBlocks, markInkPreviewsSynced])
 
   function restoreInsertionPoint() {
     if (!editor) return 1
@@ -933,6 +1089,34 @@ export const ContinuousMaterialEditor = forwardRef<
   function changeCompatibilityMarkdown(blockId: string, text: string) {
     if (!editor || !editableRef.current) return
     replaceMarkdownBlock(editor, blockId, text)
+  }
+
+  function enableMarkdownSourceMode() {
+    if (!editor || !editableRef.current) return
+    const { state } = editor
+    const depth = findMarkdownContainerDepth(state.selection.$from)
+    if (depth === null) {
+      errorCallbackRef.current('请先将光标放在需要保留原文的正文块中。')
+      return
+    }
+    const block = state.selection.$from.node(depth)
+    if (block.attrs.sourceMode === true) return
+    const position = state.selection.$from.before(depth)
+    const markdownStorage = (editor.storage as unknown as { markdown: MarkdownStorage }).markdown
+    const blockId = String(block.attrs.blockId ?? '')
+    const unchanged = initialContentRef.current.get(blockId) === JSON.stringify(block.content.toJSON())
+    const source = unchanged
+      ? originalMarkdownRef.current.get(blockId) ?? markdownStorage.serializer.serialize(block).trimEnd()
+      : markdownStorage.serializer.serialize(block).trimEnd()
+    const paragraph = state.schema.nodes.paragraph.create(null, source ? state.schema.text(source) : undefined)
+    const next = state.schema.nodes.markdownBlock.create(
+      { ...block.attrs, sourceMode: true },
+      Fragment.from(paragraph),
+    )
+    const transaction = closeHistory(state.tr.replaceWith(position, position + block.nodeSize, next))
+    editor.view.dispatch(transaction)
+    editor.view.dispatch(closeHistory(editor.state.tr))
+    editor.view.focus()
   }
 
   async function addPhotos(files: FileList | null) {
@@ -1084,6 +1268,8 @@ export const ContinuousMaterialEditor = forwardRef<
       style={{ top: 'calc(var(--note-sticky-top, 0px) + var(--note-sticky-header-height, 4.5rem))' }}
     >
       <span className="px-1 text-[11px] font-medium text-text-3">连续正文</span>
+      <Button size="sm" variant="ghost" aria-label="启用 Markdown 源码保留模式" disabled={!bodyEditable}
+        onClick={enableMarkdownSourceMode}>源码编辑</Button>
       <Button size="sm" variant="ghost" aria-label="加粗" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleBold().run()}>
         <Bold className="size-4" aria-hidden />
       </Button>
@@ -1230,14 +1416,21 @@ export function buildMaterialDocument(editor: Editor, blocks: MaterialDraftBlock
   const ordered: ProseMirrorNode[] = []
   for (const block of blocks) {
     if (block.kind === 'markdown') {
-      const html = markdownStorage.parser.parse(block.text)
-      const parsed = createNodeFromContent(html, schema, {
-        slice: true,
-        errorOnInvalidContent: true,
-      })
-      const content = parsed instanceof Fragment ? parsed : Fragment.from(parsed)
+      const sourceMode = requiresMarkdownSourcePreservation(block.text)
+      let content: Fragment
+      if (sourceMode) {
+        const paragraph = schema.nodes.paragraph.create(null, block.text ? schema.text(block.text) : undefined)
+        content = Fragment.from(paragraph)
+      } else {
+        const html = markdownStorage.parser.parse(block.text)
+        const parsed = createNodeFromContent(html, schema, {
+          slice: true,
+          errorOnInvalidContent: true,
+        })
+        content = parsed instanceof Fragment ? parsed : Fragment.from(parsed)
+      }
       ordered.push(schema.nodes.markdownBlock.create(
-        { blockId: block.id },
+        { blockId: block.id, sourceMode },
         content.childCount ? content : Fragment.from(schema.nodes.paragraph.create()),
       ))
       continue
@@ -1262,6 +1455,16 @@ export function buildMaterialDocument(editor: Editor, blocks: MaterialDraftBlock
     ))
   }
   return schema.nodes.doc.create(null, ordered)
+}
+
+export function requiresMarkdownSourcePreservation(markdown: string): boolean {
+  if (markdown.length > 64 * 1024) return true
+  if (/^(?:\uFEFF)?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/.test(markdown)) return true
+  if (/<!--[\s\S]*?-->/.test(markdown)) return true
+  if (/<\/?[A-Za-z][^>]*>/.test(markdown)) return true
+  if (/!\[[^\]\n]*\][ \t]*(?:\([^\n)]*\)|\[[^\]\n]*\])/.test(markdown)) return true
+  if (/^ {0,3}\[[^\]\n]+\]:[ \t]*\S+/m.test(markdown)) return true
+  return /\[\^[^\]\n]+\](?:[ \t]*:)?/.test(markdown)
 }
 
 export function projectMaterialMarkdown(blocks: MaterialDraftBlock[]): string {
@@ -1295,9 +1498,11 @@ export function serializeMaterialBlocks(
       if (seen.has(blockId)) throw new Error('正文块标识重复，未提交保存')
       seen.add(blockId)
       const unchanged = initialContent.get(blockId) === JSON.stringify(node.content.toJSON())
-      const text = unchanged
-        ? originalMarkdown.get(blockId) ?? markdownStorage.serializer.serialize(node)
-        : markdownStorage.serializer.serialize(node).trimEnd()
+      const text = node.attrs.sourceMode === true
+        ? node.textBetween(0, node.content.size, '\n\n')
+        : unchanged
+          ? originalMarkdown.get(blockId) ?? markdownStorage.serializer.serialize(node)
+          : markdownStorage.serializer.serialize(node).trimEnd()
       if (!text.trim() && !originalIds.has(blockId)) return
       blocks.push({
         id: blockId,
@@ -1389,7 +1594,10 @@ function insertMaterialBlocks(
     const typesAfter: Array<{ type: NodeType; attrs?: Attrs } | null> = []
     typesAfter[0] = {
       type: state.schema.nodes.markdownBlock,
-      attrs: { blockId: newBlockId },
+      attrs: {
+        blockId: newBlockId,
+        sourceMode: resolved.node(containerDepth).attrs.sourceMode === true,
+      },
     }
     transaction.split(requestPos, splitDepth, typesAfter)
 
@@ -1475,13 +1683,19 @@ function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
   if (blockStart < 0 || !blockNode) return
   const originalBlock = blockNode as ProseMirrorNode
 
-  const markdownStorage = (editor.storage as unknown as { markdown: Pick<MarkdownStorage, 'parser'> }).markdown
-  const html = markdownStorage.parser.parse(text)
-  const parsed = createNodeFromContent(html, state.schema, {
-    slice: true,
-    errorOnInvalidContent: true,
-  })
-  const content = parsed instanceof Fragment ? parsed : Fragment.from(parsed)
+  let content: Fragment
+  if (originalBlock.attrs.sourceMode === true) {
+    const paragraph = state.schema.nodes.paragraph.create(null, text ? state.schema.text(text) : undefined)
+    content = Fragment.from(paragraph)
+  } else {
+    const markdownStorage = (editor.storage as unknown as { markdown: Pick<MarkdownStorage, 'parser'> }).markdown
+    const html = markdownStorage.parser.parse(text)
+    const parsed = createNodeFromContent(html, state.schema, {
+      slice: true,
+      errorOnInvalidContent: true,
+    })
+    content = parsed instanceof Fragment ? parsed : Fragment.from(parsed)
+  }
   const next = state.schema.nodes.markdownBlock.create(
     originalBlock.attrs,
     content.childCount ? content : Fragment.from(state.schema.nodes.paragraph.create()),

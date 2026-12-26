@@ -215,10 +215,9 @@ export function eraseInk(
       } while (usedIds.has(strokeId))
       usedIds.add(strokeId)
     }
-    const hitRadius = radius + stroke.width / 2
     const strokeStyle = ink.strokeStyles[strokeIndex] ?? { color: stroke.color, width: stroke.width }
     if (mode === 'whole') {
-      if (!strokeTouchesPath(stroke, eraserSegments, hitRadius)) {
+      if (!strokeTouchesPath(stroke, eraserSegments, radius)) {
         nextStrokes.push(stroke)
         nextIds.push(strokeId)
         nextStyles.push(strokeStyle)
@@ -228,7 +227,7 @@ export function eraseInk(
       return
     }
 
-    const pieces = splitStroke(stroke, eraserSegments, hitRadius)
+    const pieces = splitStroke(stroke, eraserSegments, radius)
     if (pieces.length === 1 && samePoints(pieces[0]!, stroke.points)) {
       nextStrokes.push(stroke)
       nextIds.push(strokeId)
@@ -245,6 +244,12 @@ export function eraseInk(
 
   if (!changed) return { ink, changed: false }
   return { ink: replaceInkStrokes(ink, nextStrokes, nextIds, nextStyles), changed: true }
+}
+
+export function inkStrokeRadius(stroke: InkStroke, pressure: number): number {
+  if (!stroke.pressureEnabled) return stroke.width / 2
+  const normalizedPressure = Math.max(0, Math.min(1, pressure))
+  return stroke.width * (0.4 + 1.2 * normalizedPressure) / 2
 }
 
 export function createStrokeId(): string {
@@ -266,12 +271,13 @@ export function createStrokeId(): string {
 function splitStroke(
   stroke: InkStroke,
   eraserSegments: EraserSegment[],
-  radius: number,
+  eraserRadius: number,
 ): InkPoint[][] {
   const points = stroke.points
   if (points.length === 1) {
     return points.some((point) => eraserSegments.some(([start, end]) =>
-      distanceSquaredToSegment(point, start, end) <= radius * radius))
+      distanceSquaredToSegment(point, start, end) <=
+        (eraserRadius + inkStrokeRadius(stroke, point.pressure)) ** 2))
       ? []
       : [[points[0]!]]
   }
@@ -281,6 +287,10 @@ function splitStroke(
   for (let index = 1; index < points.length; index++) {
     const start = points[index - 1]!
     const end = points[index]!
+    const radius = eraserRadius + Math.max(
+      inkStrokeRadius(stroke, start.pressure),
+      inkStrokeRadius(stroke, end.pressure),
+    )
     const erased = erasableIntervals(start, end, eraserSegments, radius)
     const kept = complementIntervals(erased)
     for (const [from, to] of kept) {
@@ -306,13 +316,20 @@ function splitStroke(
 
 type EraserSegment = [InkPoint, InkPoint]
 
-function strokeTouchesPath(stroke: InkStroke, eraserSegments: EraserSegment[], radius: number) {
+function strokeTouchesPath(stroke: InkStroke, eraserSegments: EraserSegment[], eraserRadius: number) {
   if (stroke.points.length === 1) {
+    const radius = eraserRadius + inkStrokeRadius(stroke, stroke.points[0]!.pressure)
     return eraserSegments.some(([start, end]) =>
       distanceSquaredToSegment(stroke.points[0]!, start, end) <= radius * radius)
   }
   for (let index = 1; index < stroke.points.length; index++) {
-    if (erasableIntervals(stroke.points[index - 1]!, stroke.points[index]!, eraserSegments, radius).length) {
+    const start = stroke.points[index - 1]!
+    const end = stroke.points[index]!
+    const radius = eraserRadius + Math.max(
+      inkStrokeRadius(stroke, start.pressure),
+      inkStrokeRadius(stroke, end.pressure),
+    )
+    if (erasableIntervals(start, end, eraserSegments, radius).length) {
       return true
     }
   }

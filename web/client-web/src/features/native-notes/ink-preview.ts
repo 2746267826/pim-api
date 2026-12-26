@@ -1,4 +1,4 @@
-import type { InkDocument, InkStroke } from './ink-document'
+import { inkStrokeRadius, type InkDocument, type InkStroke } from './ink-document'
 
 const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
 
@@ -20,7 +20,7 @@ export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
       for (let index = 0; index < stroke.points.length; index++) {
         const point = stroke.points[index]!
         context.beginPath()
-        context.arc(point.x, point.y, strokeRadius(stroke, point.pressure), 0, Math.PI * 2)
+        context.arc(point.x, point.y, inkStrokeRadius(stroke, point.pressure), 0, Math.PI * 2)
         context.fill()
         const previous = stroke.points[index - 1]
         if (!previous) continue
@@ -30,8 +30,8 @@ export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
         if (!distance) continue
         const nx = -dy / distance
         const ny = dx / distance
-        const firstRadius = strokeRadius(stroke, previous.pressure)
-        const secondRadius = strokeRadius(stroke, point.pressure)
+        const firstRadius = inkStrokeRadius(stroke, previous.pressure)
+        const secondRadius = inkStrokeRadius(stroke, point.pressure)
         context.beginPath()
         context.moveTo(previous.x + nx * firstRadius, previous.y + ny * firstRadius)
         context.lineTo(point.x + nx * secondRadius, point.y + ny * secondRadius)
@@ -59,12 +59,4 @@ export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
   })
   if (!blob.size || blob.size > MAX_PREVIEW_BYTES) throw new Error('手写预览为空或超过 40 MiB')
   return new Uint8Array(await blob.arrayBuffer())
-}
-
-function strokeRadius(stroke: InkStroke, pressure: number) {
-  return stroke.width * (0.4 + 1.2 * clamp(pressure, 0, 1)) / 2
-}
-
-function clamp(value: number, minimum: number, maximum: number) {
-  return Math.max(minimum, Math.min(maximum, value))
 }

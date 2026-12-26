@@ -565,6 +565,8 @@ function LoadedEditor({
   folderId,
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
+  const previewRepairPending = isCurrent && initialBlocks.some((block) =>
+    block.kind === 'ink' && block.previewNeedsSync === true)
   const [baseVersionId, setBaseVersionId] = useState(initialBaseVersionId)
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
@@ -577,8 +579,8 @@ function LoadedEditor({
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [storageConsent, setStorageConsent] = useState(false)
-  const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
-  const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
+  const [dirty, setDirty] = useState(Boolean(initialRestoredDraft) || previewRepairPending)
+  const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft) || previewRepairPending)
   const [inkPending, setInkPending] = useState(false)
   const [continuousInkOpen, setContinuousInkOpen] = useState(false)
   const [hasEditorContent, setHasEditorContent] = useState(initialBlocks.some((block) =>
@@ -596,7 +598,7 @@ function LoadedEditor({
     baseVersionId,
     folderId: folderId ?? null,
   })
-  const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
+  const draftDirtyRef = useRef(Boolean(initialRestoredDraft) || previewRepairPending)
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
@@ -1445,7 +1447,6 @@ function LoadedEditor({
     }
     draftSnapshotRef.current = submittedSnapshot
     persistDraftRef.current(submittedSnapshot, true)
-    draftWritesBlockedRef.current = true
     const savedAt = Date.now()
     try {
       let batch = frozen
@@ -1502,30 +1503,9 @@ function LoadedEditor({
         setProgress,
       )
       assertUploadSessionActive(session)
-      const gate = draftGateRef.current
-      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
-      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForSnapshot(draftScope,
-          { title, blocks: saveBlocks, baseVersionId, folderId: folderId ?? null })
-        if (cleared.ok) {
-          markNoteDraftDiscarded(draftScope)
-          draftRevisionRef.current = 0
-          draftWritesBlockedRef.current = true
-          draftGateRef.current = { kind: 'none' }
-          setDraftWritesPaused(false)
-          setDraftGate({ kind: 'none' })
-          setDraftLocalSavedAt(null)
-          setDraftOmittedCount(0)
-          setDraftStorageError(null)
-          onLocalDraftChange?.()
-        } else {
-          setDraftStorageError(cleared.error)
-          setDraftWritesPaused(true)
-        }
-      } else {
-        draftWritesBlockedRef.current = false
+      if (upload.isCurrent) {
+        continuousEditorRef.current?.markInkPreviewsSynced(saveBlocks)
       }
-      draftDirtyRef.current = false
       // The confirmed server version is now the accepted content for this
       // account/server; keep the offline cache in step so a former pending hit
       // stays readable instead of falling back to a cloud miss.
@@ -1549,6 +1529,7 @@ function LoadedEditor({
           ...draftSnapshotRef.current,
           baseVersionId: nextBaseVersionId,
         }
+        draftSnapshotRef.current = currentSnapshot
         setBaseVersionId(nextBaseVersionId)
         setVersionId(createMaterialId())
         setFrozen(null)
@@ -1563,6 +1544,31 @@ function LoadedEditor({
         setBusy(false)
         return false
       }
+      const gate = draftGateRef.current
+      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
+      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
+        const cleared = clearNoteDraftForSnapshot(draftScope,
+          { title, blocks: saveBlocks, baseVersionId, folderId: folderId ?? null })
+        if (cleared.ok) {
+          markNoteDraftDiscarded(draftScope)
+          draftDiscardEpochAtMountRef.current = noteDraftDiscardEpoch(draftScope)
+          draftRevisionRef.current = 0
+          draftWritesBlockedRef.current = false
+          draftGateRef.current = { kind: 'none' }
+          setDraftWritesPaused(false)
+          setDraftGate({ kind: 'none' })
+          setDraftLocalSavedAt(null)
+          setDraftOmittedCount(0)
+          setDraftStorageError(null)
+          onLocalDraftChange?.()
+        } else {
+          setDraftStorageError(cleared.error)
+          setDraftWritesPaused(true)
+        }
+      } else {
+        draftWritesBlockedRef.current = false
+      }
+      draftDirtyRef.current = false
       setMessage(upload.hasConflict
         ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
         : '正文已同步。')
@@ -1883,7 +1889,7 @@ function LoadedEditor({
       </div>
 
       <div className="space-y-3">
-        {baseVersionId && <InlineAlert tone="info">已有录音、照片和手写材料会完整保留。当前支持在光标处续写正文并插入录音、照片或手写；已有照片或手写原件不能替换或删除。</InlineAlert>}
+        {baseVersionId && <InlineAlert tone="info">已有录音材料会继续保留。照片可在正文中裁剪、圈画、复制、剪切、粘贴或删除；保存编辑结果时会保留原图。可编辑的手写卡片可继续修改。</InlineAlert>}
         <ContinuousMaterialEditor
           ref={continuousEditorRef}
           initialBlocks={blocks}
