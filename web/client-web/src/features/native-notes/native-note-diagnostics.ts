@@ -1,6 +1,6 @@
 import { diagnosticQueue } from '@/features/diagnostics/queue'
 
-export type NativeNoteDiagnosticOperation = 'photo-edit' | 'photo-clipboard'
+export type NativeNoteDiagnosticOperation = 'photo-edit' | 'photo-clipboard' | 'ink-recovery'
 export type NativeNoteDiagnosticOutcome = 'failed' | 'retry-succeeded'
 
 export interface NativeNoteDiagnosticEvent {

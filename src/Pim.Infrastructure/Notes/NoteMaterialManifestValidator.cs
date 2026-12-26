@@ -283,7 +283,7 @@ internal static partial class NoteMaterialManifestValidator
         Require(ink.ValueKind == JsonValueKind.Object, "手写卡片结构无效");
         var width = RequiredNumber(ink, "width", "手写卡片尺寸无效");
         var height = RequiredNumber(ink, "height", "手写卡片尺寸无效");
-        Require(width is >= 80 and <= 2048 && height is >= 80 and <= 4096, "手写卡片尺寸无效");
+        Require(width >= 80 && height >= 80, "手写卡片尺寸无效");
         var strokes = RequiredArray(ink, "strokes", "手写卡片笔画结构无效");
         Require(strokes.GetArrayLength() <= 10_000, "手写笔画数量超过上限");
         var strokeIds = OptionalArray(ink, "strokeIds", "手写笔迹身份结构无效");

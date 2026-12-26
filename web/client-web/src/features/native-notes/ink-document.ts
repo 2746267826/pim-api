@@ -51,8 +51,8 @@ export function parseInkDocument(
 ): InkDocument {
   const width = finiteNumber(value.width, '画布宽度')
   const height = finiteNumber(value.height, '画布高度')
-  if (width < 80 || width > 2048 || height < 80 || height > 4096) {
-    throw new Error('画布尺寸超出 schema-v1 范围')
+  if (width < 80 || height < 80) {
+    throw new Error('画布尺寸必须至少为 80')
   }
   if (!Array.isArray(value.strokes) || value.strokes.length > MAX_STROKES) {
     throw new Error('笔画数量无效')

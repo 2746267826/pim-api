@@ -597,6 +597,7 @@ function MaterialNodeView({ node, extension, editor, selected }: NodeViewProps) 
     {block.kind === 'ink' && activeInkEditor && <div className="border-t border-divider p-3">
       <InkCanvasEditor
         key={activeInkEditor.sessionId}
+        materialId={block.id}
         initialInk={activeInkEditor.ink}
         disabled={!editable}
         isSessionActive={() => editable && options.resolveInkEditor(blockId) !== null}

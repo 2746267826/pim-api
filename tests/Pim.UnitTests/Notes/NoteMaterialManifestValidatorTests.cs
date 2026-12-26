@@ -48,6 +48,24 @@ public sealed class NoteMaterialManifestValidatorTests
     }
 
     [Fact]
+    public void AcceptsInkCanvasDimensionsBeyondTheLegacyWidthAndHeightLimits()
+    {
+        var request = BuildRequest(new
+        {
+            width = 4096.0,
+            height = 8192.0,
+            strokes = new[]
+            {
+                new { points = new[] { new { x = 4095.0, y = 8191.0 } } },
+            },
+        });
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(3, files.Count);
+    }
+
+    [Fact]
     public void AcceptsAudioBlockAndKeepsTheRecordingFilesInTheFixedMaterial()
     {
         var recordingId = Guid.NewGuid();

@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import {
   buildMaterialBundle,
+  hydrateInkMaterialBlock,
   hydrateParsedPhotos,
   isExistingInkBlock,
   parseMaterialVersion,
@@ -13,6 +14,7 @@ import {
   type MaterialDraftBlock,
   type NoteMaterialVersion,
 } from './material-model'
+import { configureDiagnosticQueue, diagnosticQueue } from '@/features/diagnostics/queue'
 import { extractJsonValue } from './raw-json'
 
 const noteId = '11111111-1111-4111-8111-111111111111'
@@ -59,6 +61,38 @@ function asMaterialVersion(bundle: Awaited<ReturnType<typeof buildMaterialBundle
 }
 
 describe('native note material model', () => {
+  it('records handwriting recovery failures and links a later retry to the same operation', async () => {
+    const diagnosticScope = 'material-model-ink-recovery-test'
+    configureDiagnosticQueue({ ownerScope: diagnosticScope, appVersion: 'test', autoFlush: false })
+    try {
+      const ink = { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 12 }] }] }
+      const first = await hydrateInkMaterialBlock(
+        { id: '88888888-8888-4888-8888-888888888888', kind: 'ink', ink, fileIndex: -1, previewSha256: '', source: {} },
+        async () => new Uint8Array(),
+        async () => { throw new Error('PNG 重建失败') },
+      )
+      expect(first.recoveryStage).toBe('preview')
+      expect(diagnosticQueue.getLocalEvents()).toHaveLength(1)
+      const failed = diagnosticQueue.getLocalEvents()[0]!
+
+      const preview = new Uint8Array([1, 2, 3])
+      const retried = await hydrateInkMaterialBlock(
+        { id: first.id, kind: 'ink', ink, fileIndex: 0, previewSha256: await sha256Hex(preview), source: {} },
+        async () => preview,
+      )
+      expect(retried.recoveryError).toBeUndefined()
+      expect(diagnosticQueue.getLocalEvents()).toHaveLength(2)
+      expect(diagnosticQueue.getLocalEvents()[1]!.attributes).toMatchObject({
+        materialId: first.id,
+        operation: 'ink-recovery',
+        outcome: 'retry-succeeded',
+        correlationId: failed.attributes?.correlationId,
+      })
+    } finally {
+      diagnosticQueue.detach()
+    }
+  })
+
   it('carries the trusted note edit clock separately from the upload time', async () => {
     const bundle = await buildMaterialBundle({
       versionId,

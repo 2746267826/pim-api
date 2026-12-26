@@ -30,10 +30,15 @@ import {
   type InkStrokeStyle,
 } from './ink-document'
 import { renderInkPreview } from './ink-preview'
+import {
+  createNativeNoteDiagnosticCorrelationId,
+  recordNativeNoteDiagnostic,
+} from './native-note-diagnostics'
 
 export type { InkDocument, InkPoint, InkStroke } from './ink-document'
 
 interface InkCanvasEditorProps {
+  materialId?: string
   initialInk?: Record<string, unknown>
   disabled?: boolean
   isSessionActive?: () => boolean
@@ -127,6 +132,7 @@ const BRUSH_WIDTHS = [
 const DEFAULT_BRUSH: BrushPreference = { color: INK_COLOR, width: MEDIUM_WIDTH, pressureEnabled: true }
 
 export function InkCanvasEditor({
+  materialId,
   initialInk,
   disabled = false,
   isSessionActive = () => true,
@@ -171,6 +177,8 @@ export function InkCanvasEditor({
   const touchPointsRef = useRef(new Map<number, { clientX: number; clientY: number }>())
   const [error, setError] = useState(parsed.error)
   const [saving, setSaving] = useState(false)
+  const inkDiagnosticAttemptRef = useRef(0)
+  const inkDiagnosticCorrelationIdRef = useRef<string | null>(null)
   const svgRef = useRef<SVGSVGElement | null>(null)
   const mountedRef = useRef(true)
   const disabledRef = useRef(disabled)
@@ -540,13 +548,13 @@ export function InkCanvasEditor({
       stroke.points.map((point) => point.y + maximumStrokeRadius(stroke) + 12)))
     const width = clamp(
       gesture.startWidth + (clientX - gesture.startClientX) * gesture.scaleX,
-      Math.min(2048, maxX),
-      2048,
+      maxX,
+      Number.MAX_SAFE_INTEGER,
     )
     const height = clamp(
       gesture.startHeight + (clientY - gesture.startClientY) * gesture.scaleY,
-      Math.min(4096, maxY),
-      4096,
+      maxY,
+      Number.MAX_SAFE_INTEGER,
     )
     commitInk({ ...gesture.baseInk, width, height })
     if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
@@ -807,8 +815,34 @@ export function InkCanvasEditor({
       const preview = await renderInkPreview(validated)
       if (!sessionIsActive()) return
       onSave(validated, preview)
+      if (materialId && inkDiagnosticCorrelationIdRef.current) {
+        recordNativeNoteDiagnostic({
+          materialId,
+          operation: 'ink-recovery',
+          stage: 'preview-save',
+          outcome: 'retry-succeeded',
+          attempt: inkDiagnosticAttemptRef.current + 1,
+          correlationId: inkDiagnosticCorrelationIdRef.current,
+        })
+        inkDiagnosticCorrelationIdRef.current = null
+      }
     } catch (failure) {
-      if (sessionIsActive()) setError(failure instanceof Error ? failure.message : '手写预览生成失败')
+      const reason = failure instanceof Error ? failure.message : '手写预览生成失败'
+      if (materialId) {
+        const attempt = inkDiagnosticAttemptRef.current + 1
+        inkDiagnosticAttemptRef.current = attempt
+        inkDiagnosticCorrelationIdRef.current ??= createNativeNoteDiagnosticCorrelationId()
+        recordNativeNoteDiagnostic({
+          materialId,
+          operation: 'ink-recovery',
+          stage: 'preview-save',
+          outcome: 'failed',
+          attempt,
+          correlationId: inkDiagnosticCorrelationIdRef.current,
+          error: reason,
+        })
+      }
+      if (sessionIsActive()) setError(reason)
     } finally {
       if (mountedRef.current) setSaving(false)
     }

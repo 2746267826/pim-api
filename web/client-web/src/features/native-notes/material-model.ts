@@ -1,6 +1,10 @@
 import type { components } from '@/api/generated/native-notes'
 import { deriveStrokeId, parseInkDocument, type InkDocument } from './ink-document'
 import { renderInkPreview } from './ink-preview'
+import {
+  createNativeNoteDiagnosticCorrelationId,
+  recordNativeNoteDiagnostic,
+} from './native-note-diagnostics'
 import { extractJsonValue, replaceJsonObjectProperties, splitJsonArrayValues } from './raw-json'
 
 export type NoteMaterialVersion = components['schemas']['NoteMaterialVersionDto']
@@ -9,6 +13,8 @@ export type NoteMaterialUploadFile = components['schemas']['NoteMaterialUploadFi
 
 export type SupportedPhotoMime = 'image/jpeg' | 'image/png' | 'image/webp'
 export type PhotoPlacement = 'inline' | 'materialOnly'
+
+const inkRecoveryDiagnostics = new Map<string, { correlationId: string; attempt: number }>()
 
 export interface NewPhotoInput {
   id: string
@@ -863,10 +869,45 @@ export async function hydrateInkMaterialBlock(
 ): Promise<Extract<MaterialDraftBlock, { kind: 'ink' }>> {
   const rawInkJson = block.rawInkJson ?? JSON.stringify(block.ink)
   const actualInkHash = await sha256Hex(encoder.encode(rawInkJson))
+  const previousDiagnostic = inkRecoveryDiagnostics.get(block.id)
+  let diagnosticCorrelationId = previousDiagnostic?.correlationId
+  let diagnosticAttempt = previousDiagnostic?.attempt ?? 0
+  let recordedFailure = false
+  const recordFailure = (stage: string, failure: unknown) => {
+    diagnosticCorrelationId ??= createNativeNoteDiagnosticCorrelationId()
+    diagnosticAttempt += 1
+    recordedFailure = true
+    recordNativeNoteDiagnostic({
+      materialId: block.id,
+      operation: 'ink-recovery',
+      stage,
+      outcome: 'failed',
+      attempt: diagnosticAttempt,
+      correlationId: diagnosticCorrelationId,
+      error: failure instanceof Error ? failure.message : String(failure),
+    })
+    inkRecoveryDiagnostics.set(block.id, {
+      correlationId: diagnosticCorrelationId,
+      attempt: diagnosticAttempt,
+    })
+  }
+  const recordRetrySuccess = (stage: string) => {
+    if (!diagnosticCorrelationId || (!recordedFailure && !previousDiagnostic)) return
+    recordNativeNoteDiagnostic({
+      materialId: block.id,
+      operation: 'ink-recovery',
+      stage,
+      outcome: 'retry-succeeded',
+      attempt: diagnosticAttempt + 1,
+      correlationId: diagnosticCorrelationId,
+    })
+    inkRecoveryDiagnostics.delete(block.id)
+  }
   let validInk: InkDocument | null = null
   let originalError = ''
   if (block.recoveryReadOnly && block.recoveryStage === 'original') {
     originalError = block.recoveryError || '手写原稿格式无效'
+    recordFailure('original-read', originalError)
   } else {
     try {
       validInk = parseInkDocument(block.ink, (index) => deriveStrokeId(block.id, index))
@@ -875,6 +916,7 @@ export async function hydrateInkMaterialBlock(
       }
     } catch (failure) {
       originalError = failure instanceof Error ? failure.message : '手写原稿格式无效'
+      recordFailure('original-read', failure)
       validInk = null
     }
   }
@@ -891,6 +933,7 @@ export async function hydrateInkMaterialBlock(
       previewBytes = bytes
     } catch (failure) {
       previewError = failure instanceof Error ? failure.message : '手写预览图读取失败'
+      recordFailure('preview-read', failure)
     }
   } else {
     previewError = '固定材料缺少手写预览图'
@@ -913,6 +956,7 @@ export async function hydrateInkMaterialBlock(
   }
 
   if (previewBytes) {
+    recordRetrySuccess('preview-read')
     return {
       ...block,
       kind: 'ink',
@@ -928,6 +972,7 @@ export async function hydrateInkMaterialBlock(
 
   try {
     const rebuiltPreview = await renderPreview(validInk)
+    recordRetrySuccess('preview-rebuild')
     return {
       ...block,
       kind: 'ink',
@@ -943,6 +988,7 @@ export async function hydrateInkMaterialBlock(
     }
   } catch (failure) {
     const rebuildError = failure instanceof Error ? failure.message : '手写预览重建失败'
+    recordFailure('preview-rebuild', failure)
     return {
       ...block,
       kind: 'ink',
