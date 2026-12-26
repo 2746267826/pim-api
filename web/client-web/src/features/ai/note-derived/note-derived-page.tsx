@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useSearchParams } from 'react-router'
 import { Play, RefreshCw, ShieldCheck, Square } from 'lucide-react'
-import { Button, Card, EmptyState, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
+import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { useAuth } from '@/features/auth/auth-context'
 import { formatTime } from '@/lib/datetime'
 import { aiApi, type NoteAsrTask } from '../api'
@@ -20,6 +20,7 @@ import {
   type NoteDerivedSteps,
   type NoteDerivedTask,
   type NoteDerivedVersion,
+  type NoteOrganizationMode,
   type RetryNoteDerived,
   type SaveNoteDerivedManual,
   type StartNoteDerived,
@@ -58,12 +59,18 @@ const phaseNames: Record<string, string> = {
 const stepNames: Record<string, string> = {
   ImageEvidence: '图片证据',
   AudioBatchEvidence: '录音批次整理',
-  RecordSynthesis: '完整记录整理',
-  AnalysisSynthesis: '独立分析',
+  RecordSynthesis: '总结生成',
+  AnalysisSynthesis: '概览生成',
 }
 const kindNames: Record<NoteDerivedArtifactKind, string> = {
-  CompleteRecord: '完整记录',
-  IndependentAnalysis: '独立分析',
+  CompleteRecord: '总结',
+  IndependentAnalysis: '概览',
+}
+const organizationNames: Record<NoteOrganizationMode, string> = {
+  Auto: '自动',
+  Class: '课堂',
+  Meeting: '会议',
+  General: '通用',
 }
 const authorNames = { Model: '模型生成', User: '人工修订' } as const
 const failureText = (error: unknown, showVersionDetails: boolean, fallback: string) =>
@@ -251,8 +258,8 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
       ? reusableAsr ? '已有可复用的成功转写，可直接整理；也可以先检查其他转写任务。'
         : activeAsr ? '录音正在转写中；完成后可复用结果，也可以先查看任务进度。'
           : failedAsr ? '已有转写未完整成功；可查看原因并重试，或重新转写后再整理。'
-            : '先完成录音转写，再整理成完整记录和分析。'
-      : canViewVersions ? '该版本没有录音，可直接整理成完整记录和分析。' : '这份内容没有录音，可直接整理成完整记录和分析。'
+            : '先完成录音转写，再生成总结和概览。'
+      : canViewVersions ? '该版本没有录音，可直接生成总结和概览。' : '这份内容没有录音，可直接生成总结和概览。'
     : canViewVersions ? '选择固定版本后，按需转写录音或直接整理。' : '选择笔记内容后，按需转写录音或直接整理。'
 
   return <div className="space-y-5">
@@ -308,8 +315,12 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
 
         {source && <NoteProcessingPanel key={`processing-${source.versionId}`} ownerId={ownerId}
           serverBinding={serverBinding} noteId={source.noteId} versionId={source.versionId}
+          useCurrentMaterial={!canViewVersions && source.isCurrent}
           showVersionDetails={canViewVersions}
           onChanged={() => refresh()} />}
+
+        {source && <OrganizationPreferencesControl ownerId={ownerId}
+          serverBinding={serverBinding} noteId={source.noteId} />}
 
         {source && source.recordings > 0 && <section ref={asrSection} tabIndex={-1} aria-label="录音转写" className="space-y-3 rounded-ctl border border-primary/20 bg-primary/5 p-4 outline-none sm:p-5">
           <div><h2 className="text-base font-semibold text-text-1">{reusableAsr ? '已有成功转写' : '1 · 先完成录音转写'}</h2><p className="mt-1 text-sm text-text-3">{reusableAsr ? '已选用完整成功结果，可直接继续整理；如需其他结果可在任务列表中切换。' : activeAsr ? '当前转写完成后即可复用；暂不需要重复启动。' : failedAsr ? '查看失败任务，重试或重新转写；只有完整成功的结果可用于整理。' : '完成转写后，可选择成功结果用于笔记整理。'}</p></div>
@@ -337,7 +348,7 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
             }} />)}
         </section>}
         {source && <section ref={organizeSection} tabIndex={-1} aria-label="整理生成" className="space-y-3 rounded-ctl border border-border p-4 outline-none sm:p-5">
-          <div><h2 className="text-base font-semibold text-text-1">{source.recordings > 0 ? '2 · 整理并生成' : '1 · 整理并生成'}</h2><p className="mt-1 text-sm text-text-3">{canViewVersions ? '生成完整记录与独立分析；原笔记和已选版本保持不变。' : '生成完整记录与独立分析；原笔记和当前内容保持不变。'}</p></div>
+          <div><h2 className="text-base font-semibold text-text-1">{source.recordings > 0 ? '2 · 整理并生成' : '1 · 整理并生成'}</h2><p className="mt-1 text-sm text-text-3">{canViewVersions ? '生成总结与概览；原笔记和已选版本保持不变。' : '生成总结与概览；原笔记和当前内容保持不变。'}</p></div>
           {source.recordings > 0 && <p className="rounded-ctl bg-surface p-3 text-sm text-text-2">
             {canViewVersions
               ? '仅使用当前固定版本已成功的转写。若转写仍在处理中，可稍后返回；本页不会自动启动生成。若账号已开启自动笔记处理，材料完成事件可能已按持续授权创建任务，可在处理状态中核对。'
@@ -405,6 +416,95 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
       })}
     </div>}
   </div>
+}
+
+function OrganizationPreferencesControl({ ownerId, serverBinding, noteId }: {
+  ownerId: string
+  serverBinding: string
+  noteId: string
+}) {
+  const queryClient = useQueryClient()
+  const queryKey = ['note-derived', ownerId, serverBinding, 'organization-preferences', noteId]
+  const preferences = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => noteDerivedApi.organizationPreferences(noteId, signal),
+  })
+  const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<NoteOrganizationMode>('Auto')
+  const [instruction, setInstruction] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!open || !preferences.data) return
+    setMode(preferences.data.mode)
+    setInstruction(preferences.data.instruction)
+    setError('')
+  }, [open, preferences.data])
+
+  async function save() {
+    if (!preferences.data) return
+    setBusy(true)
+    setError('')
+    try {
+      const saved = await noteDerivedApi.saveOrganizationPreferences(noteId, {
+        expectedRevision: preferences.data.revision,
+        mode,
+        instruction,
+      })
+      queryClient.setQueryData(queryKey, saved)
+      setOpen(false)
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : '保存失败，请刷新后重试')
+      if (saveError instanceof Error && saveError.message) {
+        await preferences.refetch().catch(() => undefined)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <section className="flex flex-wrap items-center justify-between gap-3 rounded-ctl border border-border bg-bg px-4 py-3" aria-label="本篇整理方式">
+    <div>
+      <h2 className="text-sm font-medium text-text-1">本篇整理方式</h2>
+      {preferences.isPending ? <p className="mt-1 text-xs text-text-3">正在读取偏好…</p>
+        : preferences.isError || !preferences.data ? <p className="mt-1 text-xs text-crit">整理偏好读取失败</p>
+          : <p className="mt-1 text-xs text-text-3">{organizationNames[preferences.data.mode]}；保存只影响下一次整理</p>}
+    </div>
+    <div className="flex items-center gap-2">
+      {preferences.isError && <Button size="sm" variant="ghost" onClick={() => void preferences.refetch()}>重试读取</Button>}
+      <Button size="sm" variant="secondary" disabled={!preferences.data} onClick={() => setOpen(true)}>更改整理方式</Button>
+    </div>
+    <Dialog open={open} onOpenChange={(value) => { if (!busy) setOpen(value) }}>
+      <DialogContent showClose={!busy}>
+        <DialogHeader title="更改本篇整理方式" description="保存偏好不会启动模型。本次已开始的任务继续使用启动时固定的方式。" />
+        <DialogBody className="space-y-4">
+          <div className="space-y-1">
+            <Label htmlFor="note-organization-mode">整理方式</Label>
+            <Select id="note-organization-mode" ariaLabel="整理方式" value={mode}
+              options={[
+                { value: 'Auto', label: '自动判断' },
+                { value: 'Class', label: '课堂' },
+                { value: 'Meeting', label: '会议' },
+                { value: 'General', label: '通用' },
+              ]} onValueChange={(value) => setMode(value as NoteOrganizationMode)} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="note-organization-instruction">补充要求（可选）</Label>
+            <Textarea id="note-organization-instruction" value={instruction}
+              maxLength={20000} rows={7} onChange={(event) => setInstruction(event.target.value)}
+              placeholder="例如，突出公式推导，区分已定事项与待确认问题" />
+          </div>
+          {error && <p role="alert" className="text-sm text-crit">{error}</p>}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
+          <Button variant="primary" loading={busy} disabled={busy || !preferences.data}
+            onClick={() => void save()}>保存偏好</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </section>
 }
 
 function StartTaskCard({ ownerId, serverBinding, role, source, destinations, defaultModelId, destinationsError, asrTasks, selectedAsrTaskId, asrSelectionRevision, asrLoading, limits, onCreated }: {
@@ -535,7 +635,7 @@ function StartTaskCard({ ownerId, serverBinding, role, source, destinations, def
     {storageError && <p role="alert" className="rounded-ctl bg-warn-soft p-3 text-xs leading-5 text-warn">{storageError}</p>}
     {pending && <div className="space-y-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><p>{canViewVersions ? `已有创建意图 ${pending.intentId}，还没有确认服务端结果。刷新或丢响应时必须用同一标识核对。` : '已有一次创建请求尚未确认。刷新或丢失响应后，请先核对原提交。'}</p><Button size="sm" onClick={() => void reconcile()} disabled={busy || !pending.requestJson}>核对原提交</Button></div>}
     {message && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{message}</p>}
-    <div className="flex flex-wrap gap-2"><Button variant="primary" loading={busy} disabled={!ready || consentedTo !== approvalWithSelection} onClick={() => void start()}><Play className="size-4" aria-hidden />生成完整记录与分析</Button></div>
+    <div className="flex flex-wrap gap-2"><Button variant="primary" loading={busy} disabled={!ready || consentedTo !== approvalWithSelection} onClick={() => void start()}><Play className="size-4" aria-hidden />生成总结与概览</Button></div>
   </Card>
 }
 

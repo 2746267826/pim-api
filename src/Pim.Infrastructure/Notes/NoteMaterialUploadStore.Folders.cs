@@ -232,7 +232,7 @@ public sealed partial class NoteMaterialUploadStore
                 _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
                 tagsChanged |= ApplyGeneratedTags(ledger, item.NoteId, request.InputJson);
                 var value = ReadMetadata(request.InputJson);
-                page.Add((item.NoteId, value.Title, item.VersionId, item.HasConflict,
+                page.Add((item.NoteId, CurrentTitle(ledger, item.NoteId, value.Title), item.VersionId, item.HasConflict,
                     value.CreatedAt,
                     item.Entry.ContentSavedAtMillis is { } millis
                         ? DateTimeOffset.FromUnixTimeMilliseconds(millis)

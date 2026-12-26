@@ -91,7 +91,8 @@ internal static class NoteDerivedReceipts
                     stepKey: analysis.Key);
             else
                 prompt = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersion.VersionId,
-                    recordVersion.ContentMarkdown, evidence, audioBatched);
+                    recordVersion.ContentMarkdown, evidence, audioBatched,
+                    NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
             verifications[analysis.Key] = VerifyTextStep(state, analysis, context, allIssues, prompt,
                 recordVersion?.VersionId);
         }
@@ -834,7 +835,10 @@ internal static class NoteDerivedReceipts
             SynthesisInputFingerprint(state, step, expectedPrompt);
         var log = FindLog(step.Current.LogId, step.Current.RequestId, context);
         context.VersionsByStep.TryGetValue(step.Key, out var version);
-        var expectedOutput = version?.ContentSha256 ?? step.Current.ResultSha256;
+        var structuredOutput = version is not null && IsStructuredVersion(step, version);
+        var expectedOutput = structuredOutput
+            ? step.Current.ResultSha256
+            : version?.ContentSha256 ?? step.Current.ResultSha256;
         if (log is null)
         {
             AddIssue(local, "synthesis_receipt_missing",
@@ -878,9 +882,12 @@ internal static class NoteDerivedReceipts
                 AddIssue(local, "analysis_record_binding_mismatch",
                     "独立分析结果没有绑定已核验的完整记录固定版本", step.Key);
             if (string.IsNullOrWhiteSpace(log.ResponseText) ||
-                !string.Equals(version.ContentMarkdown, log.ResponseText, StringComparison.Ordinal))
+                !StoredSynthesisMatchesResponse(step, version, log.ResponseText))
                 AddIssue(local, "synthesis_result_mismatch",
                     "固定结果正文与实际成功回执正文不一致", step.Key);
+            if (structuredOutput && version.ContentSha256 != Digest(version.ContentMarkdown))
+                AddIssue(local, "synthesis_version_content_hash_mismatch",
+                    "固定结果正文摘要与已保存正文不一致", step.Key);
         }
         if (string.IsNullOrWhiteSpace(log.ResponseText))
             AddIssue(local, "synthesis_output_missing", "合成成功回执没有可核验正文", step.Key);
@@ -891,11 +898,13 @@ internal static class NoteDerivedReceipts
                 AddIssue(local, "synthesis_output_mismatch",
                     "合成回执的输出摘要与保存正文不一致", stepKey: step.Key);
             if (expectedOutput != responseHash)
-                AddIssue(local, "synthesis_result_hash_mismatch",
-                    "固定结果版本摘要与实际成功回执正文不一致", stepKey: step.Key);
-            if (step.Current.ResultSha256 != responseHash)
-                AddIssue(local, "synthesis_step_result_mismatch",
-                    "步骤检查点保存的结果摘要与实际成功回执正文不一致", stepKey: step.Key);
+                AddIssue(local, structuredOutput
+                        ? "synthesis_step_result_mismatch"
+                        : "synthesis_result_hash_mismatch",
+                    structuredOutput
+                        ? "步骤检查点保存的结构化模型回执摘要与实际回执不一致"
+                        : "固定结果版本摘要与实际成功回执正文不一致",
+                    stepKey: step.Key);
         }
 
         var verified = local.Count == 0;
@@ -918,6 +927,55 @@ internal static class NoteDerivedReceipts
         AddIssues(allIssues, local);
         return new(step, binding, local, verified);
     }
+
+    private static bool StoredSynthesisMatchesResponse(NoteDerivedStepState step,
+        NoteDerivedVersionDto version, string response)
+    {
+        if (!IsStructuredVersion(step, version))
+            return string.Equals(version.ContentMarkdown, response, StringComparison.Ordinal);
+
+        try
+        {
+            if (step.Kind == NoteDerivedStepKind.RecordSynthesis)
+            {
+                var record = NoteDerivedStructuredOutput.ParseRecord(response);
+                return string.Equals(version.ContentMarkdown, record.SummaryMarkdown,
+                           StringComparison.Ordinal) &&
+                       string.Equals(version.TitleSuggestion, record.Title, StringComparison.Ordinal) &&
+                       (version.Tags ?? []).SequenceEqual(record.Tags) &&
+                       version.Recommendations is { } recommendations &&
+                       recommendations.SequenceEqual(record.Recommendations);
+            }
+
+            if (step.Kind == NoteDerivedStepKind.AnalysisSynthesis)
+            {
+                var overview = NoteDerivedStructuredOutput.ParseOverview(response,
+                    requireRecommendations: version.Recommendations is not null);
+                return string.Equals(version.ContentMarkdown, overview.Markdown,
+                           StringComparison.Ordinal) &&
+                       (version.OverviewModules ?? []).SequenceEqual(overview.Modules) &&
+                       (version.Recommendations is null
+                           ? overview.Recommendations is null
+                           : version.Recommendations.SequenceEqual(overview.Recommendations ?? []));
+            }
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+
+        return false;
+    }
+
+    private static bool IsStructuredVersion(NoteDerivedStepState step,
+        NoteDerivedVersionDto version) => step.Kind switch
+    {
+        NoteDerivedStepKind.RecordSynthesis => version.TitleSuggestion is not null ||
+            version.Recommendations is not null,
+        NoteDerivedStepKind.AnalysisSynthesis => version.OverviewModules is { Count: > 0 } ||
+            version.Recommendations is not null,
+        _ => false
+    };
 
     private static StepVerification VerifyTranscript(NoteDerivedTaskState state,
         NoteDerivedTranscriptInput transcript,
