@@ -8,7 +8,14 @@ namespace Pim.Core.Storage;
 /// 落在哪个账号的网盘里；老数据（本列引入之前写的行）为 null，由实现在该用户的
 /// 其余已连接账号里按句柄回退查找。
 /// </summary>
-public sealed record FileAttachmentRef(string ObjectKey, string ProviderKey, Guid? ProviderId);
+public sealed record FileAttachmentRef(string ObjectKey, string ProviderKey, Guid? ProviderId)
+{
+    /// <summary>
+    /// 固定材料的读删操作须核对原用户、账号行和来源，禁止回退到其他账号。
+    /// 删除须确认原条目已不存在或已进回收站，无法确认时抛错以便保留引用重试。
+    /// </summary>
+    public bool RequireExactAccount { get; init; }
+}
 
 /// <summary>
 /// 通用附件存储抽象（工单 05 / F1）：QuickNotes 等模块通过它把附件存入
@@ -36,6 +43,10 @@ public interface IFileAttachmentStore
 
     /// <summary>删除附件（进网盘回收站）；远端已删除时不报错。</summary>
     Task DeleteAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default);
+
+    /// <summary>验证附件句柄仍属于指定用户的原始存储账号。</summary>
+    Task ValidateReferenceAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
 /// <summary>

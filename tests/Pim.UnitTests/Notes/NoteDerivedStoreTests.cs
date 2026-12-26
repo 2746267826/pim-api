@@ -198,13 +198,15 @@ public sealed class NoteDerivedStoreTests : IDisposable
         var secondVersion = Guid.NewGuid();
         await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
             Draft(secondVersion, "分析二", NoteDerivedArtifactKind.IndependentAnalysis), default);
+        var afterAppend = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
         var error = await Assert.ThrowsAsync<DomainException>(() => store.SelectHeadAsync(
             _owner, artifact.ArtifactId, new(initial.HeadRevision, secondVersion), default));
         Assert.Equal(40901, error.ErrorCode);
 
         var unchanged = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
-        Assert.Equal(selected.HeadVersionId, unchanged.HeadVersionId);
-        Assert.Equal(selected.Revision, unchanged.HeadRevision);
+        Assert.Equal(afterAppend.HeadVersionId, unchanged.HeadVersionId);
+        Assert.Equal(afterAppend.HeadRevision, unchanged.HeadRevision);
+        Assert.NotEqual(selected.Revision, unchanged.HeadRevision);
     }
 
     [Fact]

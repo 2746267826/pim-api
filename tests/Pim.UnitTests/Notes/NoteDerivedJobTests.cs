@@ -320,8 +320,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var analysisVersion = Assert.Single(analysisArtifact.Versions);
             Assert.NotEqual(recordVersion.VersionId, analysisVersion.VersionId);
             Assert.NotEqual(recordArtifact.ArtifactId, analysisArtifact.ArtifactId);
-            Assert.Null(recordArtifact.HeadVersionId);
-            Assert.Null(analysisArtifact.HeadVersionId);
+            Assert.Equal(recordVersion.VersionId, recordArtifact.HeadVersionId);
+            Assert.Equal(analysisVersion.VersionId, analysisArtifact.HeadVersionId);
             var analysis = await store.GetVersionAsync(_owner, analysisArtifact.ArtifactId,
                 analysisVersion.VersionId, default);
             Assert.Equal(recordVersion.VersionId, analysis.SourceCompleteRecordVersionId);
@@ -1488,12 +1488,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.NotNull(record.LogId);
         Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "analysis-synthesis").Current.Status);
         var artifact = await store.DescribeArtifactAsync(_owner, state.CompleteRecordArtifactId, default);
-        Assert.Null(artifact.HeadVersionId);
         var candidate = Assert.Single(artifact.Versions);
+        Assert.Equal(candidate.VersionId, artifact.HeadVersionId);
         var version = await store.GetVersionAsync(_owner, artifact.ArtifactId, candidate.VersionId, default);
         Assert.Equal(task.TaskId, version.GenerationTaskId);
         Assert.Equal(record.LogId, version.AiCallLogId);
-        Assert.Equal(record.ResultSha256, version.ContentSha256);
+        Assert.Equal(Hash(version.ContentMarkdown), version.ContentSha256);
         Assert.Equal(RecordCompletion(), version.ContentMarkdown);
         Assert.Empty((await store.DescribeArtifactAsync(_owner,
             state.IndependentAnalysisArtifactId, default)).Versions);
@@ -1563,8 +1563,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             state.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
         var record = await store.DescribeArtifactAsync(_owner,
             state.CompleteRecordArtifactId, default);
-        Assert.Single(record.Versions);
-        Assert.Null(record.HeadVersionId);
+        var published = Assert.Single(record.Versions);
+        Assert.Equal(published.VersionId, record.HeadVersionId);
     }
 
     [Theory]
@@ -1890,7 +1890,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private async Task AddRecoveredRecordReceiptAsync(Guid taskId, string checkpointStatus,
         string corruption, string? synthesisCorruption = null)
     {
-        const string recoveredRecord = "## synthetic recovered record\n\nBatch evidence was validated again.";
+        const string recoveredRecord =
+            "{\"title\":\"Synthetic recovered record\",\"tags\":[\"synthetic\"]," +
+            "\"summaryMarkdown\":\"## synthetic recovered record\\n\\n" +
+            "Batch evidence was validated again.\",\"recommendations\":[]}";
         using var scope = _factory.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();

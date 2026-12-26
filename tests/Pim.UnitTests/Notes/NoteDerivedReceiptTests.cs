@@ -444,6 +444,41 @@ public sealed class NoteDerivedReceiptTests
     }
 
     [Fact]
+    public void StructuredRecordWithMissingStoredRecommendationsFailsClosed()
+    {
+        var fixture = CreateCompleteFixture();
+        var step = fixture.State.Steps.Single(x => x.Key == NoteDerivedPrompts.RecordKey);
+        var log = fixture.Context.LogsById.Values.Single(x =>
+            x.Purpose == NoteDerivedPrompts.RecordPurpose);
+        const string summary = "## structured record";
+        const string title = "Structured record";
+        var response = JsonSerializer.Serialize(new
+        {
+            title,
+            tags = Array.Empty<string>(),
+            summaryMarkdown = summary,
+            recommendations = Array.Empty<object>()
+        }, Json);
+        var original = fixture.Context.VersionsByStep[step.Key];
+        var versions = (Dictionary<string, NoteDerivedVersionDto>)fixture.Context.VersionsByStep;
+        versions[step.Key] = original with
+        {
+            ContentMarkdown = summary,
+            ContentSha256 = Hash(summary),
+            TitleSuggestion = title,
+            Tags = [],
+            Recommendations = null
+        };
+        log.ResponseText = response;
+        log.OutputHash = Hash(response);
+        step.Current.ResultSha256 = Hash(response);
+
+        var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
+            new HashSet<Guid>(), fixture.Context, []);
+        Assert.Contains(receipt.Issues, issue => issue.Code == "synthesis_result_mismatch");
+    }
+
+    [Fact]
     public void LegacySynthesisAudioWireFailsClosedOnInvalidRootFlagsAndSnapshot()
     {
         var (state, step) = CreateLegacyAudioState();

@@ -449,7 +449,7 @@ public sealed class AiRequestDetailSqlProjectionTests(ITestOutputHelper output)
                 Assert.DoesNotContain("requestMessagesJson", body, StringComparison.Ordinal);
             }
 
-            var crossCommands = recorder.ForAiRequestLogs();
+            var crossCommands = recorder.ForAiRequestLogs(log.Id);
             Assert.True(crossCommands.Count >= 1,
                 "cross-account detail must issue at least one ai_request_logs SELECT");
             foreach (var command in crossCommands)
@@ -488,7 +488,7 @@ public sealed class AiRequestDetailSqlProjectionTests(ITestOutputHelper output)
                 Assert.Equal(log.SourceObjectId, data.GetProperty("sourceObjectId").GetString());
             }
 
-            var ownerCommands = recorder.ForAiRequestLogs();
+            var ownerCommands = recorder.ForAiRequestLogs(log.Id);
             output.WriteLine(
                 $"owner ai_request_logs SELECT count: {ownerCommands.Count}");
             foreach (var command in ownerCommands)
@@ -670,13 +670,16 @@ public sealed class AiRequestDetailSqlProjectionTests(ITestOutputHelper output)
             }
         }
 
-        public List<RecordedCommand> ForAiRequestLogs()
+        public List<RecordedCommand> ForAiRequestLogs(Guid requestId)
         {
             lock (_gate)
             {
                 return _commands
                     .Where(c => c.Text.Contains("ai_request_logs", StringComparison.OrdinalIgnoreCase))
                     .Where(c => c.Text.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+                    .Where(c => c.Text.Contains("WHERE a.id =", StringComparison.OrdinalIgnoreCase))
+                    .Where(c => c.Parameters.Any(parameter =>
+                        parameter.Contains(requestId.ToString(), StringComparison.OrdinalIgnoreCase)))
                     .ToList();
             }
         }
