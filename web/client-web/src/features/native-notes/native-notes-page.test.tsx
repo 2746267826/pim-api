@@ -3754,6 +3754,20 @@ describe('NativeNotesPage', () => {
     view.unmount()
 
     nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
+    nativeApi.version.mockImplementation(async (id: string) => {
+      const request = [...nativeApi.begin.mock.calls]
+        .reverse()
+        .map(([body]) => body as { versionId: string; inputJson: string; manifestJson: string })
+        .find((body) => body.versionId === id)
+      return request
+        ? {
+            ...material,
+            inputJson: request.inputJson,
+            manifestJson: request.manifestJson,
+            upload: completeMaterialUpload(id),
+          }
+        : material
+    })
     page(`/native-notes?folder=${folderId}`)
     await screen.findByRole('heading', { name: '项目' })
     const draftRow = await waitFor(() => {

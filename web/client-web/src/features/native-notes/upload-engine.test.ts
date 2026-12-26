@@ -220,6 +220,60 @@ describe('native note upload engine', () => {
     expect(progress.at(-1)).toBe(bundle.files.reduce((sum, file) => sum + Math.ceil(file.sizeBytes / partSize), 0))
   })
 
+  it('shares a fixed upload across restored editor instances and reuses its completed receipt', async () => {
+    const bundle = await testBundle()
+    const partSize = 1024 * 1024
+    const uploading = remoteFrom(bundle, partSize)
+    const completed = completeReceipt(bundle, partSize)
+    const latest = { ...completed, phase: 'Conflict' as const, hasConflict: true, isCurrent: false }
+    const api = {
+      begin: vi.fn(async () => uploading),
+      uploadPart: vi.fn(async () => 'ok'),
+      complete: vi.fn(async () => completed),
+      version: vi.fn(async () => ({
+        inputJson: bundle.inputJson,
+        manifestJson: bundle.manifestJson,
+        upload: latest,
+      })),
+    } satisfies NoteMaterialUploadApi
+    const options = {
+      storageConsent: true,
+      identityScope: {
+        ownerId: 'owner-restored-draft',
+        serverBinding: 'https://restored-draft.example.test',
+      },
+    }
+
+    const firstSave = uploadMaterialBundle(bundle, api, options)
+    const restoredEditorSave = uploadMaterialBundle(bundle, api, options)
+    const [firstReceipt, restoredReceipt] = await Promise.all([firstSave, restoredEditorSave])
+
+    expect(restoredReceipt).toEqual(firstReceipt)
+    expect(api.begin).toHaveBeenCalledOnce()
+    expect(api.complete).toHaveBeenCalledOnce()
+
+    const reopenedReceipt = await uploadMaterialBundle(bundle, api, options)
+    expect(reopenedReceipt).toEqual(latest)
+    expect(api.version).toHaveBeenCalledOnce()
+    expect(api.begin).toHaveBeenCalledOnce()
+    expect(api.complete).toHaveBeenCalledOnce()
+
+    const changedBundle = await buildMaterialBundle({
+      versionId: bundle.versionId,
+      noteId: bundle.noteId,
+      baseVersionId: bundle.baseVersionId,
+      revision: bundle.revision,
+      title: '同一版本上的不同固定内容',
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: [{ id: '33333333-3333-4333-8333-333333333333', kind: 'markdown', text: '不同正文' }],
+    })
+    await expect(uploadMaterialBundle(changedBundle, api, options))
+      .rejects.toThrow('同一版本的固定材料与已完成提交不同')
+    expect(api.begin).toHaveBeenCalledOnce()
+    expect(api.complete).toHaveBeenCalledOnce()
+  })
+
   it('uses the online member-sync endpoints and skips parts already acknowledged after refresh', async () => {
     const bundle = await buildMaterialBundle({
       versionId,

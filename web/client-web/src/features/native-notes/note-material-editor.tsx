@@ -1575,6 +1575,7 @@ function LoadedEditor({
         api,
         {
           storageConsent,
+          identityScope: { ownerId, serverBinding },
           signal: session.controller.signal,
           assertActive: () => assertUploadSessionActive(session),
           cloneSourceVersionId: baseVersionId ?? undefined,

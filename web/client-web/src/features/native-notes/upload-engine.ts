@@ -45,6 +45,7 @@ export interface MaterialUploadProgress {
 export interface MaterialUploadOptions {
   /** Used only by older API implementations that still require per-note confirmation. */
   storageConsent?: boolean
+  identityScope?: { ownerId: string; serverBinding: string }
   signal?: AbortSignal
   assertActive?: () => void
   cloneSourceVersionId?: string
@@ -56,6 +57,22 @@ export interface MaterialUploadOptions {
 }
 
 const MAX_AUTOMATIC_RETRIES = 8
+const SHARED_UPLOAD_INTENT_TTL_MS = 30_000
+const MAX_REMEMBERED_UPLOAD_INTENTS = 64
+
+interface SharedUploadIntent {
+  promise: Promise<NoteMaterialUpload> | null
+  expiresAt: number | null
+  progressCallbacks: Set<(progress: MaterialUploadProgress) => void>
+  inputJson: string | null
+  manifestJson: string | null
+  fingerprint: string | null
+  result: NoteMaterialUpload | null
+}
+
+// A recovered draft can re-enter the save flow through a new editor instance.
+// Keep its fixed upload identity coordinated until the receipt is observed.
+const sharedUploadIntents = new Map<string, SharedUploadIntent>()
 
 export class MaterialUploadRetryExhaustedError extends Error {
   readonly originalFailure: unknown
@@ -154,6 +171,142 @@ function abortFailure(): Error {
 export const MAX_UPLOAD_PART_SIZE_BYTES = 64 * 1024 * 1024
 
 export async function uploadMaterialBundle(
+  bundle: MaterialBundle,
+  api: NoteMaterialUploadApi,
+  options: MaterialUploadOptions,
+  onProgress?: (progress: MaterialUploadProgress) => void,
+): Promise<NoteMaterialUpload> {
+  const identityScope = options.identityScope
+  if (!identityScope) return uploadMaterialBundleOnce(bundle, api, options, onProgress)
+
+  const key = JSON.stringify([
+    identityScope.ownerId,
+    identityScope.serverBinding,
+    bundle.noteId,
+    bundle.versionId,
+    bundle.baseVersionId,
+    options.folderId ?? null,
+    options.cloneSourceVersionId ?? null,
+    options.expectedCurrentVersionId ?? null,
+    options.storageConsent ?? null,
+  ])
+  const now = Date.now()
+  pruneSharedUploadIntents(now)
+  const existing = sharedUploadIntents.get(key)
+  if (existing?.promise) {
+    if (existing.inputJson !== bundle.inputJson || existing.manifestJson !== bundle.manifestJson) {
+      throw new Error('同一版本的固定材料与正在提交的内容不同')
+    }
+    if (onProgress) existing.progressCallbacks.add(onProgress)
+    return existing.promise
+  }
+  const cachedExpiresAt = existing?.expiresAt ?? null
+  const cachedFingerprint = existing?.fingerprint ?? null
+  const cachedResult = existing?.result ?? null
+  if (existing && cachedExpiresAt !== null && cachedExpiresAt > now &&
+      cachedFingerprint && cachedResult) {
+    const fingerprint = await sharedUploadFingerprint(bundle)
+    if (sharedUploadIntents.get(key) !== existing) {
+      return uploadMaterialBundle(bundle, api, options, onProgress)
+    }
+    if (cachedExpiresAt <= Date.now()) {
+      sharedUploadIntents.delete(key)
+      return uploadMaterialBundle(bundle, api, options, onProgress)
+    }
+    if (fingerprint !== cachedFingerprint) {
+      throw new Error('同一版本的固定材料与已完成提交不同')
+    }
+    if (api.version) {
+      const observed = await retryTransientRequest(
+        () => api.version!(bundle.versionId, options.signal), options,
+      )
+      assertSharedUploadIdentity(bundle, observed)
+      if (observed.upload.phase === 'Uploaded' || observed.upload.phase === 'Conflict') {
+        const partSize = observed.upload.limits?.partSizeBytes
+        if (!Number.isInteger(partSize) || partSize <= 0 || partSize > MAX_UPLOAD_PART_SIZE_BYTES) {
+          throw new Error('服务器返回的材料分块大小无效')
+        }
+        assertCompleteReceipt(bundle.files, observed.upload, partSize)
+        return observed.upload
+      }
+    }
+    return cachedResult
+  }
+  if (existing) sharedUploadIntents.delete(key)
+
+  const intent: SharedUploadIntent = {
+    promise: null,
+    expiresAt: null,
+    progressCallbacks: new Set(onProgress ? [onProgress] : []),
+    inputJson: bundle.inputJson,
+    manifestJson: bundle.manifestJson,
+    fingerprint: null,
+    result: null,
+  }
+  const reportProgress = (progress: MaterialUploadProgress) => {
+    for (const callback of intent.progressCallbacks) callback(progress)
+  }
+  const upload = uploadMaterialBundleOnce(bundle, api, options, reportProgress)
+  const promise = upload.then(async (result) => {
+    let fingerprint: string
+    try {
+      fingerprint = await sharedUploadFingerprint(bundle)
+    } catch (failure) {
+      if (sharedUploadIntents.get(key) === intent) sharedUploadIntents.delete(key)
+      intent.progressCallbacks.clear()
+      throw failure
+    }
+    if (sharedUploadIntents.get(key) === intent) {
+      intent.promise = null
+      intent.expiresAt = Date.now() + SHARED_UPLOAD_INTENT_TTL_MS
+      intent.inputJson = null
+      intent.manifestJson = null
+      intent.fingerprint = fingerprint
+      intent.result = result
+      intent.progressCallbacks.clear()
+      pruneSharedUploadIntents(Date.now())
+    }
+    return result
+  }, (failure: unknown) => {
+    if (sharedUploadIntents.get(key) === intent) sharedUploadIntents.delete(key)
+    intent.progressCallbacks.clear()
+    throw failure
+  })
+  intent.promise = promise
+  sharedUploadIntents.set(key, intent)
+  return promise
+}
+
+async function sharedUploadFingerprint(bundle: MaterialBundle): Promise<string> {
+  const identity = JSON.stringify([bundle.baseVersionId, bundle.inputJson, bundle.manifestJson])
+  return sha256Hex(new TextEncoder().encode(identity))
+}
+
+function assertSharedUploadIdentity(
+  bundle: MaterialBundle,
+  observed: NoteMaterialVersion,
+): void {
+  if (observed.upload.versionId !== bundle.versionId || observed.upload.noteId !== bundle.noteId ||
+      observed.upload.baseVersionId !== bundle.baseVersionId ||
+      observed.inputJson !== bundle.inputJson || observed.manifestJson !== bundle.manifestJson) {
+    throw new Error('同一版本尚未确认或服务端固定输入与本次提交不同')
+  }
+}
+
+function pruneSharedUploadIntents(now: number): void {
+  for (const [key, intent] of sharedUploadIntents) {
+    if (!intent.promise && (intent.expiresAt ?? 0) <= now) sharedUploadIntents.delete(key)
+  }
+  const completed = [...sharedUploadIntents.entries()]
+    .filter(([, intent]) => !intent.promise)
+    .sort((left, right) => (left[1].expiresAt ?? 0) - (right[1].expiresAt ?? 0))
+  while (completed.length > MAX_REMEMBERED_UPLOAD_INTENTS) {
+    const [key] = completed.shift()!
+    sharedUploadIntents.delete(key)
+  }
+}
+
+async function uploadMaterialBundleOnce(
   bundle: MaterialBundle,
   api: NoteMaterialUploadApi,
   options: MaterialUploadOptions,
