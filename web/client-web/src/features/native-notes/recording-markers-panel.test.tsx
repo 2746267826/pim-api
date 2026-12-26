@@ -53,7 +53,7 @@ describe('recording markers panel', () => {
     }))
 
     const input = await screen.findByRole('textbox', { name: '录音标记 1 文字' })
-    expect(input).toHaveValue('讲师给出的例子')
+    expect((input as HTMLInputElement).value).toBe('讲师给出的例子')
     expect(onMarkersChange).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: '定位到标记 1' }))
     expect(markerPlayer.mock.calls[1]?.[0]).toEqual(expect.objectContaining({
