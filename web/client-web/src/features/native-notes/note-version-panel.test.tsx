@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { buildMaterialBundle, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import { NoteVersionPanel } from './note-version-panel'
@@ -171,9 +171,10 @@ describe('NoteVersionPanel candidate copy', () => {
       />,
     )
 
-    expect(screen.getByText('服务器保存的时间是周三')).toBeTruthy()
-    expect(screen.getByText('离线修改为周四')).toBeTruthy()
-    expect(screen.getByText('服务器与离线内容都修改了同一稳定内容块')).toBeTruthy()
+    const conflictDetails = screen.getByRole('region', { name: '需要确认的内容差异' })
+    expect(within(conflictDetails).getByText('服务器保存的时间是周三')).toBeTruthy()
+    expect(within(conflictDetails).getByText('离线修改为周四')).toBeTruthy()
+    expect(within(conflictDetails).getByText('服务器与离线内容都修改了同一稳定内容块')).toBeTruthy()
   })
 
   it('shows sealed recording metadata on both sides of a recording conflict', async () => {
