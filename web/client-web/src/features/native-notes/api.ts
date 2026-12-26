@@ -80,6 +80,8 @@ export type NativeNoteFolderRecycle = {
 }
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
+export type NativeNoteMembers = components['schemas']['NativeNoteMembersDto']
+export type BeginNoteMemberSync = components['schemas']['BeginNoteMemberSyncRequest']
 export type NativeNoteUploadSource = components['schemas']['NoteAsrSourceDto']
 export type NativeNoteUploadSourcePage = components['schemas']['NoteAsrSourcesSnapshotDto']
 export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
@@ -355,6 +357,58 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
       scoped(signal, (options) =>
         apiGet<NoteMaterialVersion>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}`,
+          options,
+        )),
+
+    members: (noteId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NativeNoteMembers>(
+          `/api/v1/native-notes/${encodeURIComponent(noteId)}/members`,
+          options,
+        )),
+
+    beginMemberSync: (noteId: string, body: BeginNoteMemberSync, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/${encodeURIComponent(noteId)}/member-sync`,
+          body,
+          options,
+        )),
+
+    beginRecordingSegment: (
+      noteId: string,
+      recordingId: string,
+      segmentIndex: number,
+      chunkIndex: number,
+      body: BeginNoteMemberSync,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) =>
+      apiPost<NoteMaterialUpload>(
+        `/api/v1/native-notes/${encodeURIComponent(noteId)}/recordings/${encodeURIComponent(recordingId)}/segments/${segmentIndex}/chunks/${chunkIndex}/uploads`,
+        body,
+        options,
+      )),
+
+    uploadMemberPart: (
+      versionId: string,
+      fileIndex: number,
+      partIndex: number,
+      body: Blob,
+      sha256: string,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) =>
+      apiPutBinary<string>(
+        `/api/v1/native-notes/member-sync/${encodeURIComponent(versionId)}/members/${fileIndex}/parts/${partIndex}?sha256=${encodeURIComponent(sha256)}`,
+        body,
+        'application/octet-stream',
+        options,
+      )),
+
+    completeMemberSync: (versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/member-sync/${encodeURIComponent(versionId)}/complete`,
+          {},
           options,
         )),
 

@@ -20,7 +20,11 @@ import type { NativeNotesClient } from './api'
 import { loadTranscriptSource } from './transcript-source'
 import { cacheNoteContent, cacheNoteTranscript } from '@/features/search/local-note-search'
 import type { PromoteVersionOutcome } from './note-version-panel'
-import { uploadMaterialBundle, type MaterialUploadProgress } from './upload-engine'
+import {
+  MaterialUploadRetryExhaustedError,
+  uploadMaterialBundle,
+  type MaterialUploadProgress,
+} from './upload-engine'
 import { ContinuousMaterialEditor, type ContinuousMaterialEditorHandle } from './continuous-material-editor'
 import { exportAndroidNotePackage } from './material-package'
 import {
@@ -94,7 +98,7 @@ export interface NoteEditorPaneProps {
   surroundingLayoutReady?: boolean
   onSearchTargetStatus?: (status: NoteSearchTargetStatus) => void
   onDirtyChange?: (dirty: boolean) => void
-  onSaved: (upload: NoteMaterialUpload, outcome?: 'save' | 'end') => void
+  onSaved: (upload: NoteMaterialUpload, outcome?: 'save' | 'end', background?: boolean) => void
   onEnded?: (reason: EndWithoutSaveReason) => void
   onSaveFailed?: (noteId: string, reason: string) => void
   promoteInFlight: boolean
@@ -125,7 +129,7 @@ interface LoadedEditorProps {
   api: NativeNotesClient
   showVersionDetails: boolean
   onDirtyChange?: (dirty: boolean) => void
-  onSaved: (upload: NoteMaterialUpload, outcome?: 'save' | 'end') => void
+  onSaved: (upload: NoteMaterialUpload, outcome?: 'save' | 'end', background?: boolean) => void
   onEnded?: (reason: EndWithoutSaveReason) => void
   onSaveFailed?: (noteId: string, reason: string) => void
   promoteInFlight: boolean
@@ -489,7 +493,8 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     isUsableNoteDraftScope(scope) ? loadNoteDraft(scope) : { status: 'none' })
   const restored = useMemo<{ draft: StoredNoteDraft; blocks: RestoredDraftBlocks } | null>(() => {
     if (initialLoad.status !== 'ok') return null
-    if (initialLoad.draft.baseVersionId !== props.baseVersionId) return null
+    if (initialLoad.draft.baseVersionId !== props.baseVersionId &&
+        !initialLoad.draft.pendingUpload) return null
     return {
       draft: initialLoad.draft,
       blocks: restoreStoredBlocks(initialLoad.draft, props.blocks),
@@ -500,7 +505,8 @@ function DraftAwareEditor(props: LoadedEditorProps) {
     if (initialLoad.status === 'corrupt') {
       return { kind: 'corrupt', error: initialLoad.error, raw: initialLoad.raw }
     }
-    if (initialLoad.draft.baseVersionId !== props.baseVersionId) {
+    if (initialLoad.draft.baseVersionId !== props.baseVersionId &&
+        !initialLoad.draft.pendingUpload) {
       return { kind: 'stale', draft: initialLoad.draft }
     }
     const missingBlockCount = restored?.blocks.missingBlockCount ?? 0
@@ -511,6 +517,10 @@ function DraftAwareEditor(props: LoadedEditorProps) {
       warning: draftRestoreWarning(initialLoad.draft, missingBlockCount),
     }
   }, [initialLoad, props.baseVersionId, restored])
+
+  if (initialLoad.status === 'ok' && initialLoad.draft.baseVersionId !== props.baseVersionId) {
+    return <DraftBaseRecoveryEditor props={props} draft={initialLoad.draft} />
+  }
 
   return <LoadedEditor
     {...props}
@@ -523,13 +533,97 @@ function DraftAwareEditor(props: LoadedEditorProps) {
   />
 }
 
+function DraftBaseRecoveryEditor({ props, draft }: { props: LoadedEditorProps; draft: StoredNoteDraft }) {
+  const baseVersionId = draft.baseVersionId
+  const material = useQuery({
+    queryKey: ['native-note-material-draft-base', props.ownerId, props.serverBinding, baseVersionId],
+    queryFn: ({ signal }) => props.api.version(baseVersionId!, signal),
+    enabled: Boolean(baseVersionId),
+  })
+  const hydrated = useQuery({
+    queryKey: ['native-note-material-draft-base-hydrated', props.ownerId, props.serverBinding, baseVersionId],
+    queryFn: async ({ signal }) => {
+      const loaded = material.data
+      if (!loaded) throw new Error('本机草稿基版本尚未载入')
+      const parsed = parseMaterialVersion(loaded)
+      const blocks = await hydrateParsedPhotos(
+        parsed,
+        loaded,
+        (versionId, fileIndex) => props.api.fileBytes(versionId, fileIndex, signal),
+      )
+      return { parsed, blocks }
+    },
+    enabled: Boolean(material.data),
+  })
+
+  if (!baseVersionId) {
+    const emptyBlocks: MaterialDraftBlock[] = [{
+      id: createMaterialId(),
+      kind: 'markdown',
+      text: '',
+    }]
+    return <DraftAwareEditor
+      {...props}
+      key={`local-new/${draft.binding.noteId}`}
+      title=""
+      blocks={emptyBlocks}
+      baseVersionId={null}
+      isCurrent
+      folderId={draft.folderId}
+    />
+  }
+
+  if (material.isError || hydrated.isError) {
+    return <LoadFailureCard
+      title="本机草稿基版本读取失败"
+      detail={errorText(material.error ?? hydrated.error)}
+      retrying={material.isFetching || hydrated.isFetching}
+      onRetry={() => {
+        if (material.isError) void material.refetch()
+        if (hydrated.isError) void hydrated.refetch()
+      }}
+    />
+  }
+  if (!material.data || !hydrated.data) {
+    return <Card className="space-y-3 p-5"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-56" /><p className="text-xs text-text-3">正在读取本机草稿所依据的服务器版本…</p></Card>
+  }
+
+  const parsed = hydrated.data.parsed
+  if (parsed.noteId !== props.noteId || parsed.versionId !== baseVersionId) {
+    return <LoadFailureCard
+      title="本机草稿基版本不匹配"
+      detail="服务器返回的材料与本机草稿绑定不一致。草稿仍保存在当前浏览器中。"
+      retrying={false}
+      onRetry={() => void material.refetch()}
+    />
+  }
+
+  return <DraftAwareEditor
+    {...props}
+    key={`draft-base/${baseVersionId}`}
+    title={parsed.title}
+    blocks={hydrated.data.blocks}
+    revision={parsed.revision}
+    noteCreatedAtMillis={parsed.createdAtMillis}
+    noteUpdatedAt={material.data.upload.lastModifiedAt}
+    baseVersionId={parsed.versionId}
+    isCurrent
+    preservedRecordings={parsed.recordingEntries}
+    preservedFiles={parsed.manifestFiles}
+    sourceInputJson={parsed.sourceInputJson}
+    derivedSummary={parsed.summary}
+    derivedOverview={parsed.overview}
+    derivedTags={parsed.tags}
+  />
+}
+
 function LoadedEditor({
   ownerId,
   noteId,
   title: initialTitle,
   blocks: initialBlocks,
   revision,
-  noteCreatedAtMillis,
+  noteCreatedAtMillis: initialNoteCreatedAtMillis,
   baseVersionId: initialBaseVersionId,
   isCurrent,
   preservedRecordings = [],
@@ -562,10 +656,17 @@ function LoadedEditor({
   folderId,
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
-  const [baseVersionId, setBaseVersionId] = useState(initialBaseVersionId)
+  const [noteCreatedAtMillis] = useState(
+    () => initialRestoredDraft?.noteCreatedAtMillis ?? initialNoteCreatedAtMillis,
+  )
+  const [baseVersionId, setBaseVersionId] = useState(
+    initialRestoredDraft?.baseVersionId ?? initialBaseVersionId,
+  )
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
-  const [versionId, setVersionId] = useState(createMaterialId)
+  const [versionId, setVersionId] = useState(
+    () => initialRestoredDraft?.pendingUpload?.versionId ?? createMaterialId(),
+  )
   const [frozen, setFrozen] = useState<MaterialBundle | null>(null)
   const [progress, setProgress] = useState<MaterialUploadProgress | null>(null)
   const [busy, setBusy] = useState(false)
@@ -573,7 +674,9 @@ function LoadedEditor({
   const [downloading, setDownloading] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
-  const [storageConsent, setStorageConsent] = useState(false)
+  // Online note contents are part of the authenticated native-note workflow.
+  // Keep the legacy draft field populated for older server/API compatibility.
+  const storageConsent = true
   const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
   const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
   const [inkPending, setInkPending] = useState(false)
@@ -586,12 +689,22 @@ function LoadedEditor({
   const [draftOmittedCount, setDraftOmittedCount] = useState(initialRestoredDraft?.omittedAttachmentCount ?? 0)
   const [draftWritesPaused, setDraftWritesPaused] = useState(false)
   const uploadSessionRef = useRef<EditorUploadSession | null>(null)
+  const editorMountedRef = useRef(true)
+  const pendingUploadRef = useRef(initialRestoredDraft?.pendingUpload ?? null)
+  const saveRef = useRef<(() => Promise<boolean>) | null>(null)
+  const autoSyncRestoredDraftRef = useRef(Boolean(
+    initialRestoredDraft && !initialRestoredDraft.pendingUpload?.manualRetryRequired,
+  ))
+  const autoSaveBlockedGenerationRef = useRef<number | null>(null)
   const draftRevisionRef = useRef(initialRestoredDraft?.localRevision ?? 0)
   const draftSnapshotRef = useRef<NoteDraftSnapshot>({
     title: initialTitle,
     blocks: initialBlocks,
     baseVersionId,
+    noteCreatedAtMillis,
     folderId: folderId ?? null,
+    storageConsent,
+    ...(pendingUploadRef.current ? { pendingUpload: pendingUploadRef.current } : {}),
   })
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
@@ -601,6 +714,13 @@ function LoadedEditor({
   const continuousEditorRef = useRef<ContinuousMaterialEditorHandle>(null)
   const recordEdit = useCallback(() => {
     editGenerationRef.current += 1
+    autoSaveBlockedGenerationRef.current = null
+    draftWritesBlockedRef.current = false
+    if (pendingUploadRef.current) {
+      pendingUploadRef.current = null
+      setVersionId(createMaterialId())
+      setFrozen(null)
+    }
   }, [])
   const editable = !exporting && isCurrent && (!frozen || busy)
   const titleRef = useRef<HTMLInputElement>(null)
@@ -1124,8 +1244,11 @@ function LoadedEditor({
     title,
   ])
   useLayoutEffect(() => {
-    draftSnapshotRef.current = { title, blocks, baseVersionId, folderId: folderId ?? null }
-  }, [baseVersionId, blocks, folderId, title])
+    draftSnapshotRef.current = {
+      title, blocks, baseVersionId, noteCreatedAtMillis, folderId: folderId ?? null, storageConsent,
+      ...(pendingUploadRef.current ? { pendingUpload: pendingUploadRef.current } : {}),
+    }
+  }, [baseVersionId, blocks, folderId, noteCreatedAtMillis, title])
   useLayoutEffect(() => {
     draftDirtyRef.current = dirty || inkPending
   }, [dirty, inkPending])
@@ -1145,7 +1268,13 @@ function LoadedEditor({
     if (gate.kind === 'stale' || gate.kind === 'corrupt') return
     if (!draftDirtyRef.current && !force) return
     const current = snapshot ?? draftSnapshotRef.current
-    const result = saveNoteDraft(draftScope, current, draftRevisionRef.current)
+    const pendingUpload = pendingUploadRef.current
+    const persistedSnapshot: NoteDraftSnapshot = {
+      ...current,
+      storageConsent,
+      ...(pendingUpload ? { pendingUpload } : { pendingUpload: undefined }),
+    }
+    const result = saveNoteDraft(draftScope, persistedSnapshot, draftRevisionRef.current)
     if (result.ok) {
       draftRevisionRef.current = result.draft.localRevision
       if (notify) {
@@ -1194,7 +1323,7 @@ function LoadedEditor({
     }
   }, [persistOnUnmount])
   const canSubmit = !busy && !exporting && isCurrent &&
-    (blocks.length > 0 || hasEditorContent) && storageConsent && !continuousInkOpen && !inkPending
+    (blocks.length > 0 || hasEditorContent) && !continuousInkOpen && !inkPending
   useEffect(() => {
     if (typeof window === 'undefined') return
     const viewport = window.visualViewport
@@ -1336,7 +1465,7 @@ function LoadedEditor({
   }, [baseVersionId, noteId])
 
   const assertUploadSessionActive = useCallback((session: EditorUploadSession) => {
-    if (uploadSessionRef.current !== session || session.controller.signal.aborted) {
+    if (session.controller.signal.aborted) {
       const failure = new Error('当前笔记编辑会话已结束，已停止旧材料上传')
       failure.name = 'AbortError'
       throw failure
@@ -1344,14 +1473,18 @@ function LoadedEditor({
   }, [])
 
   const isUploadSessionActive = (session: EditorUploadSession) =>
-    uploadSessionRef.current === session && !session.controller.signal.aborted
+    !session.controller.signal.aborted
+
+  useEffect(() => {
+    editorMountedRef.current = true
+    return () => { editorMountedRef.current = false }
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
     uploadSessionRef.current = { noteId, baseVersionId, controller }
     return () => {
       if (uploadSessionRef.current?.controller === controller) uploadSessionRef.current = null
-      controller.abort()
     }
   }, [baseVersionId, noteId])
 
@@ -1366,7 +1499,7 @@ function LoadedEditor({
       : ''
 
   async function save(outcome: 'save' | 'end' = 'save'): Promise<boolean> {
-    if (busy || continuousInkOpen || inkPending || !isCurrent || !storageConsent) return false
+    if (busy || continuousInkOpen || inkPending || !isCurrent) return false
     let saveBlocks: MaterialDraftBlock[]
     try {
       saveBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
@@ -1384,30 +1517,39 @@ function LoadedEditor({
       return false
     }
     setBusy(true)
+    autoSaveBlockedGenerationRef.current = null
     setError('')
-    setMessage('')
+    setMessage('正在同步到当前服务器…')
+    const savedUpload = pendingUploadRef.current
+    const pendingUpload = savedUpload?.manualRetryRequired
+      ? { ...savedUpload, manualRetryRequired: false }
+      : savedUpload ?? { versionId, revision: revision + 1, savedAtMillis: Date.now() }
+    pendingUploadRef.current = pendingUpload
+    setVersionId(pendingUpload.versionId)
     const submittedSnapshot: NoteDraftSnapshot = {
       title,
       blocks: saveBlocks,
       baseVersionId,
+      noteCreatedAtMillis,
       folderId: folderId ?? null,
+      storageConsent,
+      pendingUpload,
     }
     draftSnapshotRef.current = submittedSnapshot
     persistDraftRef.current(submittedSnapshot, true)
     draftWritesBlockedRef.current = true
-    const savedAt = Date.now()
     try {
       let batch = frozen
       if (!batch) {
         batch = await buildMaterialBundle({
-          versionId,
+          versionId: pendingUpload.versionId,
           noteId,
           baseVersionId,
-          revision: revision + 1,
+          revision: pendingUpload.revision,
           title,
           noteCreatedAtMillis,
-          noteUpdatedAtMillis: savedAt,
-          createdAtMillis: savedAt,
+          noteUpdatedAtMillis: pendingUpload.savedAtMillis,
+          createdAtMillis: pendingUpload.savedAtMillis,
           blocks: saveBlocks,
           recordings: preservedRecordings,
           preservedRecordings,
@@ -1429,29 +1571,51 @@ function LoadedEditor({
           cloneSourceVersionId: baseVersionId ?? undefined,
           expectedCurrentVersionId: baseVersionId,
           folderId: folderId ?? null,
+          onRetry: (attempt) => {
+            if (editorMountedRef.current) {
+              setMessage(`网络暂时不可用或服务器忙碌，正在等待后自动续传（第 ${attempt} / 8 次）`)
+            }
+          },
+          onWaitingForNetwork: (waiting) => {
+            if (editorMountedRef.current) {
+              setMessage(waiting
+                ? '网络已断开，等待恢复后从服务器已确认的位置继续同步。'
+                : '网络已恢复，正在从服务器已确认的位置继续同步。')
+            }
+          },
         },
-        setProgress,
+        (nextProgress) => {
+          if (editorMountedRef.current) setProgress(nextProgress)
+        },
       )
       assertUploadSessionActive(session)
+      const changedDuringUpload = editGenerationRef.current !== submittedGeneration
       const gate = draftGateRef.current
       const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
-      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
+      if (!changedDuringUpload && draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
         const cleared = clearNoteDraftForSnapshot(draftScope,
-          { title, blocks: saveBlocks, baseVersionId, folderId: folderId ?? null })
+          {
+            title, blocks: saveBlocks, baseVersionId, noteCreatedAtMillis, folderId: folderId ?? null,
+            storageConsent, pendingUpload,
+          })
         if (cleared.ok) {
           markNoteDraftDiscarded(draftScope)
           draftRevisionRef.current = 0
           draftWritesBlockedRef.current = true
           draftGateRef.current = { kind: 'none' }
-          setDraftWritesPaused(false)
-          setDraftGate({ kind: 'none' })
-          setDraftLocalSavedAt(null)
-          setDraftOmittedCount(0)
-          setDraftStorageError(null)
+          if (editorMountedRef.current) {
+            setDraftWritesPaused(false)
+            setDraftGate({ kind: 'none' })
+            setDraftLocalSavedAt(null)
+            setDraftOmittedCount(0)
+            setDraftStorageError(null)
+          }
           onLocalDraftChange?.()
         } else {
-          setDraftStorageError(cleared.error)
-          setDraftWritesPaused(true)
+          if (editorMountedRef.current) {
+            setDraftStorageError(cleared.error)
+            setDraftWritesPaused(true)
+          }
         }
       } else {
         draftWritesBlockedRef.current = false
@@ -1474,55 +1638,117 @@ function LoadedEditor({
           tags: derivedTags,
         })
       }
-      if (editGenerationRef.current !== submittedGeneration) {
+      if (changedDuringUpload) {
         const nextBaseVersionId = upload.isCurrent ? upload.versionId : baseVersionId
+        pendingUploadRef.current = null
         const currentSnapshot = {
           ...draftSnapshotRef.current,
           baseVersionId: nextBaseVersionId,
+          pendingUpload: undefined,
         }
-        setBaseVersionId(nextBaseVersionId)
-        setVersionId(createMaterialId())
-        setFrozen(null)
-        setProgress(null)
+        if (editorMountedRef.current) {
+          setBaseVersionId(nextBaseVersionId)
+          setVersionId(createMaterialId())
+          setFrozen(null)
+          setProgress(null)
+        }
         draftWritesBlockedRef.current = false
         draftDirtyRef.current = true
         persistDraftRef.current(currentSnapshot, true)
-        setMessage(upload.hasConflict
-          ? '本次内容已保存，但服务器存在冲突；上传期间的新修改仍保留在页面中，请先处理冲突再保存。'
-          : '本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')
-        setDirty(true)
-        setBusy(false)
+        if (editorMountedRef.current) {
+          setMessage(upload.hasConflict
+            ? '本次内容已保存，但服务器存在冲突；上传期间的新修改仍保留在页面中，请先处理冲突再保存。'
+            : '本次内容已保存，上传期间的新修改仍保留在页面中，请再次点击保存。')
+          setDirty(true)
+          setBusy(false)
+        } else {
+          onSaved(upload, outcome, true)
+        }
         return false
       }
-      setMessage(upload.hasConflict
-        ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
-        : '正文已同步。')
-      setDirty(false)
-      setTextDirty(false)
-      onSaved(upload, outcome)
+      pendingUploadRef.current = null
+      if (editorMountedRef.current) {
+        setMessage(upload.hasConflict
+          ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
+          : '正文已同步。')
+        setDirty(false)
+        setTextDirty(false)
+      }
+      onSaved(upload, outcome, !editorMountedRef.current)
       return true
     } catch (failure) {
       if (!isUploadSessionActive(session)) return false
       draftWritesBlockedRef.current = false
       const reason = errorText(failure)
       const changedDuringUpload = editGenerationRef.current !== submittedGeneration
+      autoSaveBlockedGenerationRef.current = submittedGeneration
+      if (changedDuringUpload) pendingUploadRef.current = null
+      else if (failure instanceof MaterialUploadRetryExhaustedError) {
+        pendingUploadRef.current = { ...pendingUpload, manualRetryRequired: true }
+      }
       const failureSnapshot = changedDuringUpload
-        ? draftSnapshotRef.current
-        : submittedSnapshot
+        ? { ...draftSnapshotRef.current, pendingUpload: undefined, storageConsent }
+        : { ...submittedSnapshot, pendingUpload: pendingUploadRef.current ?? pendingUpload }
       persistDraftRef.current(failureSnapshot, true)
-      setError(`${reason}。本次提交状态已保留，可在本页重试。`)
+      if (editorMountedRef.current) setError(`${reason}。本次提交状态已保留，可在本页重试。`)
       onSaveFailed?.(noteId, reason)
       if (changedDuringUpload) {
-        setFrozen(null)
-        setProgress(null)
-        setVersionId(createMaterialId())
-        setMessage('保存失败，但上传期间的新修改仍保留在页面中；请重新保存当前内容。')
+        pendingUploadRef.current = null
+        if (editorMountedRef.current) {
+          setFrozen(null)
+          setProgress(null)
+          setVersionId(createMaterialId())
+          setMessage('保存失败，但上传期间的新修改仍保留在页面中；请重新保存当前内容。')
+        }
       }
       return false
     } finally {
-      if (isUploadSessionActive(session)) setBusy(false)
+      if (editorMountedRef.current && isUploadSessionActive(session)) setBusy(false)
     }
   }
+
+  saveRef.current = () => save()
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !dirty || !isCurrent || busy || exporting ||
+        continuousInkOpen || inkPending || !title.trim() || !canSubmit ||
+        draftGate.kind === 'stale' || draftGate.kind === 'corrupt' ||
+        autoSaveBlockedGenerationRef.current === editGenerationRef.current) return
+    const generation = editGenerationRef.current
+    const timer = window.setTimeout(() => {
+      if (generation === editGenerationRef.current) void saveRef.current?.()
+    }, 900)
+    return () => window.clearTimeout(timer)
+  }, [
+    blocks, busy, canSubmit, continuousInkOpen, dirty, draftGate.kind, exporting,
+    inkPending, isCurrent, title,
+  ])
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    let wasOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+    let restoreTimer: number | null = null
+    const resumeUpload = () => {
+      if (wasOffline) {
+        wasOffline = false
+        if (!pendingUploadRef.current?.manualRetryRequired) {
+          window.setTimeout(() => void saveRef.current?.(), 0)
+        }
+      }
+    }
+    const markOffline = () => { wasOffline = true }
+    window.addEventListener('offline', markOffline)
+    window.addEventListener('online', resumeUpload)
+    if (autoSyncRestoredDraftRef.current && typeof navigator !== 'undefined' && navigator.onLine) {
+      autoSyncRestoredDraftRef.current = false
+      restoreTimer = window.setTimeout(() => void saveRef.current?.(), 0)
+    }
+    return () => {
+      window.removeEventListener('offline', markOffline)
+      window.removeEventListener('online', resumeUpload)
+      if (restoreTimer !== null) window.clearTimeout(restoreTimer)
+    }
+  }, [])
 
   async function finishSession() {
     if (busy || continuousInkOpen || inkPending || !isCurrent) return
@@ -1544,10 +1770,6 @@ function LoadedEditor({
     }
     if (!title.trim()) {
       setError('请先填写笔记标题，再结束；当前正文仍保留在本页。')
-      return
-    }
-    if (!storageConsent) {
-      setError('结束前需要先确认保存到当前服务器；当前正文仍保留在本页。')
       return
     }
     await save('end')
@@ -1662,7 +1884,7 @@ function LoadedEditor({
   return <div ref={editorSurfaceRef} className="relative">
     <Card className="overflow-hidden">
     <div className="border-b border-divider bg-[linear-gradient(120deg,var(--color-surface),var(--color-bg))] px-5 py-4">
-      <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '先写下内容，再决定是否保存到当前服务器。'} actions={
+    <PageHeader className="mb-0" title={baseVersionId ? '继续写这篇笔记' : '新建笔记'} subtitle={baseVersionId ? '标题、正文、照片与手写内容按原顺序编辑。' : '开始编辑后会自动同步到当前服务器，断网内容保存在本机草稿。'} actions={
         <div className="flex items-center gap-2">
           {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
@@ -1849,6 +2071,7 @@ function LoadedEditor({
               title,
               blocks: nextBlocks,
               baseVersionId,
+              noteCreatedAtMillis,
               folderId: folderId ?? null,
             }
           }}
@@ -1860,26 +2083,12 @@ function LoadedEditor({
         <div>
           <h2 id="note-save-heading" className="text-sm font-semibold text-text-1">保存与同步</h2>
           <p className="mt-1 text-xs leading-5 text-text-3">
-            未保存内容会自动写入当前浏览器的本机草稿，离开或刷新后可在同一账号和服务器下恢复；本机草稿不等于服务器已保存。
+            联网时修改会自动同步到当前服务器；断网时保存在本机草稿，恢复网络后自动续传。本机草稿不等于服务器已保存。
           </p>
         </div>
-        <label className="flex items-start gap-2 rounded-ctl border border-border bg-bg p-3 text-xs leading-5 text-text-2">
-          <input
-            type="checkbox"
-            className="mt-0.5 size-4 shrink-0"
-            aria-label="确认保存到当前服务器"
-            checked={storageConsent}
-            disabled={!editable || !isCurrent}
-            onChange={(event) => setStorageConsent(event.target.checked)}
-          />
-          <span>
-            <span className="block font-medium text-text-1">确认保存到当前服务器</span>
-            我确认将本次笔记材料保存到 {serverBinding}。当前账号及该服务器管理员可读取。
-          </span>
-        </label>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="primary" loading={busy} disabled={!canSubmit} onClick={() => void save()}>
-            <Save className="size-4" aria-hidden />{busy ? '正在保存…' : frozen ? '重试同一提交' : '保存笔记'}
+            <Save className="size-4" aria-hidden />{busy ? '正在保存…' : pendingUploadRef.current ? '继续同一提交' : frozen ? '重试同一提交' : '保存笔记'}
           </Button>
           {dirty && <StatusBadge tone="warn" dot={false}>有未保存更改</StatusBadge>}
           {!dirty && baseVersionId && (

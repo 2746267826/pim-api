@@ -301,6 +301,13 @@ public sealed class NoteProcessingService(
                 };
             if (state.NoteId != request.NoteId || state.VersionId != request.VersionId)
                 throw new DomainException(40901, "处理编排身份与材料版本不一致");
+            if (await materials.HasRecordingInProgressAsync(owner, request.VersionId, lockedCt))
+            {
+                if (!automatic)
+                    throw new DomainException(40901, "录音仍在进行，请先结束录音并等待封口文件保存完成");
+                return await SavePendingAsync(state, "recording_in_progress",
+                    "录音仍在进行，封口文件全部保存后再自动发起处理", lockedCt);
+            }
             noteStatus = await materials.GetMcpNoteStatusAsync(owner, request.NoteId, lockedCt);
             if (state.RecycleStopped && automatic)
                 return await SavePendingAsync(state, "recycle_stopped",
