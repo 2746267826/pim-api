@@ -23,8 +23,8 @@ public sealed class NotificationEndpointsE2ETests
     public async Task ClickingSummaryNotificationDoesNotMarkItReadBeforeTheResultIsLoaded()
     {
         var (temp, factory) = await NewHostAsync();
-        await using var _ = temp;
-        using var __ = factory;
+        await using var temporaryDatabase = temp;
+        using var applicationFactory = factory;
         var user = Guid.NewGuid();
         var deviceId = "android-summary-reader";
         var noteId = Guid.NewGuid();
@@ -46,7 +46,7 @@ public sealed class NotificationEndpointsE2ETests
                 .SingleAsync();
         }
 
-        var client = Authed(factory, user);
+        var client = Authed(applicationFactory, user);
         using var clicked = await SendWithDeviceAsync(
             client,
             HttpMethod.Post,
@@ -89,10 +89,10 @@ public sealed class NotificationEndpointsE2ETests
     public async Task Preferences_ArePersistedAndPartialUpdatesKeepOtherValues()
     {
         var (temp, factory) = await NewHostAsync();
-        await using var _ = temp;
-        using var __ = factory;
+        await using var temporaryDatabase = temp;
+        using var applicationFactory = factory;
         var user = Guid.NewGuid();
-        var client = Authed(factory, user);
+        var client = Authed(applicationFactory, user);
 
         var defaults = await ReadDataAsync(await client.GetAsync("/api/v1/notifications/preferences"));
         Assert.True(defaults.GetProperty("inAppEnabled").GetBoolean());
@@ -149,8 +149,8 @@ public sealed class NotificationEndpointsE2ETests
     public async Task DisabledCategoryKeepsHistoryAndDoesNotReplayOldEventsAfterReenable()
     {
         var (temp, factory) = await NewHostAsync();
-        await using var _ = temp;
-        using var __ = factory;
+        await using var temporaryDatabase = temp;
+        using var applicationFactory = factory;
         var user = Guid.NewGuid();
         const string deviceId = "android-category-preference";
         var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
@@ -161,7 +161,7 @@ public sealed class NotificationEndpointsE2ETests
 
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
         {
-            _ = await NotificationTestSupport.SubscribeAsync(
+            await NotificationTestSupport.SubscribeAsync(
                 db, user, transport, clock, deviceId: deviceId);
             var writer = NotificationTestSupport.NewWriter(db, clock);
             Assert.Equal(
