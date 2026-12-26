@@ -917,10 +917,10 @@ public sealed class NoteAsrBatchPersistenceTests
             await service.ReconcileTerminalBatchAttemptsAsync(CancellationToken.None);
             await using (var corruptCheck = NewDb(seed.Owner))
             {
-                var attempt = await corruptCheck.NoteAsrAttempts.AsNoTracking()
+                var repairedAttempt = await corruptCheck.NoteAsrAttempts.AsNoTracking()
                     .SingleAsync(x => x.Id == seed.AttemptId);
-                Assert.Equal("batch_task_checkpoint_pending", attempt.LastErrorCode);
-                Assert.Contains("执行意图快照无法解析", attempt.LastErrorMessage);
+                Assert.Equal("batch_task_checkpoint_pending", repairedAttempt.LastErrorCode);
+                Assert.Contains("执行意图快照无法解析", repairedAttempt.LastErrorMessage);
             }
             var afterCorruptSnapshotRepair = await taskStore.ReadAsync(
                 seed.Owner, seed.TaskId, CancellationToken.None);
