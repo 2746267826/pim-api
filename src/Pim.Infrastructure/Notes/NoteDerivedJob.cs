@@ -871,7 +871,8 @@ public sealed class NoteDerivedJob(
             return new(null, Issue("record_version_invalid",
                 "完整记录具体版本的身份、来源或正文校验失败，独立分析未发送", step.Key));
         var analysis = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersionId,
-            recordVersion.ContentMarkdown, evidence, audioBatched);
+            recordVersion.ContentMarkdown, evidence, audioBatched,
+            NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
         return analysis.Length > NoteDerivedLimits.MaxSynthesisInputChars
             ? new(null, Issue("analysis_input_too_large",
                 $"独立分析输入 {analysis.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
@@ -1541,9 +1542,11 @@ public sealed class NoteDerivedJob(
         }
         else if (state.Plan.Input.StructuredOutput)
         {
-            var overview = NoteDerivedStructuredOutput.ParseOverview(content);
+            var overview = NoteDerivedStructuredOutput.ParseOverview(content,
+                NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
             contentMarkdown = overview.Markdown;
             overviewModules = overview.Modules;
+            recommendations = overview.Recommendations;
         }
         else if (kind == NoteDerivedArtifactKind.CompleteRecord)
         {

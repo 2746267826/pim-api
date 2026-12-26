@@ -91,7 +91,8 @@ internal static class NoteDerivedReceipts
                     stepKey: analysis.Key);
             else
                 prompt = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersion.VersionId,
-                    recordVersion.ContentMarkdown, evidence, audioBatched);
+                    recordVersion.ContentMarkdown, evidence, audioBatched,
+                    NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
             verifications[analysis.Key] = VerifyTextStep(state, analysis, context, allIssues, prompt,
                 recordVersion?.VersionId);
         }

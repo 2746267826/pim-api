@@ -73,13 +73,18 @@ public sealed class NoteDerivedStructuredOutputTests
               "modules": [
                 {"kind":"bullets","title":"决定","contentMarkdown":"- 保留现有 API\n- 补充通知"},
                 {"kind":"comparison","title":"方案比较","contentMarkdown":"| 项目 | 当前 | 提案 |\n| --- | --- | --- |\n| 通知 | 无 | 有 |"}
-              ]
+              ],
+              "recommendations": [{
+                "kind":"Event","title":"确认发布时间","description":null,
+                "priority":5,"due":null,"start":null,"end":null,
+                "timeZoneId":null,"sourceReference":"团队还需要确认发布时间"
+              }]
             }
             """;
         const string inconsistentTable = """
             {"headline":"概览","introduction":"说明","modules":[{
             "kind":"comparison","title":"比较","contentMarkdown":
-            "| 项目 | A |\n| --- | --- |\n| 一 | 甲 | 多余 |"}]}
+            "| 项目 | A |\n| --- | --- |\n| 一 | 甲 | 多余 |"}],"recommendations":[]}
             """;
 
         var parsed = NoteDerivedStructuredOutput.ParseOverview(response);
@@ -88,7 +93,24 @@ public sealed class NoteDerivedStructuredOutputTests
         Assert.Equal("overview-0001", parsed.Modules[0].Key);
         Assert.Contains("# 讨论形成两项决定", parsed.Markdown, StringComparison.Ordinal);
         Assert.Contains("## 方案比较", parsed.Markdown, StringComparison.Ordinal);
+        var recommendation = Assert.Single(parsed.Recommendations);
+        Assert.Equal("Event", recommendation.Kind);
+        Assert.Equal("团队还需要确认发布时间", recommendation.SourceReference);
         Assert.Throws<InvalidDataException>(() =>
             NoteDerivedStructuredOutput.ParseOverview(inconsistentTable));
+    }
+
+    [Fact]
+    public void LegacyStructuredOverviewKeepsRecommendationsNull()
+    {
+        const string response = """
+            {"headline":"概览","introduction":"说明","modules":[{
+            "kind":"text","title":"结论","contentMarkdown":"事实摘要"}]}
+            """;
+
+        var parsed = NoteDerivedStructuredOutput.ParseOverview(response, requireRecommendations: false);
+
+        Assert.Null(parsed.Recommendations);
+        Assert.Throws<InvalidDataException>(() => NoteDerivedStructuredOutput.ParseOverview(response));
     }
 }

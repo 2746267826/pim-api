@@ -121,7 +121,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                     Interlocked.Decrement(ref _activeAudioBatches);
                 }
             }
-            if (prompt.Contains("独立分析器", StringComparison.Ordinal))
+            if (prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal))
             {
                 lock (_analysisBodies) _analysisBodies.Add(root.GetRawText());
                 _recordAnalysisPrompt = prompt;
@@ -137,10 +137,25 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                             title = "判断",
                             contentMarkdown = "独立分析已完成。"
                         }
+                    },
+                    recommendations = new[]
+                    {
+                        new
+                        {
+                            kind = "Event",
+                            title = "Schedule follow-up",
+                            description = (string?)null,
+                            priority = 5,
+                            due = (string?)null,
+                            start = (string?)null,
+                            end = (string?)null,
+                            timeZoneId = (string?)null,
+                            sourceReference = "Successful ASR transcript for derived fixture"
+                        }
                     }
                 }));
             }
-            if (prompt.Contains("完整记录整理器", StringComparison.Ordinal))
+            if (prompt.Contains("## 全部 Markdown", StringComparison.Ordinal))
             {
                 lock (_recordBodies) _recordBodies.Add(root.GetRawText());
                 _recordRecordingPrompt = prompt;
@@ -311,6 +326,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 analysisVersion.VersionId, default);
             Assert.Equal(recordVersion.VersionId, analysis.SourceCompleteRecordVersionId);
             Assert.Equal(task.TaskId, analysis.GenerationTaskId);
+            Assert.Equal("Schedule follow-up",
+                Assert.Single(analysis.Recommendations!).Title);
 
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             Assert.Equal(2, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&

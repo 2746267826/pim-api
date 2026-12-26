@@ -5,7 +5,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v4";
+    internal const string PlanVersion = "note-derived-v5";
     internal const int MaxImages = 32;
     internal const int MaxImagesPerVisionCall = 4;
     internal const int MaxImageBytes = 4 * 1024 * 1024;

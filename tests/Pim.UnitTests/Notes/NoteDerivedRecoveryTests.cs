@@ -99,7 +99,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                             title = "结论",
                             contentMarkdown = "独立概览已生成。"
                         }
-                    }
+                    },
+                    recommendations = Array.Empty<object>()
                 })));
             }
 
