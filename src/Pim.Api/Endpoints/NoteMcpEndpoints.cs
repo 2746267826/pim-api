@@ -25,7 +25,8 @@ public static partial class NoteMcpEndpoints
     {
         var group = endpoints.MapGroup(GroupRoute).RequireAuthorization()
             .WithTags("Native notes MCP")
-            .ExcludeFromDescription();
+            .ExcludeFromDescription()
+            .WithMetadata(new ApiExplorerSettingsAttribute { IgnoreApi = true });
 
         MapToolEndpoints(group);
 
