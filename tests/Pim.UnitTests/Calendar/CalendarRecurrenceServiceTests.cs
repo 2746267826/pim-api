@@ -554,7 +554,7 @@ public class CalendarRecurrenceServiceTests
         await db.SaveChangesAsync();
         var svc = Svc(db);
         var single = await svc.CreateEventAsync(new CreateEventRequest(
-            cal.Id, "Single event", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1)), default);
+            cal.Id, "Single event", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), null), default);
         var occurrenceStart = D(2026, 1, 12);
         var syntheticId = RecurrenceService.DeriveOccurrenceId(single.Id, occurrenceStart);
         var request = new UpdateEventRequest(
@@ -577,7 +577,7 @@ public class CalendarRecurrenceServiceTests
         await db.SaveChangesAsync();
         var svc = Svc(db);
         var single = await svc.CreateEventAsync(new CreateEventRequest(
-            cal.Id, "Single event", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1)), default);
+            cal.Id, "Single event", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), null), default);
         var master = await svc.CreateEventAsync(new CreateEventRequest(
             cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=2"), default);
         var request = new UpdateEventRequest(
@@ -711,8 +711,10 @@ public class CalendarRecurrenceServiceTests
                 IsException: true, SeriesMasterId: master.Id, RecurrenceId: secondOccurrence.ToString("O")), default);
             firstExceptionId = firstException.Id;
             secondExceptionId = secondException.Id;
-            firstExceptionVersion = firstException.UpdatedAt;
-            secondExceptionVersion = secondException.UpdatedAt;
+            firstExceptionVersion = firstException.UpdatedAt
+                ?? throw new InvalidOperationException("Created exception did not return an UpdatedAt version.");
+            secondExceptionVersion = secondException.UpdatedAt
+                ?? throw new InvalidOperationException("Created exception did not return an UpdatedAt version.");
         }
 
         await using var firstDb = CreateDb(databaseName);
