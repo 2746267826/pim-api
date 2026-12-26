@@ -86,6 +86,46 @@ public sealed class AiProviderDispatchSchedulerTests
             (await read.AiProviderDispatchLeases.OrderBy(x => x.RequestKey).Select(x => x.Status).ToListAsync()).ToArray());
     }
 
+    [Theory]
+    [InlineData(AiProviderDispatchKinds.Standard, AiProviderDispatchKinds.Batch)]
+    [InlineData(AiProviderDispatchKinds.Batch, AiProviderDispatchKinds.Standard)]
+    public async Task ClaimExpiresOnlyLeasesFromTheRequestedPool(string expiredKind, string requestedKind)
+    {
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .Options;
+        var connectionId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        var expiredLeaseId = Guid.NewGuid();
+        await using (var seed = new PimDbContext(options))
+        {
+            var connection = new AiProviderConnectionEntity
+            {
+                Id = connectionId, Name = "主连接", NormalizedName = "主连接",
+                StandardConcurrencyLimit = 1, BatchConcurrencyLimit = 1
+            };
+            seed.AiProviderConnections.Add(connection);
+            seed.AiProviderDispatchLeases.Add(new AiProviderDispatchLeaseEntity
+            {
+                Id = expiredLeaseId, ConnectionId = connectionId, RequestKey = "expired-request",
+                DispatchGroup = "expired-group", Kind = expiredKind, Status = "running",
+                SchedulingRevision = connection.SchedulingRevision, LeaseDurationSeconds = 60,
+                StartedAt = now.AddMinutes(-2), LeaseExpiresAt = now.AddMinutes(-1)
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        var scheduler = new AiProviderDispatchScheduler(options, new SystemUser());
+        await scheduler.AcquireAsync(connectionId, null, "requested-pool", "requested-group",
+            requestedKind, TimeSpan.FromMinutes(1));
+
+        await using var read = new PimDbContext(options);
+        Assert.Equal("running", await read.AiProviderDispatchLeases
+            .Where(x => x.Id == expiredLeaseId).Select(x => x.Status).SingleAsync());
+        Assert.Equal("running", await read.AiProviderDispatchLeases
+            .Where(x => x.RequestKey == "requested-pool").Select(x => x.Status).SingleAsync());
+    }
+
     [Fact]
     public async Task DurableBatchLeaseHasNoExpiryAndUnknownRequestKeyCannotBeReused()
     {
