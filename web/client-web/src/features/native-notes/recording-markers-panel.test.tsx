@@ -71,6 +71,6 @@ describe('recording markers panel', () => {
     await waitFor(() => expect(api.deleteRecordingMarker).toHaveBeenCalledWith(
       'note-id', 'recording-id', 'marker-id',
     ))
-    expect(await screen.findByText('这条录音还没有标记。')).toBeInTheDocument()
+    expect(await screen.findByText('这条录音还没有标记。')).toBeTruthy()
   })
 })
