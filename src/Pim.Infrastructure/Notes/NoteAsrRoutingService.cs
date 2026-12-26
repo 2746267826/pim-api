@@ -59,26 +59,38 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         if (route != NoteAsrRoute.Local && request.CloudModelId is null && effectiveGlobal is not null)
             route = NoteAsrRouteResolution.EffectiveCloudRoute(route, null,
                 effectiveGlobal.AsrPresetId);
-        return await ExecuteDbTransactionAsync(async token =>
+        return await legacyTasks.WithLockAsync(owner, async lockedCt =>
         {
-            var current = await db.NoteAsrRouteConfigs.SingleOrDefaultAsync(x => x.OwnerId == owner, token);
-            if ((current?.Revision ?? Guid.Empty) != request.ExpectedRevision)
-                throw new DomainException(40901, "路由配置已变化，请刷新后重新确认");
-            if (current is null)
+            var activeBatchSubmission = await db.NoteAsrBatchJobs.AsNoTracking().AnyAsync(job =>
+                job.OwnerId == owner && job.BatchId == null && job.Status == "Creating" &&
+                db.NoteAsrAttempts.Any(attempt => attempt.Id == job.AttemptId &&
+                    attempt.OwnerId == owner && attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
+                    attempt.State == "Running"), lockedCt);
+            if (activeBatchSubmission)
+                throw new DomainException(40901,
+                    "Batch 正在上传或创建，当前外发预约结束前不能修改路由同意");
+
+            return await ExecuteDbTransactionAsync(async token =>
             {
-                current = new NoteAsrRouteConfigEntity { OwnerId = owner };
-                db.NoteAsrRouteConfigs.Add(current);
-            }
-            current.Revision = Guid.NewGuid(); current.DefaultRoute = route;
-            current.LocalModelId = string.IsNullOrWhiteSpace(request.LocalModelId) ? null : request.LocalModelId.Trim();
-            current.LocalModelRevision = string.IsNullOrWhiteSpace(request.LocalModelRevision) ? null : request.LocalModelRevision.Trim();
-            current.CloudModelId = request.CloudModelId;
-            current.ConsentVersion = request.ConsentVersion ?? ""; current.UpdatedAt = DateTimeOffset.UtcNow;
-            try { await db.SaveChangesAsync(token); }
-            catch (DbUpdateConcurrencyException) { throw new DomainException(40901, "路由配置已被并发修改，请刷新后重试"); }
-            catch (DbUpdateException) when (db.Entry(current).State == EntityState.Added)
-            { throw new DomainException(40901, "路由配置已被并发创建，请刷新后重试"); }
-            return await DescribeAsync(current, token);
+                var current = await db.NoteAsrRouteConfigs.SingleOrDefaultAsync(x => x.OwnerId == owner, token);
+                if ((current?.Revision ?? Guid.Empty) != request.ExpectedRevision)
+                    throw new DomainException(40901, "路由配置已变化，请刷新后重新确认");
+                if (current is null)
+                {
+                    current = new NoteAsrRouteConfigEntity { OwnerId = owner };
+                    db.NoteAsrRouteConfigs.Add(current);
+                }
+                current.Revision = Guid.NewGuid(); current.DefaultRoute = route;
+                current.LocalModelId = string.IsNullOrWhiteSpace(request.LocalModelId) ? null : request.LocalModelId.Trim();
+                current.LocalModelRevision = string.IsNullOrWhiteSpace(request.LocalModelRevision) ? null : request.LocalModelRevision.Trim();
+                current.CloudModelId = request.CloudModelId;
+                current.ConsentVersion = request.ConsentVersion ?? ""; current.UpdatedAt = DateTimeOffset.UtcNow;
+                try { await db.SaveChangesAsync(token); }
+                catch (DbUpdateConcurrencyException) { throw new DomainException(40901, "路由配置已被并发修改，请刷新后重试"); }
+                catch (DbUpdateException) when (db.Entry(current).State == EntityState.Added)
+                { throw new DomainException(40901, "路由配置已被并发创建，请刷新后重试"); }
+                return await DescribeAsync(current, token);
+            }, lockedCt);
         }, ct);
     }
 
@@ -201,7 +213,8 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 var expired = await ExpireStaleNodeLeasesAsync(owner, node.Id, now, token);
                 await RecoverFileCommittedRetriesAsync(owner, now, token);
                 var leaseSeconds = Math.Min(request.LeaseSeconds, Options.MaxLeaseSeconds);
-                var (attempt, newLease, outcome) = await ClaimNextLocalAttemptAsync(owner, node, now, leaseSeconds, token);
+                var (attempt, newLease, outcome, executionEpochsJson) =
+                    await ClaimNextLocalAttemptAsync(owner, node, now, leaseSeconds, token);
                 if (attempt is null || newLease is null)
                 {
                     var replayAfter = await TryReplayClaimAsync(owner, node.Id, request.IdempotencyKey, now, token);
@@ -215,7 +228,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 }
                 db.NoteAsrAckReceipts.Add(new NoteAsrAckReceiptEntity { OwnerId = owner, AttemptId = attempt.Id,
                     LeaseId = newLease.Id, FencingToken = newLease.FencingToken, Kind = "claim", Result = "claimed",
-                    ProviderHandle = request.IdempotencyKey });
+                    ProviderHandle = request.IdempotencyKey, CoverageJson = executionEpochsJson });
                 try { await db.SaveChangesAsync(token); }
                 catch (DbUpdateException error) when (IsUniqueViolation(error))
                 {
@@ -375,13 +388,14 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
     /// Claims while holding the task-store owner lock, so a stop committed to the task file cannot
     /// race the Queued -> Leased CAS. A stopped or newly unbound candidate is not dispatched.
     /// </summary>
-    private async Task<(NoteAsrAttemptEntity? Attempt, NoteAsrLeaseEntity? Lease, string Outcome)>
+    private async Task<(NoteAsrAttemptEntity? Attempt, NoteAsrLeaseEntity? Lease, string Outcome,
+            string? ExecutionEpochsJson)>
         ClaimNextLocalAttemptAsync(Guid owner, NoteAsrNodeEntity node, DateTimeOffset now,
             int leaseSeconds, CancellationToken ct)
     {
         var busy = await db.NoteAsrLeases.AnyAsync(x =>
             x.OwnerId == owner && x.Status == "Active" && x.ExpiresAt > now, ct);
-        if (busy) return (null, null, "contended");
+        if (busy) return (null, null, "contended", null);
         var candidates = await db.NoteAsrAttempts.AsNoTracking().Where(x => x.OwnerId == owner &&
                 x.Route == NoteAsrRoute.Local && x.State == "Queued" && !x.StopRequested &&
                 (x.ExecutionMode == null || x.ExecutionMode == NoteAsrExecutionMode.Realtime) &&
@@ -399,28 +413,28 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 {
                     await QuarantineClaimAsync(owner, candidate,
                         "task_binding_missing", "任务快照缺失，无法执行；需重新发起明确重跑", lockedCt);
-                    return (null, null, "invalid");
+                    return (null, null, "invalid", null);
                 }
                 if (state.Request.ParentTaskId is null &&
                     !await legacyTasks.IsCanonicalInitialUnlockedAsync(owner, candidate.TaskId,
                         state.Request.VersionId, lockedCt))
                 {
                     rejected = true;
-                    return (null, null, "noncanonical");
+                    return (null, null, "noncanonical", null);
                 }
                 if (state.AttemptId != candidate.Id)
                 {
                     rejected = true;
-                    return (null, null, "binding_mismatch");
+                    return (null, null, "binding_mismatch", null);
                 }
                 if (state.StopRequested)
-                    return (null, null, "stopped");
+                    return (null, null, "stopped", null);
                 if (!await IsActiveNoteAsync(owner, candidate.NoteId, lockedCt))
                 {
                     await legacyTasks.StopLockedAsync(owner, candidate.TaskId, lockedCt);
                     await MarkAttemptStopRequestedAsync(owner, candidate.Id,
                         DateTimeOffset.UtcNow, lockedCt);
-                    return (null, null, "recycled");
+                    return (null, null, "recycled", null);
                 }
                 if (state.Request.VersionId != candidate.VersionId ||
                     state.InputSha256 != candidate.InputSha256 ||
@@ -430,7 +444,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                     await QuarantineClaimAsync(owner, candidate,
                         "task_binding_mismatch",
                         "任务快照与固定材料、分片或语言不一致，无法执行；需重新发起明确重跑", lockedCt);
-                    return (null, null, "invalid");
+                    return (null, null, "invalid", null);
                 }
                 int won;
                 if (db.Database.IsRelational())
@@ -456,7 +470,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                         await db.SaveChangesAsync(lockedCt);
                     }
                 }
-                if (won == 0) return (null, null, "contended");
+                if (won == 0) return (null, null, "contended", null);
                 var fencing = await db.NoteAsrAttempts.AsNoTracking()
                     .Where(x => x.Id == candidate.Id && x.OwnerId == owner)
                     .Select(x => x.FencingToken).SingleAsync(lockedCt);
@@ -471,14 +485,15 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 };
                 db.NoteAsrLeases.Add(lease);
                 await db.SaveChangesAsync(lockedCt);
-                return ((NoteAsrAttemptEntity?)candidate, (NoteAsrLeaseEntity?)lease, "claimed");
+                return ((NoteAsrAttemptEntity?)candidate, (NoteAsrLeaseEntity?)lease, "claimed",
+                    NoteAsrAcceptedEvidence.CaptureClaimExecutionEpochs(state));
             }, ct);
             if (result.Item1 is not null) return result;
         }
         if (rejected)
             throw new DomainException(40901,
                 "存在历史重复或未绑定的执行快照；拒绝创建租约，请重新发起明确重跑");
-        return (null, null, "empty");
+        return (null, null, "empty", null);
     }
 
     private async Task<NoteAsrClaimDto?> TryReplayClaimAsync(Guid owner, Guid nodeId, string idempotencyKey,
@@ -594,7 +609,7 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         // Re-leasing the same attempt must not redo segments that already have durable success
         // evidence from an earlier fence; that history stays authoritative for coverage.
         var proven = (await AcceptedEvidenceAsync(owner, attempt, state, ct)).Keys.ToList();
-        var segments = state.Steps.Where(x => !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
+        var segments = state.Steps.Where(x => !x.NoContentMarked && !x.AwaitingExplicitRetranscription && !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
             x.RecordingSegment, x.ChunkIndex, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples,
             $"/api/v1/native-notes/asr-routing/leases/{lease.Id:D}/segments/{x.Index}/content",
             NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,
@@ -624,6 +639,9 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             segmentIndex < 0 || segmentIndex >= state.Steps.Count)
             throw new DomainException(40901, "固定输入快照不匹配或分片不存在");
         var step = state.Steps[segmentIndex];
+        if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
+            !await legacyTasks.IsCurrentSegmentRetryAsync(state, ct))
+            throw new DomainException(40901, "片段处置已变化，不能继续读取本片输入");
         var sources = NoteAsrPlan.SourcesOrLegacy(step);
         var bytes = await materials.ReadAudioRangeAsync(owner, attempt.VersionId, sources, 0,
             step.Samples, ct,
@@ -668,68 +686,88 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
         ct = linked.Token;
         if (state.AttemptId is not { } attemptId) return state;
-        var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == attemptId &&
-            x.OwnerId == owner && x.TaskId == state.Request.TaskId, ct);
-        if (attempt is null) return state;
-        // Attempt-scoped, not fence-scoped: after a partial failure a new lease only carries the
-        // missing segments, and the older fence's durable proof must keep its transcript visible.
-        var receipts = await db.NoteAsrAckReceipts.AsNoTracking().Where(x => x.OwnerId == owner &&
-                x.AttemptId == attemptId)
-            .OrderBy(x => x.ReceivedAt).ToListAsync(ct);
-        if (receipts.Count == 0) return state;
-        // A terminal from an older fence belongs to the previous lease attempt: after an explicit
-        // retry it must not keep the task StopRequested. Only the current fence can end this attempt.
-        var currentFence = receipts.Where(x => x.FencingToken == attempt.FencingToken).ToArray();
-        var terminal = currentFence.LastOrDefault(x => x.Kind is "complete" or "fail");
-        var segments = receipts.Where(x => x.Kind == "segment")
-            .GroupBy(x => x.SegmentIndex).ToDictionary(x => x.Key,
-                x => x.OrderByDescending(r => r.ReceivedAt).ToArray());
-        // One route-aware acceptance rule for Claim, Complete, Repair and Segments.
-        var acceptedByIndex = await AcceptedEvidenceAsync(owner, attempt, state, ct);
-        var successful = acceptedByIndex.Keys.ToHashSet();
-        var complete = terminal is { Kind: "complete", Result: "Succeeded" } &&
-            attempt.State == "Succeeded" && successful.Count == attempt.ExpectedSegments &&
-            Enumerable.Range(0, attempt.ExpectedSegments).All(successful.Contains);
-        var stopped = terminal?.Kind == "fail" || attempt.State is "Failed" or "Unknown";
-        var projected = new Dictionary<int, (string Status, string? Error, Guid? EvidenceId)>();
-        foreach (var (index, row) in acceptedByIndex)
-            projected[index] = ("Succeeded", null, row.Id);
-        foreach (var (index, claims) in segments)
-            if (!acceptedByIndex.ContainsKey(index))
-                projected[index] = (claims[0].Result == "Succeeded" ? "Unknown" : claims[0].Result,
-                    claims[0].ErrorMessage, null);
-        // A no-op GET must not rotate Revision; that would invalidate a revision the user just read.
-        var unchanged = projected.All(x => x.Key < state.Steps.Count &&
-                state.Steps[x.Key].Current.Status == x.Value.Status &&
-                state.Steps[x.Key].Current.ErrorMessage == x.Value.Error &&
-                state.Steps[x.Key].Current.EvidenceId == x.Value.EvidenceId) &&
-            state.CompletionAcknowledged == complete && state.StopRequested == (stopped && !complete);
-        if (unchanged) return state;
-        var observedVersion = state.Request.VersionId;
-        var observedInput = state.InputSha256;
-        var observedSteps = state.Steps.Select(x => (x.Index, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples))
-            .ToArray();
-        return await legacyTasks.UpdateAsync(owner, state.Request.TaskId, current =>
+        return await legacyTasks.WithLockAsync(owner, async lockedCt =>
         {
-            if (current.AttemptId != attempt.Id ||
-                current.Request.VersionId != observedVersion ||
-                current.InputSha256 != observedInput ||
-                !current.Steps.Select(x => (x.Index, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples))
-                    .SequenceEqual(observedSteps)) return;
-            foreach (var (index, value) in projected)
+            var currentState = await legacyTasks.ReadAsync(owner, state.Request.TaskId, lockedCt);
+            if (currentState.AttemptId != attemptId) return currentState;
+            var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == attemptId &&
+                x.OwnerId == owner && x.TaskId == currentState.Request.TaskId, lockedCt);
+            if (attempt is null) return currentState;
+            // Attempt-scoped receipts preserve successful earlier-fence segments after partial retry.
+            var receipts = await db.NoteAsrAckReceipts.AsNoTracking().Where(x => x.OwnerId == owner &&
+                    x.AttemptId == attemptId)
+                .OrderBy(x => x.ReceivedAt).ToListAsync(lockedCt);
+            if (receipts.Count == 0) return currentState;
+            var claimsByLease = receipts.Where(x => x.Kind == "claim")
+                .ToDictionary(x => (x.LeaseId, x.FencingToken));
+            var currentClaims = receipts.Where(x => x.Kind == "claim" &&
+                    x.FencingToken == attempt.FencingToken &&
+                    NoteAsrAcceptedEvidence.ClaimExecutionEpochsMatch(x.CoverageJson, currentState))
+                .ToArray();
+            var currentFence = receipts.Where(x => x.FencingToken == attempt.FencingToken &&
+                    claimsByLease.TryGetValue((x.LeaseId, x.FencingToken), out var claim) &&
+                    NoteAsrAcceptedEvidence.ClaimExecutionEpochsMatch(claim.CoverageJson, currentState))
+                .ToArray();
+            var terminal = currentFence.LastOrDefault(x => x.Kind is "complete" or "fail");
+            var segments = receipts.Where(x => x.Kind == "segment" &&
+                    x.SegmentIndex >= 0 && x.SegmentIndex < currentState.Steps.Count &&
+                    claimsByLease.TryGetValue((x.LeaseId, x.FencingToken), out var claim) &&
+                    NoteAsrAcceptedEvidence.ClaimExecutionEpochMatches(claim.CoverageJson,
+                        currentState.Steps[x.SegmentIndex]))
+                .GroupBy(x => x.SegmentIndex).ToDictionary(x => x.Key,
+                    x => x.OrderByDescending(r => r.ReceivedAt).ToArray());
+            var acceptedByIndex = await AcceptedEvidenceAsync(owner, attempt, currentState, lockedCt);
+            var successful = acceptedByIndex.Keys.Concat(currentState.Steps.Where(x => x.NoContentMarked)
+                .Select(x => x.Index)).ToHashSet();
+            var complete = terminal is { Kind: "complete", Result: "Succeeded" } &&
+                attempt.State == "Succeeded" && successful.Count == attempt.ExpectedSegments &&
+                Enumerable.Range(0, attempt.ExpectedSegments).All(successful.Contains);
+            var stopped = terminal?.Kind == "fail" ||
+                (attempt.State is "Failed" or "Unknown") && currentClaims.Length > 0;
+            var projected = new Dictionary<int, (string Status, string? Error, Guid? EvidenceId)>();
+            foreach (var (index, row) in acceptedByIndex)
+                projected[index] = ("Succeeded", null, row.Id);
+            foreach (var (index, claims) in segments)
+                if (!acceptedByIndex.ContainsKey(index))
+                    projected[index] = (claims[0].Result == "Succeeded" ? "Unknown" : claims[0].Result,
+                        claims[0].ErrorMessage, null);
+            var completionAcknowledged = complete || currentState.Steps.All(x =>
+                x.Current.Status is "Succeeded" or "NoContent");
+            var stopRequested = currentState.StopRequested || (stopped && !complete);
+            var unchanged = projected.All(x => x.Key < currentState.Steps.Count &&
+                    currentState.Steps[x.Key].Current.Status == x.Value.Status &&
+                    currentState.Steps[x.Key].Current.ErrorMessage == x.Value.Error &&
+                    currentState.Steps[x.Key].Current.EvidenceId == x.Value.EvidenceId) &&
+                currentState.CompletionAcknowledged == completionAcknowledged &&
+                currentState.StopRequested == stopRequested;
+            if (unchanged) return currentState;
+            var observedVersion = currentState.Request.VersionId;
+            var observedInput = currentState.InputSha256;
+            var observedSteps = currentState.Steps.Select(x => (x.Index, x.FileIndex, x.Sha256,
+                x.SourceOffset, x.Samples, x.ExecutionEpoch, x.NoContentMarked,
+                x.AwaitingExplicitRetranscription)).ToArray();
+            return await legacyTasks.UpdateLockedAsync(owner, currentState.Request.TaskId, current =>
             {
-                if (index < 0 || index >= current.Steps.Count) continue;
-                if (current.Steps[index].Current.Status == "Succeeded" && value.Status != "Succeeded") continue;
-                var step = current.Steps[index].Current;
-                // ACK text is a claim until exact attempt evidence exists; a proven segment is terminal.
-                step.Status = value.Status;
-                step.ErrorMessage = value.Error;
-                if (value.EvidenceId is { } evidenceId) step.EvidenceId = evidenceId;
-            }
-            // Preserve a recycle stop that raced this projection repair. A retry clears the
-            // stop explicitly before its own repair, so a legitimate manual resume still works.
-            current.StopRequested = current.StopRequested || (stopped && !complete);
-            current.CompletionAcknowledged = complete;
+                if (current.AttemptId != attempt.Id ||
+                    current.Request.VersionId != observedVersion ||
+                    current.InputSha256 != observedInput ||
+                    !current.Steps.Select(x => (x.Index, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples,
+                            x.ExecutionEpoch, x.NoContentMarked, x.AwaitingExplicitRetranscription))
+                        .SequenceEqual(observedSteps)) return;
+                foreach (var (index, value) in projected)
+                {
+                    if (index < 0 || index >= current.Steps.Count) continue;
+                    if (current.Steps[index].NoContentMarked ||
+                        current.Steps[index].AwaitingExplicitRetranscription) continue;
+                    if (current.Steps[index].Current.Status == "Succeeded" && value.Status != "Succeeded") continue;
+                    var step = current.Steps[index].Current;
+                    step.Status = value.Status;
+                    step.ErrorMessage = value.Error;
+                    if (value.EvidenceId is { } evidenceId) step.EvidenceId = evidenceId;
+                }
+                current.StopRequested = stopRequested;
+                current.CompletionAcknowledged = completionAcknowledged;
+            }, lockedCt);
         }, ct);
     }
 
@@ -756,8 +794,20 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         Guid attemptId, CancellationToken ct)
     {
         await RequireActiveOwnerAsync(owner, ct);
+        var taskId = await db.NoteAsrAttempts.AsNoTracking()
+            .Where(x => x.Id == attemptId && x.OwnerId == owner)
+            .Select(x => (Guid?)x.TaskId).SingleOrDefaultAsync(ct)
+            ?? throw new DomainException(40401, "转写 attempt 不存在");
+        return await legacyTasks.WithLockAsync(owner,
+            lockedCt => StopAttemptForOwnerLockedAsync(owner, taskId, attemptId, lockedCt), ct);
+    }
+
+    internal async Task<NoteAsrAttemptDetailDto> StopAttemptForOwnerLockedAsync(Guid owner,
+        Guid taskId, Guid attemptId, CancellationToken ct)
+    {
+        await RequireActiveOwnerAsync(owner, ct);
         var attempt = await db.NoteAsrAttempts.AsNoTracking()
-            .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner, ct)
+            .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == owner && x.TaskId == taskId, ct)
             ?? throw new DomainException(40401, "转写 attempt 不存在");
         if (attempt.State is "Succeeded" or "Failed" or "Cancelled")
             return DescribeAttempt(attempt);
@@ -952,7 +1002,8 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                     if (plan.Request.VersionId != attempt.VersionId || plan.InputSha256 != attempt.InputSha256 ||
                         plan.Steps.Count != attempt.ExpectedSegments)
                         throw new DomainException(40901, "固定材料与执行快照不一致，不能完成");
-                    var succeeded = (await AcceptedEvidenceAsync(owner, attempt, plan, token)).Keys.ToList();
+                    var succeeded = (await AcceptedEvidenceAsync(owner, attempt, plan, token)).Keys
+                        .Concat(plan.Steps.Where(x => x.NoContentMarked).Select(x => x.Index)).ToList();
                     var missing = Enumerable.Range(0, attempt.ExpectedSegments).Except(succeeded).Take(5).ToArray();
                     if (missing.Length > 0)
                         throw new DomainException(40901, $"尚缺分片 {string.Join(",", missing)} 的成功结果，不能完成；已有结果保留");
@@ -1098,32 +1149,60 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         if (request.Kind == "fail" && !await IsActiveNoteAsync(owner, attempt.NoteId, ct)) return;
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, budget.Token);
-        await legacyTasks.UpdateAsync(owner, attempt.TaskId, state =>
+        var claimEpochsJson = attempt.Route == NoteAsrRoute.Local
+            ? await db.NoteAsrAckReceipts.AsNoTracking().Where(x => x.OwnerId == owner &&
+                    x.AttemptId == attempt.Id && x.LeaseId == request.LeaseId &&
+                    x.FencingToken == request.FencingToken && x.Kind == "claim")
+                .Select(x => x.CoverageJson).SingleOrDefaultAsync(linked.Token)
+            : null;
+        await legacyTasks.WithLockAsync(owner, async lockedCt =>
         {
-            // An exact replay from an older attempt may repair only its own task snapshot.
-            if (state.AttemptId != attempt.Id) return;
-            if (request.Kind == "segment" && request.SegmentIndex < state.Steps.Count)
+            var current = await legacyTasks.ReadAsync(owner, attempt.TaskId, lockedCt);
+            if (current.AttemptId != attempt.Id) return false;
+            if (attempt.Route == NoteAsrRoute.Local)
             {
-                var current = state.Steps[request.SegmentIndex].Current;
-                current.Status = request.Result;
-                current.ErrorMessage = request.ErrorMessage;
-                if (request.Result == "Succeeded")
-                    current.EvidenceId = db.NoteAsrSegmentEvidence.AsNoTracking()
-                        .Where(x => x.OwnerId == owner && x.AttemptId == attempt.Id &&
-                            x.FencingToken == request.FencingToken && x.SegmentIndex == request.SegmentIndex &&
-                            x.ReceiptKind == "local")
-                        .Select(x => (Guid?)x.Id).SingleOrDefault();
+                if (request.Kind == "segment")
+                {
+                    if (request.SegmentIndex < 0 || request.SegmentIndex >= current.Steps.Count ||
+                        !NoteAsrAcceptedEvidence.ClaimExecutionEpochMatches(claimEpochsJson,
+                            current.Steps[request.SegmentIndex])) return false;
+                }
+                else if (request.Kind is "complete" or "fail")
+                {
+                    if (!NoteAsrAcceptedEvidence.ClaimExecutionEpochsMatch(claimEpochsJson, current)) return false;
+                }
             }
-            else if (request.Kind == "complete")
+            await legacyTasks.UpdateLockedAsync(owner, attempt.TaskId, state =>
             {
-                state.CompletionAcknowledged = true;
-                state.StopRequested = false;
-            }
-            else if (request.Kind == "fail")
-            {
-                state.StopRequested = true;
-                state.CompletionAcknowledged = false;
-            }
+                // An exact replay from an older attempt may repair only its own task snapshot.
+                if (state.AttemptId != attempt.Id) return;
+                if (request.Kind == "segment" && request.SegmentIndex >= 0 &&
+                    request.SegmentIndex < state.Steps.Count)
+                {
+                    if (state.Steps[request.SegmentIndex].NoContentMarked ||
+                        state.Steps[request.SegmentIndex].AwaitingExplicitRetranscription) return;
+                    var step = state.Steps[request.SegmentIndex];
+                    step.Current.Status = request.Result;
+                    step.Current.ErrorMessage = request.ErrorMessage;
+                    if (request.Result == "Succeeded")
+                        step.Current.EvidenceId = db.NoteAsrSegmentEvidence.AsNoTracking()
+                            .Where(x => x.OwnerId == owner && x.AttemptId == attempt.Id &&
+                                x.FencingToken == request.FencingToken && x.SegmentIndex == request.SegmentIndex &&
+                                x.ReceiptKind == "local")
+                            .Select(x => (Guid?)x.Id).SingleOrDefault();
+                }
+                else if (request.Kind == "complete")
+                {
+                    state.CompletionAcknowledged = true;
+                    state.StopRequested = false;
+                }
+                else if (request.Kind == "fail")
+                {
+                    state.StopRequested = true;
+                    state.CompletionAcknowledged = false;
+                }
+            }, lockedCt);
+            return true;
         }, linked.Token);
     }
 
@@ -1640,12 +1719,58 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
 /// </summary>
 internal static class NoteAsrAcceptedEvidence
 {
+    private const string ClaimEpochSnapshotFormat = "local-claim-execution-epochs-v1";
+
+    internal static string CaptureClaimExecutionEpochs(NoteAsrState state) => JsonSerializer.Serialize(new
+    {
+        format = ClaimEpochSnapshotFormat,
+        epochs = state.Steps.ToDictionary(step => step.Index, step => step.ExecutionEpoch)
+    });
+
+    internal static bool ClaimExecutionEpochMatches(string? coverageJson, NoteAsrStep step)
+    {
+        // Receipts written before epoch snapshots are safe only before any segment-local execution
+        // history has advanced. New receipts always carry the exact claim-time epoch, including null.
+        if (coverageJson is null) return step.Attempts.Count == 1;
+        if (string.IsNullOrWhiteSpace(coverageJson)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(coverageJson);
+            var root = document.RootElement;
+            NoteAsrSourceAudit.RequireUniqueProperties(root);
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("format", out var format) ||
+                format.ValueKind != JsonValueKind.String ||
+                format.GetString() != ClaimEpochSnapshotFormat ||
+                !root.TryGetProperty("epochs", out var epochs) ||
+                epochs.ValueKind != JsonValueKind.Object ||
+                !epochs.TryGetProperty(step.Index.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    out var epoch))
+                return false;
+            if (epoch.ValueKind == JsonValueKind.Null) return step.ExecutionEpoch is null;
+            return epoch.ValueKind == JsonValueKind.String &&
+                Guid.TryParse(epoch.GetString(), out var captured) && captured == step.ExecutionEpoch;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    internal static bool ClaimExecutionEpochsMatch(string? coverageJson, NoteAsrState state)
+    {
+        var activeSteps = state.Steps.Where(step => !step.NoContentMarked).ToArray();
+        return activeSteps.Length > 0 && activeSteps.All(step =>
+            ClaimExecutionEpochMatches(coverageJson, step));
+    }
+
     internal static bool MatchesStep(NoteAsrSegmentEvidenceEntity proof, NoteAsrStep step) =>
         proof.SegmentIndex == step.Index && proof.RecordingId == step.RecordingId &&
         proof.RecordingSegment == step.RecordingSegment && proof.ChunkIndex == step.ChunkIndex &&
         proof.SourceFileIndex == step.FileIndex && proof.SourceSha256 == step.Sha256 &&
         proof.SourceOffsetSamples == step.SourceOffset && proof.Samples == step.Samples &&
         NoteAsrSourceAudit.MatchesStep(proof.CoverageJson, step) &&
+        (proof.ReceiptKind == "local" || NoteAsrSourceAudit.ExecutionEpochMatches(proof.CoverageJson, step)) &&
         (proof.ReceiptKind != "adaptive" || AdaptiveCoverageMatches(proof.CoverageJson, step)) &&
         !string.IsNullOrWhiteSpace(proof.ProviderHandle) && !string.IsNullOrWhiteSpace(proof.ResultText) &&
         proof.ResultSha256 == Convert.ToHexString(SHA256.HashData(
@@ -1805,7 +1930,8 @@ internal static class NoteAsrAcceptedEvidence
     }
 
     internal static async Task<Dictionary<int, NoteAsrSegmentEvidenceEntity>> LoadAsync(PimDbContext db,
-        Guid owner, NoteAsrAttemptEntity attempt, NoteAsrState state, CancellationToken ct)
+        Guid owner, NoteAsrAttemptEntity attempt, NoteAsrState state, CancellationToken ct,
+        bool requireProjectionBinding = true)
     {
         // This is the single acceptance boundary used by routing, note views and derived notes.
         // Any incomplete or stale projection binding fails closed before evidence rows are considered.
@@ -1821,7 +1947,8 @@ internal static class NoteAsrAcceptedEvidence
             .OrderBy(x => x.CreatedAt).ToListAsync(ct);
         if (rows.Count == 0) return [];
         var receipts = await db.NoteAsrAckReceipts.AsNoTracking().Where(x => x.OwnerId == owner &&
-                x.AttemptId == attempt.Id && x.Kind == "segment" && x.Result == "Succeeded")
+                x.AttemptId == attempt.Id && (x.Kind == "claim" ||
+                    x.Kind == "segment" && x.Result == "Succeeded"))
             .ToListAsync(ct);
         var accepted = new Dictionary<int, NoteAsrSegmentEvidenceEntity>();
         foreach (var row in rows)
@@ -1833,19 +1960,47 @@ internal static class NoteAsrAcceptedEvidence
             var valid = row.ReceiptKind switch
             {
                 "local" => attempt.Route == NoteAsrRoute.Local && receipts.Any(r =>
+                    r.Kind == "segment" && r.Result == "Succeeded" &&
                     r.FencingToken == row.FencingToken && r.SegmentIndex == row.SegmentIndex &&
-                    r.ProviderHandle?.Trim() == row.ProviderHandle && r.ResultText == row.ResultText),
+                        r.ProviderHandle?.Trim() == row.ProviderHandle && r.ResultText == row.ResultText &&
+                        ClaimForReceiptMatchesStep(r, receipts, state.Steps[row.SegmentIndex])),
                 "batch" => attempt.Route == NoteAsrRoute.CloudMultimodal &&
-                    attempt.ExecutionMode == NoteAsrExecutionMode.Batch,
+                        attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
+                        (!requireProjectionBinding || state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id),
                 "adaptive" => NoteAsrRoute.IsCloud(attempt.Route) &&
-                    state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id &&
+                    (!requireProjectionBinding || state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id) &&
                     row.ProviderHandle == AdaptiveProviderHandle(
                         state.Steps[row.SegmentIndex].Current.RequestId) &&
                     AdaptiveCoverageMatches(row.CoverageJson, state.Steps[row.SegmentIndex]),
-                _ => false
+                    "inherited" => NoteAsrRoute.IsCloud(attempt.Route) &&
+                        (!requireProjectionBinding || state.Steps[row.SegmentIndex].Current.EvidenceId == row.Id) &&
+                        InheritedCoverageMatches(row.CoverageJson, row),
+                    _ => false
             };
             if (valid) accepted[row.SegmentIndex] = row;
         }
         return accepted;
+
+        static bool ClaimForReceiptMatchesStep(NoteAsrAckReceiptEntity receipt,
+            IReadOnlyCollection<NoteAsrAckReceiptEntity> allReceipts, NoteAsrStep step)
+        {
+            var claim = allReceipts.SingleOrDefault(x => x.Kind == "claim" &&
+                x.LeaseId == receipt.LeaseId && x.FencingToken == receipt.FencingToken);
+            return claim is not null && ClaimExecutionEpochMatches(claim.CoverageJson, step);
+        }
+
+        static bool InheritedCoverageMatches(string? coverageJson, NoteAsrSegmentEvidenceEntity row)
+        {
+            if (string.IsNullOrWhiteSpace(coverageJson)) return false;
+            try
+            {
+                using var document = JsonDocument.Parse(coverageJson);
+                return document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("inherited", out var inherited) &&
+                    inherited.ValueKind == JsonValueKind.True &&
+                    row.ProviderHandle.StartsWith("inherit:", StringComparison.Ordinal);
+            }
+            catch (JsonException) { return false; }
+        }
     }
 }

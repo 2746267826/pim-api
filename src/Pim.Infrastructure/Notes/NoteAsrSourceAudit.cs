@@ -16,10 +16,11 @@ internal static class NoteAsrSourceAudit
     private static readonly HashSet<string> ReservedProperties = new(StringComparer.OrdinalIgnoreCase)
     {
         "sourceAuditVersion", "sourceSpans", "providerAudioFormat",
-        "providerAudioSha256", "decoderVersion"
+        "providerAudioSha256", "decoderVersion", "executionEpoch"
     };
 
-    internal static string BindEvidenceCoverage(string? suppliedCoverage, NoteAsrStep step)
+    internal static string BindEvidenceCoverage(string? suppliedCoverage, NoteAsrStep step,
+        Guid? executionEpoch = null, bool bindExecutionEpoch = false)
     {
         var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
         var result = new JsonObject();
@@ -49,7 +50,32 @@ internal static class NoteAsrSourceAudit
         result["providerAudioFormat"] = step.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat;
         result["providerAudioSha256"] = step.ProviderAudioSha256;
         result["decoderVersion"] = step.DecoderVersion ?? NoteAsrPlan.DecoderVersionFor(sourceSpans);
+        if (bindExecutionEpoch) result["executionEpoch"] = executionEpoch?.ToString("D");
         return result.ToJsonString(Json);
+    }
+
+    internal static bool ExecutionEpochMatches(string? coverageJson, NoteAsrStep step)
+    {
+        // Pre-snapshot evidence remains compatible until this segment has a second execution
+        // record. A retry, no-content disposition, or restore advances its history and requires
+        // evidence explicitly bound to the current epoch.
+        if (string.IsNullOrWhiteSpace(coverageJson)) return step.Attempts.Count == 1;
+        try
+        {
+            using var document = JsonDocument.Parse(coverageJson, new JsonDocumentOptions { MaxDepth = 32 });
+            var root = document.RootElement;
+            RequireUniqueProperties(root);
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("executionEpoch", out var epoch))
+                return step.Attempts.Count == 1;
+            if (epoch.ValueKind == JsonValueKind.Null) return step.ExecutionEpoch is null;
+            return epoch.ValueKind == JsonValueKind.String &&
+                Guid.TryParse(epoch.GetString(), out var captured) && captured == step.ExecutionEpoch;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     internal static bool MatchesStep(string? coverageJson, NoteAsrStep step)
