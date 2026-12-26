@@ -160,8 +160,8 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
         catch (IOException ex) when (IsDiskFull(ex)) { throw DiskFull(); }
     }
 
-    internal static bool IsDiskFull(IOException exception) => (exception.HResult & 0xffff) is 28 or 39 or 112;
-    internal static DomainException DiskFull() => new(50301, "服务器磁盘空间不足，已收材料保留，请联系管理员释放磁盘空间后重试");
+    public static bool IsDiskFull(IOException exception) => (exception.HResult & 0xffff) is 28 or 39 or 112;
+    public static DomainException DiskFull() => new(50301, "服务器磁盘空间不足，已收材料保留，请联系管理员释放磁盘空间后重试");
 
     private IEnumerable<string> Objects(Guid userId) => Directory.EnumerateFiles(AccountDirectory(userId), "*.blob",
         new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false });

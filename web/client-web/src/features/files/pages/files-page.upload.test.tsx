@@ -215,8 +215,8 @@ describe('文件上传用户闭环（真实页面、查询缓存和上传引擎�
     await userEvent.click(google)
 
     expect(within(dialog).getByRole('heading', { name: 'Google Drive · account-b' })).toBeTruthy()
-    await userEvent.click(within(dialog).getByRole('button', { name: '所有来源' }))
-    expect((screen.getByRole('combobox', { name: '选择网盘账号' }) as HTMLSelectElement).value).toBe('account-a')
+    await userEvent.click(within(dialog).getByRole('button', { name: '关闭' }))
+    expect(screen.getByText('OneDrive · account-a')).toBeTruthy()
   })
 
   it('默认云盘失效时保留选择，只有手动切换后才允许上传到内置盘', async () => {

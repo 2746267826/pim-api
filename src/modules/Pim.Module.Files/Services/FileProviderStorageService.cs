@@ -92,13 +92,13 @@ public sealed class FileProviderStorageService(PimDbContext db, ICurrentUserServ
             var remote = await storage.ReadStorageAsync(context, ct);
             var remaining = remote.RemainingBytes ?? (remote.UsedBytes is long used && remote.QuotaBytes is long quota
                 ? Math.Max(0, quota - used) : null);
-            var snapshot = new StorageSnapshotDto(providerId, provider.Provider,
+            var remoteSnapshot = new StorageSnapshotDto(providerId, provider.Provider,
                 provider.AccountName ?? provider.Provider, remote.MeasurementScope, remote.UsedBytes,
                 remote.QuotaBytes, remaining, null, null, null, null, DateTimeOffset.UtcNow, null,
                 "connected", null, OverLimit(remote.UsedBytes, remote.QuotaBytes),
                 remote.DriveBytes, remote.TrashBytes, remote.QuotaState);
-            cache.Set(userId, providerId, identity, snapshot);
-            return snapshot;
+            cache.Set(userId, providerId, identity, remoteSnapshot);
+            return remoteSnapshot;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception error)
