@@ -257,13 +257,7 @@ export function NoteExportDialog({ noteId, defaultSection }: {
         setMessage('当前浏览器不支持系统文件分享')
         return
       }
-      const files = preview.format === 'png' && preview.blob.type === 'application/zip'
-        ? Object.entries(unzipSync(new Uint8Array(await preview.blob.arrayBuffer())))
-          .filter(([name]) => name.toLowerCase().endsWith('.png'))
-          .sort(([left], [right]) => comparePngFiles(left, right, preview.sections))
-          .map(([name, bytes]) => new File([bytes.slice().buffer as ArrayBuffer], name, { type: 'image/png' }))
-        : [new File([preview.blob], preview.filename, { type: preview.blob.type })]
-      if (files.length === 0) throw new Error('图片包中没有可分享的 PNG 文件')
+      const files = [new File([preview.blob], preview.filename, { type: preview.blob.type })]
       if (typeof navigator.canShare === 'function') {
         let supported: boolean
         try {

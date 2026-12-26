@@ -203,7 +203,7 @@ describe('note export dialog', () => {
     expect(screen.getByTitle('PDF 导出预览')).toBeTruthy()
   })
 
-  it('shares every PNG from the generated image ZIP as an individual file', async () => {
+  it('shares the generated PNG ZIP with the same bytes as the preview and download', async () => {
     const user = userEvent.setup()
     const first = new Uint8Array([1, 2, 3])
     const second = new Uint8Array([4, 5, 6])
@@ -211,8 +211,9 @@ describe('note export dialog', () => {
       'note-overview-001.png': second,
       'note-summary-001.png': first,
     })
+    const archiveBlob = new Blob([archive.buffer as ArrayBuffer], { type: 'application/zip' })
     fetchBoundedDownload.mockResolvedValue({
-      blob: new Blob([archive.buffer as ArrayBuffer], { type: 'application/zip' }),
+      blob: archiveBlob,
       filename: 'note-id-images.zip',
     })
     const share = vi.fn().mockResolvedValue(undefined)
@@ -232,23 +233,21 @@ describe('note export dialog', () => {
     expect(screen.getAllByRole('img').map(image => image.getAttribute('alt'))).toEqual([
       'note-summary-001.png', 'note-overview-001.png',
     ])
+    await user.click(screen.getByRole('button', { name: '下载文件' }))
+    expect(vi.mocked(URL.createObjectURL)).toHaveBeenCalledWith(archiveBlob)
     await user.click(screen.getByRole('button', { name: '系统分享' }))
 
+    const sharedFiles = share.mock.calls[0]?.[0].files as File[]
     expect(canShare).toHaveBeenCalledWith(expect.objectContaining({ files: [
-      expect.objectContaining({ name: 'note-summary-001.png', type: 'image/png' }),
-      expect.objectContaining({ name: 'note-overview-001.png', type: 'image/png' }),
+      expect.objectContaining({ name: 'note-id-images.zip', type: 'application/zip' }),
     ] }))
     expect(share).toHaveBeenCalledWith(expect.objectContaining({
-      files: expect.arrayContaining([
-        expect.objectContaining({ name: 'note-summary-001.png', type: 'image/png' }),
-        expect.objectContaining({ name: 'note-overview-001.png', type: 'image/png' }),
-      ]),
+      files: [
+        expect.objectContaining({ name: 'note-id-images.zip', type: 'application/zip' }),
+      ],
     }))
-    const files = share.mock.calls[0]?.[0].files as File[]
-    await expect(files[0]?.arrayBuffer().then(bytes => new Uint8Array(bytes)))
-      .resolves.toEqual(first)
-    await expect(files[1]?.arrayBuffer().then(bytes => new Uint8Array(bytes)))
-      .resolves.toEqual(second)
+    await expect(sharedFiles[0]?.arrayBuffer().then(bytes => new Uint8Array(bytes)))
+      .resolves.toEqual(archive)
   })
 
   it('previews Markdown and its image resources from the generated ZIP', async () => {
