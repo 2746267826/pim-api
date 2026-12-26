@@ -662,6 +662,43 @@ public class CalendarRecurrenceServiceTests
     }
 
     [Fact]
+    public async Task UpdateScopeThis_StoredException_RejectsDifferentOriginalMaster()
+    {
+        await using var db = CreateDb();
+        var cal = SeedCal(db);
+        await db.SaveChangesAsync();
+        var svc = Svc(db);
+        var master = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Weekly", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var differentMaster = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Other weekly series", null, null, D(2026, 1, 5), D(2026, 1, 5).AddHours(1), "FREQ=WEEKLY;COUNT=4"), default);
+        var recurrenceId = D(2026, 1, 12).ToString("O");
+        var exception = await svc.CreateEventAsync(new CreateEventRequest(
+            cal.Id, "Occurrence title", "Keep occurrence description", null,
+            D(2026, 1, 12, 11), D(2026, 1, 12, 12), null,
+            IsException: true, SeriesMasterId: master.Id, RecurrenceId: recurrenceId), default);
+        var masterVersion = await db.Set<EventEntity>()
+            .Where(item => item.Id == master.Id)
+            .Select(item => item.UpdatedAt)
+            .SingleAsync();
+
+        await Assert.ThrowsAsync<DomainException>(() => svc.UpdateEventAsync(
+            exception.Id,
+            new UpdateEventRequest(
+                cal.Id, "Must not update", "Keep occurrence description", null,
+                D(2026, 1, 12, 11), D(2026, 1, 12, 12), null, RecurrenceId: recurrenceId),
+            "this", differentMaster.Id, default));
+
+        var persistedException = await db.Set<EventEntity>().SingleAsync(item => item.Id == exception.Id);
+        Assert.Equal("Occurrence title", persistedException.Title);
+        Assert.Equal("Keep occurrence description", persistedException.Description);
+        Assert.Equal(masterVersion, await db.Set<EventEntity>()
+            .Where(item => item.Id == master.Id)
+            .Select(item => item.UpdatedAt)
+            .SingleAsync());
+    }
+
+    [Fact]
     public async Task UpdateScopeThis_ExistingException_UsesSeriesVersionWhenOriginalMasterIsProvided()
     {
         await using var db = CreateDb();
