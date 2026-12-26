@@ -3706,9 +3706,11 @@ describe('NativeNotesPage', () => {
   it('recovers an unsaved new-note draft from the library after refresh', async () => {
     const view = page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))
-    await userEvent.type(screen.getByLabelText('笔记标题'), '刷新后新建草稿')
-    await userEvent.type(screen.getByLabelText('正文块 1'), '新笔记正文也要保留')
+    fireEvent.change(screen.getByLabelText('笔记标题'), { target: { value: '刷新后新建草稿' } })
+    fireEvent.change(screen.getByLabelText('正文块 1'), { target: { value: '新笔记正文也要保留' } })
     window.dispatchEvent(new Event('pagehide'))
+    const [summary] = listNoteDrafts(authState.userId, window.location.origin)
+    expect(summary).toBeTruthy()
     view.unmount()
 
     page()
@@ -3718,6 +3720,11 @@ describe('NativeNotesPage', () => {
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('刷新后新建草稿')
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('新笔记正文也要保留')
     expect(screen.getByText('已从当前浏览器恢复未提交草稿。内容尚未保存到服务器。')).toBeTruthy()
+    await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    const begin = nativeApi.begin.mock.calls[0]?.[0] as { versionId: string } | undefined
+    expect(nativeApi.complete.mock.calls[0]?.[0]).toBe(begin?.versionId)
+    await waitFor(() => expect(localStorage.getItem(summary!.storageKey)).toBeNull())
   })
 
   it('restores a root draft into root when reopened from a named folder and keeps root on first save', async () => {
@@ -3751,8 +3758,8 @@ describe('NativeNotesPage', () => {
 
     const view = page()
     await userEvent.click(await screen.findByRole('button', { name: /新建笔记/ }))
-    await userEvent.type(screen.getByLabelText('笔记标题'), '根目录草稿')
-    await userEvent.type(screen.getByLabelText('正文块 1'), '根目录正文')
+    fireEvent.change(screen.getByLabelText('笔记标题'), { target: { value: '根目录草稿' } })
+    fireEvent.change(screen.getByLabelText('正文块 1'), { target: { value: '根目录正文' } })
     window.dispatchEvent(new Event('pagehide'))
     const [summary] = listNoteDrafts(authState.userId, window.location.origin)
     expect(summary).toBeTruthy()
