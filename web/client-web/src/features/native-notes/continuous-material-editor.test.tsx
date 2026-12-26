@@ -11,7 +11,7 @@ import {
   serializeMaterialBlocks,
 } from './continuous-material-editor'
 import type { MaterialDraftBlock } from './material-model'
-import { installProseMirrorLayoutStubs } from '@/test-utils/prosemirror-layout'
+import { insertTextAtEndOfProseMirrorEditor, installProseMirrorLayoutStubs } from '@/test-utils/prosemirror-layout'
 import { configureDiagnosticQueue, diagnosticQueue } from '@/features/diagnostics/queue'
 
 const clipboardDiagnosticScope = 'test|native-note-clipboard'
@@ -144,7 +144,8 @@ describe('continuous native-note material editor', () => {
 
     const placeholder = await screen.findByTestId('ink-preview-unavailable')
     expect(placeholder.style.width).toBe('640px')
-    expect(placeholder.style.aspectRatio).toBe('1.6')
+    const [ratioWidth, ratioHeight = 1] = placeholder.style.aspectRatio.split('/').map(Number)
+    expect(ratioWidth! / ratioHeight!).toBeCloseTo(1.6)
   })
 
   it('clears the pending preview state after the corresponding ink snapshot is saved', async () => {
@@ -583,11 +584,12 @@ describe('continuous native-note material editor', () => {
       createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },
       revokeObjectURL: { configurable: true, value: vi.fn() },
     })
-    render(<Harness />)
+    const onDirty = vi.fn()
+    render(<Harness onDirty={onDirty} />)
 
     const body = await screen.findByLabelText('笔记正文')
-    body.focus()
-    await userEvent.keyboard('{End}跨块撤销文字')
+    insertTextAtEndOfProseMirrorEditor(body, '跨块撤销文字')
+    await waitFor(() => expect(onDirty).toHaveBeenCalledOnce())
     expect(body.textContent).toContain('跨块撤销文字')
     const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5])], 'history.png', { type: 'image/png' })
     await userEvent.upload(screen.getByLabelText('添加照片'), photo)

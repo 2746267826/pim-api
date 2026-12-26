@@ -1454,7 +1454,13 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var originalFile = merged.Upload.Files.Single(file => file.Path == originalPath);
         using var originalBytes = new MemoryStream();
         await store.ReadFileAsync(_user, merged.Upload.VersionId, originalFile.Index, originalBytes);
-        Assert.Equal(baseVersion.Content[^1], originalBytes.ToArray());
+        using var baseManifest = JsonDocument.Parse(baseVersion.Request.ManifestJson);
+        var originalSourceIndex = baseManifest.RootElement.GetProperty("files")
+            .EnumerateArray()
+            .Select((file, index) => (file, index))
+            .Single(item => item.file.GetProperty("path").GetString() == originalPath)
+            .index;
+        Assert.Equal(baseVersion.Content[originalSourceIndex], originalBytes.ToArray());
     }
 
     [Fact]

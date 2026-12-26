@@ -137,7 +137,11 @@ describe('InkCanvasEditor', () => {
     expect(ink.strokes[0]?.points[0]?.pressure).toBeCloseTo(0.35, 5)
     expect(ink.strokes[0]?.points[1]?.pressure).toBeCloseTo(0.75, 5)
     expect(preview).toEqual(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))
-    expect(context.stroke).toHaveBeenCalledOnce()
+    const pressureRadii = context.arc.mock.calls.map(([, , radius]) => radius)
+    expect(pressureRadii).toHaveLength(2)
+    expect(pressureRadii[0]).not.toBe(pressureRadii[1])
+    expect(context.fill).toHaveBeenCalled()
+    expect(context.stroke).not.toHaveBeenCalled()
     expect(strokeStyles).toContain(INK)
   })
 
