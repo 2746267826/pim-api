@@ -72,7 +72,7 @@ describe('native note material model', () => {
         async () => { throw new Error('PNG 重建失败') },
       )
       expect(first.recoveryStage).toBe('preview')
-      expect(diagnosticQueue.getLocalEvents()).toHaveLength(1)
+      expect(diagnosticQueue.getLocalEvents()).toHaveLength(2)
       const failed = diagnosticQueue.getLocalEvents()[0]!
 
       const preview = new Uint8Array([1, 2, 3])
@@ -81,8 +81,8 @@ describe('native note material model', () => {
         async () => preview,
       )
       expect(retried.recoveryError).toBeUndefined()
-      expect(diagnosticQueue.getLocalEvents()).toHaveLength(2)
-      expect(diagnosticQueue.getLocalEvents()[1]!.attributes).toMatchObject({
+      expect(diagnosticQueue.getLocalEvents()).toHaveLength(3)
+      expect(diagnosticQueue.getLocalEvents()[2]!.attributes).toMatchObject({
         materialId: first.id,
         operation: 'ink-recovery',
         outcome: 'retry-succeeded',
