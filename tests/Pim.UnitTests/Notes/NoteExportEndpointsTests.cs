@@ -123,6 +123,32 @@ public sealed class NoteExportEndpointsTests : IDisposable
     }
 
     [Fact]
+    public async Task InvalidImageBytesReturnUnprocessableEntityInsteadOfServerError()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "export-invalid-image-owner-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(
+            photoBytes: Encoding.UTF8.GetBytes("not a valid PNG"));
+        await UploadAllAsync(fixture, owner.UserId);
+
+        using var optionsResponse = await client.GetAsync(
+            $"{Root}/{fixture.Request.NoteId}/exports/options");
+        Assert.Equal(HttpStatusCode.OK, optionsResponse.StatusCode);
+        var options = (await optionsResponse.Content
+            .ReadFromJsonAsync<ApiResponse<NoteExportOptionsDto>>())!.Data!;
+
+        using var exportResponse = await client.PostAsJsonAsync(
+            $"{Root}/{fixture.Request.NoteId}/exports",
+            new NoteExportRequest(options.SnapshotId, ["original"], "pdf"));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, exportResponse.StatusCode);
+        Assert.Equal("private, no-store", exportResponse.Headers.CacheControl!.ToString());
+        var error = await exportResponse.Content.ReadFromJsonAsync<ApiResponse<string>>();
+        Assert.Equal(42202, error?.Code);
+        Assert.Contains("图片资源无效", error?.Message ?? string.Empty);
+    }
+
+    [Fact]
     public async Task ExportUsesSelectedDerivedHeadsInsteadOfNewerCandidatesAndPreservesSectionOrder()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,

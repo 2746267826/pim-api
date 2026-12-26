@@ -2510,19 +2510,19 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     {
         internal static Fixture Create(int audioSamples = 160, Guid? noteId = null, Guid? baseId = null,
             byte[]? audio = null, string? audioFormat = null, bool includeFormat = true,
-            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1)
+            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1, byte[]? photoBytes = null)
             => Create(new[] { audioSamples }, noteId, baseId, audio == null ? null : new[] { audio }, audioFormat,
-                includeFormat, noteCreatedAtMillis, inputCreatedAtMillis);
+                includeFormat, noteCreatedAtMillis, inputCreatedAtMillis, photoBytes);
 
         internal static Fixture Create(IReadOnlyList<int> recordingSamples, Guid? noteId = null, Guid? baseId = null,
             IReadOnlyList<byte[]>? audio = null, string? audioFormat = null, bool includeFormat = true,
-            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1)
+            long noteCreatedAtMillis = 1, long inputCreatedAtMillis = 1, byte[]? photoBytes = null)
         {
             var version = Guid.NewGuid(); var note = noteId ?? Guid.NewGuid();
             var recordings = recordingSamples.Select(_ => Guid.NewGuid()).ToArray();
             var photoBlock = Guid.NewGuid(); var photo = Guid.NewGuid(); var inkBlock = Guid.NewGuid();
             var opus = string.Equals(audioFormat, "opus", StringComparison.Ordinal);
-            var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
+            var png = photoBytes ?? Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
             var ink = new { width = 320.0, height = 180.0, strokes = Array.Empty<object>() };
             var inkJson = JsonSerializer.Serialize(ink, Json); var inkPath = $"assets/{inkBlock:D}-{Hash(Encoding.UTF8.GetBytes(inkJson))}.png";
             var text = "## 研究方法\n\n保留全部课堂材料。";
