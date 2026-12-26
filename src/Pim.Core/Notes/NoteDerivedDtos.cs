@@ -40,12 +40,17 @@ public sealed record NoteDerivedGenerationConsent(
     string Endpoint,
     bool Confirmed);
 
+public sealed record NoteDerivedOrganizationConfiguration(
+    NoteOrganizationMode Mode,
+    string Instruction);
+
 public sealed record StartNoteDerivedTaskRequest(
     Guid TaskId,
     Guid ExpectedUserId,
     Guid VersionId,
     Guid? AsrTaskId,
-    NoteDerivedGenerationConsent Consent);
+    NoteDerivedGenerationConsent Consent,
+    NoteDerivedOrganizationConfiguration? Organization = null);
 
 public sealed record RetryNoteDerivedTaskRequest(
     Guid RetryId,
@@ -207,7 +212,8 @@ public sealed record NoteDerivedTaskDto(
     bool IsCanonicalInitial,
     bool BackgroundProcessingAvailable = false,
     bool AwaitingAsr = false,
-    Guid? CanonicalInitialTaskId = null);
+    Guid? CanonicalInitialTaskId = null,
+    NoteOrganizationMode OrganizationMode = NoteOrganizationMode.Auto);
 
 public sealed record NoteDerivedVersionSummaryDto(
     Guid VersionId,
@@ -220,6 +226,12 @@ public sealed record NoteDerivedVersionSummaryDto(
     bool HasConflict,
     DateTimeOffset CreatedAt,
     bool IsHead);
+
+public sealed record NoteDerivedOverviewModuleDto(
+    string Key,
+    string Kind,
+    string Title,
+    string ContentMarkdown);
 
 public sealed record NoteDerivedArtifactDto(
     Guid ArtifactId,
@@ -252,7 +264,11 @@ public sealed record NoteDerivedVersionDto(
     NoteDerivedCoverageDto? Coverage,
     bool HasConflict,
     DateTimeOffset CreatedAt,
-    bool IsHead);
+    bool IsHead,
+    string? TitleSuggestion = null,
+    IReadOnlyList<string>? Tags = null,
+    IReadOnlyList<NoteDerivedOverviewModuleDto>? OverviewModules = null,
+    IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations = null);
 
 public sealed record NoteDerivedMutationDto(
     NoteDerivedArtifactDto Artifact,

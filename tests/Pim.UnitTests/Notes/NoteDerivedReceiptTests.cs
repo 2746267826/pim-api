@@ -597,7 +597,7 @@ public sealed class NoteDerivedReceiptTests
         {
             new NoteDerivedEvidence(visionStep.Key, visionLog.Id, visionResponse, images)
         };
-        var recordPrompt = NoteDerivedPrompts.Record(snapshot, evidence);
+        var recordPrompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence);
         var recordLog = Log(owner, taskId, recordStep.Current.RequestId,
             NoteDerivedPrompts.RecordPurpose, modelId, modelRevision, endpoint,
             TextFingerprint(state, NoteDerivedPrompts.RecordPurpose, recordPrompt), recordResponse);
@@ -608,7 +608,7 @@ public sealed class NoteDerivedReceiptTests
         var recordVersion = Version(state, recordVersionId, NoteDerivedArtifactKind.CompleteRecord,
             recordLog, recordResponse);
 
-        var analysisPrompt = NoteDerivedPrompts.Analysis(snapshot, recordVersionId,
+        var analysisPrompt = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersionId,
             recordResponse, evidence);
         var analysisLog = Log(owner, taskId, analysisStep.Current.RequestId,
             NoteDerivedPrompts.AnalysisPurpose, modelId, modelRevision, endpoint,

@@ -87,7 +87,20 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             {
                 Interlocked.Increment(ref _analysisCalls);
                 _lastAnalysisPrompt = prompt;
-                return Results.Ok(Completion(AnalysisMarker));
+                return Results.Ok(Completion(JsonSerializer.Serialize(new
+                {
+                    headline = AnalysisMarker,
+                    introduction = "独立概览已生成。",
+                    modules = new[]
+                    {
+                        new
+                        {
+                            kind = "text",
+                            title = "结论",
+                            contentMarkdown = "独立概览已生成。"
+                        }
+                    }
+                })));
             }
 
             var recordCall = Interlocked.Increment(ref _recordCalls);
@@ -101,7 +114,13 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             }
             if (recordCall == 1 && _firstRecordOutcome == "incomplete")
                 return Results.Ok(Completion("PARTIAL_RECORD", "length"));
-            return Results.Ok(Completion($"## {RecordMarker}\n\nComplete source-backed record."));
+            return Results.Ok(Completion(JsonSerializer.Serialize(new
+            {
+                title = "恢复测试记录",
+                tags = Array.Empty<string>(),
+                summaryMarkdown = $"## {RecordMarker}\n\nComplete source-backed record.",
+                recommendations = Array.Empty<object>()
+            })));
         });
         await _provider.StartAsync();
 

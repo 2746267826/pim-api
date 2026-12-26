@@ -125,7 +125,20 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             {
                 lock (_analysisBodies) _analysisBodies.Add(root.GetRawText());
                 _recordAnalysisPrompt = prompt;
-                return Completion(call, "## 独立分析\n\n保留完整记录版本引用并给出独立判断。");
+                return Completion(call, JsonSerializer.Serialize(new
+                {
+                    headline = "独立分析",
+                    introduction = "保留完整记录版本引用并给出独立判断。",
+                    modules = new[]
+                    {
+                        new
+                        {
+                            kind = "text",
+                            title = "判断",
+                            contentMarkdown = "独立分析已完成。"
+                        }
+                    }
+                }));
             }
             if (prompt.Contains("完整记录整理器", StringComparison.Ordinal))
             {
@@ -142,13 +155,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                     request.HttpContext.Response.StatusCode = 500;
                     return Completion(call, "synthetic record failure");
                 }
-                return Completion(call, RecordCompletion());
+                return Completion(call, StructuredRecordCompletion());
             }
             if (content.ValueKind == JsonValueKind.Array &&
                 content.EnumerateArray().Any(part => part.TryGetProperty("input_audio", out _)))
                 return Completion(call, "Successful ASR transcript for derived fixture");
             _recordRecordingPrompt = prompt;
-            return Completion(call, RecordCompletion());
+            return Completion(call, StructuredRecordCompletion());
         });
         await _provider.StartAsync();
 
@@ -203,6 +216,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var segmentsUrl = $"{AsrRoute}/{asr.TaskId}/segments";
         var record = await Data<NoteDerivedVersionDto>(await _client.GetAsync(recordUrl));
         Assert.Equal(RecordCompletion(), record.ContentMarkdown);
+        Assert.Equal("Review the source", Assert.Single(record.Recommendations!).Title);
+        Assert.DoesNotContain("Review the source", record.ContentMarkdown, StringComparison.Ordinal);
         var segments = await Data<NoteAsrSegmentsDto>(await _client.GetAsync(segmentsUrl));
         Assert.Equal("Successful ASR transcript for derived fixture", Assert.Single(segments.Items).Transcript);
 
@@ -2129,6 +2144,28 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         }
         return text.ToString();
     }
+
+    private string StructuredRecordCompletion() => JsonSerializer.Serialize(new
+    {
+        title = "派生测试标题",
+        tags = Array.Empty<string>(),
+        summaryMarkdown = RecordCompletion(),
+        recommendations = new[]
+        {
+            new
+            {
+                kind = "Task",
+                title = "Review the source",
+                description = (string?)null,
+                priority = 5,
+                due = (string?)null,
+                start = (string?)null,
+                end = (string?)null,
+                timeZoneId = (string?)null,
+                sourceReference = "Every source line must remain visible."
+            }
+        }
+    });
 
     private static int AudioBatchNumber(string prompt)
     {

@@ -15,6 +15,7 @@ public sealed class NotificationEventScanner(
     NotificationEventWriter writer,
     NoteAsrTaskStore asrTasks,
     NoteDerivedStore derivedTasks,
+    NoteDerivedJob derivedJob,
     IOptions<NoteMaterialUploadOptions> noteOptions,
     TimeProvider clock,
     ILogger<NotificationEventScanner> logger)
@@ -119,7 +120,8 @@ public sealed class NotificationEventScanner(
             {
                 var state = await asrTasks.ReadAsync(owner, taskId, ct);
                 if (NoteAsrTaskStore.Describe(state).Phase == "Succeeded")
-                    await writer.UpdateSummaryAfterTranscriptionAsync(owner, state.NoteId, ct);
+                    await writer.UpdateSummaryAfterTranscriptionAsync(owner, state.NoteId,
+                        state.Request.VersionId, ct);
                 var draft = NotificationScanPolicy.ForTranscription(state, watermark);
                 if (draft is null) continue;
                 var outcome = await writer.TryEnqueueAsync(owner, draft, ct);
@@ -143,7 +145,9 @@ public sealed class NotificationEventScanner(
             try
             {
                 var state = await derivedTasks.ReadTaskAsync(owner, taskId, ct);
-                var draft = NotificationScanPolicy.ForDerived(state, watermark);
+                var receipt = await derivedJob.ReceiptAsync(owner, taskId, ct);
+                var draft = NotificationScanPolicy.ForDerived(state, watermark,
+                    receipt.Complete && state.Coverage.Complete);
                 if (draft is null) continue;
                 var outcome = await writer.TryEnqueueAsync(owner, draft, ct);
                 failed |= outcome == NotificationEnqueueOutcome.Failed;

@@ -16,7 +16,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
     private NoteDerivedStore Store => new(Options.Create(new NoteMaterialUploadOptions { StorageRoot = _root }));
 
     [Fact]
-    public async Task GeneratedVersionsNeverAdvanceHead_AndManualCasPreservesBothSides()
+    public async Task FirstGeneratedVersionBecomesHead_AndManualCasPreservesBothSides()
     {
         var store = Store;
         var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
@@ -29,7 +29,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
         await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
             Draft(generated, "模型完整记录"), default);
         var afterGenerated = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
-        Assert.Null(afterGenerated.HeadVersionId);
+        Assert.Equal(generated, afterGenerated.HeadVersionId);
 
         var selected = await store.SelectHeadAsync(_owner, artifact.ArtifactId,
             new(afterGenerated.HeadRevision, generated), default);
@@ -82,6 +82,35 @@ public sealed class NoteDerivedStoreTests : IDisposable
             _owner, artifact.ArtifactId,
             requestA with { ExpectedHeadRevision = Guid.NewGuid() }, default));
         Assert.Equal(40901, baseDrift.ErrorCode);
+    }
+
+    [Fact]
+    public async Task NewGenerationPreservesChangedManualHead_AndAdvancesWhenContentMatches()
+    {
+        var store = Store;
+        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.CompleteRecord, default);
+        var first = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(first, "模型基线一"), default);
+        var initial = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+
+        var manualId = Guid.NewGuid();
+        var manual = await store.AppendManualAsync(_owner, artifact.ArtifactId,
+            new(manualId, initial.Revision, initial.HeadVersionId, "人工修改"), default);
+        Assert.True(manual.IsHead);
+
+        var pending = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(pending, "模型基线二"), default);
+        var protectedHead = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        Assert.Equal(manualId, protectedHead.HeadVersionId);
+
+        var matching = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(matching, "人工修改"), default);
+        var adopted = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        Assert.Equal(matching, adopted.HeadVersionId);
     }
 
     [Fact]
@@ -176,6 +205,72 @@ public sealed class NoteDerivedStoreTests : IDisposable
         var unchanged = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
         Assert.Equal(selected.HeadVersionId, unchanged.HeadVersionId);
         Assert.Equal(selected.Revision, unchanged.HeadRevision);
+    }
+
+    [Fact]
+    public async Task StructuredRecommendationsPreserveNullVersusEmptyAcrossManualRevisions()
+    {
+        var store = Store;
+        var emptyArtifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.CompleteRecord, default);
+        var emptyVersionId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, emptyArtifact.ArtifactId,
+            Draft(emptyVersionId, "结构化总结") with { Recommendations = [] }, default);
+
+        var structuredVersion = await store.GetVersionAsync(_owner, emptyArtifact.ArtifactId,
+            emptyVersionId, default);
+        Assert.NotNull(structuredVersion.Recommendations);
+        Assert.Empty(structuredVersion.Recommendations);
+
+        var current = await store.GetArtifactAsync(_owner, emptyArtifact.ArtifactId, default);
+        var manualId = Guid.NewGuid();
+        await store.AppendManualAsync(_owner, emptyArtifact.ArtifactId,
+            new(manualId, current.HeadRevision, current.HeadVersionId, "手工修改后的总结"), default);
+        var manualVersion = await store.GetVersionAsync(_owner, emptyArtifact.ArtifactId, manualId, default);
+        Assert.NotNull(manualVersion.Recommendations);
+        Assert.Empty(manualVersion.Recommendations);
+
+        var legacyArtifact = await store.EnsureArtifactAsync(_owner, Guid.NewGuid(),
+            NoteDerivedArtifactKind.CompleteRecord, default);
+        var legacyVersionId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, legacyArtifact.ArtifactId,
+            Draft(legacyVersionId, "旧式 Markdown 总结"), default);
+        var legacyVersion = await store.GetVersionAsync(_owner, legacyArtifact.ArtifactId,
+            legacyVersionId, default);
+
+        Assert.Null(legacyVersion.Recommendations);
+    }
+
+    [Fact]
+    public async Task SourceReferenceCorpusContainsOnlyOriginalTextAndSuccessfulTranscripts()
+    {
+        var store = Store;
+        var taskId = Guid.NewGuid();
+        const string textBlock = "附件原始文字中的任务";
+        const string transcript = "成功转写中确认了时间";
+        const string generatedOnly = "模型总结中新增的措辞";
+        var input = new NoteDerivedInputSnapshot(_owner, _noteId, _sourceVersionId, null, null,
+            "input-sha", "manifest-sha", "合成笔记", "",
+            [new(0, Guid.NewGuid(), textBlock)],
+            [new(0, 0, Guid.NewGuid(), 1, 1, 0, "recordings/test.wav", "source-sha", 0, 10,
+                transcript, Guid.NewGuid())], [], []);
+        var plan = new NoteDerivedPlan(NoteDerivedLimits.PlanVersion, input,
+            [new(NoteDerivedPrompts.RecordKey, NoteDerivedStepKind.RecordSynthesis,
+                [], [], 1)],
+            new NoteDerivedCoverageDto(1, 1, 1, 0, 0, 0, 0, 0, 0, true, []));
+        var request = new StartNoteDerivedTaskRequest(taskId, _owner, _sourceVersionId, null,
+            new(Guid.NewGuid(), Guid.NewGuid(), "https://synthetic.invalid/v1/", true));
+        var task = await store.CreateTaskAsync(_owner, request, plan, "source-corpus-task", default);
+        var versionId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, task.CompleteRecordArtifactId,
+            Draft(versionId, generatedOnly) with { GenerationTaskId = taskId }, default);
+
+        var corpus = await store.GetSourceReferenceCorpusAsync(_owner,
+            task.CompleteRecordArtifactId, versionId, default);
+
+        Assert.Contains(textBlock, corpus, StringComparison.Ordinal);
+        Assert.Contains(transcript, corpus, StringComparison.Ordinal);
+        Assert.DoesNotContain(generatedOnly, corpus, StringComparison.Ordinal);
     }
 
     private NoteDerivedPlan Plan(int stepCount)

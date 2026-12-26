@@ -284,7 +284,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var request = await RequestAsync(userId, item.VersionId, ct);
             _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
             var value = ReadMetadata(request.InputJson);
-            page.Add(new(item.NoteId, value.Title, item.VersionId, item.HasConflict,
+            page.Add(new(item.NoteId, CurrentTitle(ledger, item.NoteId, value.Title), item.VersionId, item.HasConflict,
                 value.CreatedAt,
                 item.Entry.ContentSavedAtMillis is { } millis
                     ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
@@ -323,7 +323,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             ledgerChanged |= ApplyGeneratedTags(ledger, noteId, request.InputJson);
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
                 version.ContentSavedAtMillis, version.CreatedAt, true, false,
-                TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray()));
+                TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(),
+                ledger.Titles.GetValueOrDefault(Key(noteId))?.Title));
             // A conflict version is a pending candidate that the user can still search. It is
             // never the note's current content and never replaces the head for display metadata.
             foreach (var (pendingKey, conflict) in ledger.Versions
@@ -343,7 +344,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
                     pendingRequest.InputJson, pending.ContentSavedAtMillis,
                     pending.CreatedAt, false, true,
-                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray()));
+                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(), null));
             }
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
@@ -1567,8 +1568,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 : versions.FirstOrDefault(item => item.Value.Phase == "Uploaded");
             if (string.IsNullOrEmpty(titleEntry.Key))
                 titleEntry = versions[0];
-            var title = ReadTitle((await RequestAsync(userId,
-                Guid.ParseExact(titleEntry.Key, "D"), ct)).InputJson);
+            var title = CurrentTitle(ledger, noteId, ReadTitle((await RequestAsync(userId,
+                Guid.ParseExact(titleEntry.Key, "D"), ct)).InputJson));
             var conflicts = versions.Count(item =>
                 item.Value.HasConflict || item.Value.Phase == "Conflict");
             items.Add(new NativeNoteMcpNoteSummaryDto(
@@ -1628,7 +1629,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         var titleVersionId = Guid.ParseExact(titleEntry.Key, "D");
         var titleRequest = await RequestAsync(userId, titleVersionId, ct);
-        var title = ReadTitle(titleRequest.InputJson);
+        var title = CurrentTitle(ledger, noteId, ReadTitle(titleRequest.InputJson));
         var versionEntries = entries.Take(versionLimit).ToList();
         if (currentVersionId is { } currentVersion)
         {
@@ -2699,6 +2700,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static StoredVersion Find(Ledger ledger, Guid id) => ledger.Versions.TryGetValue(Key(id), out var entry)
         ? entry : throw new DomainException(40401, "材料版本不存在或已过期");
     private static Guid? Current(Ledger ledger, Guid noteId) => ledger.Heads.TryGetValue(Key(noteId), out var id) ? id : null;
+    private static string CurrentTitle(Ledger ledger, Guid noteId, string fallback) =>
+        ledger.Titles.TryGetValue(Key(noteId), out var title) ? title.Title : fallback;
     private static string ReadTitle(string inputJson)
     {
         return ReadMetadata(inputJson).Title;
@@ -2852,6 +2855,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredDeletedFolder> DeletedFolders { get; init; } = new(StringComparer.Ordinal);
         public HashSet<Guid> PurgedFolderIds { get; init; } = [];
         public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredOrganizationPreferences> OrganizationPreferences { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredTitleState> Titles { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredTag> Tags { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, Guid[]> NoteTags { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredDeletedTag> DeletedTags { get; init; } = new(StringComparer.Ordinal);
@@ -2916,4 +2921,5 @@ internal sealed record NativeNoteSearchSource(
     DateTimeOffset CreatedAt,
     bool IsCurrent,
     bool Pending,
-    IReadOnlyList<string>? OrganizationTags = null);
+    IReadOnlyList<string>? OrganizationTags = null,
+    string? CurrentTitle = null);

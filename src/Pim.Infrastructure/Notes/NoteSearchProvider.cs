@@ -412,6 +412,8 @@ public sealed class NoteSearchProvider(
                     titleNode.ValueKind == JsonValueKind.String
             ? titleNode.GetString() ?? "未命名笔记"
             : "未命名笔记";
+        if (source.IsCurrent && !string.IsNullOrWhiteSpace(source.CurrentTitle))
+            title = source.CurrentTitle;
         var fields = new List<SearchField>
         {
             new("title", "标题", title, 70)

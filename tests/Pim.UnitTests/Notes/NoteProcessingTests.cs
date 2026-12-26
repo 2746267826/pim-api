@@ -105,6 +105,27 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     [Fact]
+    public async Task CurrentMaterialPlanAndStartBindTheServerResolvedCurrentVersion()
+    {
+        var owner = await OwnerAsync("current-material-entry");
+        using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
+        _ = await ConfigureAsync(client, auto: false);
+        var material = await CompleteMaterialAsync(owner, client, withAudio: false);
+
+        var plan = await Data<NoteProcessingPlanDto>(await client.GetAsync(
+            $"{Processing}/current/plan?noteId={material.NoteId:D}"));
+        Assert.Equal(material.NoteId, plan.NoteId);
+        Assert.Equal(material.VersionId, plan.VersionId);
+
+        var status = await Data<NoteProcessingStatusDto>(await client.PostAsJsonAsync(
+            $"{Processing}/current/start",
+            new StartCurrentNoteProcessingRequest(material.NoteId, Consent(plan))));
+        Assert.Equal(material.VersionId, status.VersionId);
+        Assert.True(status.Derived.TaskCreated);
+        Assert.False(status.Asr.TaskCreated);
+    }
+
+    [Fact]
     public async Task AutoOffCompletionStaysPending_ThenManualStartCreatesTwoStableTasksIdempotently()
     {
         var owner = await OwnerAsync("manual-off");
