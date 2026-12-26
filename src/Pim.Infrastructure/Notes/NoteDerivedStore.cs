@@ -542,6 +542,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             ModelRevision = draft.ModelRevision,
             ModelEndpoint = draft.ModelEndpoint,
             Coverage = draft.Coverage,
+            Recommendations = draft.Recommendations?.ToArray(),
             CreatedAt = _clock.GetUtcNow()
         };
         await SaveVersionAsync(version, ct);
@@ -603,6 +604,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             PlanVersion = parent.PlanVersion,
             PromptVersion = parent.PromptVersion,
             Coverage = parent.Coverage,
+            Recommendations = parent.Recommendations?.ToArray(),
             HasConflict = !matches,
             CreatedAt = _clock.GetUtcNow()
         };
@@ -651,6 +653,34 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         var version = await TryReadVersionAsync(owner, artifact, versionId, ct)
             ?? throw new DomainException(40401, "派生版本不存在");
         return DescribeVersion(artifact, version);
+    }
+
+    internal async Task<string> GetSourceReferenceCorpusAsync(Guid owner, Guid artifactId,
+        Guid versionId, CancellationToken ct)
+    {
+        var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
+        var version = await TryReadVersionAsync(owner, artifact, versionId, ct)
+            ?? throw new DomainException(40401, "派生版本不存在");
+        var visited = new HashSet<Guid>();
+
+        while (visited.Add(version.VersionId))
+        {
+            if (version.GenerationTaskId is { } taskId)
+            {
+                var task = await TryReadTaskAsync(owner, taskId, ct);
+                if (task is null || task.NoteId != version.NoteId ||
+                    task.Request.VersionId != version.SourceVersionId)
+                    return string.Empty;
+                return NoteDerivedSourceReferenceCorpus.Build(task.Plan.Input);
+            }
+
+            if (version.ParentVersionId is not { } parentVersionId)
+                return string.Empty;
+            version = await TryReadVersionAsync(owner, artifact, parentVersionId, ct)
+                ?? throw new InvalidDataException("派生版本父链中的固定版本不存在");
+        }
+
+        throw new InvalidDataException("派生版本父链出现循环");
     }
 
     internal async Task<NoteDerivedArtifactDto> DescribeArtifactAsync(Guid owner, Guid artifactId,
@@ -889,7 +919,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             versions.OrderByDescending(x => x.CreatedAt).Select(x => new NoteDerivedVersionSummaryDto(
                 x.VersionId, x.Author, x.SourceVersionId, x.ParentVersionId, x.SourceCompleteRecordVersionId,
                 x.GenerationTaskId, x.ContentSha256, x.HasConflict, x.CreatedAt,
-                artifact.HeadVersionId == x.VersionId)).ToArray());
+                artifact.HeadVersionId == x.VersionId, x.Recommendations?.Count ?? 0)).ToArray());
     }
 
     private static NoteDerivedVersionDto DescribeVersion(NoteDerivedArtifactState artifact,
@@ -916,7 +946,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         version.Coverage,
         version.HasConflict,
         version.CreatedAt,
-        artifact.HeadVersionId == version.VersionId);
+        artifact.HeadVersionId == version.VersionId,
+        version.Recommendations);
 
     private async Task<NoteDerivedTaskState?> TryReadTaskAsync(Guid owner, Guid taskId, CancellationToken ct)
     {

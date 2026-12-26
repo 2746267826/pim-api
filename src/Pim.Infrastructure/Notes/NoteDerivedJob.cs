@@ -1518,6 +1518,7 @@ public sealed class NoteDerivedJob(
         Pim.Infrastructure.Data.Entities.AiRequestLogEntity receipt, string content,
         NoteDerivedCoverageDto coverage, CancellationToken ct)
     {
+        var structured = NoteDerivedStructuredOutputParser.Parse(content);
         var kind = step.Kind == NoteDerivedStepKind.RecordSynthesis
             ? NoteDerivedArtifactKind.CompleteRecord : NoteDerivedArtifactKind.IndependentAnalysis;
         var artifactId = kind == NoteDerivedArtifactKind.CompleteRecord
@@ -1539,7 +1540,7 @@ public sealed class NoteDerivedJob(
             recordVersion,
             state.Request.VersionId,
             state.Request.TaskId,
-            content,
+            structured.ContentMarkdown,
             state.InputSha256,
             state.ManifestSha256,
             state.Plan.PlanVersion,
@@ -1548,7 +1549,10 @@ public sealed class NoteDerivedJob(
             state.Request.Consent.ModelId,
             state.Request.Consent.ModelRevision,
             state.Request.Consent.Endpoint,
-            coverage);
+            coverage)
+        {
+            Recommendations = structured.IsStructured ? structured.Recommendations : null
+        };
         // The caller already holds the owner lease, so the final validation and this candidate
         // append cannot be interleaved by a retry, stop or receipt rewrite.
         _ = await tasks.AppendGeneratedLockedAsync(state.Owner, artifactId, draft, ct);

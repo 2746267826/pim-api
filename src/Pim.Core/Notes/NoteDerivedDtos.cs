@@ -18,6 +18,26 @@ public enum NoteDerivedVersionAuthor
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum NoteDerivedRecommendationKind
+{
+    Task,
+    Event
+}
+
+/// <summary>Structured output for a user-confirmed PIM recommendation.</summary>
+/// <remarks>Stable item identity is assigned by the suggestion service after source validation.</remarks>
+public sealed record NoteDerivedRecommendationDto(
+    NoteDerivedRecommendationKind Kind,
+    [property: Required, MaxLength(255)] string Title,
+    [property: MaxLength(20000)] string? Description,
+    int Priority,
+    DateTimeOffset? Due,
+    DateTimeOffset? Start,
+    DateTimeOffset? End,
+    [property: MaxLength(100)] string? TimeZoneId,
+    [property: MaxLength(512)] string? SourceReference);
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum NoteDerivedStepKind
 {
     ImageEvidence,
@@ -219,7 +239,8 @@ public sealed record NoteDerivedVersionSummaryDto(
     string ContentSha256,
     bool HasConflict,
     DateTimeOffset CreatedAt,
-    bool IsHead);
+    bool IsHead,
+    int RecommendationCount = 0);
 
 public sealed record NoteDerivedArtifactDto(
     Guid ArtifactId,
@@ -252,7 +273,8 @@ public sealed record NoteDerivedVersionDto(
     NoteDerivedCoverageDto? Coverage,
     bool HasConflict,
     DateTimeOffset CreatedAt,
-    bool IsHead);
+    bool IsHead,
+    IReadOnlyList<NoteDerivedRecommendationDto>? Recommendations = null);
 
 public sealed record NoteDerivedMutationDto(
     NoteDerivedArtifactDto Artifact,

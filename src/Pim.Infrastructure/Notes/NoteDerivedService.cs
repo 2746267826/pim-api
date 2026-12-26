@@ -344,6 +344,15 @@ public sealed class NoteDerivedService(
             await store.GetVersionAsync(owner, artifact, versionId, ct), _includeDiagnostics);
     }
 
+    public async Task<string> GetSourceReferenceCorpusAsync(Guid artifactId, Guid versionId,
+        CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.GetArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
+        return await store.GetSourceReferenceCorpusAsync(owner, artifactId, versionId, ct);
+    }
+
     public async Task<NoteDerivedMutationDto> SaveManualRevisionAsync(Guid artifactId,
         SaveNoteDerivedManualRevisionRequest request, CancellationToken ct)
     {

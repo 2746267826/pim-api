@@ -418,6 +418,24 @@ internal sealed record NoteDerivedEvidence(
     string Text,
     IReadOnlyList<NoteDerivedImageInput> Images);
 
+internal static class NoteDerivedSourceReferenceCorpus
+{
+    internal static string Build(NoteDerivedInputSnapshot input)
+    {
+        var sourceParts = new List<string>();
+        if (!string.IsNullOrEmpty(input.NoteMarkdown))
+            sourceParts.Add(input.NoteMarkdown);
+        else
+            sourceParts.AddRange(input.TextBlocks.OrderBy(x => x.Ordinal).Select(x => x.Text));
+
+        sourceParts.AddRange(input.Transcripts
+            .OrderBy(x => x.Ordinal)
+            .Select(x => x.Text)
+            .Where(x => !string.IsNullOrEmpty(x)));
+        return string.Join("\n\n", sourceParts);
+    }
+}
+
 internal static class NoteDerivedPrompts
 {
     internal const string RecordKey = "record-synthesis";
@@ -483,8 +501,9 @@ internal static class NoteDerivedPrompts
         AppendSourceMaterial(text, input, evidence, !audioBatched, !audioBatched, audioBatched);
         text.AppendLine();
         text.AppendLine(audioBatched
-            ? "输出：只输出完整记录 Markdown。必须按录音时间顺序覆盖全部录音批次证据、全部 Markdown 和全部图片视觉证据；不得截断、省略或虚构。"
-            : "输出：只输出完整记录 Markdown。必须逐项覆盖上述全部来源；不得截断、省略或虚构。");
+            ? "markdown 字段：输出完整记录 Markdown，按录音时间顺序覆盖全部录音批次证据、全部 Markdown 和全部图片视觉证据；不得截断、省略或虚构。"
+            : "markdown 字段：输出完整记录 Markdown，逐项覆盖上述全部来源；不得截断、省略或虚构。");
+        AppendRecommendationOutputInstructions(text);
         return text.ToString();
     }
 
@@ -512,8 +531,19 @@ internal static class NoteDerivedPrompts
             AppendSourceMaterial(text, input, evidence, true, true, false);
         }
         text.AppendLine();
-        text.AppendLine("输出：只输出独立分析 Markdown。按主题分析而非逐段复述；明确证据来源和不确定性。");
+        text.AppendLine("markdown 字段：输出独立分析 Markdown。按主题分析而非逐段复述；明确证据来源和不确定性。");
+        AppendRecommendationOutputInstructions(text);
         return text.ToString();
+    }
+
+    private static void AppendRecommendationOutputInstructions(StringBuilder text)
+    {
+        text.AppendLine("最终只输出一个 JSON 对象，不要代码围栏或 JSON 以外的说明。对象结构如下：");
+        text.AppendLine("{\"markdown\":\"可独立阅读的 Markdown 正文\",\"recommendations\":[{\"kind\":\"Task 或 Event\",\"title\":\"标题\",\"description\":null,\"priority\":5,\"due\":null,\"start\":null,\"end\":null,\"timeZoneId\":null,\"sourceReference\":\"来源中的原样短句或 null\"}]}");
+        text.AppendLine("recommendations 最多 50 项；没有可建议事项时用空数组。每项必须为 Task 或 Event，并按材料中的来源顺序排列。");
+        text.AppendLine("Task 使用 due，start、end、timeZoneId 为 null；Event 使用成对的 start/end，due 为 null。无可靠时间时均为 null，不得推算。priority 只能为 1、5、9。");
+        text.AppendLine("sourceReference 必须逐字引用本任务固定的原始 Markdown 正文或成功转写中的一个短句，最多 512 字。不要引用模型生成的总结、分析或图片证据，也不要改写引文；无法准确引用时为 null。建议服务会在固定原始文本中检查该短句是否恰好出现一次，只有唯一出现时才生成稳定事项身份。不要输出 stableItemKey 或其他身份主键。");
+        text.AppendLine("相对日期只有在来源基准与时区明确时才能换算为 ISO-8601。Event 的时区使用 IANA 名称；结束必须晚于开始。");
     }
 
     internal static string AudioBatch(string stepKey, int zeroBasedIndex, int batchCount,

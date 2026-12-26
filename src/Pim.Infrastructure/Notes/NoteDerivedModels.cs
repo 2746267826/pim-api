@@ -202,6 +202,7 @@ internal sealed class NoteDerivedVersionState
     public Guid? ModelRevision { get; set; }
     public string? ModelEndpoint { get; set; }
     public NoteDerivedCoverageDto? Coverage { get; set; }
+    public IReadOnlyList<NoteDerivedRecommendationDto>? Recommendations { get; set; }
     public bool HasConflict { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -222,7 +223,10 @@ internal sealed record NoteDerivedVersionDraft(
     Guid? ModelProfileId,
     Guid? ModelRevision,
     string? ModelEndpoint,
-    NoteDerivedCoverageDto? Coverage);
+    NoteDerivedCoverageDto? Coverage)
+{
+    public IReadOnlyList<NoteDerivedRecommendationDto>? Recommendations { get; init; }
+}
 
 internal sealed record NoteDerivedManualRevisionDraft(
     Guid VersionId,

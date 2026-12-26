@@ -58,6 +58,21 @@ public sealed class NoteTaskSuggestionsModule : IModule
         .Produces<ApiResponse<string>>(503)
         .Produces<ApiResponse<string>>(500);
 
+        group.MapPost("/derived-recommendations/import", async (
+            [FromBody] ImportNoteTaskSuggestionRecommendationsRequest request,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteTaskSuggestionListDto>.Ok(
+                await service.ImportDerivedRecommendationsAsync(request, ct))))
+        .Produces<ApiResponse<NoteTaskSuggestionListDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(403)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
+        .Produces<ApiResponse<string>>(413)
+        .Produces<ApiResponse<string>>(500);
+
         group.MapGet("/extractions/{id:guid}", async (
             Guid id,
             [FromServices] NoteTaskSuggestionService service,
@@ -131,6 +146,47 @@ public sealed class NoteTaskSuggestionsModule : IModule
         .Produces<ApiResponse<string>>(404)
         .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/{id:guid}/restore", async (
+            Guid id,
+            [FromBody] DismissNoteTaskSuggestionRequest request,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteTaskSuggestionDto>.Ok(
+                await service.RestoreAsync(id, request, ct))))
+        .Produces<ApiResponse<NoteTaskSuggestionDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/{id:guid}/link-existing", async (
+            Guid id,
+            [FromBody] LinkExistingNoteTaskSuggestionRequest request,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteTaskSuggestionDto>.Ok(
+                await service.LinkExistingAsync(id, request, ct))))
+        .Produces<ApiResponse<NoteTaskSuggestionDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/{id:guid}/recreate", async (
+            Guid id,
+            [FromBody] ConfirmNoteTaskSuggestionRequest request,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteTaskSuggestionDto>.Ok(
+                await service.CreateReplacementAsync(id, request, ct))))
+        .Produces<ApiResponse<NoteTaskSuggestionDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
+        .Produces<ApiResponse<string>>(500);
     }
 
     public Task InitializeAsync(IServiceProvider serviceProvider)
@@ -158,7 +214,11 @@ public static class NoteTaskSuggestionEndpointPaths
     public const string Root = "/api/v1/native-notes/task-suggestions";
 
     public static string Extraction(Guid id) => $"{Root}/extractions/{id:D}";
+    public static string ImportDerivedRecommendations => $"{Root}/derived-recommendations/import";
     public static string Suggestion(Guid id) => $"{Root}/{id:D}";
     public static string Confirm(Guid id) => $"{Suggestion(id)}/confirm";
     public static string Dismiss(Guid id) => $"{Suggestion(id)}/dismiss";
+    public static string Restore(Guid id) => $"{Suggestion(id)}/restore";
+    public static string LinkExisting(Guid id) => $"{Suggestion(id)}/link-existing";
+    public static string Recreate(Guid id) => $"{Suggestion(id)}/recreate";
 }
