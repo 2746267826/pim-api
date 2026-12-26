@@ -483,7 +483,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 var step = current.Steps[source.Index];
                 if (source.NoContentMarked)
                 {
-                    var inheritedOperation = HasInheritedNoContentDisposition(step, parent, source);
+                    var inheritedOperation = HasInheritedNoContentDisposition(current, step, parent, source);
                     if (step.NoContentMarked && !inheritedOperation)
                         continue;
                     if (!step.NoContentMarked)
@@ -517,7 +517,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     step.Current.Status = "NoContent";
                     step.Current.ErrorMessage = null;
                 }
-                else if (step.NoContentMarked && HasInheritedNoContentDisposition(step, parent, source))
+                else if (step.NoContentMarked && HasInheritedNoContentDisposition(current, step, parent, source))
                 {
                     var hasTranscript = !string.IsNullOrWhiteSpace(source.NoContentPreviousTranscript);
                     var previous = step.Attempts.LastOrDefault(x => x.Status != "NoContent");
@@ -553,8 +553,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }, ct);
     }
 
-    private static bool HasInheritedNoContentDisposition(NoteAsrStep target, NoteAsrState parent,
-        NoteAsrStep source)
+    private static bool HasInheritedNoContentDisposition(NoteAsrState targetState, NoteAsrStep target,
+        NoteAsrState parent, NoteAsrStep source)
     {
         var originTaskId = source.NoContentOriginTaskId ?? parent.Request.TaskId;
         var originOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
@@ -562,6 +562,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             target.NoContentOriginOperationId == originOperationId)
             return true;
         if (target.NoContentOriginTaskId is not null || target.NoContentOperationId is not { } inheritedId ||
+            targetState.SegmentOperations.ContainsKey(inheritedId) ||
             !parent.SegmentOperations.TryGetValue(inheritedId, out var inheritedFingerprint) ||
             inheritedFingerprint != SegmentOperationFingerprint("no-content", source.Index))
             return false;
@@ -749,23 +750,44 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             !input.ProviderAudio.Keys.All(index => !current.Steps[index].NoContentMarked &&
                 !current.Steps[index].AwaitingExplicitRetranscription &&
                 current.Steps[index].ExecutionEpoch == observed.Steps[index].ExecutionEpoch)) return false;
-        if (current.SegmentRetry is not null)
-            return await tasks.IsCurrentSegmentRetryAsync(current, ct);
+        if (current.SegmentRetry is not null && !await tasks.IsCurrentSegmentRetryAsync(current, ct))
+            return false;
 
-        var visited = new HashSet<Guid> { current.Request.TaskId };
-        while (current.Request.ParentTaskId is { } parentId)
+        foreach (var inputIndex in input.ProviderAudio.Keys)
         {
-            if (!visited.Add(parentId)) return false;
-            var parent = await tasks.ReadAsync(owner, parentId, ct);
-            if (parent.StopRequested || parent.Request.VersionId != current.Request.VersionId ||
-                parent.InputSha256 != current.InputSha256 || parent.ManifestSha256 != current.ManifestSha256 ||
-                parent.Steps.Count != current.Steps.Count ||
-                parent.Steps.Where((step, index) => !step.SameAudio(current.Steps[index])).Any() ||
-                input.ProviderAudio.Keys.Any(index => parent.Steps[index].NoContentMarked ||
-                    parent.Steps[index].AwaitingExplicitRetranscription)) return false;
-            current = parent;
+            var cursor = current;
+            var cursorIndex = inputIndex;
+            var visited = new HashSet<Guid> { cursor.Request.TaskId };
+            while (cursor.Request.ParentTaskId is { } parentId)
+            {
+                if (!visited.Add(parentId)) return false;
+                var parent = await tasks.ReadAsync(owner, parentId, ct);
+                var parentIndex = cursor.SegmentRetry is { } retry
+                    ? retry.SourceIndex
+                    : FindMatchingStepIndex(parent, cursor, cursorIndex);
+                if (parent.StopRequested || parent.Request.VersionId != cursor.Request.VersionId ||
+                    parent.InputSha256 != cursor.InputSha256 || parent.ManifestSha256 != cursor.ManifestSha256 ||
+                    parentIndex < 0 || parentIndex >= parent.Steps.Count ||
+                    cursorIndex < 0 || cursorIndex >= cursor.Steps.Count ||
+                    !parent.Steps[parentIndex].SameAudio(cursor.Steps[cursorIndex]) ||
+                    parent.Steps[parentIndex].NoContentMarked ||
+                    parent.Steps[parentIndex].AwaitingExplicitRetranscription) return false;
+                cursor = parent;
+                cursorIndex = parentIndex;
+            }
         }
         return true;
+    }
+
+    private static int FindMatchingStepIndex(NoteAsrState parent, NoteAsrState child, int childIndex)
+    {
+        if (childIndex < 0 || childIndex >= child.Steps.Count) return -1;
+        if (childIndex < parent.Steps.Count &&
+            parent.Steps[childIndex].SameAudio(child.Steps[childIndex]))
+            return childIndex;
+        var matches = parent.Steps.Select((step, index) => (step, index))
+            .Where(item => item.step.SameAudio(child.Steps[childIndex])).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0].index : -1;
     }
 
     private enum BatchSubmissionGate
@@ -1031,16 +1053,27 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             using var uploadHttp = clients.Create(baseUri, apiKey);
             uploadGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
             {
-                var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
-                if (gate != BatchSubmissionGate.Ready) return gate;
-                if (AfterUploadGateForTests is { } afterUploadGate)
-                    await afterUploadGate(lockedCt);
-
-                uploadedReference = await uploadHttp.Client.UploadJsonlAsync(input.Content, input.Length, filename, lockedCt);
-                return await PersistUploadedInputReferenceAsync(job, uploadedReference, lockedCt)
-                    ? BatchSubmissionGate.Ready
-                    : BatchSubmissionGate.UploadReferenceUnpersisted;
+                return await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
             }, ct);
+            if (uploadGate == BatchSubmissionGate.Ready && AfterUploadGateForTests is { } afterUploadGate)
+                await afterUploadGate(ct);
+            if (uploadGate == BatchSubmissionGate.Ready)
+            {
+                Task<MimoFileRef>? uploadTask = null;
+                uploadGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
+                {
+                    var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
+                    if (gate != BatchSubmissionGate.Ready) return gate;
+                    uploadTask = uploadHttp.Client.UploadJsonlAsync(input.Content, input.Length, filename, lockedCt);
+                    return BatchSubmissionGate.Ready;
+                }, ct);
+                if (uploadGate == BatchSubmissionGate.Ready)
+                {
+                    uploadedReference = await uploadTask!;
+                    if (!await PersistUploadedInputReferenceAsync(job, uploadedReference, ct))
+                        uploadGate = BatchSubmissionGate.UploadReferenceUnpersisted;
+                }
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1091,80 +1124,87 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         {
             if (BeforeCreateForTests is { } beforeCreate) await beforeCreate(ct);
             using var createHttp = clients.Create(baseUri, apiKey);
-            var createGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
+            var createGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner,
+                lockedCt => CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt), ct);
+            if (createGate == BatchSubmissionGate.Ready && AfterCreateGateForTests is { } afterCreateGate)
+                await afterCreateGate(ct);
+            if (createGate == BatchSubmissionGate.Ready)
             {
-                var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
-                if (gate != BatchSubmissionGate.Ready) return gate;
-
-                if (AfterCreateGateForTests is { } afterCreateGate)
-                    await afterCreateGate(lockedCt);
-
-                usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, lockedCt);
-                gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
-                if (gate != BatchSubmissionGate.Ready) return gate;
-
-                providerCreateInvoked = true;
-                var created = await createHttp.Client.CreateBatchAsync(job.InputFileId!,
-                    MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-{job.Id:N}", request.CompletionWindow,
-                    containsAudio: true, lockedCt);
-                if (created is MimoBatchCreateOutcome.Unknown)
-                    AiBatchUsage.FinishUnconfirmed(usageRows);
-
-                try
-                {
-                    await sink.SaveAsync(created, intent with { ProviderHandle = job.Id.ToString("D") },
-                        CancellationToken.None);
-                    if (created is MimoBatchCreateOutcome.Unknown)
-                        await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
-                            CancellationToken.None);
-                }
-                catch (Exception saveError) when (saveError is not OutOfMemoryException)
-                {
-                    if (created is MimoBatchCreateOutcome.Known knownOutcome)
-                    {
-                        await PersistKnownAsync(job, knownOutcome.Batch);
-                    }
-                    else
-                    {
-                        job.Status = "Unknown";
-                        job.StatusRaw = null;
-                        job.LastErrorCode = "batch_create_unknown";
-                        job.LastErrorMessage = "Batch 创建结果未确认；不得自动重发";
-                        job.UpdatedAt = DateTimeOffset.UtcNow;
-                        await SaveBoundedAsync();
-                        await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
-                            CancellationToken.None);
-                        await MarkBatchLeaseUnknownAsync(job);
-                    }
-                }
-
-                if (created is MimoBatchCreateOutcome.Known && AfterCreateHandleForTests is { } afterCreateHandle)
-                    await afterCreateHandle(lockedCt);
-
-                if (created is MimoBatchCreateOutcome.Known known)
-                {
-                    if (known.Batch.IsTerminal)
-                        await ReleaseBatchLeaseAsync(job);
-                }
-                else
-                {
-                    await MarkBatchLeaseUnknownAsync(job);
-                    await PersistAttemptOutcomeLockedAsync(job, "Unknown", "batch_create_unknown",
-                        "Batch 创建结果未确认；不得自动重发");
-                }
-                return BatchSubmissionGate.Ready;
-            }, ct);
+                createGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner,
+                    lockedCt => CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt), ct);
+            }
 
             if (createGate != BatchSubmissionGate.Ready)
             {
-                if (usageRows.Length > 0)
-                {
-                    AiBatchUsage.FinishUnconfirmed(usageRows, rejected: true);
-                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: true,
-                        CancellationToken.None);
-                }
                 await HandleBatchSubmissionGateFailureAsync(owner, attempt, job, createGate, ct);
                 return Describe(job);
+            }
+
+            usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
+            Task<MimoBatchCreateOutcome>? createTask = null;
+            createGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
+            {
+                var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
+                if (gate != BatchSubmissionGate.Ready) return gate;
+                providerCreateInvoked = true;
+                createTask = createHttp.Client.CreateBatchAsync(job.InputFileId!,
+                    MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-{job.Id:N}", request.CompletionWindow,
+                    containsAudio: true, lockedCt);
+                return BatchSubmissionGate.Ready;
+            }, ct);
+            if (createGate != BatchSubmissionGate.Ready)
+            {
+                AiBatchUsage.FinishUnconfirmed(usageRows, rejected: true);
+                await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: true, CancellationToken.None);
+                await HandleBatchSubmissionGateFailureAsync(owner, attempt, job, createGate, ct);
+                return Describe(job);
+            }
+
+            var created = await createTask!;
+            if (created is MimoBatchCreateOutcome.Unknown)
+                AiBatchUsage.FinishUnconfirmed(usageRows);
+
+            try
+            {
+                await sink.SaveAsync(created, intent with { ProviderHandle = job.Id.ToString("D") },
+                    CancellationToken.None);
+                if (created is MimoBatchCreateOutcome.Unknown)
+                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
+                        CancellationToken.None);
+            }
+            catch (Exception saveError) when (saveError is not OutOfMemoryException)
+            {
+                if (created is MimoBatchCreateOutcome.Known knownOutcome)
+                {
+                    await PersistKnownAsync(job, knownOutcome.Batch);
+                }
+                else
+                {
+                    job.Status = "Unknown";
+                    job.StatusRaw = null;
+                    job.LastErrorCode = "batch_create_unknown";
+                    job.LastErrorMessage = "Batch 创建结果未确认；不得自动重发";
+                    job.UpdatedAt = DateTimeOffset.UtcNow;
+                    await SaveBoundedAsync();
+                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
+                        CancellationToken.None);
+                    await MarkBatchLeaseUnknownAsync(job);
+                }
+            }
+
+            if (created is MimoBatchCreateOutcome.Known && AfterCreateHandleForTests is { } afterCreateHandle)
+                await afterCreateHandle(ct);
+
+            if (created is MimoBatchCreateOutcome.Known known)
+            {
+                if (known.Batch.IsTerminal)
+                    await ReleaseBatchLeaseAsync(job);
+            }
+            else
+            {
+                await MarkBatchLeaseUnknownAsync(job);
+                await PersistAttemptOutcomeAsync(job, "Unknown", "batch_create_unknown",
+                    "Batch 创建结果未确认；不得自动重发");
             }
 
             using var readBudget = new CancellationTokenSource(PersistenceBudget);
@@ -1433,7 +1473,12 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             if (job.Status == "Unknown" || TerminalState(job))
             {
                 if (job.Status == "Unknown")
-                    await MarkBatchLeaseUnknownAsync(job);
+                {
+                    if (IsUploadOutcomeUnknown(job))
+                        await ReleaseBatchLeaseAsync(job);
+                    else
+                        await MarkBatchLeaseUnknownAsync(job);
+                }
                 else
                     await ReleaseBatchLeaseAsync(job);
             }
@@ -2028,29 +2073,38 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     {
         // A Batch create cannot be invoked until the uploaded input id is durable on this row.
         // If recovery still sees no input id, no provider Batch can be running and the slot is safe to release.
-        if (job.InputFileId is null)
+        var uploadOutcomeUnknown = IsUploadOutcomeUnknown(job);
+        if (uploadOutcomeUnknown)
             await ReleaseBatchLeaseAsync(job);
         else
             await MarkBatchLeaseUnknownAsync(job);
         var usageRows = await AiBatchUsage.Rows(db, job).AsNoTracking().ToListAsync(CancellationToken.None);
         await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false, CancellationToken.None);
-        var code = job.InputFileId is null ? "batch_upload_reference_unpersisted" : "batch_create_unknown";
-        var message = job.InputFileId is null
+        var code = uploadOutcomeUnknown
+            ? job.LastErrorCode is "batch_upload_unknown" or "batch_upload_reference_unpersisted"
+                ? job.LastErrorCode : "batch_upload_reference_unpersisted"
+            : "batch_create_unknown";
+        var message = uploadOutcomeUnknown
             ? "后台恢复未发现持久化的输入文件引用；未创建供应商 Batch，可在核对文件记录后重新提交"
             : "后台轮询未发现已核验 batch id；等待人工核对，禁止自动重发";
         await PersistAttemptOutcomeAsync(job, "Unknown", code, message);
     }
 
+    private static bool IsUploadOutcomeUnknown(NoteAsrBatchJobEntity job) => job.BatchId is null &&
+        (job.InputFileId is null || job.LastErrorCode is "batch_upload_unknown" or
+            "batch_upload_reference_unpersisted");
+
     internal async Task ReconcileTerminalBatchAttemptsAsync(CancellationToken ct)
     {
         const string batchRequestPrefix = "note-asr-batch:";
-        var activeBatchRequests = await db.AiProviderDispatchLeases.AsNoTracking()
+        var unsettledBatchRequests = await db.AiProviderDispatchLeases.AsNoTracking()
             .Where(lease => lease.Kind == AiProviderDispatchKinds.Batch &&
-                            (lease.Status == "queued" || lease.Status == "running") &&
+                            (lease.Status == "queued" || lease.Status == "running" ||
+                             lease.Status == "unknown") &&
                             lease.RequestKey.StartsWith(batchRequestPrefix))
             .Select(lease => lease.RequestKey)
             .ToListAsync(ct);
-        var activeUploadJobIds = activeBatchRequests
+        var unsettledUploadJobIds = unsettledBatchRequests
             .Select(requestKey => requestKey[batchRequestPrefix.Length..])
             .Select(value => Guid.TryParseExact(value, "N", out var id) ? id : (Guid?)null)
             .OfType<Guid>()
@@ -2062,7 +2116,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                                job.Status == "Unknown" && job.BatchId == null &&
                                (job.InputFileId == null || job.LastErrorCode == "batch_upload_unknown" ||
                                 job.LastErrorCode == "batch_upload_reference_unpersisted") &&
-                               activeUploadJobIds.Contains(job.Id) ||
+                               unsettledUploadJobIds.Contains(job.Id) ||
                                job.BatchId == null && (job.Status == "Failed" || job.Status == "Unknown") &&
                                (attempt.State == "Queued" || attempt.State == "Creating" ||
                                 attempt.State == "Running" ||

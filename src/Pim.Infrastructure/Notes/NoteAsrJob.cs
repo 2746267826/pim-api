@@ -317,7 +317,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         attempt.LogId = result.LogId;
                         attempt.Status = result.Status.ToString();
                         attempt.ErrorMessage = result.ErrorMessage;
-                        if (completedAfterNoContent)
+                        if (completedAfterNoContent && result.Status != AiRequestStatus.Running)
                             currentStep.NoContentPendingRequestIds.Remove(requestId);
                         if (isCurrentExecution && result.Status == AiRequestStatus.Succeeded)
                         {
@@ -359,7 +359,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         completedAfterNoContent = !isCurrentExecution;
                         attempt.Status = status;
                         attempt.ErrorMessage = message;
-                        if (completedAfterNoContent)
+                        if (completedAfterNoContent && status is not ("Queued" or "Running" or "Unknown"))
                             currentStep.NoContentPendingRequestIds.Remove(requestId);
                         if (isCurrentExecution) current.StopRequested |= stop;
                     }, budget.Token);
@@ -1099,9 +1099,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         if (state.AttemptId is not { } attemptId) return;
         var completed = state.Steps.Count(x => x.Current.Status is "Succeeded" or "NoContent");
         var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
-        var terminal = state.Steps.Count > 0 && completed == state.Steps.Count;
+        var hasPendingReceipts = state.Steps.Any(x => x.NoContentPendingRequestIds.Count > 0);
+        var terminal = state.Steps.Count > 0 && completed == state.Steps.Count && !hasPendingReceipts;
         var stopped = state.StopRequested;
-        var nextState = terminal ? "Succeeded" : stopped ? "Failed" : "Running";
+        var hasActiveSteps = hasPendingReceipts ||
+            state.Steps.Any(x => x.Current.Status is "Queued" or "Running" or "Unknown");
+        var nextState = terminal ? "Succeeded" : stopped || failed > 0 && !hasActiveSteps
+            ? "Failed" : "Running";
         // CAS against the exact observed attempt row: a concurrent stop, retry convergence,
         // new attempt version or terminal transition must not be overwritten by this stale pass.
         var observed = await db.NoteAsrAttempts.AsNoTracking()
