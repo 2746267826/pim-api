@@ -241,8 +241,8 @@ internal static class NoteExportRenderer
                 var tableTextWidth = PngWidth - 2 * Margin - 35;
                 var headerLines = Wrap(tableHeader.Text, tableHeaderPaint, tableTextWidth).ToArray();
                 var headerHeight = headerLines.Length * tableLineHeight + 8;
-                var availablePageHeight = Bottom - 218;
-                var canRepeatHeader = headerHeight <= availablePageHeight;
+                var tableAvailablePageHeight = Bottom - 218;
+                var canRepeatHeader = headerHeight <= tableAvailablePageHeight;
 
                 void DrawRepeatedHeader()
                 {
@@ -257,26 +257,26 @@ internal static class NoteExportRenderer
                 foreach (var tableRow in tableRows)
                 {
                     var isHeader = ReferenceEquals(tableRow, tableHeader);
-                    var paint = isHeader ? tableHeaderPaint : bodyPaint;
-                    var lines = Wrap(tableRow.Text, paint, tableTextWidth).ToArray();
-                    var rowHeight = lines.Length * tableLineHeight + 8;
+                    var tablePaint = isHeader ? tableHeaderPaint : bodyPaint;
+                    var tableLines = Wrap(tableRow.Text, tablePaint, tableTextWidth).ToArray();
+                    var rowHeight = tableLines.Length * tableLineHeight + 8;
                     var repeatedHeaderHeight = canRepeatHeader && !isHeader ? headerHeight : 0;
 
-                    if (rowHeight <= availablePageHeight - repeatedHeaderHeight &&
+                    if (rowHeight <= tableAvailablePageHeight - repeatedHeaderHeight &&
                         y + rowHeight > Bottom)
                     {
                         BeginPage();
                         if (!isHeader && canRepeatHeader) DrawRepeatedHeader();
                     }
 
-                    foreach (var line in lines)
+                    foreach (var line in tableLines)
                     {
                         if (y + tableLineHeight > Bottom)
                         {
                             BeginPage();
                             if (!isHeader && canRepeatHeader) DrawRepeatedHeader();
                         }
-                        canvas!.DrawText(line, Margin, y, paint);
+                        canvas!.DrawText(line, Margin, y, tablePaint);
                         y += tableLineHeight;
                     }
                     y += 8;
