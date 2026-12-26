@@ -13,6 +13,7 @@ import { buildMaterialBundle, sha256Hex, type NoteMaterialUpload, type NoteMater
 import { exportAndroidNotePackage } from './material-package'
 import { readLocalNoteCache } from '@/features/search/local-note-search'
 import { clearPageNoteDrafts, listNoteDrafts, loadNoteDraft, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { insertTextAtEndOfProseMirrorEditor, installProseMirrorLayoutStubs } from '@/test-utils/prosemirror-layout'
 
 const nativeApi = vi.hoisted(() => ({
   limits: vi.fn(),
@@ -384,6 +385,7 @@ function queryCalls() {
 
 beforeEach(() => {
   vi.resetAllMocks()
+  installProseMirrorLayoutStubs()
   localStorage.clear()
   clearPageNoteDrafts()
   sessionStorage.clear()
@@ -3644,8 +3646,7 @@ describe('NativeNotesPage', () => {
     expect(title.disabled).toBe(false)
     const body = await screen.findByLabelText('笔记正文')
     expect(body.getAttribute('contenteditable')).toBe('true')
-    body.focus()
-    await userEvent.keyboard('上传期间正文继续编辑')
+    insertTextAtEndOfProseMirrorEditor(body, '上传期间正文继续编辑')
     await userEvent.clear(title)
     await userEvent.type(title, '上传期间继续编辑')
     const scope = {

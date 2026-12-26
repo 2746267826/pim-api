@@ -650,7 +650,8 @@ function useObjectUrl(block: MaterialDraftBlock | undefined) {
       setUrl('')
       return
     }
-    const next = URL.createObjectURL(new Blob([block.bytes as BlobPart], {
+    const bytes = new Uint8Array(block.bytes.buffer, block.bytes.byteOffset, block.bytes.byteLength)
+    const next = URL.createObjectURL(new Blob([bytes as BlobPart], {
       type: block.kind === 'photo' ? block.mimeType : 'image/png',
     }))
     setUrl(next)
@@ -1768,23 +1769,23 @@ function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
 
 function getMaterialOrdinal(editor: Editor, blockId: string): number | null {
   let ordinal = 0
-  let found = false
+  let foundOrdinal: number | null = null
   editor.state.doc.forEach((candidate) => {
     if (candidate.type.name !== MaterialNode.name) return
     ordinal += 1
-    if (String(candidate.attrs.blockId ?? '') === blockId) found = true
+    if (String(candidate.attrs.blockId ?? '') === blockId) foundOrdinal = ordinal
   })
-  return found ? ordinal : null
+  return foundOrdinal
 }
 
 function getDocumentOrdinal(editor: Editor, blockId: string): number | null {
   let ordinal = 0
-  let found = false
+  let foundOrdinal: number | null = null
   editor.state.doc.forEach((candidate) => {
     ordinal += 1
-    if (String(candidate.attrs.blockId ?? '') === blockId) found = true
+    if (String(candidate.attrs.blockId ?? '') === blockId) foundOrdinal = ordinal
   })
-  return found ? ordinal : null
+  return foundOrdinal
 }
 
 function sameMaterialSearch(
