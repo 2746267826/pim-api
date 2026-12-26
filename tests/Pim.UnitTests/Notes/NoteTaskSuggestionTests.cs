@@ -1062,6 +1062,20 @@ public sealed class NoteTaskSuggestionTests
         Assert.Equal(1, await harness.AdminDb.Set<EventEntity>().CountAsync());
     }
 
+    [Fact]
+    public void StableItemKeyIsScopedToNoteAndSuggestionKind()
+    {
+        var noteId = Guid.NewGuid();
+        const string sourceReference = "明天先补测试";
+        var taskKey = NoteTaskSuggestionService.StableItemKeyFor(
+            noteId, NoteTaskSuggestionKinds.Task, sourceReference);
+
+        Assert.NotEqual(taskKey, NoteTaskSuggestionService.StableItemKeyFor(
+            noteId, NoteTaskSuggestionKinds.Event, sourceReference));
+        Assert.NotEqual(taskKey, NoteTaskSuggestionService.StableItemKeyFor(
+            Guid.NewGuid(), NoteTaskSuggestionKinds.Task, sourceReference));
+    }
+
     [SkippableFact]
     public async Task StableItemLinkHistorySpansVersionsAndTracksTheLatestExplicitChoice()
     {
