@@ -1,3 +1,4 @@
+using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
 
 namespace Pim.Module.NoteTaskSuggestions.Services;
