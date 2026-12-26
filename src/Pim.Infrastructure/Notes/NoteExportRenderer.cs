@@ -165,6 +165,7 @@ internal static class NoteExportRenderer
         using var bodyPaint = new SKPaint { Typeface = typeface, TextSize = 32, IsAntialias = true, Color = new SKColor(39, 43, 51) };
         using var headingPaint = new SKPaint { Typeface = typeface, TextSize = 43, IsAntialias = true, FakeBoldText = true, Color = new SKColor(31, 57, 93) };
         using var sectionPaint = new SKPaint { Typeface = typeface, TextSize = 29, IsAntialias = true, FakeBoldText = true, Color = new SKColor(43, 86, 134) };
+        using var tableHeaderPaint = new SKPaint { Typeface = typeface, TextSize = 32, IsAntialias = true, FakeBoldText = true, Color = new SKColor(31, 57, 93) };
         using var footerPaint = new SKPaint { Typeface = typeface, TextSize = 20, IsAntialias = true, Color = new SKColor(98, 107, 119) };
         var output = new List<byte[]>();
         SKBitmap? bitmap = null;
@@ -225,6 +226,64 @@ internal static class NoteExportRenderer
                     nextLines * nextPaint.TextSize * 1.55f + 8;
                 if (pairHeight <= Bottom - 218 && y + pairHeight > Bottom)
                     BeginPage();
+            }
+            if (block.Kind == BlockKind.TableRow)
+            {
+                var tableEnd = index;
+                while (tableEnd + 1 < blocks.Count &&
+                    blocks[tableEnd + 1] is { Kind: BlockKind.TableRow } nextRow &&
+                    nextRow.TableId == block.TableId)
+                    tableEnd++;
+
+                var tableRows = blocks.Skip(index).Take(tableEnd - index + 1).ToArray();
+                var tableHeader = tableRows.FirstOrDefault(row => row.IsTableHeader) ?? tableRows[0];
+                const float tableLineHeight = 32 * 1.55f;
+                var tableTextWidth = PngWidth - 2 * Margin - 35;
+                var headerLines = Wrap(tableHeader.Text, tableHeaderPaint, tableTextWidth).ToArray();
+                var headerHeight = headerLines.Length * tableLineHeight + 8;
+                var availablePageHeight = Bottom - 218;
+                var canRepeatHeader = headerHeight <= availablePageHeight;
+
+                void DrawRepeatedHeader()
+                {
+                    foreach (var headerLine in headerLines)
+                    {
+                        canvas!.DrawText(headerLine, Margin, y, tableHeaderPaint);
+                        y += tableLineHeight;
+                    }
+                    y += 8;
+                }
+
+                foreach (var tableRow in tableRows)
+                {
+                    var isHeader = ReferenceEquals(tableRow, tableHeader);
+                    var paint = isHeader ? tableHeaderPaint : bodyPaint;
+                    var lines = Wrap(tableRow.Text, paint, tableTextWidth).ToArray();
+                    var rowHeight = lines.Length * tableLineHeight + 8;
+                    var repeatedHeaderHeight = canRepeatHeader && !isHeader ? headerHeight : 0;
+
+                    if (rowHeight <= availablePageHeight - repeatedHeaderHeight &&
+                        y + rowHeight > Bottom)
+                    {
+                        BeginPage();
+                        if (!isHeader && canRepeatHeader) DrawRepeatedHeader();
+                    }
+
+                    foreach (var line in lines)
+                    {
+                        if (y + tableLineHeight > Bottom)
+                        {
+                            BeginPage();
+                            if (!isHeader && canRepeatHeader) DrawRepeatedHeader();
+                        }
+                        canvas!.DrawText(line, Margin, y, paint);
+                        y += tableLineHeight;
+                    }
+                    y += 8;
+                }
+
+                index = tableEnd;
+                continue;
             }
             if (block.ImagePath is { } imagePath)
             {
@@ -316,6 +375,9 @@ internal static class NoteExportRenderer
     {
         var blocks = new List<ExportBlock>();
         var inCode = false;
+        var nextTableId = 0;
+        var tableId = 0;
+        var tableHasHeader = false;
         foreach (var rawLine in markdown.Replace("\r\n", "\n", StringComparison.Ordinal)
                      .Replace('\r', '\n').Split('\n'))
         {
@@ -323,23 +385,36 @@ internal static class NoteExportRenderer
             if (line.TrimStart().StartsWith(CodeFence, StringComparison.Ordinal))
             {
                 inCode = !inCode;
+                tableId = 0;
+                tableHasHeader = false;
                 continue;
             }
-            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                tableId = 0;
+                tableHasHeader = false;
+                continue;
+            }
             if (inCode)
             {
+                tableId = 0;
+                tableHasHeader = false;
                 blocks.Add(new(BlockKind.Code, line, 0));
                 continue;
             }
             var heading = Regex.Match(line, "^\\s*(#{1,6})\\s+(.+)$");
             if (heading.Success)
             {
+                tableId = 0;
+                tableHasHeader = false;
                 blocks.Add(new(BlockKind.Heading, StripInlineMarkdown(heading.Groups[2].Value), heading.Groups[1].Length));
                 continue;
             }
             var imageMatches = MarkdownImage.Matches(line);
             if (imageMatches.Count > 0)
             {
+                tableId = 0;
+                tableHasHeader = false;
                 var cursor = 0;
                 foreach (Match image in imageMatches)
                 {
@@ -354,18 +429,24 @@ internal static class NoteExportRenderer
                     blocks.Add(new(BlockKind.Paragraph, StripInlineMarkdown(after), 0));
                 continue;
             }
-            var kind = BlockKind.Paragraph;
             if (line.TrimStart().StartsWith('|') && line.TrimEnd().EndsWith('|'))
-                kind = BlockKind.TableRow;
-            if (kind == BlockKind.TableRow &&
-                Regex.IsMatch(line.Trim(), @"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$"))
-                continue;
-            var list = Regex.Match(line, "^\\s*(?:[-*+]\\s+|[0-9]+[.)]\\s+)(.*)$");
-            if (kind == BlockKind.TableRow)
             {
+                if (tableId == 0) tableId = ++nextTableId;
+                if (Regex.IsMatch(line.Trim(), @"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$"))
+                    continue;
+
                 line = string.Join("  │  ", line.Trim().Trim('|').Split('|').Select(cell => cell.Trim()));
+                blocks.Add(new(BlockKind.TableRow, StripInlineMarkdown(line), 0, null, tableId,
+                    IsTableHeader: !tableHasHeader));
+                tableHasHeader = true;
+                continue;
             }
-            else if (list.Success)
+
+            tableId = 0;
+            tableHasHeader = false;
+            var kind = BlockKind.Paragraph;
+            var list = Regex.Match(line, "^\\s*(?:[-*+]\\s+|[0-9]+[.)]\\s+)(.*)$");
+            if (list.Success)
             {
                 kind = BlockKind.List;
                 line = list.Groups[1].Value;
@@ -404,5 +485,6 @@ internal static class NoteExportRenderer
     }
 
     private enum BlockKind { Paragraph, Heading, List, Quote, Code, TableRow, Image }
-    private sealed record ExportBlock(BlockKind Kind, string Text, int Level, string? ImagePath = null);
+    private sealed record ExportBlock(BlockKind Kind, string Text, int Level, string? ImagePath = null,
+        int TableId = 0, bool IsTableHeader = false);
 }

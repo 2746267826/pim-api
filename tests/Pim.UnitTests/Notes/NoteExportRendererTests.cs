@@ -130,6 +130,38 @@ public sealed class NoteExportRendererTests
     }
 
     [Fact]
+    public void LongPngTableRepeatsItsHeaderOnContinuationPages()
+    {
+        var rows = Enumerable.Range(1, 80)
+            .Select(index => $"| 指标 {index} | 该行内容保持完整 | ");
+        var markdown = string.Join("\n", new[] { "| 指标 | 说明 |", "| --- | --- |" }.Concat(rows));
+        var file = NoteExportRenderer.Render(NoteId, "研究记录", "png",
+            [Section("overview", "概览", markdown)], []);
+
+        Assert.Equal("application/zip", file.ContentType);
+        using var archive = OpenZip(file.Bytes);
+        Assert.True(archive.Entries.Count >= 2);
+        var firstBytes = ReadEntry(archive, archive.Entries[0].FullName);
+        var continuationBytes = ReadEntry(archive, archive.Entries[1].FullName);
+        using var firstPage = SKBitmap.Decode(firstBytes)
+            ?? throw new InvalidDataException("First PNG page could not be decoded");
+        using var continuationPage = SKBitmap.Decode(continuationBytes)
+            ?? throw new InvalidDataException("Continuation PNG page could not be decoded");
+
+        var firstHeaderBand = Enumerable.Range(190, 45)
+            .SelectMany(y => Enumerable.Range(64, firstPage.Width - 128)
+                .Select(x => firstPage.GetPixel(x, y)))
+            .ToArray();
+        var continuationHeaderBand = Enumerable.Range(190, 45)
+            .SelectMany(y => Enumerable.Range(64, continuationPage.Width - 128)
+                .Select(x => continuationPage.GetPixel(x, y)))
+            .ToArray();
+
+        Assert.Equal(firstPage.Width, continuationPage.Width);
+        Assert.Equal(firstHeaderBand, continuationHeaderBand);
+    }
+
+    [Fact]
     public void PdfReturnsOneDirectPdfForSelectedSections()
     {
         var file = NoteExportRenderer.Render(NoteId, "研究记录", "pdf",
