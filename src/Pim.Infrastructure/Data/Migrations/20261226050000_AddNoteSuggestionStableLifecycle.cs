@@ -84,7 +84,7 @@ public sealed class AddNoteSuggestionStableLifecycle : Migration
             table: "note_task_suggestion_links",
             column: "suggestion_id",
             unique: true,
-            filter: ""is_current" = TRUE");
+            filter: "\"is_current\" = TRUE");
         migrationBuilder.CreateIndex(
             name: "IX_note_task_suggestion_links_user_id_note_id_target_id",
             table: "note_task_suggestion_links",
@@ -108,13 +108,13 @@ public sealed class AddNoteSuggestionStableLifecycle : Migration
             table: "note_task_suggestions",
             column: "task_id",
             unique: true,
-            filter: ""task_id" IS NOT NULL");
+            filter: "\"task_id\" IS NOT NULL");
         migrationBuilder.CreateIndex(
             name: "IX_note_task_suggestions_event_id",
             table: "note_task_suggestions",
             column: "event_id",
             unique: true,
-            filter: ""event_id" IS NOT NULL");
+            filter: "\"event_id\" IS NOT NULL");
         migrationBuilder.DropColumn(name: "stable_item_key", table: "note_task_suggestions");
         migrationBuilder.DropColumn(name: "source_reference", table: "note_task_suggestions");
         migrationBuilder.DropColumn(name: "resolution", table: "note_task_suggestions");
