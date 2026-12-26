@@ -13,6 +13,46 @@ namespace Pim.UnitTests.Notes;
 public sealed partial class NoteOrganizationEndpointsTests
 {
     [Fact]
+    public async Task RecordingMarkerEndpointsUseSessionIdentityAndRequireItsActiveLease()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "recording-markers");
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var note = await CreateNoteAsync(store, owner.UserId);
+        var sessionId = Guid.NewGuid();
+        var root = $"{Root}/{note.NoteId}/recordings/{sessionId}/markers";
+        var lease = await client.PutAsJsonAsync($"{Root}/{note.NoteId}/recording-lease",
+            new { sessionId, active = true, deviceName = "Android" });
+        lease.EnsureSuccessStatusCode();
+
+        var created = await client.PostAsJsonAsync(root,
+            new { sessionId, offsetSamples = 240_000L, text = "关键定义" });
+        created.EnsureSuccessStatusCode();
+        var marker = (await created.Content
+            .ReadFromJsonAsync<ApiResponse<NativeNoteRecordingMarkerDto>>())!.Data!;
+        Assert.Equal(note.NoteId, marker.NoteId);
+        Assert.Equal(sessionId, marker.RecordingId);
+
+        var listed = (await client.GetFromJsonAsync<ApiResponse<NativeNoteRecordingMarkersDto>>(root))!.Data!;
+        Assert.Equal(16_000, listed.SampleRateHz);
+        Assert.Equal(marker.Id, Assert.Single(listed.Items).Id);
+        var updated = await client.PutAsJsonAsync($"{root}/{marker.Id}",
+            new { text = "修订后的重点" });
+        updated.EnsureSuccessStatusCode();
+        var changed = (await updated.Content
+            .ReadFromJsonAsync<ApiResponse<NativeNoteRecordingMarkerDto>>())!.Data!;
+        Assert.Equal("修订后的重点", changed.Text);
+
+        (await client.PutAsJsonAsync($"{Root}/{note.NoteId}/recording-lease",
+            new { sessionId, active = false })).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(root,
+            new { sessionId, offsetSamples = 320_000L, text = "结束后不可新建" })).StatusCode);
+        (await client.DeleteAsync($"{root}/{marker.Id}")).EnsureSuccessStatusCode();
+        Assert.Empty((await client.GetFromJsonAsync<ApiResponse<NativeNoteRecordingMarkersDto>>(root))!
+            .Data!.Items);
+    }
+
+    [Fact]
     public async Task MarkersFollowTheNoteAcrossPagesTagsFavoritesSearchMoveRestoreAndPurge()
     {
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "mark-owner");
@@ -61,7 +101,7 @@ public sealed partial class NoteOrganizationEndpointsTests
         Assert.True(hit.IsFavorite == true && hit.IsPinned == true);
         Assert.Equal(child.FolderId, hit.FolderPath!.Last().FolderId);
         var all = await BulkPostAsync<NativeNoteBulkScopeDto>(client, "scope",
-            new { scope = "search", q = "研究方法", noteFields = "title" });
+            new { scope = "search", q = "研究方法", noteFields = "title,body" });
         Assert.Equal(2, all.NoteIds.Count);
         Assert.Empty(all.FolderIds);
         await store.MoveFolderAsync(owner.UserId, child.FolderId, new(null));
@@ -105,7 +145,7 @@ public sealed partial class NoteOrganizationEndpointsTests
         Assert.Equal(2, preview.FolderCount);
         Assert.Equal(2, preview.NoteCount);
         Assert.False(preview.CanSubmit);
-        Assert.Contains(preview.Items, item => item.Status == "rename");
+        Assert.Contains(preview.Items, item => item.Status == NativeNoteBulkPreviewStatus.rename);
         var cycle = await store.PreviewBulkAsync(owner.UserId, input with { TargetFolderId = child.FolderId });
         Assert.False(cycle.CanSubmit);
         var request = input with { Items = [new("folder", parent.FolderId, " 新  课 "), new("note", single.NoteId)] };
@@ -114,20 +154,21 @@ public sealed partial class NoteOrganizationEndpointsTests
         var added = await CreateNoteAsync(store, owner.UserId, parent.FolderId);
         var op = Guid.NewGuid();
         var stale = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", Attempt(request, ready, op));
-        Assert.Equal("stale", stale.Status);
+        Assert.Equal(NativeNoteBulkReceiptStatus.stale, stale.Status);
         Assert.Null((await store.GetOrganizationAsync(owner.UserId, single.NoteId)).FolderId);
         var revised = await store.PreviewBulkAsync(owner.UserId, request);
         Assert.Equal(3, revised.NoteCount);
         await store.RenameFolderAsync(owner.UserId, dest.FolderId, new("变更后"));
         var movedTarget = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", Attempt(request, revised, op));
-        Assert.Equal("stale", movedTarget.Status);
+        Assert.Equal(NativeNoteBulkReceiptStatus.stale, movedTarget.Status);
         var confirmed = await store.PreviewBulkAsync(owner.UserId, request);
         Assert.Equal("变更后", Assert.Single(confirmed.TargetPath).Name);
         await CreateNoteAsync(store, owner.UserId);
         var attempt = Attempt(request, confirmed, op);
         var submissions = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
             BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", attempt)));
-        Assert.All(submissions, result => Assert.All(result.Items, item => Assert.Equal("succeeded", item.Status)));
+        Assert.All(submissions, result => Assert.All(result.Items, item =>
+            Assert.Equal(NativeNoteBulkResultStatus.succeeded, item.Status)));
         Assert.Equal(submissions[0].RecordedAt, submissions[1].RecordedAt);
         Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(Root + "/bulk/execute",
             attempt with { TargetFolderId = null })).StatusCode);
@@ -159,25 +200,53 @@ public sealed partial class NoteOrganizationEndpointsTests
         var second = Guid.NewGuid();
         var sessionUrl = $"{Root}/{recording.NoteId}/recording-lease";
         foreach (var sessionId in new[] { first, second })
-            (await client.PutAsJsonAsync(sessionUrl, new { sessionId, active = true, deviceName = "手机" })).EnsureSuccessStatusCode();
+        {
+            var started = await client.PutAsJsonAsync(sessionUrl,
+                new { sessionId, active = true, deviceName = "手机" });
+            started.EnsureSuccessStatusCode();
+            var lease = (await started.Content
+                .ReadFromJsonAsync<ApiResponse<NativeNoteRecordingLeaseDto>>())!.Data!;
+            Assert.Equal(sessionId, lease.SessionId);
+            Assert.True(lease.Active);
+        }
+        var recordingPreview = await BulkPostAsync<NativeNoteBulkPreviewDto>(client, "preview", input);
+        Assert.Contains(recordingPreview.Items, item => item.Id == folder.FolderId &&
+            item.Status == NativeNoteBulkPreviewStatus.recording);
         (await client.PutAsJsonAsync(sessionUrl, new { sessionId = first, active = false })).EnsureSuccessStatusCode();
+        var lateStart = await client.PutAsJsonAsync(sessionUrl,
+            new { sessionId = first, active = true, deviceName = "迟到的开始" });
+        var fencedLease = (await lateStart.Content
+            .ReadFromJsonAsync<ApiResponse<NativeNoteRecordingLeaseDto>>())!.Data!;
+        Assert.False(fencedLease.Active);
+        Assert.Equal("手机", (await store.GetOrganizationAsync(owner.UserId, recording.NoteId)).RecordingDevice);
         Assert.Equal(HttpStatusCode.Conflict, (await client.DeleteAsync($"{Root}/{recording.NoteId}")).StatusCode);
         var attempt = Attempt(input, preview, op);
         var partial = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", attempt);
-        Assert.Equal("completed", partial.Status);
-        Assert.Contains(partial.Items, item => item.Id == folder.FolderId && item.Status == "failed");
-        Assert.Contains(partial.Items, item => item.Id == single.NoteId && item.Status == "succeeded");
+        Assert.Equal(NativeNoteBulkReceiptStatus.completed, partial.Status);
+        Assert.Contains(partial.Items, item => item.Id == folder.FolderId &&
+            item.Status == NativeNoteBulkResultStatus.failed);
+        Assert.Contains(partial.Items, item => item.Id == single.NoteId &&
+            item.Status == NativeNoteBulkResultStatus.succeeded);
         Assert.Equal(2, (await GetDirectoryAsync(client, folder.FolderId)).Items.Count);
         var tombstone = Assert.Single(await recycle.ListDeletedAsync(owner.UserId));
         Assert.Equal(single.NoteId, tombstone.NoteId);
         await recycle.RestoreAsync(owner.UserId, single.NoteId, tombstone.DeletedAt);
-        (await client.PutAsJsonAsync(sessionUrl, new { sessionId = second, active = false })).EnsureSuccessStatusCode();
+        var stopped = await client.PutAsJsonAsync(sessionUrl, new { sessionId = second, active = false });
+        var stoppedLease = (await stopped.Content
+            .ReadFromJsonAsync<ApiResponse<NativeNoteRecordingLeaseDto>>())!.Data!;
+        Assert.False(stoppedLease.Active);
+        var reconnectReplay = await client.PutAsJsonAsync(sessionUrl,
+            new { sessionId = second, active = false });
+        var replayedLease = (await reconnectReplay.Content
+            .ReadFromJsonAsync<ApiResponse<NativeNoteRecordingLeaseDto>>())!.Data!;
+        Assert.False(replayedLease.Active);
+        Assert.Null((await store.GetOrganizationAsync(owner.UserId, recording.NoteId)).RecordingDevice);
         var tooBroad = Attempt(input, await store.PreviewBulkAsync(owner.UserId, input), op);
         Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(Root + "/bulk/execute", tooBroad)).StatusCode);
         var retryInput = input with { Items = [new("folder", folder.FolderId)] };
         var retry = Attempt(retryInput, await store.PreviewBulkAsync(owner.UserId, retryInput), op);
         var done = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", retry);
-        Assert.Equal("succeeded", Assert.Single(done.Items).Status);
+        Assert.Equal(NativeNoteBulkResultStatus.succeeded, Assert.Single(done.Items).Status);
         var replay = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", attempt);
         Assert.Equal(partial.Items.ToArray(), replay.Items.ToArray());
         var deletedFolder = Assert.Single(await store.ListDeletedFoldersAsync(owner.UserId));
@@ -206,14 +275,14 @@ public sealed partial class NoteOrganizationEndpointsTests
         (await client.PostAsync(path + "/close", null)).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.NotFound, (await foreign.GetAsync(path)).StatusCode);
         var late = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", attempt);
-        Assert.Equal("closed", late.Status);
+        Assert.Equal(NativeNoteBulkReceiptStatus.closed, late.Status);
         Assert.Null((await store.GetOrganizationAsync(owner.UserId, note.NoteId)).FolderId);
         var retry = attempt with { AttemptId = Guid.NewGuid() };
         var done = await BulkPostAsync<NativeNoteBulkReceiptDto>(client, "execute", retry);
-        Assert.Equal("completed", done.Status);
+        Assert.Equal(NativeNoteBulkReceiptStatus.completed, done.Status);
         Assert.Equal(dest.FolderId, (await store.GetOrganizationAsync(owner.UserId, note.NoteId)).FolderId);
         var closedAgain = (await client.GetFromJsonAsync<ApiResponse<NativeNoteBulkReceiptDto>>(path))!.Data!;
-        Assert.Equal("closed", closedAgain.Status);
+        Assert.Equal(NativeNoteBulkReceiptStatus.closed, closedAgain.Status);
     }
 
     private static NativeNoteBulkExecuteRequest Attempt(NativeNoteBulkPreviewRequest input,

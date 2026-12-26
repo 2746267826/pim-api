@@ -41,37 +41,42 @@ public sealed partial class NoteMaterialUploadStore
         var results = new List<NativeNoteBulkResultDto>();
         var pending = new List<BulkRecycleWork>();
         var stale = !string.Equals(preview.PreviewToken, request.PreviewToken, StringComparison.Ordinal) ||
-            (!preview.CanSubmit && !preview.Items.All(item => item.Status == "recording"));
+            (!preview.CanSubmit && !preview.Items.All(item =>
+                item.Status == NativeNoteBulkPreviewStatus.recording));
         foreach (var root in preview.Items)
         {
             ct.ThrowIfCancellationRequested();
             if (stale)
             {
-                results.Add(new(root.Kind, root.Id, "failed", "范围或目标已变化，请查看最新清单后再次确认"));
+                results.Add(new(root.Kind, root.Id, NativeNoteBulkResultStatus.failed,
+                    "范围或目标已变化，请查看最新清单后再次确认"));
                 continue;
             }
-            if (root.Status == "recording")
+            if (root.Status == NativeNoteBulkPreviewStatus.recording)
             {
-                results.Add(new(root.Kind, root.Id, "failed", "正在录音，请在录音设备上停止并保存后重试"));
+                results.Add(new(root.Kind, root.Id, NativeNoteBulkResultStatus.failed,
+                    "正在录音，请在录音设备上停止并保存后重试"));
                 continue;
             }
-            if (root.Status == "unchanged")
+            if (root.Status == NativeNoteBulkPreviewStatus.unchanged)
             {
-                results.Add(new(root.Kind, root.Id, "unchanged", "原地保留"));
+                results.Add(new(root.Kind, root.Id, NativeNoteBulkResultStatus.unchanged, "原地保留"));
                 continue;
             }
             if (request.Action == "move")
             {
                 MoveBulkRoot(ledger, root, selection.TargetFolderId);
-                results.Add(new(root.Kind, root.Id, "succeeded"));
+                results.Add(new(root.Kind, root.Id, NativeNoteBulkResultStatus.succeeded));
                 continue;
             }
             var work = StageBulkRecycle(ledger, root);
             if (work.Notes.Count > 0) pending.Add(work);
-            results.Add(new(root.Kind, root.Id, work.Notes.Count == 0 ? "succeeded" : "processing"));
+            results.Add(new(root.Kind, root.Id, work.Notes.Count == 0
+                ? NativeNoteBulkResultStatus.succeeded : NativeNoteBulkResultStatus.processing));
         }
 
-        var status = stale ? "stale" : pending.Count > 0 ? "processing" : "completed";
+        var status = stale ? NativeNoteBulkReceiptStatus.stale : pending.Count > 0
+            ? NativeNoteBulkReceiptStatus.processing : NativeNoteBulkReceiptStatus.completed;
         var receipt = new NativeNoteBulkReceiptDto(request.OperationId, request.AttemptId,
             status, results, _clock.GetUtcNow());
         ledger.BulkAttempts.Add(key, new(request.Action, hash, receipt, pending.ToArray()));
@@ -88,14 +93,16 @@ public sealed partial class NoteMaterialUploadStore
             attempt.Receipt.OperationId == request.OperationId && attempt.Action is not null).ToArray();
         if (previous.Any(attempt => attempt.Action != request.Action))
             throw Conflict("逻辑操作标识已用于另一类操作");
-        if (previous.Any(attempt => attempt.Receipt.Status == "processing"))
+        if (previous.Any(attempt => attempt.Receipt.Status == NativeNoteBulkReceiptStatus.processing))
             throw Conflict("原尝试仍在处理，请先查询原回执");
-        var completed = previous.Where(attempt => attempt.Receipt.Status == "completed")
+        var completed = previous.Where(attempt =>
+                attempt.Receipt.Status == NativeNoteBulkReceiptStatus.completed)
             .SelectMany(attempt => attempt.Receipt.Items).ToArray();
         if (completed.Length == 0) return;
-        var retryable = completed.Where(item => item.Status == "failed")
+        var retryable = completed.Where(item => item.Status == NativeNoteBulkResultStatus.failed)
             .Select(item => (item.Kind, item.Id)).ToHashSet();
-        retryable.ExceptWith(completed.Where(item => item.Status is "succeeded" or "unchanged")
+        retryable.ExceptWith(completed.Where(item => item.Status is
+                NativeNoteBulkResultStatus.succeeded or NativeNoteBulkResultStatus.unchanged)
             .Select(item => (item.Kind, item.Id)));
         if (preview.Items.Any(item => !retryable.Contains((item.Kind, item.Id))))
             throw Conflict("同一次操作只能重试明确未完成的项目");
@@ -151,7 +158,8 @@ public sealed partial class NoteMaterialUploadStore
         if (!closeIfMissing) throw new DomainException(40401, "暂未查到该次回执，请继续核实");
         // The same account lock serializes this fence with execution. If a request arrives
         // later it must return the closed receipt without applying any part of its payload.
-        var receipt = new NativeNoteBulkReceiptDto(operationId, attemptId, "closed", [], _clock.GetUtcNow());
+        var receipt = new NativeNoteBulkReceiptDto(operationId, attemptId,
+            NativeNoteBulkReceiptStatus.closed, [], _clock.GetUtcNow());
         ledger.BulkAttempts.Add(key, new(null, null, receipt, []));
         await SaveLedgerAsync(userId, ledger, ct);
         return receipt;
@@ -184,9 +192,10 @@ public sealed partial class NoteMaterialUploadStore
         var remaining = attempt.Pending.Where(item => !done.Contains((item.Kind, item.Id))).ToArray();
         var updated = attempt.Receipt with
         {
-            Status = remaining.Length == 0 ? "completed" : "processing",
+            Status = remaining.Length == 0 ? NativeNoteBulkReceiptStatus.completed
+                : NativeNoteBulkReceiptStatus.processing,
             Items = attempt.Receipt.Items.Select(item => done.Contains((item.Kind, item.Id))
-                ? item with { Status = "succeeded" } : item).ToArray()
+                ? item with { Status = NativeNoteBulkResultStatus.succeeded } : item).ToArray()
         };
         await using var finish = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);

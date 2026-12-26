@@ -78,19 +78,22 @@ public sealed partial class NoteMaterialUploadStore
             var path = FolderPath(ledger, folderId);
             if (path.Any(segment => selectedFolders.Contains(segment.FolderId))) continue;
             var note = await BulkNoteAsync(userId, ledger, item.Id, ct);
-            var status = request.Action == "move" && folderId == target ? "unchanged" : "ready";
+            var status = request.Action == "move" && folderId == target
+                ? NativeNoteBulkPreviewStatus.unchanged : NativeNoteBulkPreviewStatus.ready;
             var device = request.Action == "recycle" ? RecordingDevice(ledger, item.Id) : null;
             roots.Add(new("note", item.Id, note.Name, path, 0, 1, [],
-                device is null ? status : "recording",
+                device is null ? status : NativeNoteBulkPreviewStatus.recording,
                 device is null ? null : $"“{device}”正在录音，请先停止并保存"));
         }
 
         if (request.Action == "move") ValidateMovingNames(ledger, target, roots);
         if (roots.Count == 0) throw Invalid("请先选择笔记或文件夹");
-        if (roots.All(item => item.Status == "unchanged")) message = "所选项目都已在目标目录";
+        if (roots.All(item => item.Status == NativeNoteBulkPreviewStatus.unchanged))
+            message = "所选项目都已在目标目录";
         var canSubmit = request.Action != "selection" && message is null &&
-            roots.All(item => item.Status is "ready" or "unchanged" or "recording") &&
-            roots.Any(item => item.Status == "ready");
+            roots.All(item => item.Status is NativeNoteBulkPreviewStatus.ready or
+                NativeNoteBulkPreviewStatus.unchanged or NativeNoteBulkPreviewStatus.recording) &&
+            roots.Any(item => item.Status == NativeNoteBulkPreviewStatus.ready);
         // Only confirmed identities and paths participate. Unrelated notes entering the original
         // search or tag result cannot extend a selection. A recording is checked at execution too.
         var identity = new
@@ -102,7 +105,8 @@ public sealed partial class NoteMaterialUploadStore
             message,
             roots = roots.Select(item => item with
             {
-                Status = item.Status == "recording" ? "ready" : item.Status,
+                Status = item.Status == NativeNoteBulkPreviewStatus.recording
+                    ? NativeNoteBulkPreviewStatus.ready : item.Status,
                 Message = null
             })
         };
@@ -113,7 +117,7 @@ public sealed partial class NoteMaterialUploadStore
 
     private static NativeNoteBulkPreviewItemDto Unavailable(NativeNoteBulkItem item, string message) =>
         new(item.Kind, item.Id, item.Kind == "folder" ? "不可用的文件夹" : "不可用的笔记",
-            [], 0, 0, [], "unavailable", message);
+            [], 0, 0, [], NativeNoteBulkPreviewStatus.unavailable, message);
 
     private static bool IsLibraryHead(Ledger ledger, Guid noteId) =>
         !IsRecycled(ledger, noteId) && !IsInDeletedFolder(ledger, noteId) &&
@@ -150,9 +154,10 @@ public sealed partial class NoteMaterialUploadStore
             if (action == "recycle") device ??= RecordingDevice(ledger, id);
         }
         var unchanged = action == "move" && NormalizeParent(folder.ParentFolderId) == target;
-        var status = unchanged ? "unchanged" : "ready";
+        var status = unchanged
+            ? NativeNoteBulkPreviewStatus.unchanged : NativeNoteBulkPreviewStatus.ready;
         return new("folder", folder.FolderId, folder.Name, path, ids.Count, notes.Length, members,
-            device is null ? status : "recording",
+            device is null ? status : NativeNoteBulkPreviewStatus.recording,
             device is null ? null : $"“{device}”正在录音，整个文件夹将保留原状",
             unchanged ? null : newName);
     }
@@ -160,20 +165,22 @@ public sealed partial class NoteMaterialUploadStore
     private static void ValidateMovingNames(Ledger ledger, Guid? target,
         List<NativeNoteBulkPreviewItemDto> roots)
     {
-        var names = roots.Where(item => item.Kind == "folder" && item.Status == "ready")
+        var names = roots.Where(item => item.Kind == "folder" &&
+                item.Status == NativeNoteBulkPreviewStatus.ready)
             .GroupBy(item => item.NewName ?? item.Name, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
         for (var index = 0; index < roots.Count; index++)
         {
             var item = roots[index];
-            if (item.Kind != "folder" || item.Status != "ready") continue;
+            if (item.Kind != "folder" || item.Status != NativeNoteBulkPreviewStatus.ready) continue;
             var name = item.NewName ?? item.Name;
             string? reason = null;
             if (name.Length == 0) reason = "请填写移入后的文件夹名称";
             else if (name.Length > MaxFolderNameLength) reason = $"目录名称不能超过{MaxFolderNameLength}个字符";
             else if (names[name] > 1 || FolderNameTaken(ledger, target, name, item.Id))
                 reason = "移入后有同名文件夹，请调整名称";
-            if (reason is not null) roots[index] = item with { Status = "rename", Message = reason };
+            if (reason is not null) roots[index] = item with
+            { Status = NativeNoteBulkPreviewStatus.rename, Message = reason };
         }
     }
 }

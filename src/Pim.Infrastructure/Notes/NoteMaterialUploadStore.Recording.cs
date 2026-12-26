@@ -4,8 +4,8 @@ namespace Pim.Infrastructure.Notes;
 
 public sealed partial class NoteMaterialUploadStore
 {
-    // A network outage is not a stop. Keep the session closed after release so a late start
-    // cannot revive it, and only release the exact session that saved its audio and manifest.
+    // A network outage is not a stop. Keep each session active until its exact release arrives.
+    // Closed entries are tombstones, so a delayed active=true cannot revive a released session.
     private sealed record StoredRecordingLease(Guid NoteId, string? DeviceName);
 
     public async Task<NativeNoteRecordingLeaseDto> SetRecordingLeaseAsync(Guid userId, Guid noteId,

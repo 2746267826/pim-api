@@ -71,7 +71,8 @@ public sealed class NativeNoteRecycleService(
         NativeNoteBulkExecuteRequest request, CancellationToken ct = default)
     {
         var receipt = await materials.ExecuteBulkAsync(owner, request, ct);
-        foreach (var item in receipt.Items.Where(item => item.Status == "failed"))
+        foreach (var item in receipt.Items.Where(item =>
+                     item.Status == NativeNoteBulkResultStatus.failed))
             logger?.LogWarning(
                 "Native note bulk {Action} failed for {OwnerId} operation {OperationId} attempt {AttemptId} {Kind} {RootId}: {Reason}",
                 request.Action, owner, request.OperationId, request.AttemptId, item.Kind, item.Id, item.Message);
@@ -99,7 +100,7 @@ public sealed class NativeNoteRecycleService(
     private Task<NativeNoteBulkReceiptDto> ResumeBulkAsync(Guid owner,
         NativeNoteBulkReceiptDto receipt, CancellationToken ct)
     {
-        if (receipt.Status != "processing") return Task.FromResult(receipt);
+        if (receipt.Status != NativeNoteBulkReceiptStatus.processing) return Task.FromResult(receipt);
         return materials.ResumeBulkRecycleAsync(owner, receipt, async work =>
         {
             try

@@ -1153,6 +1153,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, fileIndex, files[fileIndex], ct);
         if (entry.Phase == "Uploading")
         {
+            await SynchronizeRecordingMarkersFromMaterialAsync(userId, entry.NoteId, request.InputJson, ct);
             var current = Current(ledger, entry.NoteId);
             var conflict = current != entry.BaseVersionId;
             var firstCurrent = current is null && !conflict;

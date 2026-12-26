@@ -19,7 +19,8 @@ internal static class NoteSegmentSampleLimitFixture
     internal sealed record Chunk(
         int Segment, int Index, long Samples, string Format = "opus", long? DeclaredSizeBytes = null);
 
-    internal sealed record Recording(Guid Id, int CurrentSegment, IReadOnlyList<Chunk> Chunks);
+    internal sealed record Recording(Guid Id, int CurrentSegment, IReadOnlyList<Chunk> Chunks,
+        IReadOnlyList<object>? Markers = null);
 
     internal static Recording NewRecording(Guid id, int currentSegment, params Chunk[] chunks) =>
         new(id, currentSegment, chunks);
@@ -65,6 +66,7 @@ internal static class NoteSegmentSampleLimitFixture
                 ["format"] = chunk.Format,
                 ["mimeType"] = chunk.Format == "wav" ? "audio/wav" : "audio/ogg",
             }).ToArray(),
+            markers = recording.Markers,
         }, Json)).ToArray();
         var inputJson = JsonSerializer.Serialize(new
         {
