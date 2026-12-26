@@ -265,7 +265,7 @@ public sealed record NativeNoteMcpCancelUploadDto(
 
 public sealed record NativeNoteMcpRecycleRequest(
     Guid RequestId,
-    Guid ExpectedRevision);
+    Guid? ExpectedRevision);
 
 public sealed record NativeNoteMcpRecycleDto(
     string Status,

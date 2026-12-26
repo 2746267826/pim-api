@@ -471,7 +471,8 @@ public sealed partial class NativeNoteMcpService(
             async lockedCt =>
             {
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
-                if (request.ExpectedRevision == Guid.Empty)
+                if (request.ExpectedRevision is not { } expectedRevision ||
+                    expectedRevision == Guid.Empty)
                     throw new DomainException(40001, "回收笔记需要最近读取的 note revision");
                 CheckRevision(before, request.ExpectedRevision);
                 var status = before.Status;
@@ -512,7 +513,8 @@ public sealed partial class NativeNoteMcpService(
             async lockedCt =>
             {
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
-                if (request.ExpectedRevision == Guid.Empty)
+                if (request.ExpectedRevision is not { } expectedRevision ||
+                    expectedRevision == Guid.Empty)
                     throw new DomainException(40001, "恢复笔记需要最近读取的 note revision");
                 CheckRevision(before, request.ExpectedRevision);
                 var deleted = await materials.GetDeletedAsync(owner, noteId, lockedCt);
