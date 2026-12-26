@@ -123,7 +123,10 @@ public sealed class NotificationCategoryTests
             NotificationCategories.ForEventType(attention.EventType));
 
         var summary = Assert.IsType<NotificationEventDraft>(
-            NotificationScanPolicy.ForDerived(derivedSucceeded, watermark));
+            NotificationScanPolicy.ForDerived(
+                derivedSucceeded,
+                watermark,
+                NoteTranscriptionNotificationState.Processing));
         Assert.Equal(NotificationEventTypes.NoteDerivedCompleted, summary.EventType);
         Assert.Equal(
             NotificationCategoryKeys.NotesSummaryReady,

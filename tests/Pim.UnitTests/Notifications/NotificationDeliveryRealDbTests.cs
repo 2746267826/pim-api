@@ -577,11 +577,11 @@ public sealed class NotificationDeliveryRealDbTests
         var query = new NotificationQueryService(
             verify, new FixedCurrentUser(user), clock);
         var list = await query.ListAsync(20, null, CancellationToken.None, "device-attention");
-        Assert.Single(list.Items);
-        Assert.Equal(1, list.UnreadCount);
+        Assert.Empty(list.Items);
+        Assert.Equal(0, list.UnreadCount);
         var stream = await query.ReadStreamBatchAsync(
             user, 0, 20, CancellationToken.None, "device-attention");
-        Assert.Single(stream);
+        Assert.Empty(stream);
     }
 
     [SkippableFact]
