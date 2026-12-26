@@ -9,6 +9,30 @@
         ],
         "type": "string"
       },
+      "ApplyNoteTitleSuggestionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sourceVersionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "sourceVersionId",
+          "title"
+        ],
+        "type": "object"
+      },
       "BeginNoteMaterialUploadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -5772,6 +5796,46 @@
         ],
         "type": "object"
       },
+      "NoteDerivedOrganizationConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "instruction": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          }
+        },
+        "required": [
+          "instruction",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "NoteDerivedOverviewModuleDto": {
+        "additionalProperties": false,
+        "properties": {
+          "contentMarkdown": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contentMarkdown",
+          "key",
+          "kind",
+          "title"
+        ],
+        "type": "object"
+      },
       "NoteDerivedReceiptBindingDto": {
         "additionalProperties": false,
         "properties": {
@@ -6119,6 +6183,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "organizationMode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          },
           "phase": {
             "type": "string"
           },
@@ -6323,6 +6390,51 @@
         ],
         "type": "object"
       },
+      "NoteDerivedTaskSuggestionDraft": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "nullable": true,
+            "type": "string"
+          },
+          "due": {
+            "nullable": true,
+            "type": "string"
+          },
+          "end": {
+            "nullable": true,
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "priority": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sourceReference": {
+            "type": "string"
+          },
+          "start": {
+            "nullable": true,
+            "type": "string"
+          },
+          "timeZoneId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "priority",
+          "sourceReference",
+          "title"
+        ],
+        "type": "object"
+      },
       "NoteDerivedVersionAuthor": {
         "enum": [
           "Model",
@@ -6397,6 +6509,13 @@
             "nullable": true,
             "type": "string"
           },
+          "overviewModules": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedOverviewModuleDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "parentVersionId": {
             "format": "uuid",
             "nullable": true,
@@ -6408,6 +6527,13 @@
           "promptVersion": {
             "type": "string"
           },
+          "recommendations": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedTaskSuggestionDraft"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "sourceCompleteRecordVersionId": {
             "format": "uuid",
             "nullable": true,
@@ -6415,6 +6541,17 @@
           },
           "sourceVersionId": {
             "format": "uuid",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "titleSuggestion": {
+            "nullable": true,
             "type": "string"
           },
           "versionId": {
@@ -6794,6 +6931,61 @@
           },
           "data": {
             "$ref": "#/components/schemas/NoteMaterialVersionDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteOrganizationMode": {
+        "enum": [
+          "Auto",
+          "Class",
+          "Meeting",
+          "General"
+        ],
+        "type": "string"
+      },
+      "NoteOrganizationPreferencesDto": {
+        "additionalProperties": false,
+        "properties": {
+          "instruction": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instruction",
+          "mode",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "NoteOrganizationPreferencesDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteOrganizationPreferencesDto"
           },
           "message": {
             "type": "string"
@@ -7826,6 +8018,102 @@
         ],
         "type": "string"
       },
+      "NoteTitleDto": {
+        "additionalProperties": false,
+        "properties": {
+          "isModelModified": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "suggestedSourceVersionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "suggestedTitle": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "isModelModified",
+          "revision",
+          "title"
+        ],
+        "type": "object"
+      },
+      "NoteTitleDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTitleDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteTitleMutationDto": {
+        "additionalProperties": false,
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "current": {
+            "$ref": "#/components/schemas/NoteTitleDto"
+          }
+        },
+        "required": [
+          "applied",
+          "current"
+        ],
+        "type": "object"
+      },
+      "NoteTitleMutationDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTitleMutationDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "PromoteNoteMaterialVersionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -8149,6 +8437,29 @@
         ],
         "type": "object"
       },
+      "SaveNoteOrganizationPreferencesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "instruction": {
+            "maxLength": 20000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "instruction",
+          "mode"
+        ],
+        "type": "object"
+      },
       "SaveNoteProcessingPreferencesRequest": {
         "additionalProperties": false,
         "properties": {
@@ -8174,6 +8485,25 @@
         "required": [
           "autoProcessingEnabled",
           "expectedRevision"
+        ],
+        "type": "object"
+      },
+      "SaveNoteTitleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "title"
         ],
         "type": "object"
       },
@@ -8207,6 +8537,23 @@
         },
         "required": [
           "names"
+        ],
+        "type": "object"
+      },
+      "StartCurrentNoteProcessingRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "consent": {
+            "$ref": "#/components/schemas/NoteProcessingConsent"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "consent",
+          "noteId"
         ],
         "type": "object"
       },
@@ -8351,6 +8698,9 @@
           "expectedUserId": {
             "format": "uuid",
             "type": "string"
+          },
+          "organization": {
+            "$ref": "#/components/schemas/NoteDerivedOrganizationConfiguration"
           },
           "taskId": {
             "format": "uuid",
@@ -13249,6 +13599,117 @@
         ]
       }
     },
+    "/api/v1/native-notes/processing/current/plan": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteProcessingPlanDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note processing"
+        ]
+      }
+    },
+    "/api/v1/native-notes/processing/current/start": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCurrentNoteProcessingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteProcessingStatusDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Content Too Large"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note processing"
+        ]
+      }
+    },
     "/api/v1/native-notes/processing/plan": {
       "get": {
         "parameters": [
@@ -15631,6 +16092,114 @@
         ]
       }
     },
+    "/api/v1/native-notes/{noteId}/organization-preferences": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteOrganizationPreferencesDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note organization preferences"
+        ]
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveNoteOrganizationPreferencesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteOrganizationPreferencesDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note organization preferences"
+        ]
+      }
+    },
     "/api/v1/native-notes/{noteId}/tags": {
       "get": {
         "parameters": [
@@ -15751,6 +16320,177 @@
         ],
         "tags": [
           "Native note folders"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/title": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitleDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note title"
+        ]
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveNoteTitleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitleDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note title"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/title/apply-suggestion": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyNoteTitleSuggestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitleMutationDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note title"
         ]
       }
     },

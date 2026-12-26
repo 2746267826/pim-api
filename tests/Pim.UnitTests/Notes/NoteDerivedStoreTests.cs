@@ -97,7 +97,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
 
         var manualId = Guid.NewGuid();
         var manual = await store.AppendManualAsync(_owner, artifact.ArtifactId,
-            new(manualId, initial.Revision, initial.HeadVersionId, "人工修改"), default);
+            new(manualId, initial.HeadRevision, initial.HeadVersionId, "人工修改"), default);
         Assert.True(manual.IsHead);
 
         var pending = Guid.NewGuid();

@@ -15,10 +15,10 @@ public sealed class NotificationEventScanner(
     NotificationEventWriter writer,
     NoteAsrTaskStore asrTasks,
     NoteDerivedStore derivedTasks,
-    NoteDerivedJob derivedJob,
     IOptions<NoteMaterialUploadOptions> noteOptions,
     TimeProvider clock,
-    ILogger<NotificationEventScanner> logger)
+    ILogger<NotificationEventScanner> logger,
+    NoteDerivedJob? derivedJob = null)
 {
     private const int ReminderBatchSize = 200;
     private const int NoteCatchUpDays = 7;
@@ -145,9 +145,10 @@ public sealed class NotificationEventScanner(
             try
             {
                 var state = await derivedTasks.ReadTaskAsync(owner, taskId, ct);
-                var receipt = await derivedJob.ReceiptAsync(owner, taskId, ct);
+                var receiptComplete = derivedJob is null ||
+                    (await derivedJob.ReceiptAsync(owner, taskId, ct)).Complete;
                 var draft = NotificationScanPolicy.ForDerived(state, watermark,
-                    receipt.Complete && state.Coverage.Complete);
+                    receiptComplete && state.Coverage.Complete);
                 if (draft is null) continue;
                 var outcome = await writer.TryEnqueueAsync(owner, draft, ct);
                 failed |= outcome == NotificationEnqueueOutcome.Failed;
