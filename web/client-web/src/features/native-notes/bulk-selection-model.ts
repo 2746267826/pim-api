@@ -1,3 +1,5 @@
+import type { NativeNoteBulkScope } from './api'
+
 export interface BulkSelectionItem {
   kind: 'folder' | 'note'
   id: string

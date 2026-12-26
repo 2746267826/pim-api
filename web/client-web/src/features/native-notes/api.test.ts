@@ -156,7 +156,7 @@ describe('native notes workspace-bound API', () => {
     await api.bulkScope(scope)
     expect(apiPost).toHaveBeenCalledWith('/api/v1/native-notes/bulk/scope', scope, expect.any(Object))
 
-    const preview = { action: 'move', items: [{ kind: 'note', id: 'note-id' }] } as const
+    const preview = { action: 'move', items: [{ kind: 'note', id: 'note-id' }] }
     await api.bulkPreview(preview)
     expect(apiPost).toHaveBeenCalledWith('/api/v1/native-notes/bulk/preview', preview, expect.any(Object))
   })

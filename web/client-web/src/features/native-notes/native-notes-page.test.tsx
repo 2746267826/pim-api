@@ -721,7 +721,7 @@ describe('NativeNotesPage', () => {
       items: [{ kind: 'folder', id: folderId }, { kind: 'note', id: noteId }],
     })
 
-    await userEvent.click(screen.getByRole('button', { name: '移动', exact: true }))
+    await userEvent.click(screen.getByRole('button', { name: /^移动$/ }))
     const dialog = await screen.findByRole('dialog', { name: '批量移动' })
     await userEvent.click(within(dialog).getByRole('button', { name: '核对当前目标' }))
     await within(dialog).findByText('文件夹 · 项目')
