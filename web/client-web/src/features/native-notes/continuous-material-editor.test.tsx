@@ -10,7 +10,7 @@ import {
   requiresMarkdownSourcePreservation,
   serializeMaterialBlocks,
 } from './continuous-material-editor'
-import type { MaterialDraftBlock } from './material-model'
+import { isExistingInkBlock, type MaterialDraftBlock } from './material-model'
 import { insertTextAtEndOfProseMirrorEditor, installProseMirrorLayoutStubs } from '@/test-utils/prosemirror-layout'
 import { configureDiagnosticQueue, diagnosticQueue } from '@/features/diagnostics/queue'
 
@@ -171,7 +171,7 @@ describe('continuous native-note material editor', () => {
     await waitFor(() => expect(screen.getByText('可编辑手写原稿')).toBeTruthy())
     await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
     const [saved] = JSON.parse(screen.getByTestId('read-blocks').textContent ?? '[]') as MaterialDraftBlock[]
-    expect(saved?.kind === 'ink' ? saved.previewNeedsSync : undefined).toBeUndefined()
+    expect(saved && isExistingInkBlock(saved) ? saved.previewNeedsSync : undefined).toBeUndefined()
   })
 
   it('keeps one continuous document and round-trips markdown, photo and ink identities in order', async () => {
@@ -351,8 +351,10 @@ describe('continuous native-note material editor', () => {
     await userEvent.click(screen.getByRole('menuitem', { name: '复制图片' }))
     await waitFor(() => expect(diagnosticQueue.getLocalEvents()).toHaveLength(1))
     const failed = diagnosticQueue.getLocalEvents()[0]!
+    const failedAttributes = failed.attributes
+    if (!failedAttributes) throw new Error('expected a diagnostic event with attributes')
     expect(failed.message).toContain('clipboard permission denied')
-    expect(failed.attributes).toMatchObject({
+    expect(failedAttributes).toMatchObject({
       materialId: photoId,
       operation: 'photo-clipboard',
       stage: 'clipboard-write',
@@ -370,7 +372,7 @@ describe('continuous native-note material editor', () => {
       stage: 'clipboard-write',
       outcome: 'retry-succeeded',
       attempt: '2',
-      correlationId: failed.attributes.correlationId,
+      correlationId: failedAttributes.correlationId,
     })
   })
 

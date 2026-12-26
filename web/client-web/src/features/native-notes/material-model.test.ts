@@ -7,6 +7,7 @@ import path from 'node:path'
 import {
   buildMaterialBundle,
   hydrateParsedPhotos,
+  isExistingInkBlock,
   parseMaterialVersion,
   sha256Hex,
   type MaterialDraftBlock,
@@ -811,7 +812,7 @@ describe('native note material model', () => {
       recoveryReadOnly: true,
       bytes: preview,
     })
-    if (!recovered || recovered.kind !== 'ink') throw new Error('expected a hydrated ink block')
+    if (!recovered || !isExistingInkBlock(recovered)) throw new Error('expected a hydrated ink block')
     expect(recovered.rawInkJson).toContain('strokeStyles')
     expect(recovered.rawInkJson).toContain('"x":20')
   })
