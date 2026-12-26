@@ -527,7 +527,7 @@ describe('NoteTaskSuggestionsPanel', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '忽略' }))
     await userEvent.click(screen.getByRole('button', { name: '再次点击确认忽略' }))
-    expect(await screen.findByText(/放弃未确认/)).toBeTruthy()
+    expect(await screen.findByText(/忽略未确认/)).toBeTruthy()
     expect(screen.queryAllByText(/provider dismiss diagnostic/)).toHaveLength(0)
 
     await userEvent.click(screen.getByRole('button', { name: '确认加入任务' }))

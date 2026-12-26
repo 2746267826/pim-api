@@ -993,7 +993,38 @@ public sealed class NoteTaskSuggestionTests
         Assert.Equal("人工维护后的任务标题", linked.LinkedObject?.Title);
         Assert.Equal("Created", linked.Resolution);
         Assert.Contains(linked.LinkHistory!, x => x.IsCurrent && x.TargetId == taskId);
+        Assert.Single(linked.LinkHistory!);
         Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
+    }
+
+    [SkippableFact]
+    public async Task StableItemLinkHistorySpansVersionsAndTracksTheLatestExplicitChoice()
+    {
+        await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_history");
+        var first = await harness.ImportRecommendationAsync("先写测试", "明天先补测试");
+        var original = await harness.Service.ConfirmAsync(
+            first.Id, new(Guid.NewGuid(), first.Revision), default);
+
+        harness.AdvanceSourceVersion();
+        var changedRecommendation = await harness.ImportRecommendationAsync(
+            "调整后的测试任务",
+            "明天先补测试",
+            DateTimeOffset.Parse("2026-11-05T01:00:00Z"));
+        Assert.Equal(NoteTaskSuggestionStatusDto.Draft, changedRecommendation.Status);
+        Assert.Single(changedRecommendation.PossibleDuplicates!);
+
+        var separate = await harness.Service.ConfirmAsync(
+            changedRecommendation.Id,
+            new(Guid.NewGuid(), changedRecommendation.Revision, CreateSeparate: true),
+            default);
+
+        Assert.NotEqual(original.TaskId, separate.TaskId);
+        Assert.Equal(2, separate.LinkHistory!.Count);
+        Assert.Contains(separate.LinkHistory, link =>
+            link.TargetId == original.TaskId && !link.IsCurrent && link.ReplacedAt is not null);
+        Assert.Contains(separate.LinkHistory, link =>
+            link.TargetId == separate.TaskId && link.IsCurrent);
+        Assert.Single(separate.LinkHistory, link => link.IsCurrent);
     }
 
     [SkippableFact]

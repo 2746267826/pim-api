@@ -203,6 +203,7 @@ internal sealed class NoteTaskSuggestionService(
                     x.StableItemKey != null)
                 .OrderBy(x => x.CreatedAt)
                 .ThenBy(x => x.Ordinal)
+                .ThenBy(x => x.Id)
                 .ToListAsync(ct);
             var seenStableKeys = new HashSet<string>(StringComparer.Ordinal);
             var seenFingerprints = new HashSet<string>(StringComparer.Ordinal);
@@ -271,7 +272,8 @@ internal sealed class NoteTaskSuggestionService(
                 db.Set<NoteTaskSuggestionEntity>().Add(entity);
                 if (entity.Status == NoteTaskSuggestionStatuses.Confirmed &&
                     CurrentTargetId(entity) is { } targetId)
-                    AddLinkRecord(owner, entity, targetId, entity.Resolution ?? "Created", now);
+                    await PreserveCurrentLinkAcrossVersionAsync(
+                        owner, entity, targetId, entity.Resolution ?? "Created", now, ct);
                 added++;
             }
             extraction.SuggestionCount = added;
@@ -345,6 +347,9 @@ internal sealed class NoteTaskSuggestionService(
         var normalizedTitles = draftItems.Select(x => x.Title.Trim().ToLowerInvariant())
             .Distinct().ToArray();
         var noteIds = draftItems.Select(x => x.NoteId).Distinct().ToArray();
+        var historyStableKeys = items.Where(x => x.StableItemKey is not null)
+            .Select(x => x.StableItemKey!).Distinct().ToArray();
+        var historyNoteIds = items.Select(x => x.NoteId).Distinct().ToArray();
         List<NoteTaskSuggestionEntity> potentialDuplicateRows =
             stableKeys.Length + sourceReferences.Length + normalizedTitles.Length == 0
             ? []
@@ -366,6 +371,18 @@ internal sealed class NoteTaskSuggestionService(
                 x.EventId.HasValue).Select(x => x.EventId!.Value))
             .Distinct().ToArray();
         var suggestionIds = items.Select(x => x.Id).ToArray();
+        var stableSuggestionRows = await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => historyNoteIds.Contains(x.NoteId) && x.StableItemKey != null &&
+                historyStableKeys.Contains(x.StableItemKey))
+            .Select(x => new { x.Id, x.NoteId, x.StableItemKey })
+            .ToListAsync(ct);
+        var stableSuggestionIdsByKey = stableSuggestionRows
+            .GroupBy(x => (x.NoteId, StableItemKey: x.StableItemKey!))
+            .ToDictionary(x => x.Key, x => x.Select(row => row.Id).ToArray());
+        var historySuggestionIds = suggestionIds
+            .Concat(stableSuggestionRows.Select(x => x.Id))
+            .Distinct()
+            .ToArray();
 
         var tasks = await db.Set<TaskEntity>().IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.UserId == owner && taskIds.Contains(x.Id))
@@ -374,30 +391,44 @@ internal sealed class NoteTaskSuggestionService(
             .Where(x => eventIds.Contains(x.Id) && x.Calendar.UserId == owner)
             .ToListAsync(ct);
         var links = await db.Set<NoteTaskSuggestionLinkEntity>().AsNoTracking()
-            .Where(x => x.UserId == owner && suggestionIds.Contains(x.SuggestionId))
+            .Where(x => x.UserId == owner && historySuggestionIds.Contains(x.SuggestionId))
             .OrderBy(x => x.LinkedAt)
+            .ThenBy(x => x.Id)
             .ToListAsync(ct);
         var tasksById = tasks.ToDictionary(x => x.Id);
         var eventsById = events.ToDictionary(x => x.Id);
         var linksBySuggestion = links.GroupBy(x => x.SuggestionId)
-            .ToDictionary(x => x.Key, x => (IReadOnlyList<NoteTaskSuggestionLinkDto>)x
-                .Select(link => new NoteTaskSuggestionLinkDto(
-                    link.TargetId,
-                    Enum.Parse<NoteTaskSuggestionKindDto>(link.Kind),
-                    link.Resolution,
-                    link.IsCurrent,
-                    link.LinkedAt,
-                    link.ReplacedAt))
-                .ToArray());
+            .ToDictionary(x => x.Key, x => x.ToArray());
 
         return items.Select(item =>
         {
             var linkedObject = LinkedObjectFor(item, tasksById, eventsById);
 
-            linksBySuggestion.TryGetValue(item.Id, out var history);
+            var historySuggestionIdsForItem = item.StableItemKey is { } stableKey &&
+                stableSuggestionIdsByKey.TryGetValue((item.NoteId, stableKey), out var relatedIds)
+                ? relatedIds
+                : new[] { item.Id };
+            var historyLinks = historySuggestionIdsForItem
+                .Where(linksBySuggestion.ContainsKey)
+                .SelectMany(id => linksBySuggestion[id])
+                .OrderBy(link => link.LinkedAt)
+                .ThenBy(link => link.TargetId)
+                .ToArray();
+            var currentLink = historyLinks.Where(link => link.IsCurrent)
+                .OrderByDescending(link => link.LinkedAt)
+                .ThenByDescending(link => link.Id)
+                .FirstOrDefault();
+            var history = historyLinks.Select(link => new NoteTaskSuggestionLinkDto(
+                link.TargetId,
+                Enum.Parse<NoteTaskSuggestionKindDto>(link.Kind),
+                link.Resolution,
+                currentLink?.Id == link.Id,
+                link.LinkedAt,
+                link.ReplacedAt))
+                .ToArray();
             var possibleDuplicates = PossibleDuplicatesFor(
                 item, potentialDuplicateRows, tasksById, eventsById);
-            return Map(item, linkedObject, history ?? [], possibleDuplicates);
+            return Map(item, linkedObject, history, possibleDuplicates);
         }).ToArray();
     }
 
@@ -652,7 +683,7 @@ internal sealed class NoteTaskSuggestionService(
             entity.ConfirmedAt = now;
             entity.UpdatedAt = now;
             entity.Revision = Guid.NewGuid();
-            AddLinkRecord(owner, entity, targetId, "Linked", now);
+            await ReplaceCurrentLinkAsync(owner, entity, targetId, "Linked", now, ct);
             await db.SaveChangesAsync(ct);
             return (await MapDetailedAsync(owner, [entity], ct))[0];
         }, ct);
@@ -684,32 +715,9 @@ internal sealed class NoteTaskSuggestionService(
                     x.UserId == owner && x.ConfirmRequestId == request.RequestId && x.Id != id, ct))
                 throw new DomainException(40901, "重新添加请求标识已绑定另一条建议");
 
-            var currentLinks = await db.Set<NoteTaskSuggestionLinkEntity>()
-                .Where(x => x.UserId == owner && x.SuggestionId == id && x.IsCurrent)
-                .ToListAsync(ct);
+            var previousTargetId = CurrentTargetId(entity)
+                ?? throw new DomainException(40901, "已关联建议缺少原对象标识");
             var now = timeProvider.GetUtcNow();
-            if (currentLinks.Count == 0)
-            {
-                var priorTarget = CurrentTargetId(entity)
-                    ?? throw new DomainException(40901, "已关联建议缺少原对象标识");
-                currentLinks.Add(new NoteTaskSuggestionLinkEntity
-                {
-                    UserId = owner,
-                    NoteId = noteId,
-                    Suggestion = entity,
-                    Kind = entity.Kind,
-                    TargetId = priorTarget,
-                    Resolution = entity.Resolution ?? "Created",
-                    LinkedAt = entity.ConfirmedAt ?? entity.CreatedAt
-                });
-                db.Set<NoteTaskSuggestionLinkEntity>().Add(currentLinks[0]);
-            }
-            foreach (var link in currentLinks)
-            {
-                link.IsCurrent = false;
-                link.ReplacedAt = now;
-            }
-
             var eventCalendarId = await ResolveFingerprintCalendarIdAsync(entity, ct);
             var targetId = await CreateTargetAsync(owner, entity, eventCalendarId, ct);
             entity.ConfirmRequestId = request.RequestId;
@@ -717,7 +725,8 @@ internal sealed class NoteTaskSuggestionService(
             entity.ConfirmedAt = now;
             entity.UpdatedAt = now;
             entity.Revision = Guid.NewGuid();
-            AddLinkRecord(owner, entity, targetId, "Created", now);
+            await ReplaceCurrentLinkAsync(
+                owner, entity, targetId, "Created", now, ct, previousTargetId);
             await db.SaveChangesAsync(ct);
             return (await MapDetailedAsync(owner, [entity], ct))[0];
         }, ct);
@@ -795,6 +804,87 @@ internal sealed class NoteTaskSuggestionService(
             LinkedAt = now
         });
 
+    private async Task PreserveCurrentLinkAcrossVersionAsync(
+        Guid owner,
+        NoteTaskSuggestionEntity entity,
+        Guid targetId,
+        string resolution,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var suggestionIds = await SuggestionIdsForStableItemAsync(owner, entity, ct);
+        var currentLinks = await db.Set<NoteTaskSuggestionLinkEntity>()
+            .Where(x => x.UserId == owner && suggestionIds.Contains(x.SuggestionId) && x.IsCurrent)
+            .ToListAsync(ct);
+        var preservedLink = currentLinks
+            .Where(x => x.Kind == entity.Kind && x.TargetId == targetId)
+            .OrderByDescending(x => x.LinkedAt)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefault();
+
+        foreach (var link in currentLinks)
+        {
+            if (preservedLink is not null && link.Id == preservedLink.Id)
+                continue;
+            link.IsCurrent = false;
+            link.ReplacedAt = now;
+        }
+
+        if (preservedLink is null)
+            AddLinkRecord(owner, entity, targetId, resolution, now);
+    }
+
+    private async Task ReplaceCurrentLinkAsync(
+        Guid owner,
+        NoteTaskSuggestionEntity entity,
+        Guid targetId,
+        string resolution,
+        DateTimeOffset now,
+        CancellationToken ct,
+        Guid? previousTargetId = null)
+    {
+        var suggestionIds = await SuggestionIdsForStableItemAsync(owner, entity, ct);
+        var currentLinks = await db.Set<NoteTaskSuggestionLinkEntity>()
+            .Where(x => x.UserId == owner && suggestionIds.Contains(x.SuggestionId) && x.IsCurrent)
+            .ToListAsync(ct);
+        foreach (var link in currentLinks)
+        {
+            link.IsCurrent = false;
+            link.ReplacedAt = now;
+        }
+
+        if (currentLinks.Count == 0 && previousTargetId is { } previousId && previousId != targetId)
+        {
+            db.Set<NoteTaskSuggestionLinkEntity>().Add(new()
+            {
+                UserId = owner,
+                NoteId = entity.NoteId,
+                Suggestion = entity,
+                Kind = entity.Kind,
+                TargetId = previousId,
+                Resolution = entity.Resolution ?? "Created",
+                IsCurrent = false,
+                LinkedAt = entity.ConfirmedAt ?? entity.CreatedAt,
+                ReplacedAt = now
+            });
+        }
+
+        AddLinkRecord(owner, entity, targetId, resolution, now);
+    }
+
+    private async Task<Guid[]> SuggestionIdsForStableItemAsync(
+        Guid owner, NoteTaskSuggestionEntity entity, CancellationToken ct)
+    {
+        if (entity.StableItemKey is not { } stableItemKey)
+            return [entity.Id];
+
+        return await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == entity.NoteId &&
+                x.StableItemKey == stableItemKey)
+            .Select(x => x.Id)
+            .ToArrayAsync(ct);
+    }
+
     private static Guid? CurrentTargetId(NoteTaskSuggestionEntity entity) =>
         entity.Kind == NoteTaskSuggestionKinds.Event ? entity.EventId : entity.TaskId;
 
@@ -857,16 +947,8 @@ internal sealed class NoteTaskSuggestionService(
                 entity.ConfirmedAt = now;
                 entity.UpdatedAt = now;
                 entity.Revision = Guid.NewGuid();
-                db.Set<NoteTaskSuggestionLinkEntity>().Add(new()
-                {
-                    UserId = owner,
-                    NoteId = noteId,
-                    Suggestion = entity,
-                    Kind = entity.Kind,
-                    TargetId = targetId,
-                    Resolution = "Created",
-                    LinkedAt = now
-                });
+                await ReplaceCurrentLinkAsync(
+                    owner, entity, targetId, "Created", now, ct);
                 await db.SaveChangesAsync(ct);
                 return (await MapDetailedAsync(owner, [entity], ct))[0];
             }, ct);

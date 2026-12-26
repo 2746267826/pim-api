@@ -457,7 +457,7 @@ export function NoteTaskSuggestionsPanel({
           <h3 className="text-sm font-semibold text-text-1">{showTechnicalDetails ? '本版本建议' : '任务与日程建议'}</h3>
           <p className="mt-1 text-xs text-text-3">
             共 {versionItems.length} 条，其中任务 {taskItems.length} 条、日程 {eventItems.length} 条；
-            待处理建议 {draftCount} 条，已创建与放弃记录保留历史。
+            待处理建议 {draftCount} 条，已加入与忽略记录保留历史。
           </p>
         </div>
         <StatusBadge tone={draftCount ? 'warn' : 'neutral'}>{draftCount} 条待确认</StatusBadge>
@@ -772,9 +772,9 @@ function SuggestionRow({
     setError('')
     try {
       await noteTaskSuggestionsApi.dismiss(suggestion.id, { expectedRevision: suggestion.revision })
-      await onChanged('建议已放弃；不会创建任务或日程，历史记录保留。')
+      await onChanged('建议已忽略；不会创建任务或日程，历史记录保留。')
     } catch (failure) {
-      setError(`${failureText(failure, showTechnicalDetails, '放弃未确认，请刷新核对')}。页面不会把失败当成功；请刷新核对当前状态。`)
+      setError(`${failureText(failure, showTechnicalDetails, '忽略未确认，请刷新核对')}。页面不会把失败当成功；请刷新核对当前状态。`)
     } finally {
       setBusy('')
     }
@@ -828,11 +828,11 @@ function SuggestionRow({
         created = current
       }
     } else if (current.status === 'Dismissed') {
-      message = '服务器显示该建议已放弃；本机冻结的确认请求已清理。'
+      message = '服务器显示该建议已忽略；本机冻结的确认请求已清理。'
     } else if (current.revision !== suggestion.revision) {
-      message = '服务器上的建议内容已更新；本机旧确认记录已清理，请核对最新内容后重新编辑或放弃。'
+      message = '服务器上的建议内容已更新；本机旧确认记录已清理，请核对最新内容后重新编辑或忽略。'
     } else {
-      message = '服务器仍为待确认，原确认请求没有创建任务或日程；本机冻结记录已清理，可安全重新编辑或放弃。'
+      message = '服务器仍为待确认，原确认请求没有创建任务或日程；本机冻结记录已清理，可安全重新编辑或忽略。'
     }
     try {
       await onChanged(message, created)

@@ -89,6 +89,30 @@ public sealed class AddNoteSuggestionStableLifecycle : Migration
             name: "IX_note_task_suggestion_links_user_id_note_id_target_id",
             table: "note_task_suggestion_links",
             columns: new[] { "user_id", "note_id", "target_id" });
+
+        migrationBuilder.Sql("""
+            INSERT INTO note_task_suggestion_links (
+                id, user_id, note_id, suggestion_id, kind, target_id, resolution,
+                is_current, linked_at, replaced_at)
+            SELECT
+                suggestion.id,
+                suggestion.user_id,
+                suggestion.note_id,
+                suggestion.id,
+                suggestion.kind,
+                CASE
+                    WHEN suggestion.kind = 'Event' THEN suggestion.event_id
+                    ELSE suggestion.task_id
+                END,
+                COALESCE(suggestion.resolution, 'Created'),
+                TRUE,
+                COALESCE(suggestion.confirmed_at, suggestion.updated_at, suggestion.created_at),
+                NULL
+            FROM note_task_suggestions AS suggestion
+            WHERE suggestion.status = 'Confirmed'
+                AND ((suggestion.kind = 'Event' AND suggestion.event_id IS NOT NULL)
+                    OR (suggestion.kind <> 'Event' AND suggestion.task_id IS NOT NULL));
+            """);
     }
 
     protected override void Down(MigrationBuilder migrationBuilder)
