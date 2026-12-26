@@ -59,6 +59,8 @@ export interface MaterialUploadOptions {
 const MAX_AUTOMATIC_RETRIES = 8
 const SHARED_UPLOAD_INTENT_TTL_MS = 30_000
 const MAX_REMEMBERED_UPLOAD_INTENTS = 64
+const uploadApiScopes = new WeakMap<NoteMaterialUploadApi, number>()
+let nextUploadApiScope = 1
 
 interface SharedUploadIntent {
   promise: Promise<NoteMaterialUpload> | null
@@ -179,7 +181,13 @@ export async function uploadMaterialBundle(
   const identityScope = options.identityScope
   if (!identityScope) return uploadMaterialBundleOnce(bundle, api, options, onProgress)
 
+  let apiScope = uploadApiScopes.get(api)
+  if (apiScope === undefined) {
+    apiScope = nextUploadApiScope++
+    uploadApiScopes.set(api, apiScope)
+  }
   const key = JSON.stringify([
+    apiScope,
     identityScope.ownerId,
     identityScope.serverBinding,
     bundle.noteId,

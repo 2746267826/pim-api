@@ -272,6 +272,16 @@ describe('native note upload engine', () => {
       .rejects.toThrow('同一版本的固定材料与已完成提交不同')
     expect(api.begin).toHaveBeenCalledOnce()
     expect(api.complete).toHaveBeenCalledOnce()
+
+    const newSessionApi = {
+      begin: vi.fn(async () => uploading),
+      uploadPart: vi.fn(async () => 'ok'),
+      complete: vi.fn(async () => completed),
+    } satisfies NoteMaterialUploadApi
+    const newSessionReceipt = await uploadMaterialBundle(bundle, newSessionApi, options)
+    expect(newSessionReceipt).toEqual(completed)
+    expect(newSessionApi.begin).toHaveBeenCalledOnce()
+    expect(newSessionApi.complete).toHaveBeenCalledOnce()
   })
 
   it('uses the online member-sync endpoints and skips parts already acknowledged after refresh', async () => {

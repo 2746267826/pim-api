@@ -3781,7 +3781,18 @@ describe('NativeNotesPage', () => {
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('根目录草稿')
 
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
-    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+    await waitFor(() => {
+      const beginVersionIds = nativeApi.begin.mock.calls.map(([body]) =>
+        (body as { versionId: string }).versionId)
+      const cloneVersionIds = nativeApi.clone.mock.calls.map(([, body]) =>
+        (body as { material: { versionId: string } }).material.versionId)
+      const completeVersionIds = nativeApi.complete.mock.calls.map(([id]) => id)
+      expect({ beginVersionIds, cloneVersionIds, completeVersionIds }).toEqual({
+        beginVersionIds: [beginVersionIds[0]],
+        cloneVersionIds: [],
+        completeVersionIds: [beginVersionIds[0]],
+      })
+    })
     const body = nativeApi.begin.mock.calls[0]![0] as { folderId?: string | null }
     expect(body.folderId).toBeUndefined()
     await waitFor(() => expect(localStorage.getItem(summary!.storageKey)).toBeNull())
