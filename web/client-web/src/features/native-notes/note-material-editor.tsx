@@ -41,7 +41,7 @@ import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
 import {
   clearNoteDraft,
-  clearNoteDraftForSnapshot,
+  clearNoteDraftForConfirmedUpload,
   downloadRawDraft,
   draftRestoreWarning,
   isUsableNoteDraftScope,
@@ -1605,11 +1605,11 @@ function LoadedEditor({
       const gate = draftGateRef.current
       const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
       if (!changedDuringUpload && draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForSnapshot(draftScope,
+        const cleared = clearNoteDraftForConfirmedUpload(draftScope,
           {
             title, blocks: saveBlocks, baseVersionId, noteCreatedAtMillis, folderId: folderId ?? null,
             storageConsent, pendingUpload,
-          })
+          }, upload.versionId)
         if (cleared.ok) {
           markNoteDraftDiscarded(draftScope)
           draftRevisionRef.current = 0

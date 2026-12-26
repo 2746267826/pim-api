@@ -3725,6 +3725,10 @@ describe('NativeNotesPage', () => {
     const begin = nativeApi.begin.mock.calls[0]?.[0] as { versionId: string } | undefined
     expect(nativeApi.complete.mock.calls[0]?.[0]).toBe(begin?.versionId)
     await waitFor(() => expect(localStorage.getItem(summary!.storageKey)).toBeNull())
+    await new Promise<void>((resolve) => window.setTimeout(() => resolve(), 1_000))
+    expect(nativeApi.begin).toHaveBeenCalledOnce()
+    expect(nativeApi.complete).toHaveBeenCalledOnce()
+    expect(localStorage.getItem(summary!.storageKey)).toBeNull()
   })
 
   it('restores a root draft into root when reopened from a named folder and keeps root on first save', async () => {

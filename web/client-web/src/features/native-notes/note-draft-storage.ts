@@ -491,16 +491,20 @@ function serializeSnapshot(
   return { blocks, omittedAttachmentCount }
 }
 
-function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
-  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId ||
+function storedDraftContentMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
+  if (draft.title !== snapshot.title || draft.baseVersionId !== (snapshot.baseVersionId ?? null) ||
       draft.noteCreatedAtMillis !== snapshot.noteCreatedAtMillis ||
       draft.folderId !== (snapshot.folderId ?? null) ||
-      draft.storageConsent !== (snapshot.storageConsent ?? false) ||
-      JSON.stringify(draft.pendingUpload ?? null) !== JSON.stringify(snapshot.pendingUpload ?? null)) return false
+      draft.storageConsent !== (snapshot.storageConsent ?? false)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
   return serialized.omittedAttachmentCount === omittedAttachmentCount &&
     JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)
+}
+
+function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
+  return storedDraftContentMatchesSnapshot(draft, snapshot) &&
+    JSON.stringify(draft.pendingUpload ?? null) === JSON.stringify(snapshot.pendingUpload ?? null)
 }
 
 function recoveryKey(key: string, now: Date): string {
@@ -670,6 +674,33 @@ export function clearNoteDraftForSnapshot(
   scope: NoteDraftScope,
   snapshot: NoteDraftSnapshot,
 ): NoteDraftClearResult {
+  return clearMatchingNoteDraft(scope,
+    (draft) => storedDraftMatchesSnapshot(draft, snapshot),
+    '本机草稿内容已与本次保存不同，未自动清理，请核对后再决定。')
+}
+
+/**
+ * Clear the exact draft content after the server confirms its pending upload version.
+ * Retry metadata may have advanced locally, so the stable version ID and content are
+ * the confirmation boundary while edits from another tab remain protected.
+ */
+export function clearNoteDraftForConfirmedUpload(
+  scope: NoteDraftScope,
+  snapshot: NoteDraftSnapshot,
+  confirmedVersionId: string,
+): NoteDraftClearResult {
+  return clearMatchingNoteDraft(scope,
+    (draft) => draft.pendingUpload?.versionId === confirmedVersionId &&
+      snapshot.pendingUpload?.versionId === confirmedVersionId &&
+      storedDraftContentMatchesSnapshot(draft, snapshot),
+    '本机草稿内容或上传版本已与服务器确认的提交不同，未自动清理，请核对后再决定。')
+}
+
+function clearMatchingNoteDraft(
+  scope: NoteDraftScope,
+  matches: (draft: StoredNoteDraft) => boolean,
+  conflictMessage: string,
+): NoteDraftClearResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
     return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理本机草稿。' } }
@@ -678,13 +709,10 @@ export function clearNoteDraftForSnapshot(
   if (raw == null) return { ok: true }
   const loaded = readDraft(scope, key, raw)
   if (loaded.status !== 'ok') return { ok: false, error: loaded.error }
-  if (!storedDraftMatchesSnapshot(loaded.draft, snapshot)) {
+  if (!matches(loaded.draft)) {
     return {
       ok: false,
-      error: {
-        code: 'cross-tab-conflict',
-        message: '本机草稿内容已与本次保存不同，未自动清理，请核对后再决定。',
-      },
+      error: { code: 'cross-tab-conflict', message: conflictMessage },
     }
   }
   return clearNoteDraft(scope, loaded.draft.localRevision)

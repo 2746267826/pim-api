@@ -876,6 +876,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         using var input = JsonDocument.Parse(current.InputJson);
         var recording = Assert.Single(input.RootElement.GetProperty("recordings").EnumerateArray());
         Assert.Equal(3, recording.GetProperty("chunks").GetArrayLength());
+        Assert.Equal(new long[] { 0, 1_600, 3_200 }, recording.GetProperty("chunks")
+            .EnumerateArray().Select(chunk => chunk.GetProperty("sampleOffsetSamples").GetInt64()));
         Assert.Equal("Recording", recording.GetProperty("phase").GetString());
         Assert.Contains(current.Upload.Files, file => file.Path.EndsWith("c000002.opus", StringComparison.Ordinal));
         Assert.Contains(current.Upload.Files, file => file.Path.EndsWith("c000003.opus", StringComparison.Ordinal));
@@ -1107,6 +1109,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var candidateRequest = new BeginNoteMemberSyncRequest(candidate.Request.VersionId,
             baseVersion.Request.VersionId, candidate.Request.InputJson, candidate.Request.ManifestJson);
         var candidateUpload = await store.BeginMemberSyncAsync(_user, candidate.Request.NoteId, candidateRequest);
+        var photo = Assert.Single(candidateUpload.Files.Where(file => file.Kind == "Photo"));
+        Assert.Equal(photo.PartCount, photo.UploadedParts.Count);
         Assert.All(candidateUpload.Files.Skip(2), file =>
             Assert.Equal(file.PartCount, file.UploadedParts.Count));
         await UploadAll(store, candidate);

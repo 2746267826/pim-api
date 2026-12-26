@@ -5,6 +5,7 @@ import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
   clearNoteDraft,
+  clearNoteDraftForConfirmedUpload,
   clearNoteDraftForSnapshot,
   draftRestoreWarning,
   listNoteDrafts,
@@ -315,6 +316,53 @@ describe('原生笔记本机草稿存储', () => {
     expect(cleared.ok).toBe(false)
     if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
     expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '另一标签页的新内容' } })
+  })
+
+  it('服务器确认同一上传版本后按内容清理草稿，重试元数据变化不影响确认', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    const original = {
+      ...snapshot('服务器已收到'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }
+    expect(saveNoteDraft(scope, original, undefined, now).ok).toBe(true)
+
+    const confirmed = {
+      ...original,
+      pendingUpload: { versionId, revision: 4, savedAtMillis: now.getTime() + 1 },
+    }
+    expect(clearNoteDraftForConfirmedUpload(scope, confirmed, versionId)).toMatchObject({ ok: true })
+    expect(loadNoteDraft(scope, now).status).toBe('none')
+  })
+
+  it('服务器确认后仍保留同上传版本下另一标签页的内容修改', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    expect(saveNoteDraft(scope, {
+      ...snapshot('另一标签页的新内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, undefined, now).ok).toBe(true)
+
+    const cleared = clearNoteDraftForConfirmedUpload(scope, {
+      ...snapshot('本页刚保存的内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, versionId)
+    expect(cleared.ok).toBe(false)
+    if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '另一标签页的新内容' } })
+  })
+
+  it('服务器确认其他上传版本时不清理当前草稿', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    expect(saveNoteDraft(scope, {
+      ...snapshot('待续传草稿'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, undefined, now).ok).toBe(true)
+
+    const cleared = clearNoteDraftForConfirmedUpload(scope, {
+      ...snapshot('待续传草稿'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, '33333333-3333-4333-8333-333333333333')
+    expect(cleared.ok).toBe(false)
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '待续传草稿' } })
   })
 
   it('过期草稿在读取和列出时清理', () => {

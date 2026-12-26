@@ -475,6 +475,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             ?? throw new InvalidDataException("Invalid current note metadata");
         var candidateNote = candidateRoot["note"]?.AsObject()
             ?? throw new InvalidDataException("Invalid candidate note metadata");
+        var baseFiles = NoteMaterialManifestValidator.Validate(baseRequest, ReadLimits);
+        var currentFiles = NoteMaterialManifestValidator.Validate(currentRequest, ReadLimits);
+        var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
+        var baseByPath = baseFiles.Select((file, index) => (File: file, Index: index))
+            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
+        var currentByPath = currentFiles.Select((file, index) => (File: file, Index: index))
+            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
+        var candidateByPath = candidateFiles.Select((file, index) => (File: file, Index: index))
+            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
 
         var now = _clock.GetUtcNow();
         var nowMillis = now.ToUnixTimeMilliseconds();
@@ -485,7 +494,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var recordings = MergeCompatibleRecordings(
             baseRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid base recordings"),
             currentRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid current recordings"),
-            candidateRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid candidate recordings"));
+            candidateRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid candidate recordings"),
+            baseByPath, currentByPath, candidateByPath);
         if (merged is null && !recordings.Changed) return null;
 
         var newVersionId = Guid.NewGuid();
@@ -498,12 +508,6 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         currentRoot["recordings"] = recordings.Recordings;
         var inputJson = currentRoot.ToJsonString();
 
-        var currentFiles = NoteMaterialManifestValidator.Validate(currentRequest, ReadLimits);
-        var candidateFiles = NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits);
-        var currentByPath = currentFiles.Select((file, index) => (File: file, Index: index))
-            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
-        var candidateByPath = candidateFiles.Select((file, index) => (File: file, Index: index))
-            .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
         var noteNode = mergedNote;
         var noteJson = noteNode.ToJsonString();
         var noteBytes = Encoding.UTF8.GetBytes(noteJson);
@@ -584,7 +588,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 var format = NoteAudioFormats.Parse(chunkDocument.RootElement);
                 var path = NoteAudioFormats.Path(recordingId, segment, chunkIndex, format);
                 if (!expectedPaths.Add(path)) return null;
-                var digest = StringAt(chunk, "sha256");
+                var digest = chunk.ContainsKey("sha256") ? StringAt(chunk, "sha256") : null;
                 (NoteUploadedMaterial File, int Index) source;
                 Guid sourceVersionId;
                 if (TryFindMaterialFile(path, digest, currentByPath, out source))
@@ -712,6 +716,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         source = default;
         return false;
     }
+
+    private static bool CanReuseMaterial(NoteUploadedMaterial source, NoteUploadedMaterial target) =>
+        source.Path == target.Path && source.Kind == target.Kind &&
+        source.Sha256 == target.Sha256 && source.SizeBytes == target.SizeBytes &&
+        source.RecordingId == target.RecordingId && source.Segment == target.Segment &&
+        source.ChunkIndex == target.ChunkIndex && source.Samples == target.Samples &&
+        (source.BlockId == target.BlockId || source.Kind == "Photo" && target.Kind == "Photo") &&
+        source.AudioFormat == target.AudioFormat;
 
     private async Task<Stream> OpenMergeSourcePartAsync(Guid userId, MergeMaterialFile file,
         int part, long length, CancellationToken ct)
@@ -911,6 +923,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         BeginNoteMaterialUploadRequest baseRequest, BeginNoteMaterialUploadRequest currentRequest,
         BeginNoteMaterialUploadRequest candidateRequest)
     {
+        var baseFiles = ToMaterialFilesByPath(NoteMaterialManifestValidator.Validate(baseRequest, ReadLimits));
+        var currentFiles = ToMaterialFilesByPath(NoteMaterialManifestValidator.Validate(currentRequest, ReadLimits));
+        var candidateFiles = ToMaterialFilesByPath(NoteMaterialManifestValidator.Validate(candidateRequest, ReadLimits));
         var baseRoot = JsonNode.Parse(baseRequest.InputJson)?.AsObject()
             ?? throw new InvalidDataException("Invalid base material metadata");
         var currentRoot = JsonNode.Parse(currentRequest.InputJson)?.AsObject()
@@ -980,12 +995,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             candidateRecordings.TryGetValue(id, out var candidateRecording);
             var conflict = baseRecording is null
                 ? currentRecording is not null && candidateRecording is not null &&
-                  !JsonEquivalent(currentRecording, candidateRecording)
+                  !RecordingEquivalent(currentRecording, currentFiles, candidateRecording, candidateFiles)
                 : currentRecording is null
-                    ? candidateRecording is not null && !JsonEquivalent(baseRecording, candidateRecording)
+                    ? candidateRecording is not null &&
+                      !RecordingEquivalent(baseRecording, baseFiles, candidateRecording, candidateFiles)
                     : candidateRecording is null
-                        ? !JsonEquivalent(baseRecording, currentRecording)
-                        : MergeRecording(baseRecording, currentRecording, candidateRecording) is null;
+                        ? !RecordingEquivalent(baseRecording, baseFiles, currentRecording, currentFiles)
+                        : MergeRecording(baseRecording, currentRecording, candidateRecording,
+                            baseFiles, currentFiles, candidateFiles) is null;
             if (conflict)
                 conflicts.Add(new($"recording:{id}", "Recording",
                     "服务器与离线录音在同一录音成员上存在无法自动合并的修改"));
@@ -996,7 +1013,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private sealed record RecordingMerge(JsonArray Recordings, bool Changed, bool HasConflicts);
 
     private static RecordingMerge MergeCompatibleRecordings(JsonArray baseRecordings,
-        JsonArray currentRecordings, JsonArray candidateRecordings)
+        JsonArray currentRecordings, JsonArray candidateRecordings,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)> baseFiles,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)> currentFiles,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)> candidateFiles)
     {
         var baseById = RecordingsById(baseRecordings);
         var currentById = RecordingsById(currentRecordings);
@@ -1018,7 +1038,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 selected = currentRecording!.DeepClone().AsObject();
             else if (currentRecording is null)
             {
-                if (JsonEquivalent(baseRecording, candidateRecording))
+                if (RecordingEquivalent(baseRecording, baseFiles, candidateRecording, candidateFiles))
                     selected = null;
                 else
                 {
@@ -1028,7 +1048,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
             else if (candidateRecording is null)
             {
-                if (JsonEquivalent(baseRecording, currentRecording))
+                if (RecordingEquivalent(baseRecording, baseFiles, currentRecording, currentFiles))
                     selected = null;
                 else
                 {
@@ -1039,11 +1059,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             else if (baseRecording is null)
             {
                 selected = currentRecording.DeepClone().AsObject();
-                hasConflicts = !JsonEquivalent(currentRecording, candidateRecording);
+                hasConflicts = !RecordingEquivalent(currentRecording, currentFiles,
+                    candidateRecording, candidateFiles);
             }
             else
             {
-                var mergedRecording = MergeRecording(baseRecording, currentRecording, candidateRecording);
+                var mergedRecording = MergeRecording(baseRecording, currentRecording, candidateRecording,
+                    baseFiles, currentFiles, candidateFiles);
                 if (mergedRecording is null)
                 {
                     selected = currentRecording.DeepClone().AsObject();
@@ -1058,7 +1080,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     private static JsonObject? MergeRecording(JsonObject? baseRecording,
-        JsonObject currentRecording, JsonObject candidateRecording)
+        JsonObject currentRecording, JsonObject candidateRecording,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)>? baseFiles = null,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)>? currentFiles = null,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)>? candidateFiles = null)
     {
         var result = currentRecording.DeepClone().AsObject();
         var propertyNames = currentRecording.Select(item => item.Key)
@@ -1101,23 +1126,78 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var chunkKeys = currentChunks.Keys.Concat(candidateChunks.Keys)
             .Distinct().OrderBy(key => key.Segment).ThenBy(key => key.Index);
         var chunks = new JsonArray();
+        long recordingSampleOffset = 0;
         foreach (var key in chunkKeys)
         {
             baseChunks.TryGetValue(key, out var baseChunk);
             currentChunks.TryGetValue(key, out var currentChunk);
             candidateChunks.TryGetValue(key, out var candidateChunk);
             if (baseChunk is not null &&
-                (!JsonEquivalent(baseChunk, currentChunk) || !JsonEquivalent(baseChunk, candidateChunk)))
+                (!RecordingChunkEquivalent(baseRecording, baseChunk, baseFiles,
+                    currentRecording, currentChunk, currentFiles) ||
+                 !RecordingChunkEquivalent(baseRecording, baseChunk, baseFiles,
+                    candidateRecording, candidateChunk, candidateFiles)))
                 return null;
             if (currentChunk is not null && candidateChunk is not null &&
-                !JsonEquivalent(currentChunk, candidateChunk))
+                !RecordingChunkEquivalent(currentRecording, currentChunk, currentFiles,
+                    candidateRecording, candidateChunk, candidateFiles))
                 return null;
             var selected = currentChunk ?? candidateChunk;
-            if (selected is not null) chunks.Add(selected.DeepClone());
+            if (selected is not null)
+            {
+                var mergedChunk = selected.DeepClone().AsObject();
+                if (mergedChunk.ContainsKey("sampleOffsetSamples"))
+                    mergedChunk["sampleOffsetSamples"] = recordingSampleOffset;
+                recordingSampleOffset = checked(recordingSampleOffset + LongAt(mergedChunk, "samples"));
+                chunks.Add(mergedChunk);
+            }
         }
         result["chunks"] = chunks;
         return result;
     }
+
+    private static bool RecordingChunkEquivalent(JsonObject? leftRecording, JsonObject? leftChunk,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)>? leftFiles,
+        JsonObject? rightRecording, JsonObject? rightChunk,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)>? rightFiles)
+    {
+        if (leftChunk is null || rightChunk is null)
+            return leftChunk is null && rightChunk is null;
+        if (!JsonEquivalent(leftChunk, rightChunk)) return false;
+        if (leftFiles is null || rightFiles is null) return true;
+        if (leftRecording is null || rightRecording is null) return false;
+        var leftPath = RecordingChunkPath(leftRecording, leftChunk);
+        var rightPath = RecordingChunkPath(rightRecording, rightChunk);
+        return leftFiles.TryGetValue(leftPath, out var left) &&
+            rightFiles.TryGetValue(rightPath, out var right) &&
+            left.File.Sha256 == right.File.Sha256 && left.File.SizeBytes == right.File.SizeBytes;
+    }
+
+    private static string RecordingChunkPath(JsonObject recording, JsonObject chunk)
+    {
+        using var document = JsonDocument.Parse(chunk.ToJsonString());
+        return NoteAudioFormats.Path(Guid.Parse(StringAt(recording, "id")),
+            checked((int)LongAt(chunk, "segment")), checked((int)LongAt(chunk, "index")),
+            NoteAudioFormats.Parse(document.RootElement));
+    }
+
+    private static bool RecordingEquivalent(JsonObject leftRecording,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)> leftFiles,
+        JsonObject rightRecording,
+        IReadOnlyDictionary<string, (NoteUploadedMaterial File, int Index)> rightFiles)
+    {
+        if (!JsonEquivalent(leftRecording, rightRecording)) return false;
+        var leftChunks = ChunksByIdentity(leftRecording);
+        var rightChunks = ChunksByIdentity(rightRecording);
+        return leftChunks.Count == rightChunks.Count && leftChunks.All(pair =>
+            rightChunks.TryGetValue(pair.Key, out var rightChunk) &&
+            RecordingChunkEquivalent(leftRecording, pair.Value, leftFiles,
+                rightRecording, rightChunk, rightFiles));
+    }
+
+    private static Dictionary<string, (NoteUploadedMaterial File, int Index)> ToMaterialFilesByPath(
+        IReadOnlyList<NoteUploadedMaterial> files) => files.Select((file, index) => (File: file, Index: index))
+        .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
 
     private static Dictionary<string, JsonObject> RecordingsById(JsonArray recordings)
     {
@@ -1352,11 +1432,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             : Enumerable.Empty<NoteUploadedMaterial>();
         foreach (var sourceFile in requiredSourceFiles)
         {
-            if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
-                    file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
-                    file.RecordingId == sourceFile.RecordingId && file.Segment == sourceFile.Segment &&
-                    file.ChunkIndex == sourceFile.ChunkIndex && file.Samples == sourceFile.Samples &&
-                    file.BlockId == sourceFile.BlockId && file.AudioFormat == sourceFile.AudioFormat))
+            if (!files.Any(file => CanReuseMaterial(sourceFile, file)))
                 throw Invalid("续写材料必须完整保留原版本的音频、照片与手写预览；请从当前版本重新载入原稿");
         }
         var key = Key(request.VersionId);
@@ -1407,11 +1483,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             ct.ThrowIfCancellationRequested();
             var targetFile = files[targetIndex];
             if (!sourceByPath.TryGetValue(targetFile.Path, out var sourceFile) ||
-                sourceFile.File.Kind != targetFile.Kind || sourceFile.File.Sha256 != targetFile.Sha256 ||
-                sourceFile.File.SizeBytes != targetFile.SizeBytes || sourceFile.File.RecordingId != targetFile.RecordingId ||
-                sourceFile.File.Segment != targetFile.Segment || sourceFile.File.ChunkIndex != targetFile.ChunkIndex ||
-                sourceFile.File.Samples != targetFile.Samples || sourceFile.File.BlockId != targetFile.BlockId ||
-                sourceFile.File.AudioFormat != targetFile.AudioFormat)
+                !CanReuseMaterial(sourceFile.File, targetFile))
                 continue;
             await VerifyFileAsync(userId, sourceVersionId, sourceFile.Index, sourceFile.File, ct);
             for (var partIndex = 0; partIndex < PartCount(targetFile); partIndex++)
