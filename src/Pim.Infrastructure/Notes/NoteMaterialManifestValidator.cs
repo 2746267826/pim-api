@@ -64,9 +64,14 @@ internal static partial class NoteMaterialManifestValidator
                         "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
                         _ => throw Invalid("照片格式不受支持")
                     };
+                    if (block.TryGetProperty("displayWidth", out var displayWidth))
+                    {
+                        Require(displayWidth.ValueKind == JsonValueKind.Number &&
+                            displayWidth.TryGetDouble(out var width) && double.IsFinite(width) && width is >= 80 and <= 2048,
+                            "照片显示宽度无效");
+                    }
                     var path = $"assets/{assetId:D}.{extension}";
-                    Require(expected.TryAdd(path, new("Photo", String(block, "sha256"), BlockId: blockId.ToString("D"))),
-                        "原稿包含重复附件路径");
+                    AddPhotoFile(expected, path, "Photo", String(block, "sha256"), blockId);
                     var hasOriginalAssetId = block.TryGetProperty("originalAssetId", out _);
                     var hasOriginalMimeType = block.TryGetProperty("originalMimeType", out _);
                     var hasOriginalSha256 = block.TryGetProperty("originalSha256", out _);
@@ -84,8 +89,7 @@ internal static partial class NoteMaterialManifestValidator
                         var originalSha256 = String(block, "originalSha256");
                         Require(IsDigest(originalSha256), "照片原图摘要无效");
                         var originalPath = $"originals/{originalAssetId:D}.{originalExtension}";
-                        Require(expected.TryAdd(originalPath, new("PhotoOriginal", originalSha256,
-                            BlockId: blockId.ToString("D"))), "原稿包含重复原图路径");
+                        AddPhotoFile(expected, originalPath, "PhotoOriginal", originalSha256, blockId);
                     }
                     if (placement == "inline") markdown.Add($"![照片]({path})");
                     continue;
@@ -385,6 +389,23 @@ internal static partial class NoteMaterialManifestValidator
 
     private static string RequiredColor(JsonElement node, string key) =>
         OptionalColor(node, key) ?? throw Invalid("手写笔迹样式缺少颜色");
+
+    private static void AddPhotoFile(Dictionary<string, ExpectedMaterial> expected, string path,
+        string kind, string hash, Guid blockId)
+    {
+        if (!expected.TryGetValue(path, out var previous))
+        {
+            expected.Add(path, new(kind, hash, BlockId: blockId.ToString("D")));
+            return;
+        }
+
+        Require(previous.Kind == kind && previous.Hash == hash && previous.RecordingId is null &&
+            previous.Segment is null && previous.ChunkIndex is null && previous.Samples is null &&
+            previous.SizeBytes is null && previous.AudioFormat is null && previous.AudioMetadata is null,
+            "原稿包含重复附件路径");
+        expected[path] = previous with { BlockId = null };
+    }
+
     private static void Require(bool value, string message) { if (!value) throw Invalid(message); }
     private static DomainException Invalid(string message) => new(40001, message);
     private sealed record ExpectedMaterial(string Kind, string? Hash = null, string? BlockId = null,

@@ -21,6 +21,9 @@ import {
   type Editor,
 } from '@tiptap/core'
 import { Image } from '@tiptap/extension-image'
+import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table'
+import TaskItem from '@tiptap/extension-task-item'
+import TaskList from '@tiptap/extension-task-list'
 import {
   Fragment,
   type Attrs,
@@ -28,10 +31,12 @@ import {
   type NodeType,
 } from '@tiptap/pm/model'
 import { TextSelection } from '@tiptap/pm/state'
+import { closeHistory } from '@tiptap/pm/history'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from 'tiptap-markdown'
 import {
   Bold,
+  Code2,
   Camera,
   Eye,
   EyeOff,
@@ -40,16 +45,26 @@ import {
   Italic,
   List,
   ListOrdered,
+  ListTodo,
   Mic,
   PenLine,
+  Pencil,
   Redo2,
   Quote,
   Trash2,
   Undo2,
+  Clipboard,
+  Copy,
+  Scissors,
+  ZoomIn,
+  RotateCcw,
+  Table2,
 } from 'lucide-react'
-import { Button, Card, Label, StatusBadge } from '@/components/ui'
+import { Button, Label, StatusBadge } from '@/components/ui'
 import { cn } from '@/lib/utils'
-import { InkCanvasEditor } from './ink-canvas-editor'
+import { InkCanvasEditor, InkStrokeView, type InkDocument } from './ink-canvas-editor'
+import { PhotoImageEditor } from './photo-image-editor'
+import { parseInkDocument } from './ink-document'
 import {
   createMaterialId,
   type MaterialDraftBlock,
@@ -68,14 +83,30 @@ const NoteDocument = TiptapNode.create({
 })
 
 interface MaterialNodeOptions {
-  resolveBlock: (blockId: string) => MaterialDraftBlock | undefined
+  resolveBlock: (blockId: string, contentRevision: string) => MaterialDraftBlock | undefined
   resolveRecording: (recordingId: string) => unknown | undefined
   resolveMaterialSearch: (blockId: string) => MaterialSearchDecoration | null
   subscribeMaterialSearch: (listener: () => void) => () => void
-  onEditInk: (blockId: string, revision: () => void) => void
+  resolveInkEditor: (blockId: string) => ActiveInkEditor | null
+  subscribeInkEditor: (listener: () => void) => () => void
+  hasCopiedPhoto: () => boolean
+  canRetryInk: () => boolean
+  isEditorEditable: () => boolean
+  onEditInk: (blockId: string) => void
+  onSaveInk: (blockId: string, ink: Record<string, unknown>, bytes: Uint8Array) => void
+  onCancelInk: (blockId: string) => void
+  onRetryInk: (blockId: string) => Promise<Extract<MaterialDraftBlock, { kind: 'ink' }> | undefined>
+  onInkPendingChange: (pending: boolean) => void
+  onError: (message: string) => void
   onChange: () => void
   showTechnicalDetails: () => boolean
+  onPhotoAction: (action: PhotoAction) => void
 }
+
+type PhotoAction =
+  | { type: 'copy' | 'cut' | 'paste' | 'clipboard' | 'restore' | 'delete'; blockId: string }
+  | { type: 'edit'; blockId: string; bytes: Uint8Array; mimeType: SupportedPhotoMime }
+  | { type: 'resize'; blockId: string; width: number }
 
 interface MaterialSearchDecoration {
   field: 'image' | 'handwriting'
@@ -92,13 +123,19 @@ interface EditorSelectionPoint {
   to: number
 }
 
+interface PendingPhotoInsertion {
+  position: number
+  deleted: boolean
+}
+
 interface ActiveInkEditor {
   blockId: string
   ink: Record<string, unknown>
   sessionId: string
   isNew: boolean
   insertionPoint: number
-  revision?: () => void
+  contentRevision: string
+  rollbackDraftInsertion?: () => void
 }
 
 interface MarkdownStorage {
@@ -121,6 +158,7 @@ interface ContinuousMaterialEditorProps {
   onContentStateChange: (hasContent: boolean) => void
   onInkEditorChange: (open: boolean) => void
   onInkPendingChange: (pending: boolean) => void
+  onRetryInk?: (blockId: string) => Promise<Extract<MaterialDraftBlock, { kind: 'ink' }> | undefined>
   onBlocksChange?: (blocks: MaterialDraftBlock[]) => void
   recordings?: unknown[]
   onError: (message: string) => void
@@ -175,9 +213,19 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
       resolveRecording: () => undefined,
       resolveMaterialSearch: () => null,
       subscribeMaterialSearch: () => () => undefined,
+      resolveInkEditor: () => null,
+      subscribeInkEditor: () => () => undefined,
+      hasCopiedPhoto: () => false,
+      isEditorEditable: () => false,
       onEditInk: () => undefined,
+      onSaveInk: () => undefined,
+      onCancelInk: () => undefined,
+      onRetryInk: async () => undefined,
+      onInkPendingChange: () => undefined,
+      onError: () => undefined,
       onChange: () => undefined,
       showTechnicalDetails: () => false,
+      onPhotoAction: () => undefined,
     }
   },
   addAttributes() {
@@ -196,6 +244,9 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
         default: 0,
         rendered: false,
       },
+      contentRevision: { default: 'initial', rendered: false },
+      draftOnly: { default: false, rendered: false },
+      displayWidth: { default: null, rendered: false },
     }
   },
   parseHTML() {
@@ -218,17 +269,44 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
   },
 })
 
-function MaterialNodeView({ node, extension, editor, deleteNode, updateAttributes, selected }: NodeViewProps) {
+function MaterialNodeView({ node, extension, editor, updateAttributes, selected }: NodeViewProps) {
   const options = extension.options as MaterialNodeOptions
   const [, refreshSearch] = useState(0)
   useLayoutEffect(() => options.subscribeMaterialSearch(() => refreshSearch((value) => value + 1)), [options])
   const blockId = String(node.attrs.blockId ?? '')
-  const block = options.resolveBlock(blockId)
+  const [, refreshInkEditor] = useState(0)
+  useLayoutEffect(() => options.subscribeInkEditor(() => refreshInkEditor((value) => value + 1)), [options])
+  const contentRevision = String(node.attrs.contentRevision ?? 'initial')
+  const block = options.resolveBlock(blockId, contentRevision)
+  const activeInkEditor = options.resolveInkEditor(blockId)
   const search = options.resolveMaterialSearch(blockId)
   const materialOrdinal = getMaterialOrdinal(editor, blockId)
   const documentOrdinal = getDocumentOrdinal(editor, blockId)
   const imageUrl = useObjectUrl(block)
-  const editable = editor.isEditable
+  const vectorPreview = block?.kind === 'ink' && block.recoveryStage === 'preview'
+    ? safeInkPreview(block.ink)
+    : null
+  const editable = options.isEditorEditable() &&
+    (!activeInkEditor || activeInkEditor.blockId === blockId)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [largeViewOpen, setLargeViewOpen] = useState(false)
+  const [photoEditOpen, setPhotoEditOpen] = useState(false)
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+  const [retryingInk, setRetryingInk] = useState(false)
+  const holdTimerRef = useRef<number | null>(null)
+  const holdStartRef = useRef<{ pointerId: number; x: number; y: number } | null>(null)
+  const storedWidth = Number(node.attrs.displayWidth) > 0 ? Number(node.attrs.displayWidth) : null
+  const [displayWidth, setDisplayWidth] = useState(storedWidth ?? 640)
+  const [widthEditing, setWidthEditing] = useState(false)
+  const sizingRef = useRef(false)
+  const widthAtStartRef = useRef<number | null>(storedWidth)
+  const canPastePhoto = options.hasCopiedPhoto()
+
+  useEffect(() => {
+    if (!sizingRef.current && !widthEditing) setDisplayWidth(storedWidth ?? 640)
+  }, [storedWidth, widthEditing])
+
+  if (node.attrs.draftOnly && !activeInkEditor) return <NodeViewWrapper className="hidden" contentEditable={false} />
 
   if (!block || block.kind === 'markdown') {
     return <NodeViewWrapper className="my-4 rounded-ctl border border-crit-border bg-crit-soft p-3 text-xs text-crit" contentEditable={false}>
@@ -262,9 +340,35 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
   }
 
   const isPersisted = 'sha256' in block
+  const clearHoldTimer = () => {
+    if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current)
+    holdTimerRef.current = null
+    holdStartRef.current = null
+  }
+  const commitDisplayWidth = () => {
+    sizingRef.current = false
+    setWidthEditing(false)
+    if (displayWidth === (widthAtStartRef.current ?? 640)) {
+      widthAtStartRef.current = displayWidth
+      return
+    }
+    widthAtStartRef.current = displayWidth
+    options.onPhotoAction({ type: 'resize', blockId: block.id, width: displayWidth })
+  }
+  const retryInk = async () => {
+    if (retryingInk) return
+    setRetryingInk(true)
+    try {
+      await options.onRetryInk(block.id)
+    } catch (failure) {
+      options.onError(failure instanceof Error ? failure.message : '手写原稿恢复失败')
+    } finally {
+      setRetryingInk(false)
+    }
+  }
   return <NodeViewWrapper
-    className={cn(
-      'my-4 overflow-hidden rounded-ctl border bg-bg',
+      className={cn(
+      'relative my-4 overflow-hidden rounded-ctl border bg-bg',
       selected || search?.status === 'found' ? 'border-primary ring-2 ring-primary-ring' : 'border-border',
     )}
     data-pim-material-id={block.id}
@@ -280,6 +384,31 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
     data-search-hit={search?.status === 'found' ? search.field : undefined}
     data-search-highlight={search?.status === 'found' ? 'material' : undefined}
     data-search-material-status={search?.status}
+    onContextMenu={(event) => {
+      if (block.kind !== 'photo') return
+      event.preventDefault()
+      setMenuOpen(true)
+    }}
+    onPointerDown={(event) => {
+      if (event.pointerType !== 'touch' || !editable || block.kind !== 'photo') return
+      clearHoldTimer()
+      holdStartRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
+      holdTimerRef.current = window.setTimeout(() => setMenuOpen(true), 550)
+    }}
+    onPointerMove={(event) => {
+      const start = holdStartRef.current
+      if (!start || start.pointerId !== event.pointerId) return
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) clearHoldTimer()
+    }}
+    onPointerUp={clearHoldTimer}
+    onPointerCancel={clearHoldTimer}
+    onPointerLeave={clearHoldTimer}
+    onKeyDown={(event) => {
+      if (event.key !== 'Escape') return
+      setMenuOpen(false)
+      setDeleteConfirmOpen(false)
+      setLargeViewOpen(false)
+    }}
     contentEditable={false}
   >
     {block.bytes.length > 0
@@ -287,9 +416,25 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
           src={imageUrl || EMPTY_MATERIAL_PREVIEW}
           alt={`${block.kind === 'photo' ? '正文照片' : '手写卡片'}${documentOrdinal === null ? '' : ` ${documentOrdinal}`}`}
           aria-busy={!imageUrl}
-          className="mx-auto max-h-[min(58vh,34rem)] w-full object-contain"
+          className="mx-auto max-h-[min(58vh,34rem)] max-w-full object-contain"
+          style={widthEditing || storedWidth !== null ? { width: `${displayWidth}px` } : undefined}
         />
-      : <div className="grid min-h-32 place-items-center bg-surface text-xs text-text-3">材料预览不可用，原稿仍保留</div>}
+      : vectorPreview
+        ? <svg
+            role="img"
+            aria-label="原稿笔迹预览"
+            viewBox={'0 0 ' + vectorPreview.width + ' ' + vectorPreview.height}
+            preserveAspectRatio="xMidYMid meet"
+            className="mx-auto block h-auto max-h-[min(58vh,34rem)] max-w-full bg-white"
+            style={{ width: displayWidth + 'px', aspectRatio: vectorPreview.width / vectorPreview.height }}
+          >
+            {vectorPreview.strokes.map((stroke, index) => <InkStrokeView
+              key={vectorPreview.strokeIds[index]}
+              stroke={stroke}
+              strokeId={vectorPreview.strokeIds[index]}
+            />)}
+          </svg>
+        : <div className="grid min-h-32 place-items-center bg-surface text-xs text-text-3">材料预览不可用，原稿仍保留</div>}
     <div className="flex flex-wrap items-center gap-2 border-t border-divider px-3 py-2">
       <div className="min-w-0">
         <p className="text-xs font-medium text-text-1">{block.kind === 'photo' ? '正文照片' : '手写卡片'}</p>
@@ -305,26 +450,106 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
           size="sm"
           variant="ghost"
           aria-label={materialOrdinal === null ? '编辑手写卡片' : `编辑手写卡片 ${materialOrdinal}`}
-          disabled={!editable}
-          onClick={() => options.onEditInk(block.id, () => updateAttributes({ revision: Date.now() }))}
+          disabled={!editable || block.recoveryReadOnly === true || block.recoveryStage === 'original'}
+          onClick={() => options.onEditInk(block.id)}
         >
           <PenLine className="size-3.5" aria-hidden />编辑手写
         </Button>
       )}
-      {block.kind === 'photo' && !isPersisted && (
-        <Button
-          size="sm"
-          variant="danger-soft"
-          aria-label="移除未保存照片"
-          onClick={() => {
-            options.onChange()
-            deleteNode()
-          }}
-        >
-          <Trash2 className="size-3.5" aria-hidden />
+      {block.kind === 'photo' && menuOpen && <div
+        role="menu" aria-label="照片操作"
+        className="absolute right-3 top-12 z-20 flex max-w-[calc(100%-1.5rem)] flex-wrap gap-1 rounded-ctl border border-border bg-bg p-2 shadow-card"
+        onPointerDown={(event) => event.stopPropagation()}
+      >
+        <Button role="menuitem" size="sm" variant="ghost" onClick={() => { setLargeViewOpen(true); setMenuOpen(false) }}><ZoomIn className="size-3.5" aria-hidden />查看大图</Button>
+        <Button role="menuitem" size="sm" variant="ghost" disabled={!editable} onClick={() => { setPhotoEditOpen(true); setMenuOpen(false) }}><Pencil className="size-3.5" aria-hidden />裁剪或圈画</Button>
+        <Button role="menuitem" size="sm" variant="ghost" onClick={() => { options.onPhotoAction({ type: 'copy', blockId: block.id }); setMenuOpen(false) }}><Copy className="size-3.5" aria-hidden />复制</Button>
+        <Button role="menuitem" size="sm" variant="ghost" disabled={!editable} onClick={() => { options.onPhotoAction({ type: 'cut', blockId: block.id }); setMenuOpen(false) }}><Scissors className="size-3.5" aria-hidden />剪切</Button>
+        <Button role="menuitem" size="sm" variant="ghost" onClick={() => { options.onPhotoAction({ type: 'clipboard', blockId: block.id }); setMenuOpen(false) }}><Clipboard className="size-3.5" aria-hidden />复制图片</Button>
+        {block.originalBytes && <Button role="menuitem" size="sm" variant="ghost" disabled={!editable} onClick={() => { options.onPhotoAction({ type: 'restore', blockId: block.id }); setMenuOpen(false) }}><RotateCcw className="size-3.5" aria-hidden />恢复原图</Button>}
+        <Button role="menuitem" size="sm" variant="ghost" disabled={!editable || !canPastePhoto}
+          onClick={() => { options.onPhotoAction({ type: 'paste', blockId: block.id }); setMenuOpen(false) }}>
+          <Clipboard className="size-3.5" aria-hidden />在此粘贴
         </Button>
-      )}
+        <Button role="menuitem" size="sm" variant="danger-soft" disabled={!editable} onClick={() => {
+          setDeleteConfirmOpen(true)
+          setMenuOpen(false)
+        }}><Trash2 className="size-3.5" aria-hidden />删除</Button>
+        <label className="flex items-center gap-2 px-2 text-xs text-text-2">显示宽度
+          <input aria-label="照片显示宽度" type="range" min="160" max="2048" step="20"
+            value={displayWidth}
+            onPointerDown={() => { sizingRef.current = true; setWidthEditing(true); widthAtStartRef.current = storedWidth }}
+            onFocus={() => { sizingRef.current = true; setWidthEditing(true); widthAtStartRef.current = storedWidth }}
+            onChange={(event) => setDisplayWidth(Number(event.target.value))}
+            onPointerUp={commitDisplayWidth}
+            onPointerCancel={() => { sizingRef.current = false; setWidthEditing(false); setDisplayWidth(widthAtStartRef.current ?? 640) }}
+            onKeyUp={commitDisplayWidth}
+            onBlur={commitDisplayWidth}
+            disabled={!editable} />
+        </label>
+        <Button role="menuitem" size="sm" variant="ghost" onClick={() => setMenuOpen(false)}>完成</Button>
+      </div>}
     </div>
+    {largeViewOpen && <div
+      role="dialog" aria-modal="true" aria-label="照片大图"
+      className="fixed inset-0 z-[100] grid place-items-center bg-black/90 p-4"
+      onClick={() => setLargeViewOpen(false)}
+      onKeyDown={(event) => { if (event.key === 'Escape') setLargeViewOpen(false) }}
+    >
+      <Button className="absolute right-4 top-4" size="sm" variant="secondary" onClick={() => setLargeViewOpen(false)}>关闭</Button>
+      <img src={imageUrl || EMPTY_MATERIAL_PREVIEW} alt="照片大图" className="max-h-[90vh] max-w-[95vw] touch-pan-x touch-pan-y object-contain" onClick={(event) => event.stopPropagation()} />
+    </div>}
+    {block.kind === 'photo' && deleteConfirmOpen && <div
+      role="alertdialog"
+      aria-modal="true"
+      aria-label="确认删除正文照片"
+      className="fixed inset-0 z-[120] grid place-items-center bg-black/45 p-4"
+      onClick={() => setDeleteConfirmOpen(false)}
+    >
+      <section
+        className="w-full max-w-sm rounded-card border border-border bg-bg p-4 shadow-card"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2 className="text-sm font-semibold text-text-1">删除正文照片？</h2>
+        <p className="mt-2 text-xs leading-5 text-text-2">照片会从当前正文移除。原始材料仍保留在历史版本中，操作可用撤销恢复。</p>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button size="sm" variant="ghost" onClick={() => setDeleteConfirmOpen(false)}>取消</Button>
+          <Button size="sm" variant="danger-soft" onClick={() => {
+            options.onPhotoAction({ type: 'delete', blockId: block.id })
+            setDeleteConfirmOpen(false)
+          }}>删除照片</Button>
+        </div>
+      </section>
+    </div>}
+    {block.kind === 'ink' && block.recoveryError && <div className="border-t border-warn-border bg-warn-soft px-3 py-2">
+      <p className="text-xs font-medium text-text-1">
+        {block.recoveryStage === 'preview' ? '手写预览图暂不可用，正在显示原稿笔迹' : '手写原稿暂不可编辑'}
+      </p>
+      <p className="mt-1 text-xs text-text-2">{block.recoveryError}</p>
+      <Button size="sm" variant="ghost" className="mt-1" disabled={!editable || retryingInk || !options.canRetryInk()}
+        loading={retryingInk} onClick={() => void retryInk()}>重试恢复原稿</Button>
+    </div>}
+    {block.kind === 'ink' && activeInkEditor && <div className="border-t border-divider p-3">
+      <InkCanvasEditor
+        key={activeInkEditor.sessionId}
+        initialInk={activeInkEditor.ink}
+        disabled={!editable}
+        isSessionActive={() => editable && options.resolveInkEditor(blockId) !== null}
+        onPendingChange={options.onInkPendingChange}
+        onDirty={options.onChange}
+        onCancel={() => options.onCancelInk(block.id)}
+        onSave={(ink, bytes) => options.onSaveInk(block.id, ink, bytes)}
+      />
+    </div>}
+    {block.kind === 'photo' && photoEditOpen && <PhotoImageEditor
+      bytes={block.bytes}
+      mimeType={block.mimeType}
+      onCancel={() => setPhotoEditOpen(false)}
+      onSave={(bytes, mimeType) => {
+        options.onPhotoAction({ type: 'edit', blockId: block.id, bytes, mimeType })
+        setPhotoEditOpen(false)
+      }}
+    />}
     {search?.status === 'found' && search.excerpt && (
       <div data-search-material-excerpt className="border-t border-divider bg-primary/5 px-3 py-2">
         <p className="text-[11px] font-medium text-text-2">
@@ -339,6 +564,14 @@ function MaterialNodeView({ node, extension, editor, deleteNode, updateAttribute
       </div>
     )}
   </NodeViewWrapper>
+}
+
+function safeInkPreview(value: Record<string, unknown>): InkDocument | null {
+  try {
+    return parseInkDocument(value)
+  } catch {
+    return null
+  }
 }
 
 function useObjectUrl(block: MaterialDraftBlock | undefined) {
@@ -369,13 +602,17 @@ export const ContinuousMaterialEditor = forwardRef<
   onContentStateChange,
   onInkEditorChange,
   onInkPendingChange,
+  onRetryInk,
   onBlocksChange,
   recordings = [],
   onError,
   searchHitBlockId = null,
   searchMaterial = null,
 }: ContinuousMaterialEditorProps, ref) {
-  const blocksByIdRef = useRef(new Map(initialBlocks.map((block) => [block.id, block])))
+  const snapshotsByRevisionRef = useRef(new Map(initialBlocks.map((block) => [
+    materialSnapshotKey(block.id, 'initial'),
+    block,
+  ])))
   const recordingsRef = useRef(recordings)
   const originalIdsRef = useRef(new Set(initialBlocks.map((block) => block.id)))
   const sourceByIdRef = useRef(new Map(initialBlocks.flatMap((block) =>
@@ -389,14 +626,22 @@ export const ContinuousMaterialEditor = forwardRef<
   const sessionActiveRef = useRef(isSessionActive)
   const dirtyCallbackRef = useRef(onDirty)
   const errorCallbackRef = useRef(onError)
+  const retryInkCallbackRef = useRef(onRetryInk)
+  const inkPendingCallbackRef = useRef(onInkPendingChange)
   const contentStateCallbackRef = useRef(onContentStateChange)
   const inkEditorChangeRef = useRef(onInkEditorChange)
   const blocksChangeRef = useRef(onBlocksChange)
   const materialSearchRef = useRef<MaterialSearchDecoration | null>(searchMaterial)
   const materialSearchListenersRef = useRef(new Set<() => void>())
   const lastSelectionRef = useRef<EditorSelectionPoint>({ from: 1, to: 1 })
-  const mountedRef = useRef(false)
+  const pendingPhotoInsertionsRef = useRef(new Map<string, PendingPhotoInsertion>())
+  const editorRef = useRef<Editor | null>(null)
+  const copiedPhotoRef = useRef<Extract<MaterialDraftBlock, { kind: 'photo' }> | null>(null)
+  const hasCopiedPhotoRef = useRef(false)
+  const inkEditorRef = useRef<ActiveInkEditor | null>(null)
+  const inkEditorListenersRef = useRef(new Set<() => void>())
   const [inkEditor, setInkEditor] = useState<ActiveInkEditor | null>(null)
+  const [hasCopiedPhoto, setHasCopiedPhoto] = useState(false)
   const [preview, setPreview] = useState<string | null>(null)
   const [compatibilityMarkdown, setCompatibilityMarkdown] = useState(() =>
     initialBlocks
@@ -404,12 +649,19 @@ export const ContinuousMaterialEditor = forwardRef<
       .map((block) => ({ id: block.id, text: block.text })))
   const bodyEditable = editable && inkEditor === null
 
-  useLayoutEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
+  function setActiveInkEditor(next: ActiveInkEditor | null) {
+    inkEditorRef.current = next
+    setInkEditor(next)
+    inkEditorListenersRef.current.forEach((listener) => listener())
+  }
+
+  function rememberBlock(block: MaterialDraftBlock, contentRevision = 'initial') {
+    snapshotsByRevisionRef.current.set(materialSnapshotKey(block.id, contentRevision), block)
+  }
+
+  const resolveBlock = useCallback((blockId: string, contentRevision: string) =>
+    snapshotsByRevisionRef.current.get(materialSnapshotKey(blockId, contentRevision)), [])
+
   useEffect(() => {
     editableRef.current = editable
   }, [editable])
@@ -420,10 +672,12 @@ export const ContinuousMaterialEditor = forwardRef<
     sessionActiveRef.current = isSessionActive
     dirtyCallbackRef.current = onDirty
     errorCallbackRef.current = onError
+    retryInkCallbackRef.current = onRetryInk
+    inkPendingCallbackRef.current = onInkPendingChange
     contentStateCallbackRef.current = onContentStateChange
     inkEditorChangeRef.current = onInkEditorChange
     blocksChangeRef.current = onBlocksChange
-  }, [isSessionActive, onDirty, onError, onContentStateChange, onInkEditorChange, onBlocksChange])
+  }, [isSessionActive, onDirty, onError, onContentStateChange, onInkEditorChange, onInkPendingChange, onRetryInk, onBlocksChange])
   useEffect(() => {
     recordingsRef.current = recordings
   }, [recordings])
@@ -440,7 +694,7 @@ export const ContinuousMaterialEditor = forwardRef<
     try {
       const nextBlocks = serializeMaterialBlocks(
         source,
-        (blockId) => blocksByIdRef.current.get(blockId),
+        (blockId, contentRevision) => resolveBlock(blockId, contentRevision),
         originalMarkdownRef.current,
         initialContentRef.current,
         originalIdsRef.current,
@@ -454,17 +708,23 @@ export const ContinuousMaterialEditor = forwardRef<
         String(failure instanceof Error ? failure.message : '正文序列化失败') + '。当前草稿仍保留在编辑器中。',
       )
     }
-  }, [])
+  }, [resolveBlock])
 
   const editor = useEditor({
     extensions: [
       StarterKit.configure({ document: false, trailingNode: false }),
       NoteDocument,
       Image.configure({ inline: false, allowBase64: false }),
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Table.configure({ resizable: false, renderWrapper: true }),
+      TableRow,
+      TableHeader,
+      TableCell,
       Markdown.configure({ html: true, linkify: false, breaks: false }),
       MarkdownBlock,
       MaterialNode.configure({
-        resolveBlock: (blockId: string) => blocksByIdRef.current.get(blockId),
+        resolveBlock: (blockId: string, contentRevision: string) => resolveBlock(blockId, contentRevision),
         resolveRecording: (recordingId: string) => recordingsRef.current.find((recording) =>
           recordingIdOf(recording) === recordingId),
         resolveMaterialSearch: (blockId: string) =>
@@ -478,21 +738,108 @@ export const ContinuousMaterialEditor = forwardRef<
           materialSearchListenersRef.current.add(listener)
           return () => materialSearchListenersRef.current.delete(listener)
         },
+        resolveInkEditor: (blockId: string) => inkEditorRef.current?.blockId === blockId
+          ? inkEditorRef.current
+          : null,
+        subscribeInkEditor: (listener: () => void) => {
+          inkEditorListenersRef.current.add(listener)
+          return () => inkEditorListenersRef.current.delete(listener)
+        },
+        isEditorEditable: () => editableRef.current,
+        hasCopiedPhoto: () => hasCopiedPhotoRef.current,
+        canRetryInk: () => Boolean(retryInkCallbackRef.current),
         showTechnicalDetails: () => showTechnicalDetailsRef.current,
+        onError: (message: string) => errorCallbackRef.current(message),
         onChange: () => dirtyCallbackRef.current(),
-        onEditInk: (blockId: string, revision: () => void) => {
-          const block = blocksByIdRef.current.get(blockId)
+        onPhotoAction: (action: PhotoAction) => {
+          const activeEditor = editorRef.current
+          if (!activeEditor) return
+          const contentRevision = materialNodeRevision(activeEditor, action.blockId)
+          const block = contentRevision ? resolveBlock(action.blockId, contentRevision) : undefined
+          if (!activeEditor || !block || block.kind !== 'photo') return
+          if (action.type === 'copy' || action.type === 'cut') {
+            copiedPhotoRef.current = clonePhotoForNewBlock(block)
+            hasCopiedPhotoRef.current = true
+            setHasCopiedPhoto(true)
+            if (action.type === 'cut' && editableRef.current) {
+              deleteMaterialNode(activeEditor, action.blockId)
+            }
+            return
+          }
+          if (action.type === 'paste') {
+            const copied = copiedPhotoRef.current
+            if (!copied || !editableRef.current) return
+            const next = clonePhotoForNewBlock(copied)
+            rememberBlock(next)
+            const targetPosition = materialNodePosition(activeEditor, action.blockId)
+            const targetNode = targetPosition < 0 ? null : activeEditor.state.doc.nodeAt(targetPosition)
+            insertMaterialBlocks(activeEditor, [next], targetPosition < 0
+              ? lastSelectionRef.current.from
+              : targetPosition + (targetNode?.nodeSize ?? 0))
+            return
+          }
+          if (action.type === 'clipboard') {
+            void copyPhotoToSystemClipboard(block.bytes, block.mimeType).catch((failure: unknown) => {
+              errorCallbackRef.current(`图片剪贴板不可用：${failure instanceof Error ? failure.message : '浏览器未授权'}`)
+            })
+            return
+          }
+          if (action.type === 'resize') {
+            if (editableRef.current) {
+              updateMaterialNodeAttributes(activeEditor, action.blockId, { displayWidth: action.width })
+            }
+            return
+          }
+          if (action.type === 'delete') {
+            if (!editableRef.current) return
+            deleteMaterialNode(activeEditor, action.blockId)
+            return
+          }
+          if (action.type === 'edit') {
+            if (!editableRef.current) return
+            const next = derivePhoto(block, action.bytes, action.mimeType)
+            const nextRevision = createMaterialId()
+            rememberBlock(next, nextRevision)
+            updateMaterialNodeAttributes(activeEditor, action.blockId, { contentRevision: nextRevision })
+            return
+          }
+          if (action.type === 'restore') {
+            if (!editableRef.current || !block.originalBytes || !block.originalAssetId || !block.originalMimeType) return
+            const restored = restoreOriginalPhoto(block)
+            const nextRevision = createMaterialId()
+            rememberBlock(restored, nextRevision)
+            updateMaterialNodeAttributes(activeEditor, action.blockId, { contentRevision: nextRevision })
+          }
+        },
+        onEditInk: (blockId: string) => {
+          const activeEditor = editorRef.current
+          const contentRevision = activeEditor ? materialNodeRevision(activeEditor, blockId) : undefined
+          const block = contentRevision ? resolveBlock(blockId, contentRevision) : undefined
           if (!block || block.kind !== 'ink' || !editableRef.current) return
-          const insertionPoint = Math.max(1, lastSelectionRef.current.from)
-          setInkEditor({
+          setActiveInkEditor({
             blockId,
             ink: block.ink,
             sessionId: createMaterialId(),
             isNew: false,
-            insertionPoint,
-            revision,
+            insertionPoint: 0,
+            contentRevision,
           })
         },
+        onSaveInk: saveInkInNode,
+        onCancelInk: cancelInkEditor,
+        onRetryInk: async (blockId: string) => {
+          const activeEditor = editorRef.current
+          const startingRevision = activeEditor ? materialNodeRevision(activeEditor, blockId) : undefined
+          if (!activeEditor || startingRevision === undefined) return undefined
+          const recovered = await retryInkCallbackRef.current?.(blockId)
+          if (!recovered || activeEditor.isDestroyed || editorRef.current !== activeEditor ||
+              materialNodeRevision(activeEditor, blockId) !== startingRevision) return undefined
+          const nextRevision = createMaterialId()
+          rememberBlock(recovered, nextRevision)
+          updateMaterialNodeAttributes(activeEditor, blockId, { contentRevision: nextRevision }, { addToHistory: false })
+          return recovered
+        },
+        onInkPendingChange: (pending: boolean) => inkPendingCallbackRef.current(pending),
       }),
     ],
     content: '',
@@ -506,6 +853,9 @@ export const ContinuousMaterialEditor = forwardRef<
           '[&_h2]:mt-5 [&_h2]:mb-2 [&_h2]:text-xl [&_h2]:leading-8 [&_h2]:font-semibold',
           '[&_h3]:mt-4 [&_h3]:mb-2 [&_h3]:text-lg [&_h3]:font-semibold',
           '[&_p]:my-3 [&_ul]:my-3 [&_ul]:list-disc [&_ul]:pl-6 [&_ol]:my-3 [&_ol]:list-decimal [&_ol]:pl-6',
+          '[&_ul[data-type=taskList]]:list-none [&_ul[data-type=taskList]]:pl-0 [&_ul[data-type=taskList]_li]:my-1',
+          '[&_table]:w-full [&_table]:border-collapse [&_th]:border [&_th]:border-border [&_th]:bg-surface-2 [&_th]:px-2 [&_th]:py-1 [&_td]:border [&_td]:border-border [&_td]:px-2 [&_td]:py-1',
+          '[&_.tableWrapper]:my-4 [&_.tableWrapper]:max-w-full [&_.tableWrapper]:overflow-x-auto',
           '[&_blockquote]:my-4 [&_blockquote]:border-l-2 [&_blockquote]:border-primary [&_blockquote]:pl-4 [&_blockquote]:text-text-2',
           '[&_pre]:my-4 [&_pre]:overflow-x-auto [&_pre]:rounded-ctl [&_pre]:bg-surface-2 [&_pre]:p-3 [&_pre]:text-xs',
           '[&_code]:rounded [&_code]:bg-surface-2 [&_code]:px-1 [&_code]:text-xs',
@@ -525,13 +875,22 @@ export const ContinuousMaterialEditor = forwardRef<
       created.options.content = buildMaterialDocument(created, initialDocument).toJSON()
     },
     onCreate: ({ editor: created }) => {
+      editorRef.current = created
       initialContentRef.current = snapshotMarkdownBlocks(created)
       lastSelectionRef.current = selectionPoint(created)
       contentStateCallbackRef.current(documentHasContent(created))
       publishBlocks(created)
     },
-    onUpdate: ({ editor: updated }) => {
-      dirtyCallbackRef.current()
+    onTransaction: ({ transaction }) => {
+      if (!transaction.docChanged || pendingPhotoInsertionsRef.current.size === 0) return
+      pendingPhotoInsertionsRef.current.forEach((anchor) => {
+        const mapped = transaction.mapping.mapResult(anchor.position, 1)
+        anchor.position = mapped.pos
+        anchor.deleted ||= mapped.deleted
+      })
+    },
+    onUpdate: ({ editor: updated, transaction }) => {
+      if (transaction.getMeta('addToHistory') !== false) dirtyCallbackRef.current()
       contentStateCallbackRef.current(documentHasContent(updated))
       lastSelectionRef.current = selectionPoint(updated)
       publishBlocks(updated)
@@ -550,13 +909,13 @@ export const ContinuousMaterialEditor = forwardRef<
     if (!editor) return initialBlocks
     return serializeMaterialBlocks(
       editor,
-      (blockId) => blocksByIdRef.current.get(blockId),
+      (blockId, contentRevision) => resolveBlock(blockId, contentRevision),
       originalMarkdownRef.current,
       initialContentRef.current,
       originalIdsRef.current,
       sourceByIdRef.current,
     )
-  }, [editor, initialBlocks])
+  }, [editor, initialBlocks, resolveBlock])
 
   useImperativeHandle(ref, () => ({
     getBlocks,
@@ -578,29 +937,50 @@ export const ContinuousMaterialEditor = forwardRef<
 
   async function addPhotos(files: FileList | null) {
     if (!files?.length || !editable || !editor) return
-    const insertionPoint = restoreInsertionPoint()
+    const activeEditor = editor
+    const anchorId = createMaterialId()
+    pendingPhotoInsertionsRef.current.set(anchorId, {
+      position: restoreInsertionPoint(),
+      deleted: false,
+    })
     const accepted: MaterialDraftBlock[] = []
-    for (const file of [...files]) {
-      if (!PHOTO_MIMES.has(file.type)) {
-        errorCallbackRef.current('Web 材料当前只接受 JPEG/PNG/WebP 照片。')
-        continue
+    try {
+      for (const file of [...files]) {
+        if (!PHOTO_MIMES.has(file.type)) {
+          errorCallbackRef.current('Web 材料当前只接受 JPEG/PNG/WebP 照片。')
+          continue
+        }
+        if (file.size > MAX_PHOTO_BYTES) {
+          errorCallbackRef.current(`照片 ${file.name} 超过 32 MiB，未加入材料。`)
+          continue
+        }
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          if (!sessionActiveRef.current() || activeEditor.isDestroyed || editorRef.current !== activeEditor) return
+          accepted.push({
+            kind: 'photo',
+            id: createMaterialId(),
+            assetId: createMaterialId(),
+            mimeType: file.type as SupportedPhotoMime,
+            bytes,
+          })
+        } catch (failure) {
+          if (!sessionActiveRef.current() || activeEditor.isDestroyed || editorRef.current !== activeEditor) return
+          errorCallbackRef.current(`读取照片 ${file.name} 失败：${failure instanceof Error ? failure.message : '文件暂不可用'}。`)
+        }
       }
-      if (file.size > MAX_PHOTO_BYTES) {
-        errorCallbackRef.current(`照片 ${file.name} 超过 32 MiB，未加入材料。`)
-        continue
+      if (!accepted.length || !sessionActiveRef.current() || activeEditor.isDestroyed ||
+          editorRef.current !== activeEditor || !editableRef.current) return
+      const anchor = pendingPhotoInsertionsRef.current.get(anchorId)
+      if (!anchor || anchor.deleted) {
+        errorCallbackRef.current('照片读取期间，原插入位置已被删除。请重新选择照片并确认插入位置。')
+        return
       }
-      accepted.push({
-        kind: 'photo',
-        id: createMaterialId(),
-        assetId: createMaterialId(),
-        mimeType: file.type as SupportedPhotoMime,
-        bytes: new Uint8Array(await file.arrayBuffer()),
-      })
-      if (!sessionActiveRef.current()) return
+      for (const block of accepted) rememberBlock(block)
+      insertMaterialBlocks(activeEditor, accepted, anchor.position)
+    } finally {
+      pendingPhotoInsertionsRef.current.delete(anchorId)
     }
-    if (!accepted.length) return
-    for (const block of accepted) blocksByIdRef.current.set(block.id, block)
-    insertMaterialBlocks(editor, accepted, insertionPoint)
   }
 
   function addAudio(recordingId: string) {
@@ -611,44 +991,76 @@ export const ContinuousMaterialEditor = forwardRef<
       return
     }
     const block: MaterialDraftBlock = { kind: 'audio', id: createMaterialId(), recordingId }
-    blocksByIdRef.current.set(block.id, block)
+    rememberBlock(block)
     insertMaterialBlocks(editor, [block], restoreInsertionPoint())
   }
 
   function openNewInkEditor() {
     if (!editable || !editor) return
     const insertionPoint = restoreInsertionPoint()
-    setInkEditor({
-      blockId: createMaterialId(),
+    const blockId = createMaterialId()
+    const contentRevision = createMaterialId()
+    const placeholder: MaterialDraftBlock = {
+      id: blockId,
+      kind: 'ink',
       ink: { width: 320, height: 240, strokes: [] },
+      bytes: new Uint8Array(),
+    }
+    rememberBlock(placeholder, contentRevision)
+    const active: ActiveInkEditor = {
+      blockId,
       sessionId: createMaterialId(),
       isNew: true,
       insertionPoint,
+      contentRevision,
+    }
+    active.rollbackDraftInsertion = insertMaterialBlocks(editor, [placeholder], insertionPoint, {
+      draftOnly: true,
+      contentRevision,
     })
+    setActiveInkEditor(active)
   }
 
-  function saveInk(ink: Record<string, unknown>, bytes: Uint8Array) {
-    if (!editor || !inkEditor) return
+  function pasteCopiedPhoto() {
+    const copied = copiedPhotoRef.current
+    if (!editor || !copied || !bodyEditable) return
+    const next = clonePhotoForNewBlock(copied)
+    rememberBlock(next)
+    insertMaterialBlocks(editor, [next], restoreInsertionPoint())
+  }
+
+  function saveInkInNode(blockId: string, ink: Record<string, unknown>, bytes: Uint8Array) {
+    const active = inkEditorRef.current
+    const activeEditor = editorRef.current
+    if (!activeEditor || active?.blockId !== blockId) return
     if (!sessionActiveRef.current()) {
-      setInkEditor(null)
+      cancelInkEditor(blockId)
       return
     }
-    const previous = blocksByIdRef.current.get(inkEditor.blockId)
+    const previous = resolveBlock(blockId, active.contentRevision)
+    const nextRevision = createMaterialId()
     const next: MaterialDraftBlock = {
-      id: inkEditor.blockId,
+      id: blockId,
       kind: 'ink',
       ink,
       bytes,
-      ...(previous?.source ? { source: previous.source } : {}),
+      ...(previous?.kind === 'ink' && previous.source ? { source: previous.source } : {}),
     }
-    blocksByIdRef.current.set(next.id, next)
-    if (inkEditor.isNew) {
-      insertMaterialBlocks(editor, [next], inkEditor.insertionPoint)
+    rememberBlock(next, nextRevision)
+    if (active.isNew) {
+      active.rollbackDraftInsertion?.()
+      insertMaterialBlocks(activeEditor, [next], active.insertionPoint, { contentRevision: nextRevision })
     } else {
-      inkEditor.revision?.()
-      dirtyCallbackRef.current()
+      updateMaterialNodeAttributes(activeEditor, blockId, { contentRevision: nextRevision, draftOnly: false })
     }
-    setInkEditor(null)
+    setActiveInkEditor(null)
+  }
+
+  function cancelInkEditor(blockId: string) {
+    const active = inkEditorRef.current
+    if (!active || active.blockId !== blockId) return
+    if (active.isNew) active.rollbackDraftInsertion?.()
+    setActiveInkEditor(null)
   }
 
   function togglePreview() {
@@ -678,17 +1090,42 @@ export const ContinuousMaterialEditor = forwardRef<
       <Button size="sm" variant="ghost" aria-label="斜体" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleItalic().run()}>
         <Italic className="size-4" aria-hidden />
       </Button>
-      <Button size="sm" variant="ghost" aria-label="二级标题" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}>
+      <label className={toolbarSelectClass(bodyEditable)}>
         <Heading2 className="size-4" aria-hidden />
-      </Button>
+        <select aria-label="标题层级" defaultValue="" disabled={!bodyEditable} onChange={(event) => {
+          const value = event.currentTarget.value
+          const chain = editor?.chain().focus()
+          if (value === 'paragraph') chain?.setParagraph().run()
+          else if (value) chain?.toggleHeading({ level: Number(value) as 1 | 2 | 3 | 4 | 5 | 6 }).run()
+          event.currentTarget.value = ''
+        }}>
+          <option value="">标题层级</option>
+          <option value="paragraph">正文</option>
+          <option value="1">一级标题</option>
+          <option value="2">二级标题</option>
+          <option value="3">三级标题</option>
+          <option value="4">四级标题</option>
+          <option value="5">五级标题</option>
+          <option value="6">六级标题</option>
+        </select>
+      </label>
       <Button size="sm" variant="ghost" aria-label="无序列表" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleBulletList().run()}>
         <List className="size-4" aria-hidden />
       </Button>
       <Button size="sm" variant="ghost" aria-label="有序列表" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleOrderedList().run()}>
         <ListOrdered className="size-4" aria-hidden />
       </Button>
+      <Button size="sm" variant="ghost" aria-label="待办列表" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleTaskList().run()}>
+        <ListTodo className="size-4" aria-hidden />
+      </Button>
       <Button size="sm" variant="ghost" aria-label="引用" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleBlockquote().run()}>
         <Quote className="size-4" aria-hidden />
+      </Button>
+      <Button size="sm" variant="ghost" aria-label="代码块" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleCodeBlock().run()}>
+        <Code2 className="size-4" aria-hidden />
+      </Button>
+      <Button size="sm" variant="ghost" aria-label="插入表格" disabled={!bodyEditable} onClick={() => editor?.chain().focus().insertTable({ rows: 2, cols: 2, withHeaderRow: true }).run()}>
+        <Table2 className="size-4" aria-hidden />
       </Button>
       <Button size="sm" variant="ghost" aria-label="撤销" disabled={!bodyEditable || !editor?.can().undo()} onClick={() => editor?.chain().focus().undo().run()}>
         <Undo2 className="size-4" aria-hidden />
@@ -715,6 +1152,8 @@ export const ContinuousMaterialEditor = forwardRef<
           }}
         />
       </label>
+      <Button size="sm" variant="ghost" disabled={!bodyEditable || !hasCopiedPhoto}
+        onClick={pasteCopiedPhoto}><Clipboard className="size-4" aria-hidden />粘贴照片</Button>
       <label className={toolbarSelectClass(bodyEditable)}>
         <Mic className="size-4" aria-hidden />录音
         <select
@@ -756,26 +1195,6 @@ export const ContinuousMaterialEditor = forwardRef<
       </Button>
       <span className="hidden text-[11px] text-text-4 sm:inline">唯一编辑上下文</span>
     </div>
-
-    {inkEditor && <Card className="space-y-3 border-primary/40 p-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <div>
-          <h3 className="text-sm font-semibold text-text-1">{inkEditor.isNew ? '插入手写卡片' : '继续编辑手写原稿'}</h3>
-          <p className="mt-1 text-xs text-text-3">保存后卡片会留在当前光标位置；前后正文继续在同一正文上下文中编辑。</p>
-        </div>
-        <StatusBadge className="ml-auto" tone="info" dot={false}>原稿与预览成套保存</StatusBadge>
-      </div>
-      <InkCanvasEditor
-        key={inkEditor.sessionId}
-        initialInk={inkEditor.ink}
-        disabled={!editable}
-        isSessionActive={() => editableRef.current && sessionActiveRef.current() && inkEditor !== null}
-        onPendingChange={onInkPendingChange}
-        onDirty={() => dirtyCallbackRef.current()}
-        onCancel={() => setInkEditor(null)}
-        onSave={saveInk}
-      />
-    </Card>}
 
     <div className={cn('rounded-ctl border border-border bg-bg px-4 py-3', !editable && 'bg-surface/60')}>
       <div className="sr-only">
@@ -826,6 +1245,9 @@ export function buildMaterialDocument(editor: Editor, blocks: MaterialDraftBlock
     ordered.push(schema.nodes.nativeNoteMaterial.create({
       blockId: block.id,
       kind: block.kind,
+      ...(block.kind === 'photo' && block.displayWidth !== undefined
+        ? { displayWidth: block.displayWidth }
+        : {}),
     }))
   }
   if (!ordered.length) {
@@ -856,7 +1278,7 @@ export function projectMaterialMarkdown(blocks: MaterialDraftBlock[]): string {
 
 export function serializeMaterialBlocks(
   editor: Editor,
-  resolveBlock: (blockId: string) => MaterialDraftBlock | undefined,
+  resolveBlock: (blockId: string, contentRevision: string) => MaterialDraftBlock | undefined,
   originalMarkdown: Map<string, string>,
   initialContent: Map<string, string>,
   originalIds: Set<string>,
@@ -886,18 +1308,24 @@ export function serializeMaterialBlocks(
       return
     }
     if (node.type.name === MaterialNode.name) {
+      if (node.attrs.draftOnly) return
       const blockId = String(node.attrs.blockId ?? '')
       if (!blockId) throw new Error('正文材料身份缺失，未提交保存')
       if (seen.has(blockId)) throw new Error('正文块标识重复，未提交保存')
       seen.add(blockId)
-      const block = resolveBlock(blockId)
+      const contentRevision = String(node.attrs.contentRevision ?? 'initial')
+      const block = resolveBlock(blockId, contentRevision)
       if (!block || block.kind === 'markdown') {
         throw new Error(`正文材料 ${blockId} 未能从编辑上下文还原，未提交保存`)
       }
       if (String(node.attrs.kind ?? '') !== block.kind) {
         throw new Error(`正文材料 ${blockId} 的类型与编辑上下文不一致，未提交保存`)
       }
-      blocks.push(block)
+      blocks.push(block.kind === 'photo'
+        ? { ...block, ...(typeof node.attrs.displayWidth === 'number'
+          ? { displayWidth: node.attrs.displayWidth }
+          : {}) }
+        : block)
       return
     }
     throw new Error('连续正文包含未归属段落，未提交保存')
@@ -919,14 +1347,20 @@ function snapshotMarkdownBlocks(editor: Editor): Map<string, string> {
   return result
 }
 
+interface InsertMaterialOptions {
+  draftOnly?: boolean
+  contentRevision?: string
+}
+
 function insertMaterialBlocks(
   editor: Editor,
   blocks: MaterialDraftBlock[],
   insertionPoint: number,
-) {
+  options: InsertMaterialOptions = {},
+): (() => void) | undefined {
   const materials = blocks.filter((block): block is Exclude<MaterialDraftBlock, { kind: 'markdown' }> =>
     block.kind !== 'markdown')
-  if (!materials.length) return
+  if (!materials.length) return undefined
 
   const { state } = editor
   const requestPos = Math.min(
@@ -935,7 +1369,15 @@ function insertMaterialBlocks(
   )
   const transaction = state.tr
   const materialNodes = materials.map((block) =>
-    state.schema.nodes.nativeNoteMaterial.create({ blockId: block.id, kind: block.kind }))
+    state.schema.nodes.nativeNoteMaterial.create({
+      blockId: block.id,
+      kind: block.kind,
+      ...(block.kind === 'photo' && block.displayWidth !== undefined
+        ? { displayWidth: block.displayWidth }
+        : {}),
+      ...(options.contentRevision ? { contentRevision: options.contentRevision } : {}),
+      ...(options.draftOnly ? { draftOnly: true } : {}),
+    }))
 
   let insertionPos = requestPos
   let hasRightBlock = false
@@ -992,8 +1434,32 @@ function insertMaterialBlocks(
   }
   selectionPos = Math.min(selectionPos + 2, transaction.doc.content.size)
   transaction.setSelection(TextSelection.near(transaction.doc.resolve(selectionPos), 1))
-  editor.view.dispatch(transaction)
+  let rollback: (() => void) | undefined
+  if (options.draftOnly) {
+    transaction.setMeta('addToHistory', false)
+    const inverseSteps = []
+    let intermediate = state.doc
+    for (const step of transaction.steps) {
+      inverseSteps.unshift(step.invert(intermediate))
+      const applied = step.apply(intermediate)
+      if (applied.failed || !applied.doc) throw new Error('手写草稿位置无法恢复，未创建临时卡片')
+      intermediate = applied.doc
+    }
+    rollback = () => {
+      const current = editor.state
+      const revert = current.tr
+      for (const step of inverseSteps) revert.step(step)
+      revert.setMeta('addToHistory', false)
+      editor.view.dispatch(revert)
+    }
+    editor.view.dispatch(transaction)
+  } else {
+    closeHistory(transaction)
+    editor.view.dispatch(transaction)
+    editor.view.dispatch(closeHistory(editor.state.tr))
+  }
   editor.view.focus()
+  return rollback
 }
 
 function replaceMarkdownBlock(editor: Editor, blockId: string, text: string) {
@@ -1057,6 +1523,130 @@ function sameMaterialSearch(
     left.status === right.status &&
     left.indexLabel === right.indexLabel &&
     left.excerpt === right.excerpt
+}
+
+function materialNodePosition(editor: Editor, blockId: string): number {
+  let result = -1
+  editor.state.doc.forEach((node, offset) => {
+    if (node.type.name === MaterialNode.name && String(node.attrs.blockId ?? '') === blockId) {
+      result = offset
+    }
+  })
+  return result
+}
+
+function deleteMaterialNode(editor: Editor, blockId: string) {
+  const position = materialNodePosition(editor, blockId)
+  const node = position >= 0 ? editor.state.doc.nodeAt(position) : null
+  if (node) {
+    const transaction = closeHistory(editor.state.tr.delete(position, position + node.nodeSize))
+    editor.view.dispatch(transaction)
+    editor.view.dispatch(closeHistory(editor.state.tr))
+  }
+}
+
+async function copyPhotoToSystemClipboard(bytes: Uint8Array, mimeType: SupportedPhotoMime) {
+  if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+    throw new Error('当前浏览器不支持图片剪贴板写入')
+  }
+  let blob = new Blob([bytes as BlobPart], { type: mimeType })
+  if (mimeType !== 'image/png') {
+    const bitmap = await createImageBitmap(blob)
+    try {
+      const canvas = document.createElement('canvas')
+      canvas.width = bitmap.width
+      canvas.height = bitmap.height
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('浏览器无法准备剪贴板图片')
+      context.drawImage(bitmap, 0, 0)
+      blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob((result) => result ? resolve(result) : reject(new Error('剪贴板图片转换失败')), 'image/png')
+      })
+    } finally {
+      bitmap.close()
+    }
+  }
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+}
+
+function materialSnapshotKey(blockId: string, contentRevision: string) {
+  return `${blockId}:${contentRevision}`
+}
+
+function materialNodeRevision(editor: Editor, blockId: string): string | undefined {
+  const position = materialNodePosition(editor, blockId)
+  const node = position < 0 ? null : editor.state.doc.nodeAt(position)
+  return node?.type.name === MaterialNode.name
+    ? String(node.attrs.contentRevision ?? 'initial')
+    : undefined
+}
+
+function updateMaterialNodeAttributes(
+  editor: Editor,
+  blockId: string,
+  updates: Record<string, unknown>,
+  options: { addToHistory?: boolean } = {},
+) {
+  const position = materialNodePosition(editor, blockId)
+  const node = position < 0 ? null : editor.state.doc.nodeAt(position)
+  if (!node || node.type.name !== MaterialNode.name) return
+  let transaction = editor.state.tr.setNodeMarkup(position, undefined, {
+    ...node.attrs,
+    ...updates,
+  })
+  if (options.addToHistory === false) transaction = transaction.setMeta('addToHistory', false)
+  else transaction = closeHistory(transaction)
+  editor.view.dispatch(transaction)
+  if (options.addToHistory !== false) editor.view.dispatch(closeHistory(editor.state.tr))
+}
+
+function clonePhotoForNewBlock(
+  block: Extract<MaterialDraftBlock, { kind: 'photo' }>,
+): Extract<MaterialDraftBlock, { kind: 'photo' }> {
+  return {
+    ...block,
+    id: createMaterialId(),
+    bytes: block.bytes.slice(),
+    ...(block.originalBytes ? { originalBytes: block.originalBytes.slice() } : {}),
+  }
+}
+
+function derivePhoto(
+  block: Extract<MaterialDraftBlock, { kind: 'photo' }>,
+  bytes: Uint8Array,
+  mimeType: SupportedPhotoMime,
+): Extract<MaterialDraftBlock, { kind: 'photo' }> {
+  const { sha256: _sha256, fileIndex: _fileIndex, ...current } = block as
+    Extract<MaterialDraftBlock, { kind: 'photo' }> & { sha256?: string; fileIndex?: number }
+  const original = block.originalBytes && block.originalAssetId && block.originalMimeType
+    ? {}
+    : {
+      originalAssetId: block.assetId,
+      originalMimeType: block.mimeType,
+      originalBytes: block.bytes.slice(),
+      ...('sha256' in block ? { originalSha256: block.sha256 } : {}),
+    }
+  return {
+    ...current,
+    assetId: createMaterialId(),
+    mimeType,
+    bytes: bytes.slice(),
+    ...original,
+  }
+}
+
+function restoreOriginalPhoto(
+  block: Extract<MaterialDraftBlock, { kind: 'photo' }>,
+): Extract<MaterialDraftBlock, { kind: 'photo' }> {
+  if (!block.originalAssetId || !block.originalMimeType || !block.originalBytes) return block
+  const { sha256: _sha256, fileIndex: _fileIndex, ...current } = block as
+    Extract<MaterialDraftBlock, { kind: 'photo' }> & { sha256?: string; fileIndex?: number }
+  return {
+    ...current,
+    assetId: block.originalAssetId,
+    mimeType: block.originalMimeType,
+    bytes: block.originalBytes.slice(),
+  }
 }
 
 function findMarkdownContainerDepth(resolved: ReturnType<Editor['state']['doc']['resolve']>): number | null {

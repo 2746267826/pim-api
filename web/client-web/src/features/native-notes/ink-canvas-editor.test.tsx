@@ -10,6 +10,7 @@ const RED = '#b8373c'
 const BLUE = '#245fba'
 const GREEN = '#216e4e'
 const PREFERENCE_KEY = 'pim.inkBrushPreference'
+const FINGER_WRITING_KEY = 'pim.inkFingerWritingPreference'
 const STROKE_1 = '11111111-1111-4111-8111-111111111111'
 const STROKE_2 = '22222222-2222-4222-8222-222222222222'
 
@@ -174,6 +175,7 @@ describe('InkCanvasEditor', () => {
 
   it('offers floating ink/red/blue/green and thin/medium/thick brushes and remembers the device choice', async () => {
     stubPngCanvas()
+    localStorage.setItem(FINGER_WRITING_KEY, 'true')
     const onSave = vi.fn()
     const initialInk = {
       width: 320,
@@ -195,7 +197,11 @@ describe('InkCanvasEditor', () => {
     expect(screen.getByRole('button', { name: '红' }).getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByRole('button', { name: '粗' }).getAttribute('aria-pressed')).toBe('true')
     expect(dialog).toBeTruthy()
-    expect(JSON.parse(localStorage.getItem(PREFERENCE_KEY) ?? 'null')).toEqual({ color: RED, width: 6 })
+    expect(JSON.parse(localStorage.getItem(PREFERENCE_KEY) ?? 'null')).toEqual({
+      color: RED,
+      width: 6,
+      pressureEnabled: true,
+    })
     await userEvent.click(screen.getByRole('button', { name: '完成设置' }))
 
     drawStroke(screen.getByTestId('ink-canvas'), 21, [
@@ -236,6 +242,123 @@ describe('InkCanvasEditor', () => {
 
     expect(screen.getByRole('button', { name: '墨色' }).getAttribute('aria-pressed')).toBe('true')
     expect(screen.getByRole('button', { name: '中' }).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('persists the pressure toggle and applies it only to new pen strokes', async () => {
+    stubPngCanvas()
+    const onSave = vi.fn()
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={onSave} />)
+    await userEvent.click(screen.getByRole('button', { name: '画笔' }))
+    await userEvent.click(screen.getByRole('button', { name: '笔压 开启' }))
+    expect(JSON.parse(localStorage.getItem(PREFERENCE_KEY) ?? 'null')).toMatchObject({ pressureEnabled: false })
+    await userEvent.click(screen.getByRole('button', { name: '完成设置' }))
+
+    drawStroke(screen.getByTestId('ink-canvas'), 76, [
+      { x: 30, y: 40, pressure: 0.1 },
+      { x: 120, y: 130, pressure: 0.9 },
+    ], 'pen')
+    await clickSave()
+    await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+    const [ink] = onSave.mock.calls[0] as [InkDocument, Uint8Array]
+    expect(ink.strokes[0]).toMatchObject({ pressureEnabled: false, width: 3.4 })
+
+    cleanup()
+    const secondSave = vi.fn()
+    render(<InkCanvasEditor initialInk={ink} onCancel={vi.fn()} onSave={secondSave} />)
+    await userEvent.click(screen.getByRole('button', { name: '画笔' }))
+    expect(screen.getByRole('button', { name: '笔压 关闭' }).getAttribute('aria-pressed')).toBe('false')
+  })
+
+  it('remembers the finger-writing preference and keeps mouse navigation available while it is off', async () => {
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} />)
+    const canvas = screen.getByTestId('ink-canvas')
+
+    fireEvent.pointerDown(canvas, {
+      pointerId: 70, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 100, clientY: 100,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 70, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 80, clientY: 120,
+    })
+    fireEvent.pointerUp(canvas, {
+      pointerId: 70, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0, clientX: 80, clientY: 120,
+    })
+    expect(canvas.getAttribute('viewBox')).toBe('20 -20 320 240')
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(0)
+
+    await userEvent.click(screen.getByRole('button', { name: '画笔' }))
+    expect(screen.getByRole('button', { name: '手指书写 关闭' }).getAttribute('aria-pressed')).toBe('false')
+    await userEvent.click(screen.getByRole('button', { name: '手指书写 关闭' }))
+    expect(localStorage.getItem(FINGER_WRITING_KEY)).toBe('true')
+  })
+
+  it('takes a second finger into pinch navigation and resumes it after pen input', () => {
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} />)
+    const canvas = screen.getByTestId('ink-canvas')
+    fireEvent.pointerDown(canvas, {
+      pointerId: 71, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 100, clientY: 100,
+    })
+    fireEvent.pointerDown(canvas, {
+      pointerId: 72, pointerType: 'touch', isPrimary: false, button: 0, buttons: 1, clientX: 200, clientY: 100,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 72, pointerType: 'touch', isPrimary: false, button: 0, buttons: 1, clientX: 220, clientY: 100,
+    })
+    const pinched = canvas.getAttribute('viewBox')
+    expect(Number(pinched?.split(' ')[2])).toBeLessThan(320)
+
+    const beforePenMove = canvas.getAttribute('viewBox')
+    fireEvent.pointerDown(canvas, {
+      pointerId: 73, pointerType: 'pen', isPrimary: false, button: 0, buttons: 1, clientX: 120, clientY: 120, pressure: 0.5,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 71, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 80, clientY: 100,
+    })
+    expect(canvas.getAttribute('viewBox')).toBe(beforePenMove)
+    fireEvent.pointerMove(canvas, {
+      pointerId: 73, pointerType: 'pen', isPrimary: false, button: 0, buttons: 1, clientX: 150, clientY: 150, pressure: 0.8,
+    })
+    fireEvent.pointerUp(canvas, {
+      pointerId: 73, pointerType: 'pen', isPrimary: false, button: 0, buttons: 0, clientX: 150, clientY: 150, pressure: 0,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 71, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1, clientX: 60, clientY: 100,
+    })
+    expect(canvas.getAttribute('viewBox')).not.toBe(beforePenMove)
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(1)
+    fireEvent.pointerUp(canvas, {
+      pointerId: 71, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0,
+    })
+    fireEvent.pointerUp(canvas, {
+      pointerId: 72, pointerType: 'touch', isPrimary: false, button: 0, buttons: 0,
+    })
+  })
+
+  it('preserves the sampled pen stroke when system input cancels or loses capture', async () => {
+    const onDirty = vi.fn()
+    render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} onDirty={onDirty} />)
+    const canvas = screen.getByTestId('ink-canvas')
+
+    fireEvent.pointerDown(canvas, {
+      pointerId: 74, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 20, clientY: 30, pressure: 0.4,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 74, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 90, clientY: 100, pressure: 0.8,
+    })
+    fireEvent.pointerCancel(canvas, { pointerId: 74, pointerType: 'pen', isPrimary: true, button: 0, buttons: 0 })
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(1)
+    expect(onDirty).toHaveBeenCalledOnce()
+
+    fireEvent.pointerDown(canvas, {
+      pointerId: 75, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 120, clientY: 130, pressure: 0.4,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 75, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 180, clientY: 190, pressure: 0.8,
+    })
+    fireEvent.lostPointerCapture(canvas, { pointerId: 75, pointerType: 'pen', isPrimary: true, button: 0, buttons: 0 })
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(2)
+
+    await userEvent.click(screen.getByRole('button', { name: '撤销最近一笔' }))
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(1)
   })
 
   it('keeps per-stroke styles and identities through theme changes, save-reopen, and PNG rendering', async () => {
@@ -434,6 +557,7 @@ describe('InkCanvasEditor', () => {
 
   it('applies the first partial erase hit on pointer down/up without movement and restores style fields with undo', async () => {
     stubPngCanvas()
+    localStorage.setItem(FINGER_WRITING_KEY, 'true')
     const onSave = vi.fn()
     const initialInk = {
       width: 320,
@@ -503,6 +627,7 @@ describe('InkCanvasEditor', () => {
 
   it('preserves an in-progress erasure on pointer cancel and restores it with one undo', async () => {
     stubPngCanvas()
+    localStorage.setItem(FINGER_WRITING_KEY, 'true')
     const onSave = vi.fn()
     const onPendingChange = vi.fn()
     const initialInk = {

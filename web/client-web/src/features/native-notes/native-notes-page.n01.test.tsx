@@ -4,7 +4,7 @@
  *
  * 只核原生笔记页对既有只读与本地保护语义的消费边界：
  * 1. 笔记库列表来自服务端读回，文件夹过滤与分页状态不靠本地伪造数据冒充已同步；
- * 2. 本地草稿每次进入笔记页都会恢复为未保存状态，列表刷新不覆盖未提交草稿；
+ * 2. 当前页面暂存会作为未提交状态载入，列表刷新不覆盖未提交内容；
  *    无草稿时核页面提示与读回状态一致；
  * 3. 版本面板只读打开，版本历史来自读回值，不在本片新增恢复写入语义；
  * 4. 加载失败时给出可重试的错误状态，不以旧列表冒充本次读回成功。
@@ -23,7 +23,7 @@ import { NativeNotesPage } from './native-notes-page'
 import type { NativeNoteSummary } from './api'
 import type { NoteMaterialVersion } from './material-model'
 import { noteDraftRegistrations } from './note-draft-protection'
-import { listNoteDrafts, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { clearPageNoteDrafts, listNoteDrafts, loadNoteDraft, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
 import { nativeNotesRoutes } from './routes'
 
 const nativeApi = vi.hoisted(() => ({
@@ -232,6 +232,7 @@ const cardIds = () => Array.from(document.querySelectorAll('[data-note-id]'))
 beforeEach(() => {
   vi.resetAllMocks()
   localStorage.clear()
+  clearPageNoteDrafts()
   sessionStorage.clear()
   Object.defineProperties(Element.prototype, {
     hasPointerCapture: { configurable: true, value: () => false },
@@ -454,8 +455,8 @@ describe('AC-N01-01 路由与服务端读回列表', () => {
   })
 })
 
-describe('AC-N01-02 本地草稿保护边界', () => {
-  it('进入笔记页恢复本机草稿为未保存状态，列表刷新不覆盖未提交草稿', async () => {
+describe('AC-N01-02 页面暂存保护边界', () => {
+  it('页面内暂存保持未保存状态，列表刷新不覆盖未提交内容', async () => {
     saveNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
@@ -467,7 +468,7 @@ describe('AC-N01-02 本地草稿保护边界', () => {
     })
 
     page(`/native-notes?note=${noteId}`)
-    expect(await screen.findByText('已恢复本机未提交草稿')).toBeTruthy()
+    expect(await screen.findByText('已载入当前页面暂存内容')).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('本机未提交草稿')
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('草稿正文不应被列表刷新覆盖')
     expect(screen.getAllByText('有未保存更改').length).toBeGreaterThan(0)
@@ -479,11 +480,11 @@ describe('AC-N01-02 本地草稿保护边界', () => {
     // 刷新只重读服务端列表，不应把编辑器里的未提交草稿替换回服务端正文。
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('本机未提交草稿')
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('草稿正文不应被列表刷新覆盖')
-    expect(localStorage.getItem(noteDraftStorageKey({
+    expect(loadNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!)).toContain('本机未提交草稿')
+    })).toMatchObject({ status: 'ok', draft: { title: '本机未提交草稿' } })
     expect(nativeApi.begin).not.toHaveBeenCalled()
   })
 

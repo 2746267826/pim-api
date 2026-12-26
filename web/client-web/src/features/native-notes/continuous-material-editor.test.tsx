@@ -58,10 +58,11 @@ beforeEach(() => {
   installProseMirrorLayoutStubs()
 })
 
-function Harness({ initial = blocks, recordings = [], onDirty = () => undefined }: {
+function Harness({ initial = blocks, recordings = [], onDirty = () => undefined, onError = () => undefined }: {
   initial?: MaterialDraftBlock[]
   recordings?: unknown[]
   onDirty?: () => void
+  onError?: (message: string) => void
 }) {
   const ref = useRef<ContinuousMaterialEditorHandle>(null)
   const [read, setRead] = useState<MaterialDraftBlock[]>([])
@@ -77,7 +78,7 @@ function Harness({ initial = blocks, recordings = [], onDirty = () => undefined 
       onInkEditorChange={() => undefined}
       onInkPendingChange={() => undefined}
       recordings={recordings}
-      onError={() => undefined}
+      onError={onError}
     />
     <button type="button" onClick={() => setRead(ref.current?.getBlocks() ?? [])}>读取正文原稿</button>
     <pre data-testid="read-blocks">{JSON.stringify(read)}</pre>
@@ -172,6 +173,33 @@ describe('continuous native-note material editor', () => {
     const inserted = result.find((block) => block.kind === 'audio')
     expect(inserted).toMatchObject({ kind: 'audio', recordingId })
     expect(result.findIndex((block) => block.id === inserted?.id)).toBeGreaterThan(0)
+  })
+
+  it('maps an asynchronous photo insertion point while the user keeps editing', async () => {
+    let finishRead: ((bytes: ArrayBuffer) => void) | undefined
+    const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9])], 'async.png', { type: 'image/png' })
+    Object.defineProperty(photo, 'arrayBuffer', {
+      value: () => new Promise<ArrayBuffer>((resolve) => { finishRead = resolve }),
+    })
+    render(<Harness />)
+
+    const body = await screen.findByLabelText('笔记正文')
+    body.focus()
+    await userEvent.upload(screen.getByLabelText('添加照片'), photo)
+    await waitFor(() => expect(finishRead).toBeTypeOf('function'))
+
+    body.focus()
+    await userEvent.keyboard('上传期间继续编辑')
+    finishRead?.(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 9]).buffer as ArrayBuffer)
+    await waitFor(() => expect(body.querySelectorAll('[data-pim-material-kind="photo"]')).toHaveLength(2))
+
+    await userEvent.click(screen.getByRole('button', { name: '读取正文原稿' }))
+    await waitFor(() => expect(screen.getByTestId('read-blocks').textContent).not.toBe('[]'))
+    const result = JSON.parse(screen.getByTestId('read-blocks').textContent ?? '[]') as MaterialDraftBlock[]
+    const insertedPhotoIndex = result.findIndex((block) => block.kind === 'photo' && block.id !== photoId)
+    const precedingMarkdown = result.slice(0, insertedPhotoIndex).filter((block) => block.kind === 'markdown').at(-1)
+    expect(insertedPhotoIndex).toBeGreaterThan(0)
+    expect(precedingMarkdown?.kind === 'markdown' ? precedingMarkdown.text : '').toContain('上传期间继续编辑')
   })
 
   it('keeps nested Markdown intact when a material boundary splits a list', async () => {
