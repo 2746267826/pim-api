@@ -45,7 +45,7 @@ public sealed class NoteExportService(
         var selected = sections.Select(key => snapshot.Sections[key].Content!).ToArray();
         var references = NoteExportRenderer.ImageReferences(selected);
         var fileByPath = snapshot.Version.Upload.Files.ToDictionary(file => file.Path, StringComparer.Ordinal);
-        var images = new List<NoteExportImage>(references.Length);
+        var images = new List<NoteExportImage>(references.Count);
         foreach (var path in references)
         {
             if (!IsSafeAssetPath(path) || !fileByPath.TryGetValue(path, out var file) ||

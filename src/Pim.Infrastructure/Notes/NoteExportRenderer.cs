@@ -101,11 +101,11 @@ internal static class NoteExportRenderer
                                         blocks[index + 1] is { ImagePath: null, Text.Length: <= 160 } next &&
                                         next.Kind != BlockKind.Heading)
                                     {
-                                        column.Item().Column(pair =>
+                                        column.Item().ShowEntire().Column(pair =>
                                         {
                                             AddPdfText(pair.Item(), block);
                                             AddPdfText(pair.Item(), next);
-                                        }).ShowEntire();
+                                        });
                                         index++;
                                     }
                                     else

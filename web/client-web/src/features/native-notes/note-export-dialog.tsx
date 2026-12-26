@@ -321,6 +321,7 @@ export function NoteExportDialog({ noteId, defaultSection }: {
               {options.sections.map(item => (
                 <label key={item.section} className={'flex items-start gap-3 rounded-ctl border border-border p-3 ' + (item.available ? 'cursor-pointer' : 'opacity-55')}>
                   <input type="checkbox" className="mt-1 size-4 accent-primary" checked={selected.includes(item.section)}
+                    aria-label={sectionLabels[item.section]}
                     disabled={busy || (!item.available && !selected.includes(item.section))}
                     onChange={() => toggleSection(item.section)} />
                   <span className="min-w-0 flex-1">
