@@ -2681,6 +2681,16 @@ public sealed class NativeNoteMcpRealDbTests
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
 
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
+
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
@@ -2723,6 +2733,16 @@ public sealed class NativeNoteMcpRealDbTests
             DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
 
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
@@ -2779,6 +2799,16 @@ public sealed class NativeNoteMcpRealDbTests
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
 
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
+
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)
             => inner.FailAsync(owner, requestId, state, errorCode, errorMessage, completedAt, ct);
@@ -2834,6 +2864,16 @@ public sealed class NativeNoteMcpRealDbTests
             DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAsync(owner, requestId, responseJson, receiptStatus, revision,
                 message, completedAt, ct);
+
+        public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+            Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+            DateTimeOffset completedAt, CancellationToken ct)
+            => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
+                completedAt, ct);
+
+        public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+            Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+            => inner.PurgeNoteResponsesAsync(owner, noteId, exceptRequestId, now, ct);
 
         public Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
             string errorMessage, DateTimeOffset completedAt, CancellationToken ct)

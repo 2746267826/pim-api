@@ -130,6 +130,17 @@ internal interface INoteMcpOperationLedger
         string receiptStatus, Guid? revision, string message, DateTimeOffset completedAt,
         CancellationToken ct);
 
+    /// <summary>
+    /// Completes a permanent-delete operation without retaining its response, then removes
+    /// every other note-associated response and error while preserving request identities.
+    /// </summary>
+    Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(Guid owner,
+        Guid requestId, Guid noteId, string receiptStatus,
+        DateTimeOffset completedAt, CancellationToken ct);
+
+    Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner, Guid noteId,
+        Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct);
+
     Task<bool> FailAsync(Guid owner, Guid requestId, string state, int errorCode,
         string errorMessage, DateTimeOffset completedAt, CancellationToken ct);
 
@@ -306,6 +317,115 @@ internal sealed class PostgresNoteMcpOperationLedger(
             var after = await CountRetainedResponsesAsync(db, owner, ct);
             await transaction.CommitAsync(ct);
             return new NoteMcpOperationCompletionResult(affected == 1, before, after);
+        });
+    }
+
+    public async Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
+        Guid owner, Guid requestId, Guid noteId, string receiptStatus,
+        DateTimeOffset completedAt, CancellationToken ct)
+    {
+        await using var db = new PimDbContext(options);
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await LockOwnerAsync(db, owner, ct);
+            var before = await CountRetainedResponsesAsync(db, owner, ct);
+
+            await db.NoteMcpOperations
+                .Where(row => row.OwnerId == owner && row.NoteId == noteId &&
+                              row.RequestId != requestId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(row => row.NoteId, Guid.Empty)
+                    .SetProperty(row => row.ResponseJson, (string?)null)
+                    .SetProperty(row => row.ResponsePurgedAt, completedAt)
+                    .SetProperty(row => row.Message, (string?)null)
+                    .SetProperty(row => row.ErrorMessage, (string?)null)
+                    .SetProperty(row => row.Revision, (Guid?)null)
+                    .SetProperty(row => row.State,
+                        row => row.State == NoteMcpOperationStates.Pending
+                            ? NoteMcpOperationStates.Unknown
+                            : row.State)
+                    .SetProperty(row => row.ReceiptStatus,
+                        row => row.State == NoteMcpOperationStates.Pending
+                            ? NoteMcpOperationStates.Unknown
+                            : row.ReceiptStatus)
+                    .SetProperty(row => row.ErrorCode,
+                        row => row.State == NoteMcpOperationStates.Pending
+                            ? 40901
+                            : row.ErrorCode)
+                    .SetProperty(row => row.CompletedAt,
+                        row => row.State == NoteMcpOperationStates.Pending
+                            ? completedAt
+                            : row.CompletedAt), ct);
+
+            var completed = await db.NoteMcpOperations
+                .Where(row => row.OwnerId == owner && row.RequestId == requestId &&
+                              row.NoteId == noteId && row.State == NoteMcpOperationStates.Pending)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(row => row.NoteId, Guid.Empty)
+                    .SetProperty(row => row.State, NoteMcpOperationStates.Completed)
+                    .SetProperty(row => row.ResponseJson, (string?)null)
+                    .SetProperty(row => row.ResponsePurgedAt, completedAt)
+                    .SetProperty(row => row.ReceiptStatus, receiptStatus)
+                    .SetProperty(row => row.Revision, (Guid?)null)
+                    .SetProperty(row => row.Message, (string?)null)
+                    .SetProperty(row => row.ErrorCode, (int?)null)
+                    .SetProperty(row => row.ErrorMessage, (string?)null)
+                    .SetProperty(row => row.CompletedAt, completedAt), ct);
+
+            var after = await CountRetainedResponsesAsync(db, owner, ct);
+            if (after < before)
+                await MarkUsagePublishPendingAsync(db, owner, completedAt, ct);
+            await transaction.CommitAsync(ct);
+            return new NoteMcpOperationCompletionResult(completed == 1, before, after);
+        });
+    }
+
+    public async Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
+        Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
+    {
+        await using var db = new PimDbContext(options);
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await LockOwnerAsync(db, owner, ct);
+            var before = await CountRetainedResponsesAsync(db, owner, ct);
+            var query = db.NoteMcpOperations
+                .Where(row => row.OwnerId == owner && row.NoteId == noteId);
+            if (exceptRequestId is { } currentRequestId)
+                query = query.Where(row => row.RequestId != currentRequestId);
+
+            await query.ExecuteUpdateAsync(setters => setters
+                .SetProperty(row => row.NoteId, Guid.Empty)
+                .SetProperty(row => row.ResponseJson, (string?)null)
+                .SetProperty(row => row.ResponsePurgedAt, now)
+                .SetProperty(row => row.Message, (string?)null)
+                .SetProperty(row => row.ErrorMessage, (string?)null)
+                .SetProperty(row => row.Revision, (Guid?)null)
+                .SetProperty(row => row.State,
+                    row => row.State == NoteMcpOperationStates.Pending
+                        ? NoteMcpOperationStates.Unknown
+                        : row.State)
+                .SetProperty(row => row.ReceiptStatus,
+                    row => row.State == NoteMcpOperationStates.Pending
+                        ? NoteMcpOperationStates.Unknown
+                        : row.ReceiptStatus)
+                .SetProperty(row => row.ErrorCode,
+                    row => row.State == NoteMcpOperationStates.Pending
+                        ? 40901
+                        : row.ErrorCode)
+                .SetProperty(row => row.CompletedAt,
+                    row => row.State == NoteMcpOperationStates.Pending
+                        ? now
+                        : row.CompletedAt), ct);
+
+            var after = await CountRetainedResponsesAsync(db, owner, ct);
+            if (after < before)
+                await MarkUsagePublishPendingAsync(db, owner, now, ct);
+            await transaction.CommitAsync(ct);
+            return new NoteMcpOperationPurgeResult(after, before - after);
         });
     }
 

@@ -243,14 +243,14 @@ public static partial class NoteMcpEndpoints
                     if (snapshot.Revision != request.ExpectedRevision)
                         throw new DomainException(40901, "笔记状态已变化，请重新读取永久删除预览");
                     var purged = await recycle.PurgeAsync(owner, noteId,
-                        request.ExpectedDeletedAt, lockedCt);
+                        request.ExpectedDeletedAt, lockedCt, request.RequestId);
                     var value = new NativeNoteMcpPurgeResultDto(noteId, purged.MaterialVersions,
                         purged.AsrTasks, purged.DerivedTasks, purged.AiCalls, purged.AiImages,
                         purged.AiAudio);
                     return WriteResult(owner, request.RequestId, noteId,
                         "permanently_delete_note", snapshot.Revision, value,
                         "永久删除协调完成，原稿、材料、处理记录、建议和关联 AI 请求内容已清理");
-                }, ct);
+                }, ct, purgeNoteResponses: true);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpPurgeResultDto>>.Ok(result));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpPurgeResultDto>>>()
