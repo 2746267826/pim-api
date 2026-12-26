@@ -25,7 +25,8 @@ interface PreparedExport {
 }
 
 type PreviewContent =
-  | { kind: 'pdf' | 'image'; url: string }
+  | { kind: 'pdf'; url: string }
+  | { kind: 'image'; url: string }
   | { kind: 'markdown'; text: string; resources: Array<{ name: string; url: string }> }
   | { kind: 'images'; items: Array<{ name: string; url: string }> }
   | { kind: 'loading' }
@@ -128,7 +129,11 @@ export function NoteExportDialog({ noteId, defaultSection }: {
         if (markdownPath) {
           const resources = Object.entries(entries)
             .map(([name, bytes]) => ({ name, bytes, type: previewImageType(name) }))
-            .filter((item): item is { name: string; bytes: Uint8Array; type: string } => item.type !== null)
+            .filter((item): item is {
+              name: string
+              bytes: Uint8Array
+              type: Exclude<ReturnType<typeof previewImageType>, null>
+            } => item.type !== null)
             .sort((left, right) => left.name.localeCompare(right.name))
             .map(({ name, bytes, type }) => {
               const safeBytes = bytes.slice().buffer as ArrayBuffer
