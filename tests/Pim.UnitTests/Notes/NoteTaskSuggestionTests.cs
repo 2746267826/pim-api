@@ -2057,6 +2057,39 @@ public sealed class NoteTaskSuggestionTests
         Assert.Null(draft.End);
     }
 
+    [Fact]
+    public void PromptParserPreservesExplicitAllDayDatesAndReminder()
+    {
+        var draft = Assert.Single(NoteTaskSuggestionPrompt.Parse("""
+            {"suggestions":[{"kind":"Event","title":"课程","priority":5,
+             "due":null,"start":null,"end":null,"timeZoneId":"Asia/Shanghai",
+             "allDay":true,"allDayStartDate":"2026-12-28",
+             "allDayEndDateExclusive":"2026-12-29",
+             "isReminderOn":true,"reminderMinutesBeforeStart":30}]}
+            """));
+
+        Assert.True(draft.AllDay);
+        Assert.Equal<DateOnly?>(new DateOnly(2026, 12, 28), draft.AllDayStartDate);
+        Assert.Equal<DateOnly?>(new DateOnly(2026, 12, 29), draft.AllDayEndDateExclusive);
+        Assert.Equal<DateTimeOffset?>(DateTimeOffset.Parse("2026-12-28T00:00:00Z"), draft.Start);
+        Assert.Equal<DateTimeOffset?>(DateTimeOffset.Parse("2026-12-29T00:00:00Z"), draft.End);
+        Assert.True(draft.IsReminderOn);
+        Assert.Equal<int?>(30, draft.ReminderMinutesBeforeStart);
+    }
+
+    [Theory]
+    [InlineData("""{"suggestions":[{"kind":"Event","title":"缺排他结束日期","priority":5,
+        "allDay":true,"allDayStartDate":"2026-12-28"}]}""")]
+    [InlineData("""{"suggestions":[{"kind":"Event","title":"提醒关闭却有分钟","priority":5,
+        "isReminderOn":false,"reminderMinutesBeforeStart":30}]}""")]
+    [InlineData("""{"suggestions":[{"kind":"Task","title":"任务带全天","priority":5,
+        "allDay":true,"allDayStartDate":"2026-12-28",
+        "allDayEndDateExclusive":"2026-12-29"}]}""")]
+    public void PromptParserRejectsInvalidAllDayAndReminderFields(string json)
+    {
+        Assert.Throws<InvalidDataException>(() => NoteTaskSuggestionPrompt.Parse(json));
+    }
+
     [Theory]
     [InlineData("""
         {"suggestions":[{"kind":"Event","title":"倒序","priority":5,"due":null,

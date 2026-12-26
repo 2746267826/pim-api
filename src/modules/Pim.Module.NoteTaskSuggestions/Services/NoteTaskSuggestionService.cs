@@ -174,7 +174,7 @@ internal sealed class NoteTaskSuggestionService(
     /// Reads suggestions for the native-note MCP aggregate, including a recycled note whose
     /// retained suggestions are still part of the deletion preview and restore view.
     /// </summary>
-    public async Task<NoteTaskSuggestionListDto> ListForMcpAsync(
+    public async Task<NoteTaskSuggestionMcpListDto> ListForMcpAsync(
         Guid noteId, NoteTaskSuggestionStatusDto? status, CancellationToken ct,
         int offset = 0, int limit = 200)
     {
@@ -197,7 +197,7 @@ internal sealed class NoteTaskSuggestionService(
             .Skip(offset)
             .Take(limit)
             .ToListAsync(ct);
-        return new(total, items.Select(Map).ToArray());
+        return new(total, items.Select(MapForMcp).ToArray());
     }
 
     public async Task<(int TaskCount, int EventCount)> CountForMcpAsync(
@@ -258,8 +258,41 @@ internal sealed class NoteTaskSuggestionService(
         return Map(entity);
     }
 
+    public async Task<NoteTaskSuggestionMcpDto> GetForMcpAsync(Guid id, CancellationToken ct)
+    {
+        var owner = Owner;
+        var entity = await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == id && x.UserId == owner, ct)
+            ?? throw new DomainException(40401, "任务建议不存在");
+        if (!await IsVisibleAsync(owner, entity.NoteId, ct))
+            throw new DomainException(40401, "任务建议不存在");
+        return MapForMcp(entity);
+    }
+
     public async Task<NoteTaskSuggestionDto> UpdateAsync(
         Guid id, UpdateNoteTaskSuggestionRequest request, CancellationToken ct)
+    {
+        var entity = await UpdateCoreAsync(id, request, null, ct);
+        return Map(entity);
+    }
+
+    public async Task<NoteTaskSuggestionMcpDto> UpdateForMcpAsync(
+        Guid id, UpdateNoteTaskSuggestionMcpRequest request, CancellationToken ct)
+    {
+        var baseRequest = new UpdateNoteTaskSuggestionRequest(
+            request.ExpectedRevision, request.Title, request.Description, request.Priority,
+            request.Due, request.TaskBookId, request.CalendarId, request.Start, request.End,
+            request.TimeZoneId);
+        var eventFields = new McpEventFields(request.AllDay, request.AllDayStartDate,
+            request.AllDayEndDateExclusive, request.IsReminderOn,
+            request.ReminderMinutesBeforeStart);
+        var entity = await UpdateCoreAsync(id, baseRequest, eventFields, ct);
+        return MapForMcp(entity);
+    }
+
+    private async Task<NoteTaskSuggestionEntity> UpdateCoreAsync(
+        Guid id, UpdateNoteTaskSuggestionRequest request, McpEventFields? eventFields,
+        CancellationToken ct)
     {
         var owner = Owner;
         var noteId = await RequireNoteIdAsync(owner, id, ct);
@@ -278,6 +311,11 @@ internal sealed class NoteTaskSuggestionService(
             entity.Priority = request.Priority;
             if (entity.Kind == NoteTaskSuggestionKinds.Task)
             {
+                if (eventFields is { } supplied &&
+                    (supplied.AllDay || supplied.AllDayStartDate is not null ||
+                     supplied.AllDayEndDateExclusive is not null || supplied.IsReminderOn ||
+                     supplied.ReminderMinutesBeforeStart is not null))
+                    throw new DomainException(40001, "任务建议不能设置日程全天或提醒字段");
                 entity.Due = request.Due?.ToUniversalTime();
                 entity.StartAt = null;
                 entity.EndAt = null;
@@ -286,17 +324,40 @@ internal sealed class NoteTaskSuggestionService(
             else
             {
                 entity.Due = null;
-                entity.StartAt = eventTimes.Start;
-                entity.EndAt = eventTimes.End;
+                var start = eventTimes.Start;
+                var end = eventTimes.End;
+                if (eventFields is { } supplied)
+                {
+                    var allDayTimes = ValidateMcpEventFields(supplied);
+                    start = allDayTimes.Start ?? start;
+                    end = allDayTimes.End ?? end;
+                    entity.AllDay = supplied.AllDay;
+                    entity.AllDayStartDate = supplied.AllDay ? supplied.AllDayStartDate : null;
+                    entity.AllDayEndDateExclusive = supplied.AllDay
+                        ? supplied.AllDayEndDateExclusive : null;
+                    entity.IsReminderOn = supplied.IsReminderOn;
+                    entity.ReminderMinutesBeforeStart = supplied.IsReminderOn
+                        ? supplied.ReminderMinutesBeforeStart : null;
+                }
+                entity.StartAt = start;
+                entity.EndAt = end;
                 entity.TimeZoneId = string.IsNullOrWhiteSpace(request.TimeZoneId)
                     ? null : request.TimeZoneId.Trim();
+            }
+            if (entity.Kind == NoteTaskSuggestionKinds.Task)
+            {
+                entity.AllDay = false;
+                entity.AllDayStartDate = null;
+                entity.AllDayEndDateExclusive = null;
+                entity.IsReminderOn = false;
+                entity.ReminderMinutesBeforeStart = null;
             }
             entity.TaskBookId = request.TaskBookId;
             entity.CalendarId = request.CalendarId;
             entity.Revision = Guid.NewGuid();
             entity.UpdatedAt = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(ct);
-            return Map(entity);
+            return entity;
         }, ct);
     }
 
@@ -359,6 +420,7 @@ internal sealed class NoteTaskSuggestionService(
                 {
                     ValidateEventRange(entity);
                     ValidateEventTimeZone(entity);
+                    ValidateEventFields(entity);
                 }
                 else
                 {
@@ -405,8 +467,12 @@ internal sealed class NoteTaskSuggestionService(
                         entity.StartAt!.Value,
                         entity.EndAt!.Value,
                         null,
-                        IsAllDay: false,
-                        TimeZoneId: entity.TimeZoneId), ct);
+                        IsAllDay: entity.AllDay,
+                        TimeZoneId: entity.TimeZoneId,
+                        IsReminderOn: entity.IsReminderOn,
+                        ReminderMinutesBeforeStart: entity.ReminderMinutesBeforeStart,
+                        AllDayStartDate: entity.AllDay ? entity.AllDayStartDate : null,
+                        AllDayEndDateExclusive: entity.AllDay ? entity.AllDayEndDateExclusive : null), ct);
 
                     var storedEvent = await db.Set<EventEntity>()
                         .Include(x => x.Calendar)
@@ -484,6 +550,18 @@ internal sealed class NoteTaskSuggestionService(
             entity.UpdatedAt,
             entity.ConfirmedAt,
             entity.DismissedAt);
+
+    private static NoteTaskSuggestionMcpDto MapForMcp(NoteTaskSuggestionEntity entity) =>
+        new(
+            entity.Id, entity.ExtractionId, entity.Ordinal, entity.NoteId, entity.ArtifactId,
+            entity.ArtifactVersionId, entity.SourceContentSha256, entity.SourceInputSha256,
+            entity.SourceManifestSha256, entity.SourceGenerationTaskId, entity.Title,
+            Enum.Parse<NoteTaskSuggestionKindDto>(entity.Kind), entity.Description, entity.Priority,
+            entity.Due, entity.StartAt, entity.EndAt, entity.TimeZoneId, entity.TaskBookId,
+            entity.CalendarId, Enum.Parse<NoteTaskSuggestionStatusDto>(entity.Status),
+            entity.Revision, entity.TaskId, entity.EventId, entity.CreatedAt, entity.UpdatedAt,
+            entity.ConfirmedAt, entity.DismissedAt, entity.AllDay, entity.AllDayStartDate,
+            entity.AllDayEndDateExclusive, entity.IsReminderOn, entity.ReminderMinutesBeforeStart);
 
     internal static NoteTaskSuggestionExtractionDto Map(NoteTaskSuggestionExtractionEntity entity) =>
         new(
@@ -659,6 +737,10 @@ internal sealed class NoteTaskSuggestionService(
             if (request.Start.HasValue || request.End.HasValue ||
                 request.StartRaw is not null || request.EndRaw is not null)
                 throw new DomainException(40001, "任务建议不能携带 start/end；需要日程时间时请改用事件建议");
+            if (request.AllDay || request.AllDayStartDate is not null ||
+                request.AllDayEndDateExclusive is not null || request.IsReminderOn ||
+                request.ReminderMinutesBeforeStart is not null)
+                throw new DomainException(40001, "任务建议不能携带日程全天或提醒字段");
             return (null, null);
         }
 
@@ -667,13 +749,37 @@ internal sealed class NoteTaskSuggestionService(
             throw new DomainException(40001, "日程时区必须是有效的 IANA 时区");
         if (request.Due.HasValue)
             throw new DomainException(40001, "日程建议必须用 start/end 表示时间，不能使用 due");
+        if (request.ReminderMinutesBeforeStart is < 0)
+            throw new DomainException(40001, "提醒时间不能为负数");
+        if (request.AllDay)
+        {
+            if (request.AllDayStartDate is not { } allDayStart ||
+                request.AllDayEndDateExclusive is not { } allDayEnd ||
+                allDayEnd <= allDayStart)
+                throw new DomainException(40001, "全天日程必须提供有效的开始日期和排他结束日期");
+        }
+        else if (request.AllDayStartDate is not null || request.AllDayEndDateExclusive is not null)
+        {
+            throw new DomainException(40001, "非全天日程不能提供全天日期");
+        }
         var hasStart = request.Start.HasValue || request.StartRaw is not null;
         var hasEnd = request.End.HasValue || request.EndRaw is not null;
-        if (hasStart != hasEnd)
+        if (!request.AllDay && hasStart != hasEnd)
             throw new DomainException(40001, "日程建议 start 和 end 必须同时提供或同时为空");
 
         var start = ResolveEventTime(request.StartRaw, request.Start, timeZoneId, "开始时间");
         var end = ResolveEventTime(request.EndRaw, request.End, timeZoneId, "结束时间");
+        if (request.AllDay && start is null && end is null)
+        {
+            start = new DateTimeOffset(request.AllDayStartDate!.Value.ToDateTime(TimeOnly.MinValue),
+                TimeSpan.Zero);
+            end = new DateTimeOffset(request.AllDayEndDateExclusive!.Value.ToDateTime(TimeOnly.MinValue),
+                TimeSpan.Zero);
+        }
+        else if (request.AllDay && (start is null || end is null))
+        {
+            throw new DomainException(40001, "全天日程的 start 和 end 必须同时提供或同时省略");
+        }
         if (start is { } startValue && end is { } endValue && endValue <= startValue)
             throw new DomainException(40001, "日程结束时间必须晚于开始时间");
         return (start, end);
@@ -698,6 +804,24 @@ internal sealed class NoteTaskSuggestionService(
             throw new DomainException(40001, "日程结束时间必须晚于开始时间");
     }
 
+    private static (DateTimeOffset? Start, DateTimeOffset? End) ValidateMcpEventFields(
+        McpEventFields fields)
+    {
+        if (fields.ReminderMinutesBeforeStart is < 0)
+            throw new DomainException(40001, "提醒时间不能为负数");
+        if (!fields.AllDay)
+        {
+            if (fields.AllDayStartDate is not null || fields.AllDayEndDateExclusive is not null)
+                throw new DomainException(40001, "非全天日程不能提供全天日期");
+            return (null, null);
+        }
+        if (fields.AllDayStartDate is not { } start ||
+            fields.AllDayEndDateExclusive is not { } end || end <= start)
+            throw new DomainException(40001, "全天日程必须提供有效的开始日期和排他结束日期");
+        return (new DateTimeOffset(start.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
+            new DateTimeOffset(end.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero));
+    }
+
     private static void ValidateEventTimeZone(NoteTaskSuggestionEntity entity)
     {
         if (string.IsNullOrWhiteSpace(entity.TimeZoneId))
@@ -705,6 +829,22 @@ internal sealed class NoteTaskSuggestionService(
         if (entity.TimeZoneId.Trim().Length > 100 ||
             !NoteTaskSuggestionTimeZone.IsIana(entity.TimeZoneId))
             throw new DomainException(40001, "日程时区必须是有效的 IANA 时区，请先编辑修正");
+    }
+
+    private static void ValidateEventFields(NoteTaskSuggestionEntity entity)
+    {
+        if (entity.ReminderMinutesBeforeStart is < 0)
+            throw new DomainException(40001, "提醒时间不能为负数，请先编辑修正");
+        if (entity.AllDay)
+        {
+            if (entity.AllDayStartDate is not { } start ||
+                entity.AllDayEndDateExclusive is not { } end || end <= start)
+                throw new DomainException(40001, "全天日程缺少有效的开始日期或排他结束日期，请先编辑修正");
+        }
+        else if (entity.AllDayStartDate is not null || entity.AllDayEndDateExclusive is not null)
+        {
+            throw new DomainException(40001, "非全天日程不能保存全天日期，请先编辑修正");
+        }
     }
 
     private static void ValidateTaskFields(NoteTaskSuggestionEntity entity)
@@ -867,6 +1007,9 @@ internal sealed class NoteTaskSuggestionService(
 
     private sealed record ConfirmedDuplicate(string Kind, Guid SuggestionId, Guid TargetId);
 
+    private sealed record McpEventFields(bool AllDay, DateOnly? AllDayStartDate,
+        DateOnly? AllDayEndDateExclusive, bool IsReminderOn, int? ReminderMinutesBeforeStart);
+
     internal static string ItemFingerprint(
         NoteTaskSuggestionEntity entity, Guid? resolvedCalendarId = null)
     {
@@ -875,14 +1018,20 @@ internal sealed class NoteTaskSuggestionService(
             : entity.CalendarId;
         var payload = entity.Kind == NoteTaskSuggestionKinds.Event
             ? string.Join('|',
-                "event-v1",
+                "event-v2",
                 FingerprintPart(entity.UserId.ToString("D")),
                 FingerprintPart(entity.NoteId.ToString("D")),
                 FingerprintPart(entity.Kind),
                 FingerprintPart(entity.Title.Trim()),
                 UnixSeconds(entity.StartAt),
                 UnixSeconds(entity.EndAt),
-                FingerprintPart(calendarId?.ToString("D")))
+                FingerprintPart(calendarId?.ToString("D")),
+                entity.AllDay ? "all-day" : "timed",
+                FingerprintPart(entity.AllDayStartDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+                FingerprintPart(entity.AllDayEndDateExclusive?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+                FingerprintPart(entity.TimeZoneId?.Trim()),
+                entity.IsReminderOn ? "reminder-on" : "reminder-off",
+                entity.ReminderMinutesBeforeStart?.ToString(CultureInfo.InvariantCulture) ?? "-")
             : string.Join('|',
                 "v3",
                 FingerprintPart(entity.UserId.ToString("D")),

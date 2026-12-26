@@ -538,7 +538,12 @@ public sealed record NativeNoteMcpSuggestionUpdateRequest(
     Guid? CalendarId,
     DateTimeOffset? Start = null,
     DateTimeOffset? End = null,
-    [property: MaxLength(100)] string? TimeZoneId = null);
+    [property: MaxLength(100)] string? TimeZoneId = null,
+    bool AllDay = false,
+    DateOnly? AllDayStartDate = null,
+    DateOnly? AllDayEndDateExclusive = null,
+    bool IsReminderOn = false,
+    int? ReminderMinutesBeforeStart = null);
 
 public sealed record NativeNoteMcpPurgeRequest(
     Guid RequestId,
@@ -657,7 +662,12 @@ public sealed record NativeNoteMcpSuggestionDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     DateTimeOffset? ConfirmedAt,
-    DateTimeOffset? DismissedAt);
+    DateTimeOffset? DismissedAt,
+    bool AllDay = false,
+    DateOnly? AllDayStartDate = null,
+    DateOnly? AllDayEndDateExclusive = null,
+    bool IsReminderOn = false,
+    int? ReminderMinutesBeforeStart = null);
 
 public sealed record NativeNoteMcpSuggestionListDto(
     int Total,
@@ -688,7 +698,12 @@ public sealed record NativeNoteMcpToolSuggestionDto(
     int DescriptionOffset = 0,
     int TotalDescriptionCharacters = 0,
     bool DescriptionHasMore = false,
-    int? NextDescriptionOffset = null);
+    int? NextDescriptionOffset = null,
+    bool AllDay = false,
+    DateOnly? AllDayStartDate = null,
+    DateOnly? AllDayEndDateExclusive = null,
+    bool IsReminderOn = false,
+    int? ReminderMinutesBeforeStart = null);
 
 public sealed record NativeNoteMcpToolSuggestionListDto(
     int Total,

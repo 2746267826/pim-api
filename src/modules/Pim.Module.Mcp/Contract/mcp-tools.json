@@ -6922,7 +6922,7 @@
   },
   {
     "name": "update_note_suggestion",
-    "description": "Replace task or calendar-event suggestion draft fields using its current revision. Send all fields, using null to clear optional values.",
+    "description": "Replace task or calendar-event suggestion draft fields using its current revision. Calendar suggestions support all-day dates and reminders. Send all fields, using null to clear optional values.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -7057,6 +7057,53 @@
           ],
           "default": null,
           "title": "Time Zone Id"
+        },
+        "allDay": {
+          "title": "All Day",
+          "type": "boolean"
+        },
+        "allDayStartDate": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "All Day Start Date"
+        },
+        "allDayEndDateExclusive": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "All Day End Date Exclusive"
+        },
+        "isReminderOn": {
+          "title": "Reminder Enabled",
+          "type": "boolean"
+        },
+        "reminderMinutesBeforeStart": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reminder Minutes Before Start"
         }
       },
       "title": "update_note_suggestionArguments",
@@ -7067,7 +7114,9 @@
         "requestId",
         "expectedRevision",
         "title",
-        "priority"
+        "priority",
+        "allDay",
+        "isReminderOn"
       ]
     }
   }

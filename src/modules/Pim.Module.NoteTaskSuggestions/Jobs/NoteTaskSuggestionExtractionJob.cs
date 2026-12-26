@@ -264,6 +264,11 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                     StartAt = draft.Start,
                     EndAt = draft.End,
                     TimeZoneId = draft.TimeZoneId,
+                    AllDay = draft.AllDay,
+                    AllDayStartDate = draft.AllDayStartDate,
+                    AllDayEndDateExclusive = draft.AllDayEndDateExclusive,
+                    IsReminderOn = draft.IsReminderOn,
+                    ReminderMinutesBeforeStart = draft.ReminderMinutesBeforeStart,
                     Status = NoteTaskSuggestionStatuses.Draft,
                     CreatedAt = now,
                     UpdatedAt = now

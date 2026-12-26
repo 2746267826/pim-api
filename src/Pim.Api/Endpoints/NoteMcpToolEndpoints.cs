@@ -544,7 +544,9 @@ public static partial class NoteMcpEndpoints
             var result = await operations.RunAsync(owner, request.RequestId, noteId, operation,
                 new { noteId, suggestionId, request.ExpectedRevision, request.Title,
                     request.Description, request.Priority, request.Due, request.Start, request.End,
-                    request.TimeZoneId, request.TaskBookId, request.CalendarId }, async lockedCt =>
+                    request.TimeZoneId, request.TaskBookId, request.CalendarId, request.AllDay,
+                    request.AllDayStartDate, request.AllDayEndDateExclusive, request.IsReminderOn,
+                    request.ReminderMinutesBeforeStart }, async lockedCt =>
                 {
                     var note = await service.GetAsync(noteId, includeResults: false, 1, lockedCt);
                     if (note.Status != "Active")
@@ -552,10 +554,12 @@ public static partial class NoteMcpEndpoints
                     var existing = await suggestions.GetAsync(suggestionId, lockedCt);
                     if (existing.NoteId != noteId)
                         throw new DomainException(40401, "建议不存在或不属于当前笔记");
-                    var updated = await suggestions.UpdateAsync(suggestionId,
-                        new UpdateNoteTaskSuggestionRequest(request.ExpectedRevision, request.Title,
+                    var updated = await suggestions.UpdateForMcpAsync(suggestionId,
+                        new UpdateNoteTaskSuggestionMcpRequest(request.ExpectedRevision, request.Title,
                             request.Description, request.Priority, request.Due, request.TaskBookId,
-                            request.CalendarId, request.Start, request.End, request.TimeZoneId), lockedCt);
+                            request.CalendarId, request.Start, request.End, request.TimeZoneId,
+                            request.AllDay, request.AllDayStartDate, request.AllDayEndDateExclusive,
+                            request.IsReminderOn, request.ReminderMinutesBeforeStart), lockedCt);
                     return WriteResult(owner, request.RequestId, noteId, operation, note.Revision,
                         MapSuggestion(updated), "任务或日程建议已更新");
                 }, ct);

@@ -323,7 +323,7 @@ public static class McpToolTable
             W("rename_native_note_tag", "PATCH", "/api/v1/native-notes/mcp/tags/{tagId}", req: R("tagId", "requestId", "name", "expectedUpdatedAt")),
             W("delete_native_note_tag", "POST", "/api/v1/native-notes/mcp/tags/{tagId}/recycle", req: R("tagId", "requestId", "expectedUpdatedAt")),
             W("restore_native_note_tag", "POST", "/api/v1/native-notes/mcp/tags/{tagId}/restore", req: R("tagId", "requestId", "expectedDeletedAt")),
-            W("update_note_suggestion", "PATCH", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}", req: R("noteId", "suggestionId", "requestId", "expectedRevision", "title", "priority")),
+            W("update_note_suggestion", "PATCH", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}", req: R("noteId", "suggestionId", "requestId", "expectedRevision", "title", "priority", "allDay", "isReminderOn")),
 
             // ===================== Files writes (5) =====================
             W("upload_file", "POST", "/api/v1/files/items/upload", req: R("providerId", "path", "fileContentBase64", "fileName"), multipart: true),

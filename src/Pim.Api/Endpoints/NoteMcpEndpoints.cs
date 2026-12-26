@@ -79,7 +79,7 @@ public static partial class NoteMcpEndpoints
             NoteTaskSuggestionService suggestions, CancellationToken ct) =>
         {
             var snapshot = await service.GetVersionsAsync(noteId, 1, ct);
-            var list = await suggestions.ListAsync(noteId, status, ct);
+            var list = await suggestions.ListForMcpAsync(noteId, status, ct);
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>>.Ok(
                 new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionListDto>(
                     service.ReadReceipt("list_note_suggestions", noteId, snapshot.Revision,
@@ -287,9 +287,10 @@ public static partial class NoteMcpEndpoints
                     var existing = await suggestions.GetAsync(suggestionId, lockedCt);
                     if (existing.NoteId != noteId)
                         throw new DomainException(40401, "建议不存在或不属于当前笔记");
-                    var confirmed = await suggestions.ConfirmAsync(suggestionId,
+                    await suggestions.ConfirmAsync(suggestionId,
                         new ConfirmNoteTaskSuggestionRequest(request.RequestId, request.ExpectedRevision),
                         lockedCt);
+                    var confirmed = await suggestions.GetForMcpAsync(suggestionId, lockedCt);
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
@@ -331,8 +332,9 @@ public static partial class NoteMcpEndpoints
                     var existing = await suggestions.GetAsync(suggestionId, lockedCt);
                     if (existing.NoteId != noteId)
                         throw new DomainException(40401, "建议不存在或不属于当前笔记");
-                    var dismissed = await suggestions.DismissAsync(suggestionId,
+                    await suggestions.DismissAsync(suggestionId,
                         new DismissNoteTaskSuggestionRequest(request.ExpectedRevision), lockedCt);
+                    var dismissed = await suggestions.GetForMcpAsync(suggestionId, lockedCt);
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(
                             NoteMcpOperationStore.BuildOperationId(owner,
@@ -359,11 +361,11 @@ public static partial class NoteMcpEndpoints
         => user.UserId ?? throw new DomainException(40101, "请先登录");
 
     internal static NativeNoteMcpSuggestionListDto MapSuggestions(
-        NoteTaskSuggestionListDto list)
+        NoteTaskSuggestionMcpListDto list)
         => new(list.Total, list.Items.Select(MapSuggestion).ToArray());
 
     internal static NativeNoteMcpToolSuggestionListDto MapToolSuggestions(
-        NoteTaskSuggestionListDto list, int descriptionOffset = 0,
+        NoteTaskSuggestionMcpListDto list, int descriptionOffset = 0,
         int descriptionLimit = 2_000)
     {
         if (descriptionOffset < 0 || descriptionLimit is < 1 or > 10_000)
@@ -372,7 +374,7 @@ public static partial class NoteMcpEndpoints
             MapToolSuggestion(item, descriptionOffset, descriptionLimit)).ToArray());
     }
 
-    internal static NativeNoteMcpSuggestionDto MapSuggestion(NoteTaskSuggestionDto suggestion)
+    internal static NativeNoteMcpSuggestionDto MapSuggestion(NoteTaskSuggestionMcpDto suggestion)
         => new(
             suggestion.Id,
             suggestion.Ordinal,
@@ -393,10 +395,15 @@ public static partial class NoteMcpEndpoints
             suggestion.CreatedAt,
             suggestion.UpdatedAt,
             suggestion.ConfirmedAt,
-            suggestion.DismissedAt);
+            suggestion.DismissedAt,
+            suggestion.AllDay,
+            suggestion.AllDayStartDate,
+            suggestion.AllDayEndDateExclusive,
+            suggestion.IsReminderOn,
+            suggestion.ReminderMinutesBeforeStart);
 
     internal static NativeNoteMcpToolSuggestionDto MapToolSuggestion(
-        NoteTaskSuggestionDto suggestion, int descriptionOffset = 0,
+        NoteTaskSuggestionMcpDto suggestion, int descriptionOffset = 0,
         int descriptionLimit = 2_000)
     {
         var description = suggestion.Description;
@@ -435,7 +442,12 @@ public static partial class NoteMcpEndpoints
             start,
             description?.Length ?? 0,
             description is not null && end < description.Length,
-            description is not null && end < description.Length ? end : null);
+            description is not null && end < description.Length ? end : null,
+            suggestion.AllDay,
+            suggestion.AllDayStartDate,
+            suggestion.AllDayEndDateExclusive,
+            suggestion.IsReminderOn,
+            suggestion.ReminderMinutesBeforeStart);
     }
 
     internal static NativeNoteMcpSuggestionExtractionDto MapExtraction(

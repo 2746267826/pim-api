@@ -89,6 +89,11 @@ public sealed class NoteTaskSuggestionEntity : IUserOwnedEntity
     [Column("start_at")] public DateTimeOffset? StartAt { get; set; }
     [Column("end_at")] public DateTimeOffset? EndAt { get; set; }
     [Column("time_zone_id"), MaxLength(100)] public string? TimeZoneId { get; set; }
+    [Column("all_day")] public bool AllDay { get; set; }
+    [Column("all_day_start_date")] public DateOnly? AllDayStartDate { get; set; }
+    [Column("all_day_end_date_exclusive")] public DateOnly? AllDayEndDateExclusive { get; set; }
+    [Column("is_reminder_on")] public bool IsReminderOn { get; set; }
+    [Column("reminder_minutes_before_start")] public int? ReminderMinutesBeforeStart { get; set; }
     [Column("task_book_id")] public Guid? TaskBookId { get; set; }
     [Column("calendar_id")] public Guid? CalendarId { get; set; }
     [Column("status"), MaxLength(32)] public string Status { get; set; } = NoteTaskSuggestionStatuses.Draft;

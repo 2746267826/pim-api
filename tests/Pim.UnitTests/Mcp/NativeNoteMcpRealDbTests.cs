@@ -2232,6 +2232,64 @@ public sealed class NativeNoteMcpRealDbTests
     }
 
     [SkippableFact]
+    public async Task EventSuggestion_AllDayAndReminderFieldsPersistThroughMcpConfirmation()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA);
+        var suggestion = await host.SeedSuggestionAsync(host.UserA, fixture.Request.NoteId,
+            "全天课程", NoteTaskSuggestionKinds.Event);
+        var startDate = new DateOnly(2026, 12, 28);
+        var endDate = new DateOnly(2026, 12, 29);
+        var updated = await host.CallAsync(host.McpAWrite, "update_note_suggestion", new
+        {
+            noteId = fixture.Request.NoteId.ToString("D"),
+            suggestionId = suggestion.SuggestionId.ToString("D"),
+            requestId = Guid.NewGuid().ToString("D"),
+            expectedRevision = suggestion.Revision.ToString("D"),
+            title = "全天课程",
+            description = "全天安排",
+            priority = 5,
+            due = (DateTimeOffset?)null,
+            taskBookId = (Guid?)null,
+            calendarId = (Guid?)null,
+            start = (DateTimeOffset?)null,
+            end = (DateTimeOffset?)null,
+            timeZoneId = "Asia/Shanghai",
+            allDay = true,
+            allDayStartDate = startDate.ToString("yyyy-MM-dd"),
+            allDayEndDateExclusive = endDate.ToString("yyyy-MM-dd"),
+            isReminderOn = true,
+            reminderMinutesBeforeStart = 30,
+        });
+        Assert.False(updated.IsError, updated.Payload.GetRawText());
+        var result = updated.Payload.GetProperty("data").GetProperty("result");
+        Assert.True(result.GetProperty("allDay").GetBoolean());
+        Assert.Equal(startDate, DateOnly.Parse(result.GetProperty("allDayStartDate").GetString()!));
+        Assert.Equal(endDate, DateOnly.Parse(result.GetProperty("allDayEndDateExclusive").GetString()!));
+        Assert.True(result.GetProperty("isReminderOn").GetBoolean());
+        Assert.Equal(30, result.GetProperty("reminderMinutesBeforeStart").GetInt32());
+
+        var confirmed = await host.CallAsync(host.McpAWrite, "confirm_note_suggestion", new
+        {
+            noteId = fixture.Request.NoteId.ToString("D"),
+            suggestionId = suggestion.SuggestionId.ToString("D"),
+            requestId = Guid.NewGuid().ToString("D"),
+            expectedRevision = result.GetProperty("revision").GetString(),
+        });
+        Assert.False(confirmed.IsError, confirmed.Payload.GetRawText());
+        var eventId = confirmed.Payload.GetProperty("data").GetProperty("result")
+            .GetProperty("eventId").GetGuid();
+        await using var scope = host.Factory.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var created = await db.Events.AsNoTracking().SingleAsync(item => item.Id == eventId);
+        Assert.True(created.IsAllDay);
+        Assert.Equal(startDate, created.AllDayStartDate);
+        Assert.Equal(endDate, created.AllDayEndDateExclusive);
+        Assert.True(created.IsReminderOn);
+        Assert.Equal(30, created.ReminderMinutesBeforeStart);
+    }
+
+    [SkippableFact]
     public async Task HeadOnlyPromotionInvalidatesRevisionAndRejectsStaleLifecycleCas()
     {
         await using var host = await McpHost.CreateAsync();
@@ -3117,7 +3175,7 @@ public sealed class NativeNoteMcpRealDbTests
         }
 
         public async Task<(Guid SuggestionId, Guid Revision)> SeedSuggestionAsync(Guid owner,
-            Guid noteId, string title)
+            Guid noteId, string title, string kind = NoteTaskSuggestionKinds.Task)
         {
             await using var scope = Factory.Services.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -3155,7 +3213,7 @@ public sealed class NativeNoteMcpRealDbTests
                 SourceInputSha256 = extraction.SourceInputSha256,
                 SourceManifestSha256 = extraction.SourceManifestSha256,
                 Title = title,
-                Kind = NoteTaskSuggestionKinds.Task,
+                Kind = kind,
                 Description = "真实 HTTP + PostgreSQL 测试建议",
                 Priority = 5,
                 Status = NoteTaskSuggestionStatuses.Draft,

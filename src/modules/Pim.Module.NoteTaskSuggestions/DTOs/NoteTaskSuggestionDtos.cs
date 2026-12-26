@@ -103,6 +103,26 @@ public sealed record NoteTaskSuggestionExtractionPageDto(
     int Offset,
     IReadOnlyList<NoteTaskSuggestionExtractionDto> Items);
 
+public sealed record NoteTaskSuggestionMcpDto(
+    Guid Id, Guid ExtractionId, int Ordinal, Guid NoteId, Guid ArtifactId, Guid VersionId,
+    string SourceContentSha256, string SourceInputSha256, string SourceManifestSha256,
+    Guid? SourceGenerationTaskId, string Title, NoteTaskSuggestionKindDto Kind, string? Description,
+    int Priority, DateTimeOffset? Due, DateTimeOffset? Start, DateTimeOffset? End, string? TimeZoneId,
+    Guid? TaskBookId, Guid? CalendarId, NoteTaskSuggestionStatusDto Status, Guid Revision,
+    Guid? TaskId, Guid? EventId, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
+    DateTimeOffset? ConfirmedAt, DateTimeOffset? DismissedAt, bool AllDay,
+    DateOnly? AllDayStartDate, DateOnly? AllDayEndDateExclusive, bool IsReminderOn,
+    int? ReminderMinutesBeforeStart);
+
+public sealed record NoteTaskSuggestionMcpListDto(
+    int Total, IReadOnlyList<NoteTaskSuggestionMcpDto> Items);
+
+public sealed record UpdateNoteTaskSuggestionMcpRequest(
+    Guid ExpectedRevision, string Title, string? Description, int Priority, DateTimeOffset? Due,
+    Guid? TaskBookId, Guid? CalendarId, DateTimeOffset? Start, DateTimeOffset? End,
+    string? TimeZoneId, bool AllDay, DateOnly? AllDayStartDate, DateOnly? AllDayEndDateExclusive,
+    bool IsReminderOn, int? ReminderMinutesBeforeStart);
+
 [JsonConverter(typeof(UpdateNoteTaskSuggestionRequestJsonConverter))]
 public sealed record UpdateNoteTaskSuggestionRequest(
     Guid ExpectedRevision,

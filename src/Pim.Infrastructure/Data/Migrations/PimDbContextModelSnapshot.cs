@@ -8336,6 +8336,18 @@ namespace Pim.Infrastructure.Data.Migrations
 
             modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionEntity", b =>
                 {
+                    b.Property<bool>("AllDay")
+                        .HasColumnType("boolean")
+                        .HasColumnName("all_day");
+
+                    b.Property<DateOnly?>("AllDayEndDateExclusive")
+                        .HasColumnType("date")
+                        .HasColumnName("all_day_end_date_exclusive");
+
+                    b.Property<DateOnly?>("AllDayStartDate")
+                        .HasColumnType("date")
+                        .HasColumnName("all_day_start_date");
+
                     b.Property<Guid>("Id")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid")
@@ -8414,6 +8426,14 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<int>("Priority")
                         .HasColumnType("integer")
                         .HasColumnName("priority");
+
+                    b.Property<bool>("IsReminderOn")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_reminder_on");
+
+                    b.Property<int?>("ReminderMinutesBeforeStart")
+                        .HasColumnType("integer")
+                        .HasColumnName("reminder_minutes_before_start");
 
                     b.Property<Guid>("Revision")
                         .IsConcurrencyToken()
