@@ -60,8 +60,9 @@ export function RecordingMarkersPanel({
   useEffect(() => {
     const controller = new AbortController()
     setStateByRecording(Object.fromEntries(entries.map((entry) => [entry.id, {
-      items: [], loading: true, error: '',
+      items: [], loading: online, error: online ? '' : '已断网，联网后才能读取录音标记。',
     }])))
+    if (!online) return () => controller.abort()
     for (const entry of entries) {
       void api.recordingMarkers(noteId, entry.id, controller.signal).then((response) => {
         if (controller.signal.aborted) return
@@ -76,7 +77,7 @@ export function RecordingMarkersPanel({
       })
     }
     return () => controller.abort()
-  }, [api, entries, noteId])
+  }, [api, entries, noteId, online])
 
   async function refresh(entry: RecordingEntry) {
     setStateByRecording((current) => ({ ...current, [entry.id]: {
@@ -96,7 +97,7 @@ export function RecordingMarkersPanel({
 
   async function saveMarker(entry: RecordingEntry, marker: NativeNoteRecordingMarker) {
     const text = drafts[marker.id] ?? marker.text
-    if (!editable || !text.trim() || text === marker.text || savingIds.includes(marker.id)) return
+    if (!editable || !online || !text.trim() || text === marker.text || savingIds.includes(marker.id)) return
     setSavingIds((current) => [...current, marker.id])
     try {
       const updated = await api.updateRecordingMarker(noteId, entry.id, marker.id, { text })
@@ -113,7 +114,7 @@ export function RecordingMarkersPanel({
   }
 
   async function deleteMarker(entry: RecordingEntry, marker: NativeNoteRecordingMarker) {
-    if (!editable || savingIds.includes(marker.id)) return
+    if (!editable || !online || savingIds.includes(marker.id)) return
     setSavingIds((current) => [...current, marker.id])
     try {
       await api.deleteRecordingMarker(noteId, entry.id, marker.id)
@@ -163,9 +164,9 @@ export function RecordingMarkersPanel({
               ? <Input aria-label={'录音标记 ' + (markerIndex + 1) + ' 文字'} value={text} maxLength={2_000}
                 onChange={(event) => setDrafts((current) => ({ ...current, [marker.id]: event.target.value }))} />
               : <p className="min-w-0 whitespace-pre-wrap break-words text-sm text-text-2">{marker.text}</p>}
-            {editable && <Button size="sm" variant="secondary" disabled={text.trim().length === 0 || text === marker.text || savingIds.includes(marker.id)}
+            {editable && <Button size="sm" variant="secondary" disabled={!online || text.trim().length === 0 || text === marker.text || savingIds.includes(marker.id)}
               loading={savingIds.includes(marker.id)} onClick={() => void saveMarker(entry, marker)}>保存文字</Button>}
-            {editable && <Button size="sm" variant="ghost" disabled={savingIds.includes(marker.id)}
+            {editable && <Button size="sm" variant="ghost" disabled={!online || savingIds.includes(marker.id)}
               onClick={() => void deleteMarker(entry, marker)}>删除</Button>}
           </div>
         })}

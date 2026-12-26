@@ -25,6 +25,24 @@ const firstMarker: NativeNoteRecordingMarker = {
 }
 
 describe('recording markers panel', () => {
+  it('does not issue marker reads while offline and explains reconnect gating', async () => {
+    const api = {
+      recordingMarkers: vi.fn(),
+    } as unknown as NativeNotesClient
+    render(<RecordingMarkersPanel
+      noteId="note-id"
+      versionId="version-id"
+      recordings={[{ id: 'recording-id', createdAtMillis: 1 }]}
+      api={api}
+      serverBinding="https://pim.example"
+      editable
+      online={false}
+    />)
+
+    expect(await screen.findByText('已断网，联网后才能读取录音标记。')).toBeInTheDocument()
+    expect(api.recordingMarkers).not.toHaveBeenCalled()
+  })
+
   it('loads, edits, and deletes a marker through the recording API', async () => {
     const user = userEvent.setup()
     const updatedMarker = { ...firstMarker, text: '课后核对定义', updatedAtMillis: 20 }
