@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -75,6 +76,7 @@ public sealed partial class NativeNoteMcpService(
         var detail = await GetAsync(noteId, includeResults, versionLimit, ct);
         IReadOnlyList<NativeNoteMcpTranscriptDto> transcripts = [];
         IReadOnlyList<NativeNoteMcpResultContentDto> resultContents = [];
+        var resultContentsTruncated = false;
         NativeNoteMcpContentDto? content = null;
         NativeNoteMcpFolderViewDto? folder = null;
         IReadOnlyList<NativeNoteTagSummaryDto> tags = [];
@@ -96,7 +98,10 @@ public sealed partial class NativeNoteMcpService(
         if (includeResults)
         {
             var artifacts = await derived.ListArtifactsAsync(noteId, ct);
-            resultContents = await ReadResultContentsAsync(artifacts, ct);
+            var resultPage = await ReadResultContentsAsync(artifacts, null, null,
+                null, null, ct);
+            resultContents = resultPage.Contents;
+            resultContentsTruncated = resultPage.Truncated;
         }
 
         return new NativeNoteMcpToolDetailDto(
@@ -120,7 +125,8 @@ public sealed partial class NativeNoteMcpService(
             folder,
             tags,
             transcripts,
-            resultContents);
+            resultContents,
+            ResultContentsTruncated: resultContentsTruncated);
     }
 
     public async Task<NativeNoteMcpVersionsDto> GetVersionsAsync(Guid noteId, int limit,
@@ -155,10 +161,13 @@ public sealed partial class NativeNoteMcpService(
     }
 
     public async Task<NativeNoteMcpToolResultsDto> GetToolResultsAsync(Guid noteId,
+        Guid? artifactId, Guid? versionId, int? contentOffset, int? contentLimit,
         CancellationToken ct)
     {
         var snapshot = await materials.GetMcpSnapshotAsync(Owner, noteId, 1, ct);
         var artifacts = await derived.ListArtifactsAsync(noteId, ct);
+        var resultPage = await ReadResultContentsAsync(artifacts, artifactId, versionId,
+            contentOffset, contentLimit, ct);
         return new NativeNoteMcpToolResultsDto(
             noteId,
             snapshot.Revision,
@@ -168,7 +177,8 @@ public sealed partial class NativeNoteMcpService(
             artifacts.Select(MapArtifact).ToArray(),
             ReadReceipt("get_native_note_results", noteId, snapshot.Revision,
                 "已读取处理状态、结果与回执"),
-            await ReadResultContentsAsync(artifacts, ct));
+            resultPage.Contents,
+            resultPage.Truncated);
     }
 
     public async Task<NativeNoteMcpOperationResultDto<NativeNoteMcpProcessingDto>>
@@ -461,7 +471,7 @@ public sealed partial class NativeNoteMcpService(
             async lockedCt =>
             {
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
-                if (request.ExpectedRevision is not { } revision || revision == Guid.Empty)
+                if (request.ExpectedRevision == Guid.Empty)
                     throw new DomainException(40001, "回收笔记需要最近读取的 note revision");
                 CheckRevision(before, request.ExpectedRevision);
                 var status = before.Status;
@@ -502,7 +512,7 @@ public sealed partial class NativeNoteMcpService(
             async lockedCt =>
             {
                 var before = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
-                if (request.ExpectedRevision is not { } revision || revision == Guid.Empty)
+                if (request.ExpectedRevision == Guid.Empty)
                     throw new DomainException(40001, "恢复笔记需要最近读取的 note revision");
                 CheckRevision(before, request.ExpectedRevision);
                 var deleted = await materials.GetDeletedAsync(owner, noteId, lockedCt);
@@ -745,7 +755,12 @@ public sealed partial class NativeNoteMcpService(
                 if (domains.Any(domain => domain is not ("asr" or "organization")) ||
                     domains.Length > 2 || stepKeys.Length > 20 ||
                     stepKeys.Distinct(StringComparer.Ordinal).Count() != stepKeys.Length ||
-                    stepKeys.Any(string.IsNullOrWhiteSpace) ||
+                    stepKeys.Any(key => string.IsNullOrWhiteSpace(key) ||
+                        !IsPublicOrganizationStepSelector(key)) ||
+                    stepKeys.Length > 0 && domains.Length > 0 &&
+                        !domains.Contains("organization", StringComparer.Ordinal) ||
+                    request.SegmentIndexes is { Count: > 0 } && domains.Length > 0 &&
+                        !domains.Contains("asr", StringComparer.Ordinal) ||
                     request.SegmentIndexes is { Count: > 5_000 } ||
                     request.SegmentIndexes is { } indexes &&
                     (indexes.Distinct().Count() != indexes.Count || indexes.Any(index => index < 0)))
@@ -765,22 +780,8 @@ public sealed partial class NativeNoteMcpService(
                     throw new DomainException(40901,
                         "笔记或处理任务版本已变化，请先重新读取处理状态");
 
-                if (domains.Length == 0)
-                {
-                    if (request.SegmentIndexes is { Count: > 0 })
-                        domains = ["asr"];
-                    else if (stepKeys.Length > 0)
-                        domains = ["organization"];
-                    else
-                        domains = new[] {
-                            (Domain: "asr", State: currentStatus.Asr.State),
-                            (Domain: "organization", State: currentStatus.Derived.State),
-                        }
-                            .Where(item => item.State is NoteProcessingChainState.NeedsAttention or
-                                NoteProcessingChainState.PendingStart or NoteProcessingChainState.Stopped)
-                            .Select(item => item.Domain)
-                            .ToArray();
-                }
+                domains = ResolveToolRetryDomains(domains, request.SegmentIndexes, stepKeys,
+                    currentStatus.Asr.State, currentStatus.Derived.State);
 
                 if (domains.Length == 0)
                     throw new DomainException(40901, "当前没有失败或待处理的处理领域需要恢复");
@@ -853,13 +854,14 @@ public sealed partial class NativeNoteMcpService(
                         if (expectedTaskRevision != task.Revision)
                             throw new DomainException(40901,
                                 "整理处理状态已变化，请重新读取后重试");
-                        var selectedStepKeys = stepKeys.Length > 0
-                            ? stepKeys
-                            : task.Steps
-                                .Where(step => step.Status is not ("Succeeded" or "Running"))
-                                .Select(step => step.Key)
-                                .OrderBy(key => key, StringComparer.Ordinal)
-                                .ToArray();
+                        var requestedSelectors = stepKeys.ToHashSet(StringComparer.Ordinal);
+                        var selectedStepKeys = task.Steps
+                            .Where(step => step.Status is not ("Succeeded" or "Running") &&
+                                (stepKeys.Length == 0 || requestedSelectors.Contains(
+                                    MapProcessingItemKey("organization", step.Key))))
+                            .Select(step => step.Key)
+                            .OrderBy(key => key, StringComparer.Ordinal)
+                            .ToArray();
                         if (selectedStepKeys.Length == 0)
                             throw new DomainException(40901, "没有失败或待处理的整理步骤需要恢复");
                         if (selectedStepKeys.Length > 20)
@@ -1143,7 +1145,7 @@ public sealed partial class NativeNoteMcpService(
                 .Select(item => new NativeNoteMcpProcessingItemDto(item.Key, item.State, item.Error))
                 .ToArray());
 
-    private static string MapProcessingItemKey(string domain, string internalKey)
+    internal static string MapProcessingItemKey(string domain, string internalKey)
     {
         if (string.Equals(domain, "asr", StringComparison.OrdinalIgnoreCase))
             return "transcription";
@@ -1151,11 +1153,53 @@ public sealed partial class NativeNoteMcpService(
             return "complete_record";
         if (string.Equals(internalKey, "analysis-synthesis", StringComparison.Ordinal))
             return "independent_analysis";
-        if (internalKey.StartsWith("image-", StringComparison.Ordinal))
-            return "photo_material";
-        if (internalKey.StartsWith("audio-", StringComparison.Ordinal))
-            return "recording_material";
+        if (TryMapBatchKey(internalKey, "image-batch:", "photo_material_", out var photoKey))
+            return photoKey;
+        if (TryMapBatchKey(internalKey, "audio-batch:", "recording_material_", out var audioKey))
+            return audioKey;
         return "organization";
+    }
+
+    internal static string[] ResolveToolRetryDomains(IReadOnlyList<string> requestedDomains,
+        IReadOnlyList<int>? segmentIndexes, IReadOnlyList<string> stepKeys,
+        NoteProcessingChainState asrState, NoteProcessingChainState organizationState)
+    {
+        if (requestedDomains.Count > 0) return requestedDomains.ToArray();
+
+        var selectedDomains = new List<string>(2);
+        if (segmentIndexes is { Count: > 0 }) selectedDomains.Add("asr");
+        if (stepKeys.Count > 0) selectedDomains.Add("organization");
+        if (selectedDomains.Count > 0) return selectedDomains.ToArray();
+
+        if (asrState is NoteProcessingChainState.NeedsAttention or
+            NoteProcessingChainState.PendingStart or NoteProcessingChainState.Stopped)
+            selectedDomains.Add("asr");
+        if (organizationState is NoteProcessingChainState.NeedsAttention or
+            NoteProcessingChainState.PendingStart or NoteProcessingChainState.Stopped)
+            selectedDomains.Add("organization");
+        return selectedDomains.ToArray();
+    }
+
+    private static bool IsPublicOrganizationStepSelector(string selector)
+        => selector is "complete_record" or "independent_analysis" ||
+           IsNumberedSelector(selector, "photo_material_") ||
+           IsNumberedSelector(selector, "recording_material_");
+
+    private static bool IsNumberedSelector(string selector, string prefix)
+        => selector.StartsWith(prefix, StringComparison.Ordinal) &&
+           int.TryParse(selector.AsSpan(prefix.Length), NumberStyles.None,
+               CultureInfo.InvariantCulture, out var value) && value > 0;
+
+    private static bool TryMapBatchKey(string internalKey, string internalPrefix,
+        string publicPrefix, out string publicKey)
+    {
+        publicKey = string.Empty;
+        if (!internalKey.StartsWith(internalPrefix, StringComparison.Ordinal) ||
+            !int.TryParse(internalKey.AsSpan(internalPrefix.Length), NumberStyles.None,
+                CultureInfo.InvariantCulture, out var batch) || batch <= 0)
+            return false;
+        publicKey = publicPrefix + batch.ToString(CultureInfo.InvariantCulture);
+        return true;
     }
 
     internal static NativeNoteMcpResultArtifactDto MapArtifact(NoteDerivedArtifactDto artifact)

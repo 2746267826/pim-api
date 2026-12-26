@@ -394,8 +394,10 @@ public sealed class McpToolExecutor
                    key.Equals("markdown", StringComparison.OrdinalIgnoreCase) ||
                    key.Equals("tags", StringComparison.OrdinalIgnoreCase);
         if (toolName is "create_native_note_folder" or "rename_native_note_folder" or
-            "rename_native_note_tag")
+            "rename_native_note_tag" or "get_native_note_tag_rename_preview")
             return key.Equals("name", StringComparison.OrdinalIgnoreCase);
+        if (toolName == "restore_native_note_folder")
+            return key.Equals("expectedRestoredName", StringComparison.OrdinalIgnoreCase);
         if (toolName == "set_native_note_tags")
             return key.Equals("names", StringComparison.OrdinalIgnoreCase);
         return toolName == "update_native_note_suggestion" &&

@@ -1296,6 +1296,97 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task NativeNoteFolderNamesAreRedactedFromVerificationAndActivity()
+    {
+        CreateExecutor(withWritePermission: true);
+        var folderId = Guid.NewGuid();
+        _routes[$"PATCH /api/v1/native-notes/mcp/folders/{folderId:D}"] =
+            new(200, """{"code":0,"data":{}}""");
+        _routes[$"POST /api/v1/native-notes/mcp/folders/{folderId:D}/restore"] =
+            new(200, """{"code":0,"data":{}}""");
+        var tagId = Guid.NewGuid();
+        _routes[$"GET /api/v1/native-notes/mcp/tags/{tagId:D}/rename-preview"] =
+            new(200, """{"code":0,"data":{}}""");
+        _routes[$"PATCH /api/v1/native-notes/mcp/tags/{tagId:D}"] =
+            new(200, """{"code":0,"data":{}}""");
+        const string renamedFolder = "private-folder-name-r05";
+        const string restoredFolder = "private-restored-folder-name-r05";
+        const string renamedTag = "private-tag-name-r05";
+        const string previewedTagName = "private-previewed-tag-name-r05";
+        var readPermissions = McpToolCatalog.DefaultPermissions();
+        readPermissions["read"]["get_native_note_tag_rename_preview"] = true;
+        var clientId = await _db.Set<McpClientEntity>()
+            .Where(client => client.CreatedBy == _owner)
+            .Select(client => client.Id)
+            .SingleAsync();
+        await _verifyService.UpdateAsync(clientId, null, readPermissions, _owner);
+
+        var preview = await CallTool("get_native_note_tag_rename_preview",
+            new Dictionary<string, JsonElement>
+            {
+                ["tagId"] = Json(JsonSerializer.Serialize(tagId)),
+                ["name"] = Json(JsonSerializer.Serialize(previewedTagName)),
+            });
+
+        var renamedTagResult = await CallTool("rename_native_note_tag",
+            new Dictionary<string, JsonElement>
+            {
+                ["tagId"] = Json(JsonSerializer.Serialize(tagId)),
+                ["requestId"] = Json(JsonSerializer.Serialize(Guid.NewGuid())),
+                ["name"] = Json(JsonSerializer.Serialize(renamedTag)),
+                ["expectedUpdatedAt"] = Json(JsonSerializer.Serialize(DateTimeOffset.UnixEpoch)),
+            });
+        var renamed = await CallTool("rename_native_note_folder",
+            new Dictionary<string, JsonElement>
+            {
+                ["folderId"] = Json(JsonSerializer.Serialize(folderId)),
+                ["requestId"] = Json(JsonSerializer.Serialize(Guid.NewGuid())),
+                ["name"] = Json(JsonSerializer.Serialize(renamedFolder)),
+                ["expectedUpdatedAt"] = Json(JsonSerializer.Serialize(DateTimeOffset.UnixEpoch)),
+            });
+        var restored = await CallTool("restore_native_note_folder",
+            new Dictionary<string, JsonElement>
+            {
+                ["folderId"] = Json(JsonSerializer.Serialize(folderId)),
+                ["requestId"] = Json(JsonSerializer.Serialize(Guid.NewGuid())),
+                ["expectedDeletedAt"] = Json(JsonSerializer.Serialize(DateTimeOffset.UnixEpoch)),
+                ["expectedRestoredName"] = Json(JsonSerializer.Serialize(restoredFolder)),
+            });
+
+        Assert.Equal(0, preview!["code"]!.GetValue<int>());
+        Assert.Equal(0, renamedTagResult!["code"]!.GetValue<int>());
+        Assert.Equal(0, renamed!["code"]!.GetValue<int>());
+        Assert.Equal(0, restored!["code"]!.GetValue<int>());
+        foreach (var (toolName, secret) in new[]
+        {
+            ("get_native_note_tag_rename_preview", previewedTagName),
+            ("rename_native_note_tag", renamedTag),
+            ("rename_native_note_folder", renamedFolder),
+            ("restore_native_note_folder", restoredFolder),
+        })
+        {
+            var activity = McpToolExecutor.GetRecentActivity(_owner)
+                .Single(entry => entry.ToolName == toolName);
+            Assert.DoesNotContain(secret, activity.ArgumentsSummary, StringComparison.Ordinal);
+            Assert.Contains("[redacted note text", activity.ArgumentsSummary,
+                StringComparison.Ordinal);
+        }
+
+        foreach (var (secret, action) in new[]
+        {
+            (renamedTag, "mcp.write.rename_native_note_tag"),
+            (renamedFolder, "mcp.write.rename_native_note_folder"),
+            (restoredFolder, "mcp.write.restore_native_note_folder"),
+        })
+        {
+            var verificationAudit = _db.AuditLogs.Single(log => log.Action == action);
+            Assert.DoesNotContain(secret, verificationAudit.MetadataJson, StringComparison.Ordinal);
+            Assert.Contains("[redacted note text", verificationAudit.MetadataJson,
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public async Task NativeNoteProcessingConsentEndpoint_IsRedactedFromVerificationAndActivity()
     {
         CreateExecutor(withWritePermission: true);

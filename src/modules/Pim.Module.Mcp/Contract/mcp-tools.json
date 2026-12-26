@@ -2433,12 +2433,35 @@
   },
   {
     "name": "get_native_note_results",
-    "description": "Get the logical processing state and result artifacts for one native note, including failure/retry visibility without internal task identifiers.",
+    "description": "Get native-note processing state and result summaries. By default, return adopted result content and the newest conflict candidate within a bounded response. Supply artifactId and versionId together to read one version in contentOffset/contentLimit pages. When hasMoreContent is true, pass nextContentOffset from that version's content response as the next contentOffset.",
     "inputSchema": {
       "properties": {
         "noteId": {
           "title": "Note Id",
           "type": "string"
+        },
+        "artifactId": {
+          "title": "Artifact Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "versionId": {
+          "title": "Version Id",
+          "type": "string",
+          "format": "uuid"
+        },
+        "contentOffset": {
+          "title": "Content Offset",
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "contentLimit": {
+          "title": "Content Limit",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 10000
         }
       },
       "title": "get_native_note_resultsArguments",
@@ -5248,7 +5271,7 @@
   },
   {
     "name": "restore_native_note",
-    "description": "Requires write permission restore_native_note. Restore a recycled native note to Active; processing stays stopped until the user explicitly continues.",
+    "description": "Requires write permission restore_native_note. Restore a recycled native note to Active; processing stays stopped until the user explicitly continues. expectedRevision is required and must match the latest note revision.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5260,29 +5283,23 @@
           "type": "string"
         },
         "expectedRevision": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Expected Revision"
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
         }
       },
       "title": "restore_native_noteArguments",
       "type": "object",
       "required": [
         "noteId",
-        "requestId"
+        "requestId",
+        "expectedRevision"
       ]
     }
   },
   {
     "name": "delete_native_note",
-    "description": "Requires write permission delete_native_note. Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored.",
+    "description": "Requires write permission delete_native_note. Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored. expectedRevision is required and must match the latest note revision.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5294,29 +5311,23 @@
           "type": "string"
         },
         "expectedRevision": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Expected Revision"
+          "title": "Expected Revision",
+          "type": "string",
+          "format": "uuid"
         }
       },
       "title": "delete_native_noteArguments",
       "type": "object",
       "required": [
         "noteId",
-        "requestId"
+        "requestId",
+        "expectedRevision"
       ]
     }
   },
   {
     "name": "start_native_note_processing",
-    "description": "Start native-note organization and ASR for one complete version. Defaults to new_recordings. For notes with recordings, this currently returns 409 because incremental ASR is not supported. Notes without recordings can still start organization. Explicitly choose all_recordings to process the complete fixed version.",
+    "description": "Start native-note organization and ASR for one complete version. recordingScope is required. new_recordings currently returns 409 for notes containing recordings because incremental ASR is not supported. Use all_recordings only when full-version transcription is intended.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5357,21 +5368,21 @@
           "enum": [
             "new_recordings",
             "all_recordings"
-          ],
-          "default": "new_recordings"
+          ]
         }
       },
       "title": "start_native_note_processingArguments",
       "type": "object",
       "required": [
         "noteId",
-        "requestId"
+        "requestId",
+        "recordingScope"
       ]
     }
   },
   {
     "name": "retry_native_note_processing",
-    "description": "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent, while organization accepts stepKeys and consent.",
+    "description": "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent. Organization stepKeys accepts the logical selectors complete_record, independent_analysis, photo_material, and recording_material. Material selectors use photo_material_<batch> or recording_material_<batch>, matching the keys returned by the processing read tool.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5412,7 +5423,12 @@
             }
           ],
           "default": null,
-          "title": "Step Keys"
+          "title": "Step Keys",
+          "items": {
+            "type": "string",
+            "pattern": "^(complete_record|independent_analysis|photo_material_[1-9][0-9]*|recording_material_[1-9][0-9]*)$",
+            "description": "Logical selector returned by get_native_note_processing. Numbered material selectors identify one visible batch."
+          }
         },
         "consent": {
           "anyOf": [

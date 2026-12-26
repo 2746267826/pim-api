@@ -407,6 +407,17 @@ public sealed class NoteOrganizationEndpointsTests : IDisposable
         Assert.Empty((await store.ListDeletedAsync(owner.UserId)));
         await Assert.ThrowsAsync<DomainException>(() => store.SetNoteTagsAsync(
             owner.UserId, note.NoteId, new SetNativeNoteTagsRequest(["不应写入回收中的笔记"])));
+        var patch = NoteMaterialUploadStoreTests.Fixture.Create(
+            noteId: note.NoteId, baseId: note.VersionId);
+        await Assert.ThrowsAsync<DomainException>(() => store.BeginAsync(owner.UserId, patch.Request));
+
+        var recycle = _factory.Services.GetRequiredService<NativeNoteRecycleService>();
+        await store.SoftDeleteAsync(owner.UserId, note.NoteId);
+        var deletedNote = Assert.Single(await store.ListDeletedAsync(owner.UserId));
+        await Assert.ThrowsAsync<DomainException>(() => recycle.RestoreAsync(
+            owner.UserId, note.NoteId, deletedNote.DeletedAt));
+        Assert.Equal("Recycled", (await store.GetMcpSnapshotAsync(
+            owner.UserId, note.NoteId, 1, CancellationToken.None)).Status);
 
         var response = await client.GetFromJsonAsync<ApiResponse<UnifiedRecycleBinPageDto>>(
             "/api/v1/recycle-bin?domain=notes");

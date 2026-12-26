@@ -199,30 +199,143 @@ public sealed partial class NativeNoteMcpService
         return result;
     }
 
-    private async Task<IReadOnlyList<NativeNoteMcpResultContentDto>> ReadResultContentsAsync(
-        IReadOnlyList<NoteDerivedArtifactDto> artifacts, CancellationToken ct)
+    private const int DefaultResultContentPageCharacters = 10_000;
+    private const int MaxResultContentPageCharacters = 50_000;
+    private const int MaxDefaultResultContentBytes = 512 * 1024;
+
+    private async Task<(IReadOnlyList<NativeNoteMcpResultContentDto> Contents, bool Truncated)>
+        ReadResultContentsAsync(IReadOnlyList<NoteDerivedArtifactDto> artifacts,
+            Guid? requestedArtifactId, Guid? requestedVersionId, int? contentOffset,
+            int? contentLimit, CancellationToken ct)
     {
-        var results = new List<NativeNoteMcpResultContentDto>();
-        foreach (var artifact in artifacts)
+        if (requestedArtifactId.HasValue != requestedVersionId.HasValue)
+            throw new DomainException(40001,
+                "按版本读取结果时必须同时提供 artifactId 和 versionId");
+        if (contentOffset is < 0 || contentLimit is < 1 or > MaxResultContentPageCharacters)
+            throw new DomainException(40001,
+                $"contentOffset 不能小于0，contentLimit 必须为1至{MaxResultContentPageCharacters}");
+        if (!requestedVersionId.HasValue && contentOffset is > 0)
+            throw new DomainException(40001,
+                "读取全部结果摘要时 contentOffset 必须为0；按版本读取时可分页正文");
+
+        var selected = new List<(NoteDerivedArtifactDto Artifact,
+            NoteDerivedVersionSummaryDto Version)>();
+        if (requestedArtifactId is { } artifactId && requestedVersionId is { } versionId)
         {
-            foreach (var summary in artifact.Versions.OrderByDescending(item => item.CreatedAt)
-                         .Take(100))
+            var artifact = artifacts.FirstOrDefault(item => item.ArtifactId == artifactId);
+            var version = artifact?.Versions.FirstOrDefault(item => item.VersionId == versionId);
+            if (artifact is null || version is null)
+                throw new DomainException(40401, "处理结果版本不存在或不属于当前笔记");
+            selected.Add((artifact, version));
+        }
+        else
+        {
+            foreach (var artifact in artifacts)
             {
-                var version = await derived.GetVersionAsync(artifact.ArtifactId,
-                    summary.VersionId, ct);
-                results.Add(new NativeNoteMcpResultContentDto(
-                    version.ArtifactId,
-                    version.Kind.ToString(),
-                    version.VersionId,
-                    version.Author.ToString(),
-                    version.ContentMarkdown,
-                    version.ContentSha256,
-                    version.IsHead,
-                    version.HasConflict,
-                    version.CreatedAt));
+                var head = artifact.Versions.FirstOrDefault(item => item.IsHead);
+                var candidate = artifact.Versions
+                    .Where(item => item.HasConflict && !item.IsHead)
+                    .OrderByDescending(item => item.CreatedAt)
+                    .FirstOrDefault();
+                if (head is not null) selected.Add((artifact, head));
+                if (candidate is not null && candidate.VersionId != head?.VersionId)
+                    selected.Add((artifact, candidate));
             }
         }
-        return results;
+
+        if (requestedArtifactId.HasValue)
+        {
+            var (artifact, summary) = selected[0];
+            var version = await derived.GetVersionAsync(artifact.ArtifactId,
+                summary.VersionId, ct);
+            var content = CreateResultContentPage(version, contentOffset ?? 0,
+                contentLimit ?? DefaultResultContentPageCharacters);
+            return ([content], content.HasMoreContent);
+        }
+
+        var versions = new List<NoteDerivedVersionDto>(selected.Count);
+        foreach (var (artifact, summary) in selected)
+            versions.Add(await derived.GetVersionAsync(
+                artifact.ArtifactId, summary.VersionId, ct));
+        return CreateDefaultResultContentPages(versions, contentLimit);
+    }
+
+    internal static (IReadOnlyList<NativeNoteMcpResultContentDto> Contents, bool Truncated)
+        CreateDefaultResultContentPages(IReadOnlyList<NoteDerivedVersionDto> versions,
+            int? contentLimit = null)
+    {
+        if (contentLimit is < 1 or > MaxResultContentPageCharacters)
+            throw new DomainException(40001,
+                $"contentLimit 必须为1至{MaxResultContentPageCharacters}");
+        var requestedPageCharacters = contentLimit ?? DefaultResultContentPageCharacters;
+        var results = new List<NativeNoteMcpResultContentDto>(versions.Count);
+        var contentBytes = 2;
+        var truncated = false;
+        foreach (var version in versions)
+        {
+            if (contentBytes >= MaxDefaultResultContentBytes)
+            {
+                truncated = true;
+                continue;
+            }
+
+            var pageLimit = Math.Min(requestedPageCharacters,
+                Math.Max(1, (MaxDefaultResultContentBytes - contentBytes) / 8));
+            var content = CreateResultContentPage(version, 0, pageLimit);
+            var serializedBytes = JsonSerializer.SerializeToUtf8Bytes(content).Length;
+            var separatorBytes = results.Count == 0 ? 0 : 1;
+            while (contentBytes + separatorBytes + serializedBytes > MaxDefaultResultContentBytes &&
+                   pageLimit > 1 &&
+                   content.ContentMarkdown.Length > 0)
+            {
+                pageLimit = Math.Max(1, pageLimit / 2);
+                content = CreateResultContentPage(version, 0, pageLimit);
+                serializedBytes = JsonSerializer.SerializeToUtf8Bytes(content).Length;
+            }
+            if (contentBytes + separatorBytes + serializedBytes > MaxDefaultResultContentBytes)
+            {
+                truncated = true;
+                continue;
+            }
+
+            results.Add(content);
+            contentBytes += separatorBytes + serializedBytes;
+            truncated |= content.HasMoreContent;
+        }
+
+        return (results, truncated);
+    }
+
+    internal static NativeNoteMcpResultContentDto CreateResultContentPage(
+        NoteDerivedVersionDto version, int offset, int limit)
+    {
+        if (offset < 0 || offset > version.ContentMarkdown.Length ||
+            limit is < 1 or > MaxResultContentPageCharacters)
+            throw new DomainException(40001, "处理结果正文分页参数无效");
+
+        var content = version.ContentMarkdown;
+        if (offset > 0 && offset < content.Length &&
+            char.IsLowSurrogate(content[offset]) && char.IsHighSurrogate(content[offset - 1]))
+            offset--;
+        var end = Math.Min(content.Length, offset + limit);
+        if (end < content.Length && end > offset &&
+            char.IsHighSurrogate(content[end - 1]) && char.IsLowSurrogate(content[end]))
+            end++;
+
+        return new NativeNoteMcpResultContentDto(
+            version.ArtifactId,
+            version.Kind.ToString(),
+            version.VersionId,
+            version.Author.ToString(),
+            content[offset..end],
+            version.ContentSha256,
+            version.IsHead,
+            version.HasConflict,
+            version.CreatedAt,
+            offset,
+            content.Length,
+            end < content.Length,
+            end < content.Length ? end : null);
     }
 
     private static Guid ReadGuid(JsonElement element, string propertyName)

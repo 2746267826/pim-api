@@ -260,7 +260,7 @@ public static class McpToolCatalog
         AddW(tools, "native-notes", "delete_native_note",
             "Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored.");
         AddW(tools, "native-notes", "start_native_note_processing",
-            "Start native-note organization and ASR for one complete version. Defaults to new_recordings. For notes with recordings, this currently returns 409 because incremental ASR is not supported. Notes without recordings can still start organization. Explicitly choose all_recordings to process the complete fixed version.");
+            "Start native-note organization and ASR for one complete version. recordingScope is required. new_recordings currently returns 409 for notes containing recordings because incremental ASR is not supported. Use all_recordings only when full-version transcription is intended.");
         AddW(tools, "native-notes", "retry_native_note_processing",
             "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent, while organization accepts stepKeys and consent.");
         AddW(tools, "native-notes", "adopt_native_note_result",

@@ -395,7 +395,7 @@ public sealed partial class NativeNoteMcpService
         return normalized;
     }
 
-    internal static Guid StableIdentity(Guid owner, Guid requestId, string purpose)
+    public static Guid StableIdentity(Guid owner, Guid requestId, string purpose)
     {
         if (requestId == Guid.Empty)
             throw new DomainException(40001, "requestId 不能为空");

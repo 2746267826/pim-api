@@ -1850,7 +1850,7 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             versionId = versionId.ToString("D"),
-            stepKeys = new[] { "record" },
+            stepKeys = new[] { "complete_record" },
             consent = Consent(),
             acknowledgePossibleDuplicateCharge = true,
         });
@@ -2313,6 +2313,7 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.False(task.Blocked);
         Assert.NotEmpty(task.Steps);
         var failedKey = task.Steps[0].Key;
+        var failedSelector = NativeNoteMcpService.MapProcessingItemKey("organization", failedKey);
         var taskId = task.Request.TaskId;
         var updated = await host.DerivedStore.UpdateTaskAsync(host.UserA, taskId, state =>
         {
@@ -2347,7 +2348,7 @@ public sealed class NativeNoteMcpRealDbTests
                 requestId = Guid.NewGuid().ToString("D"),
                 versionId = fixture.Request.VersionId.ToString("D"),
                 expectedRevision = startedOrganizationRevision.ToString("D"),
-                stepKeys = new[] { failedKey },
+                stepKeys = new[] { failedSelector },
                 consent = retryConsent,
                 acknowledgePossibleDuplicateCharge = true,
             });
@@ -2373,7 +2374,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = Guid.NewGuid().ToString("D"),
             versionId = fixture.Request.VersionId.ToString("D"),
             expectedRevision = currentRevision.ToString("D"),
-            stepKeys = new[] { failedKey },
+            stepKeys = new[] { failedSelector },
             consent = retryConsent,
             acknowledgePossibleDuplicateCharge = true,
         };

@@ -224,6 +224,7 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
             {
                 noteId,
                 requestId = Guid.NewGuid(),
+                recordingScope = "new_recordings",
             });
         Assert.True(unsupportedIncremental.IsError, unsupportedIncremental.Payload.GetRawText());
         Assert.Equal(409, unsupportedIncremental.Payload.GetProperty("code").GetInt32());
@@ -237,6 +238,19 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
             .GetProperty("result").GetProperty("asr").GetProperty("totalItems").GetInt32());
         Assert.Equal(0, processingAfterRejectedStart.Payload.GetProperty("data")
             .GetProperty("result").GetProperty("organization").GetProperty("totalItems").GetInt32());
+
+        var mismatchedRetrySelectors = await host.CallAsync(host.McpAWrite,
+            "retry_native_note_processing", new
+            {
+                noteId,
+                requestId = Guid.NewGuid(),
+                expectedRevision = finalSnapshot.GetProperty("revision").GetGuid(),
+                domains = new[] { "asr" },
+                stepKeys = new[] { "complete_record" },
+            });
+        Assert.True(mismatchedRetrySelectors.IsError,
+            mismatchedRetrySelectors.Payload.GetRawText());
+        Assert.Equal(400, mismatchedRetrySelectors.Payload.GetProperty("code").GetInt32());
 
         var deniedWrite = await host.CallAsync(host.McpAReadOnly,
             "get_native_note_versions", new { noteId });

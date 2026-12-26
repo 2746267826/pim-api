@@ -274,6 +274,11 @@ public sealed class McpToolContractTests
                 .Select(item => item.GetString()));
         Assert.Contains("expectedRevision",
             McpToolTable.TryGet("retry_native_note_processing")!.Required);
+        var stepKeys = properties.GetProperty("stepKeys").GetProperty("items");
+        Assert.Contains("photo_material_", stepKeys.GetProperty("pattern").GetString(),
+            StringComparison.Ordinal);
+        Assert.Contains("recording_material_", stepKeys.GetProperty("pattern").GetString(),
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -285,13 +290,45 @@ public sealed class McpToolContractTests
         var scope = properties.GetProperty("recordingScope");
         Assert.Equal(new[] { "new_recordings", "all_recordings" },
             scope.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
-        Assert.Equal("new_recordings", scope.GetProperty("default").GetString());
         Assert.Contains("currently returns 409", start.Description, StringComparison.Ordinal);
-        Assert.Equal(new[] { "noteId", "requestId" },
+        Assert.False(scope.TryGetProperty("default", out _));
+        Assert.Equal(new[] { "noteId", "recordingScope", "requestId" },
             start.InputSchema.GetProperty("required").EnumerateArray()
                 .Select(value => value.GetString()).OrderBy(value => value, StringComparer.Ordinal));
         Assert.Equal("null", properties.GetProperty("versionId")
             .GetProperty("anyOf").EnumerateArray().Last().GetProperty("type").GetString());
+    }
+
+    [Fact]
+    public void Contract_NativeNoteLifecycleRequiresRevisionCas()
+    {
+        foreach (var name in new[] { "delete_native_note", "restore_native_note" })
+        {
+            var tool = McpToolExecutor.ToolContract.Single(item => item.Name == name);
+            var properties = tool.InputSchema.GetProperty("properties");
+            Assert.Equal("uuid", properties.GetProperty("expectedRevision")
+                .GetProperty("format").GetString());
+            Assert.Contains("expectedRevision", tool.InputSchema.GetProperty("required")
+                .EnumerateArray().Select(item => item.GetString()));
+        }
+    }
+
+    [Fact]
+    public void Contract_NativeNoteResultsBoundContentAndAllowVersionPaging()
+    {
+        var tool = McpToolExecutor.ToolContract.Single(item => item.Name == "get_native_note_results");
+        var properties = tool.InputSchema.GetProperty("properties");
+        Assert.Equal(50_000, properties.GetProperty("contentLimit")
+            .GetProperty("maximum").GetInt32());
+        Assert.Equal("uuid", properties.GetProperty("artifactId")
+            .GetProperty("format").GetString());
+        Assert.Equal("uuid", properties.GetProperty("versionId")
+            .GetProperty("format").GetString());
+        Assert.Contains("contentOffset", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("contentLimit", tool.Description, StringComparison.Ordinal);
+        Assert.Contains("nextContentOffset", tool.Description, StringComparison.Ordinal);
+        Assert.Equal(new[] { "artifactId", "versionId", "contentOffset", "contentLimit" },
+            McpToolTable.TryGet("get_native_note_results")!.QueryParams);
     }
 
     [Fact]

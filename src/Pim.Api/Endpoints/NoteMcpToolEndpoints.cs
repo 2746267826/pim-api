@@ -35,11 +35,14 @@ public static partial class NoteMcpEndpoints
             .ExcludeFromDescription();
 
         group.MapGet("/tool/notes/{noteId:guid}/results", async (Guid noteId,
+            Guid? artifactId, Guid? versionId, int? contentOffset, int? contentLimit,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpToolResultsDto>.Ok(
-                await service.GetToolResultsAsync(noteId, ct))))
+                await service.GetToolResultsAsync(noteId, artifactId, versionId,
+                    contentOffset, contentLimit, ct))))
             .Produces<ApiResponse<NativeNoteMcpToolResultsDto>>()
-            .Produces(401).Produces<ApiResponse<string>>(404).ExcludeFromDescription();
+            .Produces(400).Produces(401).Produces<ApiResponse<string>>(404)
+            .ExcludeFromDescription();
 
         group.MapGet("/tool/notes/{noteId:guid}/processing", async (Guid noteId,
             Guid? versionId, NativeNoteMcpService service,
