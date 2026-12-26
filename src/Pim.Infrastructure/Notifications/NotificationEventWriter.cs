@@ -89,11 +89,16 @@ public static class NotificationEventDrafts
         Guid versionId,
         NoteTranscriptionNotificationState transcriptionState =
             NoteTranscriptionNotificationState.NotPresent,
-        string? noteTitle = null) =>
-        new(
+        string? noteTitle = null)
+    {
+        var title = transcriptionState == NoteTranscriptionNotificationState.Succeeded &&
+                    string.IsNullOrWhiteSpace(noteTitle)
+            ? NoteCompletedTitle
+            : NormalizeNoteTitle(noteTitle);
+        return new(
             NotificationEventTypes.NoteDerivedCompleted,
             $"note-derived-completed:{taskId:D}",
-            NormalizeNoteTitle(noteTitle),
+            title,
             transcriptionState switch
             {
                 NoteTranscriptionNotificationState.Succeeded => NoteCompletedBody,
@@ -107,6 +112,7 @@ public static class NotificationEventDrafts
             SourceNoteId: noteId,
             SourceRunId: taskId,
             SourceVersionId: versionId);
+    }
 
     public static NotificationEventDraft NoteDerivedAttention(
         Guid taskId,
