@@ -1957,8 +1957,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt = null,
         CancellationToken ct = default) => RestoreSoftDeletedAsync(userId, noteId, expectedDeletedAt, null, ct);
 
+    internal Task<bool> RestoreSoftDeletedAsync(
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt,
+        Guid? expectedRevision, CancellationToken ct) =>
+        RestoreSoftDeletedAsync(userId, noteId, expectedDeletedAt, expectedRevision,
+            preserveFolderAssignment: false, ct);
+
     internal async Task<bool> RestoreSoftDeletedAsync(
-        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt, Guid? expectedRevision, CancellationToken ct)
+        Guid userId, Guid noteId, DateTimeOffset? expectedDeletedAt,
+        Guid? expectedRevision, bool preserveFolderAssignment, CancellationToken ct)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
@@ -1968,6 +1975,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var currentDeletedAt = state.RecycledAt ?? state.UpdatedAt;
         EnsureExpectedDeletedAt(currentDeletedAt, expectedDeletedAt);
         EnsureRestorableVersion(ledger, noteId, currentDeletedAt);
+        if (!preserveFolderAssignment && IsInPendingDeletedFolder(ledger, noteId))
+            throw new DomainException(40901,
+                "文件夹回收仍在完成，请等待完成后恢复笔记");
 
         var now = NextLifecycleTime(ledger, noteId);
         ResumeUploadExpiry(ledger, noteId, currentDeletedAt, now);
@@ -1978,6 +1988,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             RecycledAt = null,
         };
         ledger.DeletedNotes.Remove(Key(noteId));
+        if (!preserveFolderAssignment)
+            DetachNoteFromDeletedFolder(ledger, noteId);
         await SaveLedgerAsync(userId, ledger, ct);
         return true;
     }
@@ -2296,6 +2308,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     {
         if (IsRecycled(ledger, noteId))
             throw new DomainException(40901, $"笔记在回收站，请先恢复后再{action}");
+        if (IsInDeletedFolder(ledger, noteId))
+            throw new DomainException(40901,
+                $"笔记所属目录正在回收或位于回收站，请等待目录操作完成后再{action}");
     }
 
     private async Task VerifyFileAsync(Guid userId, Guid versionId, int index, NoteUploadedMaterial file, CancellationToken ct)

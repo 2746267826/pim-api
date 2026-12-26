@@ -112,7 +112,8 @@ public sealed record NativeNoteMcpToolDetailDto(
     IReadOnlyList<NativeNoteMcpTranscriptDto>? Transcripts = null,
     IReadOnlyList<NativeNoteMcpResultContentDto>? ResultContents = null,
     IReadOnlyList<NativeNoteMcpToolSuggestionDto>? Suggestions = null,
-    IReadOnlyList<NativeNoteMcpToolSuggestionExtractionDto>? SuggestionExtractions = null);
+    IReadOnlyList<NativeNoteMcpToolSuggestionExtractionDto>? SuggestionExtractions = null,
+    bool ResultContentsTruncated = false);
 
 public sealed record NativeNoteMcpContentDto(
     string Markdown,
@@ -175,7 +176,11 @@ public sealed record NativeNoteMcpResultContentDto(
     string ContentSha256,
     bool IsHead,
     bool HasConflict,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    int ContentOffset = 0,
+    int TotalContentCharacters = 0,
+    bool HasMoreContent = false,
+    int? NextContentOffset = null);
 
 public sealed record NativeNoteMcpVersionsDto(
     Guid NoteId,
@@ -200,7 +205,8 @@ public sealed record NativeNoteMcpToolResultsDto(
     NativeNoteMcpToolProcessingDto? Processing,
     IReadOnlyList<NativeNoteMcpResultArtifactDto> Artifacts,
     NativeNoteMcpReceiptDto Receipt,
-    IReadOnlyList<NativeNoteMcpResultContentDto> Contents);
+    IReadOnlyList<NativeNoteMcpResultContentDto> Contents,
+    bool ContentsTruncated = false);
 
 public sealed record NativeNoteMcpPackageRequest(
     Guid RequestId,
@@ -259,7 +265,7 @@ public sealed record NativeNoteMcpCancelUploadDto(
 
 public sealed record NativeNoteMcpRecycleRequest(
     Guid RequestId,
-    Guid? ExpectedRevision);
+    Guid ExpectedRevision);
 
 public sealed record NativeNoteMcpRecycleDto(
     string Status,
@@ -275,7 +281,7 @@ public sealed record NativeNoteMcpToolProcessingStartRequest(
     Guid RequestId,
     Guid? VersionId,
     Guid? ExpectedRevision,
-    string RecordingScope = "new_recordings");
+    [property: Required] string RecordingScope);
 
 public sealed record NativeNoteMcpProcessingRetryRequest(
     Guid RequestId,

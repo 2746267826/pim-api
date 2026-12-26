@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
 using Pim.Core.Notes;
@@ -64,8 +65,9 @@ public static class NoteErrorSanitizer
         _ => StatusCodes.Status400BadRequest
     };
 
-    public static string SanitizeOperationMessage(string message, int errorCode) =>
-        SanitizeDomainMessage(message, StatusForErrorCode(errorCode));
+    [return: NotNullIfNotNull(nameof(message))]
+    public static string? SanitizeOperationMessage(string? message, int errorCode) =>
+        message is null ? null : SanitizeDomainMessage(message, StatusForErrorCode(errorCode));
 
     private static bool ContainsAny(string message, params string[] fragments)
         => fragments.Any(fragment =>
