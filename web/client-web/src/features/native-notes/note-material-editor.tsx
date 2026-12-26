@@ -1628,7 +1628,7 @@ function LoadedEditor({
           setDraftStorageError(null)
         }
         onLocalDraftChange?.()
-      } else if (cleared && editorMountedRef.current) {
+      } else if (cleared?.ok === false && editorMountedRef.current) {
         setDraftStorageError(cleared.error)
         setDraftWritesPaused(true)
       }
