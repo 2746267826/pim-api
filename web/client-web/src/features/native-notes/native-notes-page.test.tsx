@@ -3753,6 +3753,7 @@ describe('NativeNotesPage', () => {
     expect(JSON.parse(localStorage.getItem(summary!.storageKey)!)).toMatchObject({ folderId: null })
     view.unmount()
 
+    nativeApi.complete.mockImplementationOnce(async (id: string) => completeMaterialUpload(id))
     page(`/native-notes?folder=${folderId}`)
     await screen.findByRole('heading', { name: '项目' })
     const draftRow = await waitFor(() => {
@@ -3766,8 +3767,10 @@ describe('NativeNotesPage', () => {
     expect((await screen.findByLabelText('笔记标题') as HTMLInputElement).value).toBe('根目录草稿')
 
     await waitFor(() => expect(nativeApi.begin).toHaveBeenCalledOnce())
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
     const body = nativeApi.begin.mock.calls[0]![0] as { folderId?: string | null }
     expect(body.folderId).toBeUndefined()
+    await waitFor(() => expect(localStorage.getItem(summary!.storageKey)).toBeNull())
   })
 
   it('continues an upload in the background after leaving the editor', async () => {

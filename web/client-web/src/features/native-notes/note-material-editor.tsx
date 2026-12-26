@@ -1501,6 +1501,7 @@ function LoadedEditor({
 
   async function save(outcome: 'save' | 'end' = 'save', allowManualRetry = false): Promise<boolean> {
     if (busy || saveInProgressRef.current || continuousInkOpen || inkPending || !isCurrent) return false
+    if (!allowManualRetry && autoSaveBlockedGenerationRef.current === editGenerationRef.current) return false
     if (pendingUploadRef.current?.manualRetryRequired && !allowManualRetry) return false
     let saveBlocks: MaterialDraftBlock[]
     try {
@@ -1525,7 +1526,11 @@ function LoadedEditor({
     setMessage('正在同步到当前服务器…')
     const savedUpload = pendingUploadRef.current
     const pendingUpload = savedUpload?.manualRetryRequired
-      ? { ...savedUpload, manualRetryRequired: false }
+      ? {
+          versionId: savedUpload.versionId,
+          revision: savedUpload.revision,
+          savedAtMillis: savedUpload.savedAtMillis,
+        }
       : savedUpload ?? { versionId, revision: revision + 1, savedAtMillis: Date.now() }
     pendingUploadRef.current = pendingUpload
     setVersionId(pendingUpload.versionId)
@@ -1670,6 +1675,7 @@ function LoadedEditor({
         return false
       }
       pendingUploadRef.current = null
+      autoSaveBlockedGenerationRef.current = submittedGeneration
       if (editorMountedRef.current) {
         setMessage(upload.hasConflict
           ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
