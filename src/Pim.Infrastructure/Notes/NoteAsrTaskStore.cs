@@ -110,6 +110,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             ParentTaskId = request.ParentTaskId, ReprocessReason = request.ReprocessReason,
             SamplesPerCall = samplesPerCall, SegmentRetry = segmentRetry,
             SourceExecutionEpoch = sourceStep?.ExecutionEpoch, SourceSamplesPerCall = source?.SamplesPerCall };
+        if (segmentRetry is null && request.ParentTaskId is { } parentTaskId)
+        {
+            var parent = await ReadAsync(owner, parentTaskId, ct);
+            if (parent.NoteId != state.NoteId || parent.Request.VersionId != request.VersionId ||
+                parent.InputSha256 != state.InputSha256 || parent.ManifestSha256 != state.ManifestSha256)
+                throw new DomainException(40901, "派生任务与父任务的固定材料不一致");
+            InheritNoContentDispositions(parent, state);
+        }
         if (source is not null && sourceStep is not null)
         {
             source.SegmentOperations[request.TaskId] = segmentRetry!.Fingerprint;
@@ -120,6 +128,56 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         if (initial) await WriteChainUnlockedAsync(owner, request.VersionId, request.TaskId, ct);
         return state;
     }
+
+    private static void InheritNoContentDispositions(NoteAsrState parent, NoteAsrState child)
+    {
+        foreach (var target in child.Steps)
+        {
+            NoteAsrStep? source = null;
+            if (target.Index >= 0 && target.Index < parent.Steps.Count &&
+                parent.Steps[target.Index].SameAudio(target))
+            {
+                source = parent.Steps[target.Index];
+            }
+            else
+            {
+                var matches = parent.Steps.Where(step => step.SameAudio(target)).Take(2).ToArray();
+                if (matches.Length == 1) source = matches[0];
+            }
+
+            if (source is not { NoContentMarked: true })
+                continue;
+
+            if (!target.NoContentMarked)
+                target.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+            target.NoContentMarked = true;
+            target.NoContentOperationId = source.NoContentOperationId;
+            target.NoContentOriginTaskId = source.NoContentOriginTaskId ?? parent.Request.TaskId;
+            target.NoContentOriginOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
+            target.LastDispositionOperationId = source.LastDispositionOperationId;
+            target.NoContentPreviousTranscript = source.NoContentPreviousTranscript;
+            target.NoContentPreviousEvidenceId = source.NoContentPreviousEvidenceId;
+            target.NoContentPreviousLogId = source.NoContentPreviousLogId;
+            target.NoContentPreviousStatus = source.NoContentPreviousStatus;
+            target.NoContentPreviousError = source.NoContentPreviousError;
+            target.NoContentPreviousTranscriptManuallyModified =
+                source.NoContentPreviousTranscriptManuallyModified;
+            target.DisplayedTranscript = source.NoContentPreviousTranscript;
+            target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+            target.DisplayedLogId = source.NoContentPreviousLogId;
+            target.DisplayedReceiptKind = source.DisplayedReceiptKind;
+            target.DisplayedProviderHandle = source.DisplayedProviderHandle;
+            target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+            target.AwaitingExplicitRetranscription = false;
+            target.ExecutionEpoch = source.ExecutionEpoch;
+            target.Current.Status = "NoContent";
+            target.Current.ErrorMessage = null;
+        }
+
+        child.CompletionAcknowledged = child.Steps.All(step =>
+            step.Current.Status is "Succeeded" or "NoContent");
+    }
+
     internal Task<NoteAsrState> CreateAsync(Guid owner, StartNoteAsrRequest request,
         NoteMaterialVersionDto version, List<NoteAsrStep> steps, CancellationToken ct) =>
         CreateAsync(owner, request, version, steps, null, null, NoteAsrPlan.SamplesPerCall, ct);

@@ -300,27 +300,40 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 try
                 {
                     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var completedAfterNoContent = false;
                     await tasks.UpdateAsync(owner, id, current =>
                     {
-                        if (!EpochMatches(current, step.Index, executionEpoch))
+                        var currentStep = current.Steps[step.Index];
+                        var isCurrentExecution = EpochMatches(current, step.Index, executionEpoch) &&
+                            currentStep.Current.RequestId == requestId;
+                        if (!isCurrentExecution &&
+                            !currentStep.NoContentPendingRequestIds.Contains(requestId))
                             throw new StaleExecutionException();
-                        var attempt = current.Steps[step.Index].Current;
-                        if (attempt.RequestId != requestId)
-                            throw new StaleExecutionException();
+                        var attempt = isCurrentExecution
+                            ? currentStep.Current
+                            : currentStep.Attempts.FirstOrDefault(x => x.RequestId == requestId);
+                        if (attempt is null) throw new StaleExecutionException();
+                        completedAfterNoContent = !isCurrentExecution;
                         attempt.LogId = result.LogId;
                         attempt.Status = result.Status.ToString();
                         attempt.ErrorMessage = result.ErrorMessage;
-                        if (result.Status == AiRequestStatus.Succeeded)
+                        if (completedAfterNoContent)
+                            currentStep.NoContentPendingRequestIds.Remove(requestId);
+                        if (isCurrentExecution && result.Status == AiRequestStatus.Succeeded)
                         {
                             var transcript = result.ResponseText ?? "";
-                            current.Steps[step.Index].ReceiveTranscript(transcript);
-                            current.Steps[step.Index].DisplayedLogId = result.LogId;
+                            currentStep.ReceiveTranscript(transcript);
+                            currentStep.DisplayedLogId = result.LogId;
                         }
-                        current.StopRequested |= result.Status == AiRequestStatus.Blocked;
-                        current.CompletionAcknowledged |= current.Route is not null &&
+                        if (isCurrentExecution)
+                            current.StopRequested |= result.Status == AiRequestStatus.Blocked;
+                        current.CompletionAcknowledged |= isCurrentExecution && current.Route is not null &&
                             current.Steps.All(x => x.Current.Status is "Succeeded" or "NoContent");
                     }, budget.Token);
-                    await SyncCloudAttemptAsync(owner, id, budget.Token, step.Index, executionEpoch);
+                    if (completedAfterNoContent)
+                        await SyncCloudAttemptAsync(owner, id, budget.Token);
+                    else
+                        await SyncCloudAttemptAsync(owner, id, budget.Token, step.Index, executionEpoch);
                 }
                 catch (StaleExecutionException) { }
             }
@@ -330,16 +343,30 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 try
                 {
                     using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var completedAfterNoContent = false;
                     await tasks.UpdateAsync(owner, id, current =>
                     {
-                        if (!EpochMatches(current, step.Index, executionEpoch))
+                        var currentStep = current.Steps[step.Index];
+                        var isCurrentExecution = EpochMatches(current, step.Index, executionEpoch) &&
+                            currentStep.Current.RequestId == requestId;
+                        if (!isCurrentExecution &&
+                            !currentStep.NoContentPendingRequestIds.Contains(requestId))
                             throw new StaleExecutionException();
-                        var attempt = current.Steps[step.Index].Current;
+                        var attempt = isCurrentExecution
+                            ? currentStep.Current
+                            : currentStep.Attempts.FirstOrDefault(x => x.RequestId == requestId);
+                        if (attempt is null) throw new StaleExecutionException();
+                        completedAfterNoContent = !isCurrentExecution;
                         attempt.Status = status;
                         attempt.ErrorMessage = message;
-                        current.StopRequested |= stop;
+                        if (completedAfterNoContent)
+                            currentStep.NoContentPendingRequestIds.Remove(requestId);
+                        if (isCurrentExecution) current.StopRequested |= stop;
                     }, budget.Token);
-                    await SyncCloudAttemptAsync(owner, id, budget.Token, step.Index, executionEpoch);
+                    if (completedAfterNoContent)
+                        await SyncCloudAttemptAsync(owner, id, budget.Token);
+                    else
+                        await SyncCloudAttemptAsync(owner, id, budget.Token, step.Index, executionEpoch);
                 }
                 catch (StaleExecutionException) { }
             }

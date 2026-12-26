@@ -388,6 +388,10 @@ internal sealed class NoteAsrStep
     }
     public bool NoContentMarked { get; set; }
     public Guid? NoContentOperationId { get; set; }
+    // Keeps the originating task and operation when a disposition is inherited or later restored.
+    // Operation ids are scoped to a task, so the task id is part of the identity.
+    public Guid? NoContentOriginTaskId { get; set; }
+    public Guid? NoContentOriginOperationId { get; set; }
     public Guid? LastDispositionOperationId { get; set; }
     public string? NoContentPreviousTranscript { get; set; }
     public Guid? NoContentPreviousEvidenceId { get; set; }
@@ -395,6 +399,7 @@ internal sealed class NoteAsrStep
     public string? NoContentPreviousStatus { get; set; }
     public string? NoContentPreviousError { get; set; }
     public bool NoContentPreviousTranscriptManuallyModified { get; set; }
+    public List<Guid> NoContentPendingRequestIds { get; set; } = [];
     [System.Text.Json.Serialization.JsonIgnore]
     public NoteAsrAttempt Current => Attempts[^1];
 }

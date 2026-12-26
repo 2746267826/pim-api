@@ -224,6 +224,29 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task LocalNoContentDispositionDoesNotWaitForProviderReceipt()
+    {
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        _ = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.Local, "local-whisper", "test-v1", null, "local-v1")));
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        Assert.Equal(NoteAsrRoute.Local, task.Route);
+
+        task = await Get(task.TaskId);
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+
+        var state = await _factory.Services.GetRequiredService<NoteAsrTaskStore>()
+            .ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.Empty(state.Steps[0].NoContentPendingRequestIds);
+    }
+
+    [Fact]
     public async Task SourcePagesDistinguishAnInterleavedHistoryFromAStableSetWithTheSameTotal()
     {
         for (var i = 0; i < 5; i++)
@@ -647,6 +670,66 @@ public sealed class NoteAsrTests : IAsyncLifetime
         _block = false;
         _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync($"{Route}/{task.TaskId}/retry", new RetryNoteAsrRequest(Guid.NewGuid(), _owner, task.Revision, [1], _consent, true)));
         await Run(task.TaskId); Assert.Equal(2, _calls); Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+    }
+
+    [Fact]
+    public async Task LateProviderReceiptIsSavedToHistoryWithoutReplacingNoContentDisposition()
+    {
+        _block = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var running = Run(task.TaskId);
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        task = await Get(task.TaskId);
+        var marked = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+        Assert.Equal(1, marked.NoContentSegments);
+        _release.TrySetResult();
+        await running;
+
+        var segment = (await Segments(task.TaskId)).Items[0];
+        Assert.True(segment.NoContentMarked);
+        Assert.Null(segment.Transcript);
+        Assert.Equal(2, segment.Attempts.Count);
+        Assert.Equal("Succeeded", segment.Attempts[0].Status);
+        Assert.NotNull(segment.Attempts[0].LogId);
+        Assert.Equal("NoContent", segment.Attempts[1].Status);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+    }
+
+    [Fact]
+    public async Task LateProviderReceiptAfterNoContentRestoreStaysInHistoryAndDoesNotReplaceRestoredState()
+    {
+        _block = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var running = Run(task.TaskId);
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        task = await Get(task.TaskId);
+        var marked = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+        var restored = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/restore-no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, marked.Revision)));
+        Assert.Equal(0, restored.NoContentSegments);
+        _release.TrySetResult();
+        await running;
+
+        var segment = (await Segments(task.TaskId)).Items[0];
+        Assert.False(segment.NoContentMarked);
+        Assert.True(segment.AwaitingExplicitRetranscription);
+        Assert.Null(segment.Transcript);
+        Assert.Equal(3, segment.Attempts.Count);
+        Assert.Equal("Succeeded", segment.Attempts[0].Status);
+        Assert.NotNull(segment.Attempts[0].LogId);
+        Assert.Equal("NoContent", segment.Attempts[1].Status);
+        Assert.Equal("Incomplete", segment.Attempts[2].Status);
     }
 
     [Fact]

@@ -385,13 +385,15 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var current = await tasks.ReadAsync(owner, id, lockedCt);
             var fingerprint = SegmentOperationFingerprint("no-content", segmentIndex);
             if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out var replay))
+            {
+                await PropagateSegmentDispositionToDescendantsLockedAsync(owner, replay, segmentIndex, lockedCt);
                 return Describe(replay);
+            }
             if (current.Revision != request.ExpectedRevision)
                 throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
             var step = GetStep(current, segmentIndex);
             if (step.NoContentMarked)
                 throw new DomainException(40901, "本片已标记为无内容，请刷新后核对");
-            await RequireNoActiveBatchDispatchAsync(owner, current, step, lockedCt);
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
             step.NoContentPreviousTranscript = step.DisplayedTranscript ??
                 await ReadCurrentTranscriptAsync(owner, current, step, lockedCt);
@@ -400,14 +402,22 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             step.NoContentPreviousStatus = step.Current.Status;
             step.NoContentPreviousError = step.Current.ErrorMessage;
             step.NoContentPreviousTranscriptManuallyModified = step.TranscriptManuallyModified;
+            if (NoteAsrTaskStore.CloudPipeline(current) &&
+                step.Current.Status is ("Queued" or "Running" or "Unknown") &&
+                !step.NoContentPendingRequestIds.Contains(step.Current.RequestId))
+                step.NoContentPendingRequestIds.Add(step.Current.RequestId);
             step.NoContentMarked = true;
             step.NoContentOperationId = request.OperationId;
+            step.NoContentOriginTaskId = current.Request.TaskId;
+            step.NoContentOriginOperationId = request.OperationId;
             step.LastDispositionOperationId = request.OperationId;
             step.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
             step.ExecutionEpoch = Guid.NewGuid();
             current.SegmentOperations[request.OperationId] = fingerprint;
             current.CompletionAcknowledged = current.Steps.All(IsProcessed);
-            return Describe(await tasks.SaveCheckpointLockedAsync(current, lockedCt));
+            current = await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+            await PropagateSegmentDispositionToDescendantsLockedAsync(owner, current, segmentIndex, lockedCt);
+            return Describe(current);
         }, ct);
     }
 
@@ -423,13 +433,17 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var current = await tasks.ReadAsync(owner, id, lockedCt);
             var fingerprint = SegmentOperationFingerprint("restore-no-content", segmentIndex);
             if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out var replay))
+            {
+                await PropagateSegmentDispositionToDescendantsLockedAsync(owner, replay, segmentIndex, lockedCt);
                 return Describe(replay);
+            }
             if (current.Revision != request.ExpectedRevision)
                 throw new DomainException(40901, "任务进度已变化，请刷新后重新确认");
             var step = GetStep(current, segmentIndex);
             if (!step.NoContentMarked) return Describe(current);
-            await RequireNoActiveBatchDispatchAsync(owner, current, step, lockedCt);
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, current.NoteId, lockedCt);
+            step.NoContentOriginTaskId ??= current.Request.TaskId;
+            step.NoContentOriginOperationId ??= step.NoContentOperationId;
             step.NoContentMarked = false;
             step.NoContentOperationId = null;
             step.LastDispositionOperationId = request.OperationId;
@@ -450,56 +464,170 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             step.ExecutionEpoch = Guid.NewGuid();
             current.SegmentOperations[request.OperationId] = fingerprint;
             current.CompletionAcknowledged = current.Steps.All(IsProcessed);
-            return Describe(await tasks.SaveCheckpointLockedAsync(current, lockedCt));
+            current = await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+            await PropagateSegmentDispositionToDescendantsLockedAsync(owner, current, segmentIndex, lockedCt);
+            return Describe(current);
         }, ct);
     }
 
-    private async Task RequireNoActiveBatchDispatchAsync(Guid owner, NoteAsrState state,
-        NoteAsrStep step, CancellationToken ct)
+    private async Task PropagateSegmentDispositionToDescendantsLockedAsync(Guid owner,
+        NoteAsrState source, int sourceIndex, CancellationToken ct)
     {
-        var taskIds = new HashSet<Guid> { state.Request.TaskId };
-        var descendantTaskIds = new HashSet<Guid> { state.Request.TaskId };
-        if (state.Request.ParentTaskId is { } parentId)
-            taskIds.Add(parentId);
-        if (step.SegmentRetryTaskId is { } childTaskId)
-        {
-            taskIds.Add(childTaskId);
-            descendantTaskIds.Add(childTaskId);
-        }
-
-        var candidates = new List<(Guid TaskId, Guid? ParentTaskId)>();
+        var candidates = new Dictionary<Guid, NoteAsrState>();
         foreach (var (_, candidateTaskId) in tasks.Enumerate(owner))
         {
-            if (candidateTaskId == state.Request.TaskId)
+            if (candidateTaskId == source.Request.TaskId)
                 continue;
 
-            var candidate = await tasks.ReadAsync(owner, candidateTaskId, ct);
-            candidates.Add((candidateTaskId, candidate.Request.ParentTaskId));
+            var candidate = await TryReadTaskAsync(owner, candidateTaskId, ct);
+            if (candidate is not null) candidates[candidateTaskId] = candidate;
         }
 
-        var foundDescendant = true;
-        while (foundDescendant)
+        var indexes = new Dictionary<Guid, int> { [source.Request.TaskId] = sourceIndex };
+        var descendants = new List<(Guid TaskId, int StepIndex)>();
+        while (true)
         {
-            foundDescendant = false;
-            foreach (var candidate in candidates)
+            var added = false;
+            foreach (var candidate in candidates.Values)
             {
-                if (candidate.ParentTaskId is not { } candidateParentId ||
-                    !descendantTaskIds.Contains(candidateParentId) ||
-                    !descendantTaskIds.Add(candidate.TaskId))
+                if (candidate.Request.ParentTaskId is not { } parentId ||
+                    !indexes.TryGetValue(parentId, out var parentIndex) ||
+                    indexes.ContainsKey(candidate.Request.TaskId))
                     continue;
 
-                taskIds.Add(candidate.TaskId);
-                foundDescendant = true;
+                NoteAsrState parent;
+                if (parentId == source.Request.TaskId)
+                    parent = source;
+                else if (!candidates.TryGetValue(parentId, out var parentCandidate))
+                    continue;
+                else
+                    parent = parentCandidate;
+                var targetIndex = candidate.SegmentRetry is { } retry
+                    ? retry.SourceIndex == parentIndex && candidate.Steps.Count == 1 ? 0 : -1
+                    : FindMatchingStep(parent, candidate, parentIndex);
+                if (targetIndex < 0 || targetIndex >= candidate.Steps.Count ||
+                    parentIndex < 0 || parentIndex >= parent.Steps.Count ||
+                    !parent.Steps[parentIndex].SameAudio(candidate.Steps[targetIndex]))
+                    continue;
+
+                indexes[candidate.Request.TaskId] = targetIndex;
+                descendants.Add((candidate.Request.TaskId, targetIndex));
+                added = true;
             }
+            if (!added) break;
         }
 
-        var dispatching = await db.NoteAsrAttempts.AsNoTracking().AnyAsync(attempt =>
-            attempt.OwnerId == owner && taskIds.Contains(attempt.TaskId) &&
-            attempt.ExecutionMode == NoteAsrExecutionMode.Batch &&
-            (attempt.State == "Creating" || attempt.State == "Running" || attempt.State == "Unknown"), ct);
-        if (dispatching)
-            throw new DomainException(40901,
-                "本片存在未完成或结果未确认的 Batch 外发，当前不能标记或撤销无内容");
+        var sourceStep = source.Steps[sourceIndex];
+        foreach (var (taskId, stepIndex) in descendants)
+        {
+            await tasks.UpdateLockedAsync(owner, taskId, state =>
+            {
+                var step = state.Steps[stepIndex];
+                if (!step.SameAudio(sourceStep)) return;
+                var inheritedDisposition = HasInheritedNoContentDisposition(step, source, sourceStep, sourceIndex);
+                if (sourceStep.NoContentMarked)
+                {
+                    if (step.NoContentMarked && !inheritedDisposition) return;
+                    CopyNoContentToDescendant(step, source.Request.TaskId, sourceStep,
+                        NoteAsrTaskStore.CloudPipeline(state));
+                }
+                else if (step.NoContentMarked && inheritedDisposition)
+                {
+                    RestoreNoContentInDescendant(step, source.Request.TaskId, sourceStep);
+                }
+                state.CompletionAcknowledged = state.Steps.All(IsProcessed);
+            }, ct);
+        }
+    }
+
+    private static int FindMatchingStep(NoteAsrState parent, NoteAsrState candidate, int parentIndex)
+    {
+        if (parentIndex < 0 || parentIndex >= parent.Steps.Count) return -1;
+        if (parentIndex < candidate.Steps.Count &&
+            parent.Steps[parentIndex].SameAudio(candidate.Steps[parentIndex]))
+            return parentIndex;
+
+        var matches = candidate.Steps.Select((step, index) => (step, index))
+            .Where(item => parent.Steps[parentIndex].SameAudio(item.step)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0].index : -1;
+    }
+
+    private static bool HasInheritedNoContentDisposition(NoteAsrStep target, NoteAsrState source,
+        NoteAsrStep sourceStep, int sourceIndex)
+    {
+        var originTaskId = sourceStep.NoContentOriginTaskId ?? source.Request.TaskId;
+        var originOperationId = sourceStep.NoContentOriginOperationId ?? sourceStep.NoContentOperationId;
+        if (target.NoContentOriginTaskId == originTaskId &&
+            target.NoContentOriginOperationId == originOperationId)
+            return true;
+
+        // Older task files do not have origin fields. Recognize their direct-parent inheritance
+        // through the parent's operation ledger while they are upgraded by this propagation.
+        return target.NoContentOriginTaskId is null && target.NoContentOperationId is { } operationId &&
+            source.SegmentOperations.TryGetValue(operationId, out var fingerprint) &&
+            fingerprint == SegmentOperationFingerprint("no-content", sourceIndex);
+    }
+
+    private static void CopyNoContentToDescendant(NoteAsrStep target, Guid sourceTaskId, NoteAsrStep source,
+        bool trackPendingRequest)
+    {
+        if (!target.NoContentMarked)
+        {
+            if (trackPendingRequest && target.Current.Status is ("Queued" or "Running" or "Unknown") &&
+                !target.NoContentPendingRequestIds.Contains(target.Current.RequestId))
+                target.NoContentPendingRequestIds.Add(target.Current.RequestId);
+            target.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+        }
+        target.NoContentMarked = true;
+        target.NoContentOperationId = source.NoContentOperationId;
+        target.NoContentOriginTaskId = source.NoContentOriginTaskId ?? sourceTaskId;
+        target.NoContentOriginOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
+        target.LastDispositionOperationId = source.LastDispositionOperationId;
+        target.NoContentPreviousTranscript = source.NoContentPreviousTranscript;
+        target.NoContentPreviousEvidenceId = source.NoContentPreviousEvidenceId;
+        target.NoContentPreviousLogId = source.NoContentPreviousLogId;
+        target.NoContentPreviousStatus = source.NoContentPreviousStatus;
+        target.NoContentPreviousError = source.NoContentPreviousError;
+        target.NoContentPreviousTranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+        target.ExecutionEpoch = source.ExecutionEpoch;
+        target.DisplayedTranscript = source.NoContentPreviousTranscript;
+        target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+        target.DisplayedLogId = source.NoContentPreviousLogId;
+        target.DisplayedReceiptKind = source.DisplayedReceiptKind;
+        target.DisplayedProviderHandle = source.DisplayedProviderHandle;
+        target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+        target.Current.Status = "NoContent";
+        target.Current.ErrorMessage = null;
+    }
+
+    private static void RestoreNoContentInDescendant(NoteAsrStep target, Guid sourceTaskId, NoteAsrStep source)
+    {
+        if (!target.NoContentMarked) return;
+        var transcript = source.NoContentPreviousTranscript;
+        var hasTranscript = !string.IsNullOrWhiteSpace(transcript);
+        var previous = target.Attempts.LastOrDefault(x => x.Status != "NoContent");
+        target.NoContentOriginTaskId ??= source.NoContentOriginTaskId ?? sourceTaskId;
+        target.NoContentOriginOperationId ??= source.NoContentOriginOperationId ?? target.NoContentOperationId;
+        target.NoContentMarked = false;
+        target.NoContentOperationId = null;
+        target.LastDispositionOperationId = source.LastDispositionOperationId;
+        target.DisplayedTranscript = transcript;
+        target.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+        target.DisplayedLogId = source.NoContentPreviousLogId;
+        target.DisplayedReceiptKind = source.DisplayedReceiptKind;
+        target.DisplayedProviderHandle = source.DisplayedProviderHandle;
+        target.DisplayedCoverageJson = source.DisplayedCoverageJson;
+        target.TranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+        target.AwaitingExplicitRetranscription = !hasTranscript;
+        target.ExecutionEpoch = source.ExecutionEpoch;
+        target.Attempts.Add(new NoteAsrAttempt
+        {
+            RequestId = previous?.RequestId ?? Guid.NewGuid(),
+            LogId = source.NoContentPreviousLogId,
+            EvidenceId = source.NoContentPreviousEvidenceId,
+            Status = hasTranscript ? "Succeeded" : "Incomplete",
+            ErrorMessage = hasTranscript ? null : "已撤销无内容标记，请手动重新转写本片"
+        });
     }
 
     public async Task<NoteAsrTaskDto> EditSegmentTranscriptAsync(Guid id, int segmentIndex,
@@ -1215,6 +1343,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         // GET/segments may be used to inspect a recycled note, but they must stay read-only:
         // reconciliation and receipt recovery can write the task file, attempt and call log.
         if (!await IsActiveNoteAsync(owner, state.NoteId, ct)) return state;
+        state = await ReconcileNoContentLateReceiptsAsync(owner, state, ct);
         var evidence = await CurrentEvidenceAsync(owner, state, ct);
         if (evidence.Count > 0)
         {
@@ -1271,6 +1400,43 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             }
         }, ct);
         return await ProjectSegmentRetriesAsync(owner, state, ct);
+    }
+
+    private async Task<NoteAsrState> ReconcileNoContentLateReceiptsAsync(Guid owner,
+        NoteAsrState state, CancellationToken ct)
+    {
+        var requestIds = state.Steps.SelectMany(step => step.NoContentPendingRequestIds)
+            .Distinct().ToArray();
+        if (requestIds.Length == 0) return state;
+        var receipts = await db.AiRequestLogs.AsNoTracking().Where(log => log.UserId == owner &&
+            log.Purpose == "ai.asr-call" && log.SourceObjectId == state.Request.TaskId.ToString() &&
+            log.ClientRequestId != null && requestIds.Contains(log.ClientRequestId.Value) &&
+            log.Status != "running")
+            .OrderBy(log => log.StartedAt).ThenBy(log => log.Id).ToListAsync(ct);
+        if (receipts.Count == 0) return state;
+        var byRequest = receipts.GroupBy(log => log.ClientRequestId!.Value)
+            .ToDictionary(group => group.Key, group => group.Last());
+        var observedAttempt = state.AttemptId;
+        return await tasks.UpdateAsync(owner, state.Request.TaskId, current =>
+        {
+            if (current.AttemptId != observedAttempt) return;
+            foreach (var step in current.Steps)
+            {
+                foreach (var requestId in step.NoContentPendingRequestIds.ToArray())
+                {
+                    if (!byRequest.TryGetValue(requestId, out var receipt)) continue;
+                    var attempt = step.Attempts.FirstOrDefault(x => x.RequestId == requestId);
+                    if (attempt is not null)
+                    {
+                        var result = AiCallAudit.Result(receipt, true);
+                        attempt.LogId = result.LogId;
+                        attempt.Status = result.Status.ToString();
+                        attempt.ErrorMessage = result.ErrorMessage;
+                    }
+                    step.NoContentPendingRequestIds.Remove(requestId);
+                }
+            }
+        }, ct);
     }
 
     internal async Task<NoteAsrState> ProjectSegmentRetriesAsync(Guid owner, NoteAsrState source, CancellationToken ct)
