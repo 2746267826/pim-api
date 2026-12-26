@@ -16,7 +16,6 @@ public static class NotificationEventTypes
     [
         TaskCompleted,
         CalendarReminderDue,
-        NoteTranscriptionCompleted,
         NoteTranscriptionAttention,
         NoteDerivedCompleted,
         NoteDerivedAttention,
@@ -95,6 +94,8 @@ public static class NotificationCategories
 public static class NotificationChannels
 {
     public const string WebPush = "WebPush";
+    public const string Fcm = "FCM";
+    public const string Wns = "WNS";
 }
 
 public static class NotificationDeliveryStatuses
@@ -150,7 +151,7 @@ public sealed record CreateNotificationSubscriptionRequest(
     string DeviceId,
     string Channel,
     string Endpoint,
-    NotificationSubscriptionKeysDto Keys);
+    NotificationSubscriptionKeysDto? Keys = null);
 
 public sealed record RevokeCurrentNotificationSubscriptionRequest(
     string? DeviceId,
@@ -171,6 +172,8 @@ public sealed record NotificationSubscriptionDto(
 public sealed record NotificationCapabilitiesDto(
     bool WebPushConfigured,
     string? WebPushPublicKey,
+    bool FcmConfigured,
+    bool WnsConfigured,
     bool SseEnabled,
     IReadOnlyList<string> EventTypes);
 
@@ -187,7 +190,12 @@ public sealed record NotificationDto(
     string? CategoryKey = null,
     bool IsDismissed = false,
     bool IsInvalidated = false,
-    DateTimeOffset? ResolvedAt = null);
+    DateTimeOffset? ResolvedAt = null,
+    Guid? SourceNoteId = null,
+    Guid? SourceRunId = null,
+    Guid? SourceVersionId = null,
+    Guid? SourceObjectId = null,
+    bool IsDeviceSuppressed = false);
 
 public sealed record NotificationListResponse(
     IReadOnlyList<NotificationDto> Items,

@@ -20,6 +20,72 @@ namespace Pim.UnitTests.Notifications;
 public sealed class NotificationEndpointsE2ETests
 {
     [SkippableFact]
+    public async Task ClickingSummaryNotificationDoesNotMarkItReadBeforeTheResultIsLoaded()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var _ = temp;
+        using var __ = factory;
+        var user = Guid.NewGuid();
+        var deviceId = "android-summary-reader";
+        var noteId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+        var versionId = Guid.NewGuid();
+        Guid notificationId;
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await NotificationTestSupport.NewWriter(db, new ManualTimeProvider(DateTimeOffset.UtcNow))
+                    .TryEnqueueAsync(
+                        user,
+                        NotificationEventDrafts.NoteDerivedCompleted(runId, noteId, versionId),
+                        CancellationToken.None));
+            notificationId = await db.NotificationEvents.IgnoreQueryFilters()
+                .Select(notification => notification.Id)
+                .SingleAsync();
+        }
+
+        var client = Authed(factory, user);
+        using var clicked = await SendWithDeviceAsync(
+            client,
+            HttpMethod.Post,
+            $"/api/v1/notifications/{notificationId:D}/clicked",
+            deviceId,
+            "{}");
+        _ = await ReadDataAsync(clicked);
+        using var beforeRead = await SendWithDeviceAsync(
+            client, HttpMethod.Get, $"/api/v1/notifications/{notificationId:D}", deviceId);
+        var pending = await ReadDataAsync(beforeRead);
+        Assert.False(pending.GetProperty("isRead").GetBoolean());
+        Assert.False(pending.GetProperty("isDeviceSuppressed").GetBoolean());
+        Assert.Equal(noteId.ToString("D"), pending.GetProperty("sourceNoteId").GetString());
+        Assert.Equal(runId.ToString("D"), pending.GetProperty("sourceRunId").GetString());
+
+        await using (var verifyClick = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            var notification = await verifyClick.NotificationEvents.IgnoreQueryFilters()
+                .SingleAsync(item => item.Id == notificationId);
+            var deviceState = await verifyClick.NotificationEventDeviceStates.IgnoreQueryFilters()
+                .SingleAsync(item => item.EventId == notificationId && item.DeviceId == deviceId);
+            Assert.Null(notification.ReadAt);
+            Assert.NotNull(deviceState.ClickedAt);
+        }
+
+        using var read = await client.PostAsync(
+            $"/api/v1/notifications/{notificationId:D}/read", Json("{}"));
+        _ = await ReadDataAsync(read);
+        using var afterRead = await SendWithDeviceAsync(
+            client, HttpMethod.Get, $"/api/v1/notifications/{notificationId:D}", deviceId);
+        Assert.True((await ReadDataAsync(afterRead)).GetProperty("isRead").GetBoolean());
+        await using var verifyRead = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        Assert.NotNull(await verifyRead.NotificationEvents.IgnoreQueryFilters()
+            .Where(item => item.Id == notificationId)
+            .Select(item => item.ReadAt)
+            .SingleAsync());
+    }
+
+    [SkippableFact]
     public async Task Preferences_ArePersistedAndPartialUpdatesKeepOtherValues()
     {
         var (temp, factory) = await NewHostAsync();
@@ -77,6 +143,160 @@ public sealed class NotificationEndpointsE2ETests
         Assert.False(deviceA.GetProperty("taskCompleted").GetBoolean());
         Assert.True(deviceB.GetProperty("taskCompleted").GetBoolean());
         Assert.True(account.GetProperty("taskCompleted").GetBoolean());
+    }
+
+    [SkippableFact]
+    public async Task DisabledCategoryKeepsHistoryAndDoesNotReplayOldEventsAfterReenable()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var _ = temp;
+        using var __ = factory;
+        var user = Guid.NewGuid();
+        const string deviceId = "android-category-preference";
+        var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var transport = new FakePushTransport();
+        Guid firstEventId;
+        Guid eventWhileDisabledId;
+        Guid newEventId;
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            _ = await NotificationTestSupport.SubscribeAsync(
+                db, user, transport, clock, deviceId: deviceId);
+            var writer = NotificationTestSupport.NewWriter(db, clock);
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await writer.TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                    CancellationToken.None));
+            firstEventId = await db.NotificationEvents.IgnoreQueryFilters()
+                .OrderBy(item => item.Sequence)
+                .Select(item => item.Id)
+                .SingleAsync();
+
+            var preferences = new NotificationPreferenceService(
+                db, new FixedCurrentUser(user), clock);
+            await preferences.UpdateAsync(
+                new UpdateNotificationPreferencesRequest(
+                    null, null, null, null, null, null,
+                    Categories: new Dictionary<string, bool>
+                    {
+                        [NotificationCategoryKeys.NotesSummaryReady] = false
+                    }),
+                deviceId,
+                CancellationToken.None);
+
+            var query = new NotificationQueryService(db, new FixedCurrentUser(user), clock);
+            var hidden = await query.ListAsync(50, null, CancellationToken.None, deviceId);
+            Assert.Empty(hidden.Items);
+            Assert.Equal(0, hidden.UnreadCount);
+
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await writer.TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                    CancellationToken.None));
+            eventWhileDisabledId = await db.NotificationEvents.IgnoreQueryFilters()
+                .OrderByDescending(item => item.Sequence)
+                .Select(item => item.Id)
+                .SingleAsync();
+
+            await preferences.UpdateAsync(
+                new UpdateNotificationPreferencesRequest(
+                    null, null, null, null, null, null,
+                    Categories: new Dictionary<string, bool>
+                    {
+                        [NotificationCategoryKeys.NotesSummaryReady] = true
+                    }),
+                deviceId,
+                CancellationToken.None);
+
+            var restoredHistory = await query.ListAsync(50, null, CancellationToken.None, deviceId);
+            Assert.Equal(2, restoredHistory.Items.Count);
+            Assert.Equal(2, restoredHistory.UnreadCount);
+            Assert.Empty(await query.ReadStreamBatchAsync(
+                user, 0, 50, CancellationToken.None, deviceId));
+
+            var worker = NotificationTestSupport.NewWorker(db, transport, clock);
+            await worker.FanoutOnceAsync(CancellationToken.None);
+            Assert.Empty(await db.NotificationDeliveries.IgnoreQueryFilters().ToListAsync());
+
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await writer.TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                    CancellationToken.None));
+            newEventId = await db.NotificationEvents.IgnoreQueryFilters()
+                .OrderByDescending(item => item.Sequence)
+                .Select(item => item.Id)
+                .SingleAsync();
+            await worker.FanoutOnceAsync(CancellationToken.None);
+        }
+
+        await using var verify = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var deliveries = await verify.NotificationDeliveries.IgnoreQueryFilters().ToListAsync();
+        var delivery = Assert.Single(deliveries);
+        Assert.Equal(newEventId, delivery.EventId);
+        Assert.DoesNotContain(firstEventId, deliveries.Select(item => item.EventId));
+        Assert.DoesNotContain(eventWhileDisabledId, deliveries.Select(item => item.EventId));
+    }
+
+    [SkippableFact]
+    public async Task DisablingInAppHistoryDoesNotBlockPushOrReplayTheEventThroughStream()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var _ = temp;
+        using var __ = factory;
+        var user = Guid.NewGuid();
+        const string deviceId = "android-in-app-preference";
+        var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var transport = new FakePushTransport();
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            await NotificationTestSupport.SubscribeAsync(
+                db, user, transport, clock, deviceId: deviceId);
+            var preferences = new NotificationPreferenceService(
+                db, new FixedCurrentUser(user), clock);
+            await preferences.UpdateAsync(
+                new UpdateNotificationPreferencesRequest(
+                    false, null, null, null, null, null),
+                deviceId, CancellationToken.None);
+
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                    CancellationToken.None));
+
+            var query = new NotificationQueryService(db, new FixedCurrentUser(user), clock);
+            Assert.Empty((await query.ListAsync(50, null, CancellationToken.None, deviceId)).Items);
+            Assert.Empty(await query.ReadStreamBatchAsync(
+                user, 0, 50, CancellationToken.None, deviceId));
+
+            var worker = NotificationTestSupport.NewWorker(db, transport, clock);
+            await worker.FanoutOnceAsync(CancellationToken.None);
+            await worker.DeliverOnceAsync(CancellationToken.None);
+            Assert.Equal(1, transport.Calls);
+
+            await preferences.UpdateAsync(
+                new UpdateNotificationPreferencesRequest(
+                    true, null, null, null, null, null),
+                deviceId, CancellationToken.None);
+
+            Assert.Single((await query.ListAsync(50, null, CancellationToken.None, deviceId)).Items);
+            Assert.Empty(await query.ReadStreamBatchAsync(
+                user, 0, 50, CancellationToken.None, deviceId));
+            Assert.Equal(1, transport.Calls);
+        }
     }
 
     [SkippableFact]

@@ -103,7 +103,7 @@ public sealed class NotificationCategoryTests
     }
 
     [Fact]
-    public void ScanPolicy_EmitsSucceededAndAttentionCandidatesWithQ06Categories()
+    public void ScanPolicy_OnlyEmitsAttentionForTranscriptionAndSummaryForDerivedResults()
     {
         var now = DateTimeOffset.Parse("2026-11-28T00:00:00Z");
         var owner = Guid.NewGuid();
@@ -113,12 +113,7 @@ public sealed class NotificationCategoryTests
         var derivedAttention = DerivedState(owner, "Failed", now);
         var watermark = now.AddMinutes(-1);
 
-        var completed = Assert.IsType<NotificationEventDraft>(
-            NotificationScanPolicy.ForTranscription(succeeded, watermark));
-        Assert.Equal(NotificationEventTypes.NoteTranscriptionCompleted, completed.EventType);
-        Assert.Equal(
-            NotificationCategories.ForEventType(completed.EventType),
-            NotificationCategories.ForEventType(NotificationEventTypes.NoteTranscriptionCompleted));
+        Assert.Null(NotificationScanPolicy.ForTranscription(succeeded, watermark));
 
         var attention = Assert.IsType<NotificationEventDraft>(
             NotificationScanPolicy.ForTranscription(needsAttention, watermark));
@@ -133,6 +128,27 @@ public sealed class NotificationCategoryTests
         Assert.Equal(
             NotificationCategoryKeys.NotesSummaryReady,
             NotificationCategories.ForEventType(summary.EventType));
+        Assert.Contains("仍在处理中", summary.Body, StringComparison.Ordinal);
+
+        var complete = Assert.IsType<NotificationEventDraft>(
+            NotificationScanPolicy.ForDerived(
+                derivedSucceeded,
+                watermark,
+                NoteTranscriptionNotificationState.Succeeded));
+        Assert.Equal(NotificationEventTypes.NoteDerivedCompleted, complete.EventType);
+        Assert.Equal("笔记处理完成", complete.Title);
+        Assert.Contains("均已完成", complete.Body, StringComparison.Ordinal);
+
+        var noTranscription = Assert.IsType<NotificationEventDraft>(
+            NotificationScanPolicy.ForDerived(derivedSucceeded, watermark));
+        Assert.Contains("整理结果已生成", noTranscription.Body, StringComparison.Ordinal);
+
+        var processing = Assert.IsType<NotificationEventDraft>(
+            NotificationScanPolicy.ForDerived(
+                derivedSucceeded,
+                watermark,
+                NoteTranscriptionNotificationState.Processing));
+        Assert.Contains("仍在处理中", processing.Body, StringComparison.Ordinal);
 
         var review = Assert.IsType<NotificationEventDraft>(
             NotificationScanPolicy.ForDerived(derivedAttention, watermark));
@@ -140,6 +156,23 @@ public sealed class NotificationCategoryTests
         Assert.Equal(
             NotificationCategoryKeys.NotesOrganizingReview,
             NotificationCategories.ForEventType(review.EventType));
+    }
+
+    [Fact]
+    public void CompletedSummary_OpensTheNoteSummaryAndAttentionOpensProcessing()
+    {
+        var noteId = Guid.NewGuid();
+        var versionId = Guid.NewGuid();
+        var runId = Guid.NewGuid();
+
+        var summary = NotificationEventDrafts.NoteDerivedCompleted(runId, noteId, versionId);
+        var attention = NotificationEventDrafts.NoteDerivedAttention(
+            runId, noteId, versionId, revision: Guid.NewGuid());
+
+        Assert.Equal($"/native-notes?note={noteId:D}", summary.DetailUrl);
+        Assert.Equal(
+            $"/native-notes/processing?noteId={noteId:D}&version={versionId:D}&runId={runId:D}",
+            attention.DetailUrl);
     }
 
     [Fact]
@@ -152,7 +185,7 @@ public sealed class NotificationCategoryTests
 
         Assert.Null(NotificationScanPolicy.ForTranscription(asr, now));
         Assert.Null(NotificationScanPolicy.ForDerived(derived, now.AddMinutes(1)));
-        Assert.NotNull(NotificationScanPolicy.ForTranscription(asr, now.AddTicks(-1)));
+        Assert.Null(NotificationScanPolicy.ForTranscription(asr, now.AddTicks(-1)));
         Assert.NotNull(NotificationScanPolicy.ForDerived(derived, now.AddTicks(-1)));
     }
 

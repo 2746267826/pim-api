@@ -5,6 +5,7 @@ import { Play, RefreshCw, ShieldCheck, Square } from 'lucide-react'
 import { Button, Card, EmptyState, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { useAuth } from '@/features/auth/auth-context'
 import { formatTime } from '@/lib/datetime'
+import { notificationApi } from '@/features/notifications/api'
 import { aiApi, type NoteAsrTask } from '../api'
 import { createAiRequestId } from '../request-id'
 import { NoteAsrStartPanel } from '../note-asr-start-panel'
@@ -135,6 +136,8 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
   const destinations = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'destinations', 'NoteOrganization'], queryFn: ({ signal }) => noteDerivedApi.destinations('NoteOrganization', signal) })
   const limits = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'limits'], queryFn: ({ signal }) => noteDerivedApi.limits(signal) })
   const requestedNoteId = searchParams.get('noteId') ?? ''
+  const requestedNotificationId = searchParams.get('notificationId') ?? ''
+  const requestedRunId = searchParams.get('runId') ?? ''
   const requestedAction = searchParams.get('action')
   const visibleSources = useMemo(() => {
     const items = sources.data?.items ?? []
@@ -400,7 +403,9 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
           : '任务生成完成后，新结果会出现在这里；采用后才成为当前内容。'} /></Card>
         return <ArtifactCard key={`${artifact.artifactId}/${artifact.revision}`} artifact={artifact} ownerId={ownerId}
           serverBinding={serverBinding} showVersionDetails={canViewVersions} onChanged={refreshArtifacts}
-          focusedVersionId={requestedArtifactVersionId} />
+          focusedVersionId={requestedArtifactVersionId}
+          notificationId={artifact.kind === 'CompleteRecord' ? requestedNotificationId : undefined}
+          expectedRunId={artifact.kind === 'CompleteRecord' ? requestedRunId : undefined} />
       })}
     </div>}
   </div>
@@ -706,17 +711,22 @@ function retryScope(selected: string[], items: NoteDerivedSteps['items'],
   return items.filter((step) => included.has(step.key)).map((step) => step.key)
 }
 
-function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, onChanged, focusedVersionId }: {
+function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, onChanged, focusedVersionId, notificationId, expectedRunId }: {
   artifact: NoteDerivedArtifact
   ownerId: string
   serverBinding: string
   showVersionDetails: boolean
   onChanged: () => void
   focusedVersionId?: string
+  notificationId?: string
+  expectedRunId?: string
 }) {
+  const runVersionId = expectedRunId
+    ? artifact.versions.find((item) => item.generationTaskId === expectedRunId)?.versionId
+    : undefined
   const initialVersionId = focusedVersionId && artifact.versions.some((item) => item.versionId === focusedVersionId)
     ? focusedVersionId
-    : artifact.headVersionId ?? artifact.versions[0]?.versionId ?? ''
+    : runVersionId ?? artifact.headVersionId ?? artifact.versions[0]?.versionId ?? ''
   const [selectedVersionId, setSelectedVersionId] = useState(initialVersionId)
   const appliedFocus = useRef(focusedVersionId)
   useEffect(() => {
@@ -725,6 +735,11 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
     if (!focusedVersionId) return
     if (artifact.versions.some((item) => item.versionId === focusedVersionId)) setSelectedVersionId(focusedVersionId)
   }, [artifact.versions, focusedVersionId])
+  useEffect(() => {
+    if (!runVersionId) return
+    if (artifact.versions.find((item) => item.versionId === selectedVersionId)?.generationTaskId === expectedRunId) return
+    setSelectedVersionId(runVersionId)
+  }, [artifact.versions, expectedRunId, runVersionId, selectedVersionId])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const version = useQuery({
@@ -733,6 +748,16 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
     enabled: Boolean(selectedVersionId),
   })
   const selectedSummary = artifact.versions.find((item) => item.versionId === selectedVersionId)
+  const readAttempt = useRef<string | null>(null)
+  useEffect(() => {
+    if (!notificationId || !expectedRunId || version.isPending || version.isError || !version.data ||
+        version.data.generationTaskId !== expectedRunId || version.data.contentMarkdown.trim().length === 0 ||
+        readAttempt.current === notificationId) return
+    readAttempt.current = notificationId
+    void notificationApi.markRead(notificationId).catch(() => {
+      if (readAttempt.current === notificationId) readAttempt.current = null
+    })
+  }, [expectedRunId, notificationId, version.data, version.isError, version.isPending])
   const pendingSummary = showVersionDetails ? undefined : pendingArtifactVersion(artifact)
   const showingPending = Boolean(selectedSummary && !selectedSummary.isHead)
   const headVersionId = artifact.headVersionId

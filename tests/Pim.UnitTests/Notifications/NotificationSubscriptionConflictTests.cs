@@ -63,7 +63,7 @@ public sealed class NotificationSubscriptionConflictTests
             db,
             new FixedCurrentUser(userId),
             NotificationTestSupport.Secrets,
-            new FakePushTransport(),
+            [new FakePushTransport()],
             Options.Create(new WebPushOptions
             {
                 AllowedEndpointHosts = ["fcm.googleapis.com"]

@@ -11,32 +11,36 @@ internal static class NotificationScanPolicy
 {
     public static NotificationEventDraft? ForTranscription(
         NoteAsrState state,
-        DateTimeOffset watermark)
+        DateTimeOffset watermark,
+        string? noteTitle = null)
     {
         if (state.UpdatedAt <= watermark) return null;
         var phase = NoteAsrTaskStore.Describe(state).Phase;
         return phase switch
         {
-            "Succeeded" => NotificationEventDrafts.NoteTranscriptionCompleted(
-                state.Request.TaskId, state.NoteId, state.Request.VersionId),
             "NeedsAttention" => NotificationEventDrafts.NoteTranscriptionAttention(
-                state.Request.TaskId, state.NoteId, state.Revision),
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             _ => null
         };
     }
 
     public static NotificationEventDraft? ForDerived(
         NoteDerivedTaskState state,
-        DateTimeOffset watermark)
+        DateTimeOffset watermark,
+        NoteTranscriptionNotificationState transcriptionState = NoteTranscriptionNotificationState.NotPresent,
+        bool receiptComplete = true,
+        string? noteTitle = null)
     {
         if (state.UpdatedAt <= watermark) return null;
         var phase = NoteDerivedStore.DescribePhase(state);
         return phase switch
         {
-            "Succeeded" => NotificationEventDrafts.NoteDerivedCompleted(
-                state.Request.TaskId, state.NoteId, state.Request.VersionId),
+            "Succeeded" when receiptComplete => NotificationEventDrafts.NoteDerivedCompleted(
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, transcriptionState, noteTitle),
+            "Succeeded" => NotificationEventDrafts.NoteDerivedAttention(
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             "NeedsAttention" => NotificationEventDrafts.NoteDerivedAttention(
-                state.Request.TaskId, state.NoteId, state.Revision),
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             _ => null
         };
     }

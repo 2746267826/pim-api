@@ -149,7 +149,7 @@ public sealed class NotificationConcurrencyRegressionTests
                 db,
                 new FixedCurrentUser(user),
                 NotificationTestSupport.Secrets,
-                fake,
+                [fake],
                 Options.Create(new WebPushOptions
                 {
                     AllowedEndpointHosts = ["fcm.googleapis.com"]

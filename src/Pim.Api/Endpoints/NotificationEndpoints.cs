@@ -103,6 +103,21 @@ public static class NotificationEndpoints
         .Produces<ApiResponse<NotificationListResponse>>(200)
         .Produces(401);
 
+        group.MapGet("/{id:guid}", async (
+            Guid id,
+            HttpContext http,
+            [FromServices] NotificationQueryService query,
+            CancellationToken ct) =>
+        {
+            var result = await query.GetAsync(id, DeviceId(http), ct);
+            return result is null
+                ? Results.NotFound(ApiResponse<string>.Error(40401, "通知不存在或已过期"))
+                : Results.Ok(ApiResponse<NotificationDto>.Ok(result));
+        })
+        .Produces<ApiResponse<NotificationDto>>(200)
+        .Produces<ApiResponse<string>>(404)
+        .Produces(401);
+
         group.MapPost("/{id:guid}/read", async (
             Guid id,
             [FromServices] NotificationQueryService query,

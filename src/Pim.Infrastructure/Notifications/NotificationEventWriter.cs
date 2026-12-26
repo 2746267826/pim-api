@@ -18,6 +18,14 @@ public sealed record NotificationEventDraft(
     Guid? SourceVersionId = null,
     Guid? SourceObjectId = null);
 
+public enum NoteTranscriptionNotificationState
+{
+    NotPresent,
+    Processing,
+    NeedsAttention,
+    Succeeded
+}
+
 public enum NotificationEnqueueOutcome
 {
     Enqueued,
@@ -28,6 +36,8 @@ public enum NotificationEnqueueOutcome
 
 public static class NotificationEventDrafts
 {
+    internal const string NoteCompletedBody = "整理结果和语音转写均已完成，可打开笔记查看。";
+
     public static NotificationEventDraft TaskCompleted(
         Guid taskId,
         DateTimeOffset completedAt,
@@ -56,43 +66,43 @@ public static class NotificationEventDrafts
                 : "/reminders",
             SourceObjectId: reminderId);
 
-    public static NotificationEventDraft NoteTranscriptionCompleted(
+    public static NotificationEventDraft NoteTranscriptionAttention(
         Guid taskId,
         Guid noteId,
-        Guid versionId) =>
+        Guid versionId,
+        Guid revision,
+        string? noteTitle = null) =>
         new(
-            NotificationEventTypes.NoteTranscriptionCompleted,
-            $"note-transcription-completed:{taskId:D}",
-            "转写已完成",
-            "笔记材料的语音转写已完成，可查看逐字稿与后续整理状态。",
-            $"/native-notes/processing?noteId={noteId:D}",
+            NotificationEventTypes.NoteTranscriptionAttention,
+            $"note-transcription-attention:{taskId:D}:{revision:D}",
+            NormalizeNoteTitle(noteTitle),
+            "语音转写有片段失败或停止，请打开处理页检查并重试。",
+            NoteProcessingUrl(noteId, versionId, taskId),
             SourceNoteId: noteId,
             SourceRunId: taskId,
             SourceVersionId: versionId);
 
-    public static NotificationEventDraft NoteTranscriptionAttention(
-        Guid taskId,
-        Guid noteId,
-        Guid revision) =>
-        new(
-            NotificationEventTypes.NoteTranscriptionAttention,
-            $"note-transcription-attention:{taskId:D}:{revision:D}",
-            "转写需要处理",
-            "笔记材料有转写片段失败或停止，请打开处理页检查并重试。",
-            $"/native-notes/processing?noteId={noteId:D}",
-            SourceNoteId: noteId,
-            SourceRunId: taskId);
-
     public static NotificationEventDraft NoteDerivedCompleted(
         Guid taskId,
         Guid noteId,
-        Guid versionId) =>
+        Guid versionId,
+        NoteTranscriptionNotificationState transcriptionState =
+            NoteTranscriptionNotificationState.NotPresent,
+        string? noteTitle = null) =>
         new(
             NotificationEventTypes.NoteDerivedCompleted,
             $"note-derived-completed:{taskId:D}",
-            "整理已完成",
-            "笔记材料的完整记录与独立分析已生成，可打开处理页查看。",
-            $"/native-notes/processing?noteId={noteId:D}",
+            NormalizeNoteTitle(noteTitle),
+            transcriptionState switch
+            {
+                NoteTranscriptionNotificationState.Succeeded => NoteCompletedBody,
+                NoteTranscriptionNotificationState.Processing =>
+                    "总结已可阅读，语音转写仍在处理中。",
+                NoteTranscriptionNotificationState.NeedsAttention =>
+                    "总结已可阅读，语音转写有片段需要处理。",
+                _ => "笔记整理结果已生成，可打开笔记查看。"
+            },
+            NoteSummaryUrl(noteId, taskId),
             SourceNoteId: noteId,
             SourceRunId: taskId,
             SourceVersionId: versionId);
@@ -100,15 +110,18 @@ public static class NotificationEventDrafts
     public static NotificationEventDraft NoteDerivedAttention(
         Guid taskId,
         Guid noteId,
-        Guid revision) =>
+        Guid versionId,
+        Guid revision,
+        string? noteTitle = null) =>
         new(
             NotificationEventTypes.NoteDerivedAttention,
             $"note-derived-attention:{taskId:D}:{revision:D}",
-            "整理需要复核",
-            "笔记整理结果不完整或需要人工复核，请打开处理页查看。",
-            $"/native-notes/processing?noteId={noteId:D}",
+            NormalizeNoteTitle(noteTitle),
+            "整理结果不完整或需要人工复核，请打开处理页查看。",
+            NoteProcessingUrl(noteId, versionId, taskId),
             SourceNoteId: noteId,
-            SourceRunId: taskId);
+            SourceRunId: taskId,
+            SourceVersionId: versionId);
 
     public static NotificationEventDraft UploadAttention(
         Guid versionId,
@@ -122,17 +135,27 @@ public static class NotificationEventDrafts
                 ? $"upload-attention-digest:{userId:D}"
                 : $"upload-attention:{versionId:D}:{occurredAt.UtcTicks}",
             "上传需要处理",
-            string.IsNullOrWhiteSpace(reason)
-                ? "有笔记材料上传需要人工处理。"
-                : $"笔记材料上传需要处理：{NormalizeDraftText(reason)}",
-            $"/native-notes/processing?noteId={noteId:D}",
+            "有笔记材料上传需要人工处理，请打开上传记录查看详情。",
+            NoteProcessingUrl(noteId, versionId, runId: null),
             SourceNoteId: noteId,
             SourceVersionId: versionId);
 
-    private static string NormalizeDraftText(string value)
+    private static string NoteProcessingUrl(Guid noteId, Guid? versionId, Guid? runId)
     {
+        var url = $"/native-notes/processing?noteId={noteId:D}";
+        if (versionId is { } version) url += $"&version={version:D}";
+        if (runId is { } run) url += $"&runId={run:D}";
+        return url;
+    }
+
+    private static string NoteSummaryUrl(Guid noteId, Guid taskId) =>
+        $"/native-notes/processing?noteId={noteId:D}&runId={taskId:D}";
+
+    private static string NormalizeNoteTitle(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "笔记";
         var normalized = value.Trim().ReplaceLineEndings(" ");
-        return normalized[..Math.Min(300, normalized.Length)];
+        return normalized[..Math.Min(255, normalized.Length)];
     }
 }
 
@@ -141,22 +164,127 @@ public sealed class NotificationEventWriter(
     TimeProvider clock,
     ILogger<NotificationEventWriter> logger)
 {
+    public Task<bool> HasDerivedAttentionAsync(
+        Guid userId,
+        Guid noteId,
+        Guid versionId,
+        Guid derivedTaskId,
+        CancellationToken ct) =>
+        db.NotificationEvents
+            .AsNoTracking()
+            .AnyAsync(x => x.UserId == userId &&
+                           x.EventType == NotificationEventTypes.NoteDerivedAttention &&
+                           x.SourceNoteId == noteId &&
+                           x.SourceVersionId == versionId &&
+                           x.SourceRunId == derivedTaskId &&
+                           x.InvalidatedAt == null, ct);
+
     public async Task<bool> UpdateSummaryAfterTranscriptionAsync(
         Guid userId,
         Guid noteId,
+        Guid versionId,
+        Guid derivedTaskId,
         CancellationToken ct)
     {
         var now = clock.GetUtcNow();
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var updated = await db.NotificationEvents
             .Where(x => x.UserId == userId &&
                         x.EventType == NotificationEventTypes.NoteDerivedCompleted &&
                         x.SourceNoteId == noteId &&
+                        x.SourceVersionId == versionId &&
+                        x.SourceRunId == derivedTaskId &&
+                        x.InvalidatedAt == null &&
+                        x.CreatedAt >= now.AddDays(-90) &&
+                        (x.ExpiresAt == null || x.ExpiresAt > now) &&
+                        x.Body != NotificationEventDrafts.NoteCompletedBody)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Body, NotificationEventDrafts.NoteCompletedBody)
+                .SetProperty(x => x.UpdatedAt, now), ct);
+        if (updated > 0)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE notification_deliveries AS d
+                SET status = {NotificationDeliveryStatuses.Pending},
+                    next_attempt_at = {now},
+                    locked_until = NULL,
+                    locked_by = NULL,
+                    last_error_code = NULL,
+                    last_error_message = NULL,
+                    updated_at = {now}
+                FROM notification_events AS e, notification_subscriptions AS s
+                WHERE d.event_id = e.id
+                  AND d.subscription_id = s.id
+                  AND e.user_id = {userId}
+                  AND e.event_type = {NotificationEventTypes.NoteDerivedCompleted}
+                  AND e.source_note_id = {noteId}
+                  AND e.source_version_id = {versionId}
+                  AND e.source_run_id = {derivedTaskId}
+                  AND e.read_at IS NULL
+                  AND e.invalidated_at IS NULL
+                  AND e.body = {NotificationEventDrafts.NoteCompletedBody}
+                  AND s.status = 'Active'
+                  AND s.user_id = e.user_id
+                  AND d.user_id = e.user_id
+                  AND d.device_id = s.device_id
+                  AND d.status = {NotificationDeliveryStatuses.Delivered}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM notification_event_device_states AS state
+                      WHERE state.event_id = e.id
+                        AND state.device_id = s.device_id
+                        AND (state.clicked_at IS NOT NULL
+                             OR state.dismissed_at IS NOT NULL
+                             OR (state.suppressed_at IS NOT NULL
+                                 AND COALESCE(state.suppression_reason, '') <> 'in_app_disabled')))
+                """, ct);
+        }
+        await transaction.CommitAsync(ct);
+        return updated > 0;
+    }
+
+    public async Task ResolveTranscriptionAttentionAsync(
+        Guid userId,
+        Guid noteId,
+        Guid versionId,
+        CancellationToken ct)
+    {
+        await ResolveNoteAttentionAsync(
+            userId, noteId, versionId, NotificationEventTypes.NoteTranscriptionAttention,
+            sourceRunId: null, ct);
+    }
+
+    public async Task ResolveDerivedAttentionAsync(
+        Guid userId,
+        Guid noteId,
+        Guid versionId,
+        Guid derivedTaskId,
+        CancellationToken ct)
+    {
+        await ResolveNoteAttentionAsync(
+            userId, noteId, versionId, NotificationEventTypes.NoteDerivedAttention,
+            derivedTaskId, ct);
+    }
+
+    private async Task ResolveNoteAttentionAsync(
+        Guid userId,
+        Guid noteId,
+        Guid versionId,
+        string eventType,
+        Guid? sourceRunId,
+        CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        await db.NotificationEvents
+            .Where(x => x.UserId == userId &&
+                        x.EventType == eventType &&
+                        x.SourceNoteId == noteId &&
+                        x.SourceVersionId == versionId &&
+                        (sourceRunId == null || x.SourceRunId == sourceRunId) &&
+                        x.ResolvedAt == null &&
                         x.InvalidatedAt == null)
             .ExecuteUpdateAsync(setters => setters
-                .SetProperty(x => x.Title, "笔记处理完成")
-                .SetProperty(x => x.Body, "整理结果和语音转写均已完成，可打开处理页查看。")
+                .SetProperty(x => x.ResolvedAt, now)
                 .SetProperty(x => x.UpdatedAt, now), ct);
-        return updated > 0;
     }
 
     public async Task<NotificationEnqueueOutcome> TryEnqueueAsync(
@@ -252,7 +380,7 @@ public sealed class NotificationEventWriter(
             .Select(x => x.DeviceId)
             .Union(db.NotificationSubscriptions
                 .IgnoreQueryFilters()
-                .Where(x => x.UserId == entity.UserId && x.Channel == NotificationChannels.WebPush)
+                .Where(x => x.UserId == entity.UserId)
                 .Select(x => x.DeviceId))
             .Distinct()
             .ToListAsync(ct);
@@ -260,16 +388,21 @@ public sealed class NotificationEventWriter(
         {
             var snapshot = await NotificationDevicePreferences.LoadAsync(
                 db, entity.UserId, deviceId, ct);
-            if (snapshot.InAppEnabled && snapshot.AllowsCategory(eventType)) continue;
+            if (snapshot.InAppEnabled && snapshot.AllowsCategory(eventType) &&
+                snapshot.SystemPermissionGranted) continue;
             db.NotificationEventDeviceStates.Add(new NotificationEventDeviceStateEntity
             {
                 EventId = entity.Id,
                 UserId = entity.UserId,
                 DeviceId = deviceId,
                 SuppressedAt = now,
-                SuppressionReason = snapshot.InAppEnabled
-                    ? "category_disabled"
-                    : "device_notifications_disabled",
+                SuppressionReason = !snapshot.NotificationsEnabled
+                    ? "device_notifications_disabled"
+                    : !snapshot.AllowsCategory(eventType)
+                        ? "category_disabled"
+                        : !snapshot.InAppEnabled
+                            ? "in_app_disabled"
+                            : "system_permission_disabled",
                 CreatedAt = now,
                 UpdatedAt = now
             });
@@ -285,7 +418,6 @@ public sealed class NotificationEventWriter(
             .IgnoreQueryFilters()
             .AsNoTracking()
             .Where(s => s.UserId == userId &&
-                        s.Channel == NotificationChannels.WebPush &&
                         s.Status == "Active")
             .Select(s => new { s.Id, s.DeviceId })
             .ToListAsync(ct);

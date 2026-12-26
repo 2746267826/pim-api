@@ -12,11 +12,14 @@ self.addEventListener('push', (event) => {
     payload.data && typeof payload.data.url === 'string'
       ? payload.data.url
       : '/settings/notifications'
+  const data = payload.data && typeof payload.data === 'object' ? payload.data : {}
   event.waitUntil(
     self.registration.showNotification(title, {
       body,
       tag: typeof payload.tag === 'string' ? payload.tag : undefined,
-      data: { url },
+      silent: payload.silentUpdate === true,
+      renotify: false,
+      data: { ...data, url },
     }),
   )
 })
@@ -35,6 +38,16 @@ self.addEventListener('notificationclick', (event) => {
     event.notification.data && typeof event.notification.data.url === 'string'
       ? event.notification.data.url
       : '/settings/notifications'
+  let targetUrl = '/settings/notifications'
+  try {
+    const target = new URL(url, self.location.origin)
+    if (target.origin === self.location.origin) {
+      if (eventId) target.searchParams.set('notificationId', eventId)
+      targetUrl = `${target.pathname}${target.search}${target.hash}`
+    }
+  } catch {
+    targetUrl = '/settings/notifications'
+  }
   const clicked = eventId
     ? fetch(`/api/v1/notifications/${encodeURIComponent(eventId)}/clicked`, {
         method: 'POST',
@@ -52,11 +65,11 @@ self.addEventListener('notificationclick', (event) => {
       .then((clients) => {
         for (const client of clients) {
           if ('focus' in client) {
-            client.navigate(url)
+            client.navigate(targetUrl)
             return client.focus()
           }
         }
-        return self.clients.openWindow(url)
+        return self.clients.openWindow(targetUrl)
       })),
   )
 })

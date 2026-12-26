@@ -22,18 +22,28 @@ public sealed class NotificationQueryService(
     {
         var userId = UserId;
         var normalizedDeviceId = NotificationDeviceId.NormalizeOptional(deviceId);
+        string[]? enabledCategoryKeys = null;
         if (normalizedDeviceId.Length > 0)
         {
             var device = await NotificationDevicePreferences.LoadAsync(
                 db, userId, normalizedDeviceId, ct);
-            if (!device.InAppEnabled)
+            if (!device.InAppEnabled || !device.NotificationsEnabled)
                 return new NotificationListResponse([], 0);
+            enabledCategoryKeys = device.Categories
+                .Where(item => item.Value)
+                .Select(item => item.Key)
+                .ToArray();
         }
         limit = Math.Clamp(limit, 1, 100);
+        var now = clock.GetUtcNow();
+        var retentionCutoff = now.AddDays(-90);
         var query = db.NotificationEvents
             .AsNoTracking()
             .Where(e => e.UserId == userId && e.InAppVisible &&
-                        (e.ExpiresAt == null || e.ExpiresAt > clock.GetUtcNow()));
+                        e.CreatedAt >= retentionCutoff &&
+                        (e.ExpiresAt == null || e.ExpiresAt > now));
+        if (enabledCategoryKeys is not null)
+            query = query.Where(e => enabledCategoryKeys.Contains(e.CategoryKey));
         if (beforeCursor is > 0)
             query = query.Where(e => e.Sequence < beforeCursor.Value);
         var entities = await query
@@ -49,18 +59,64 @@ public sealed class NotificationQueryService(
                 .ToDictionaryAsync(x => x.EventId, ct);
         var items = entities
             .Where(entity => !states.TryGetValue(entity.Id, out var state) ||
-                             (state.DismissedAt is null &&
-                              (state.SuppressedAt is null ||
-                               state.SuppressionReason == "category_disabled")))
+                             state.DismissedAt is null)
             .Select(entity => Map(
                 entity,
                 states.TryGetValue(entity.Id, out var state) && state.DismissedAt is not null))
             .ToList();
-        var unread = await db.NotificationEvents
+        var unreadQuery = db.NotificationEvents
             .AsNoTracking()
-            .CountAsync(e => e.UserId == userId && e.InAppVisible && e.ReadAt == null &&
-                            (e.ExpiresAt == null || e.ExpiresAt > clock.GetUtcNow()), ct);
+            .Where(e => e.UserId == userId && e.InAppVisible && e.ReadAt == null &&
+                        e.CreatedAt >= retentionCutoff &&
+                        (e.ExpiresAt == null || e.ExpiresAt > now));
+        if (enabledCategoryKeys is not null)
+            unreadQuery = unreadQuery.Where(e => enabledCategoryKeys.Contains(e.CategoryKey));
+        if (normalizedDeviceId.Length > 0)
+        {
+            var visibleEventIds = await unreadQuery.Select(e => e.Id).ToListAsync(ct);
+            var hiddenEventIds = await db.NotificationEventDeviceStates
+                .AsNoTracking()
+                .Where(state => state.UserId == userId && state.DeviceId == normalizedDeviceId &&
+                                visibleEventIds.Contains(state.EventId) &&
+                                state.DismissedAt != null)
+                .Select(state => state.EventId)
+                .ToListAsync(ct);
+            unreadQuery = unreadQuery.Where(item => !hiddenEventIds.Contains(item.Id));
+        }
+        var unread = await unreadQuery.CountAsync(ct);
         return new NotificationListResponse(items, unread);
+    }
+
+    public async Task<NotificationDto?> GetAsync(
+        Guid id,
+        string? deviceId,
+        CancellationToken ct)
+    {
+        var userId = UserId;
+        var now = clock.GetUtcNow();
+        var entity = await db.NotificationEvents
+            .AsNoTracking()
+            .SingleOrDefaultAsync(item => item.Id == id &&
+                                         item.UserId == userId &&
+                                         item.CreatedAt >= now.AddDays(-90) &&
+                                         (item.ExpiresAt == null || item.ExpiresAt > now), ct);
+        if (entity is null) return null;
+
+        var normalizedDeviceId = NotificationDeviceId.NormalizeOptional(deviceId);
+        if (normalizedDeviceId.Length == 0) return Map(entity);
+
+        var preferences = await NotificationDevicePreferences.LoadAsync(
+            db, userId, normalizedDeviceId, ct);
+        var state = await db.NotificationEventDeviceStates
+            .AsNoTracking()
+            .SingleOrDefaultAsync(item => item.UserId == userId &&
+                                          item.DeviceId == normalizedDeviceId &&
+                                          item.EventId == id, ct);
+        var dismissed = state?.DismissedAt is not null;
+        var suppressed = !preferences.AllowsSystemPush(entity.EventType) ||
+                         (state?.SuppressedAt is not null &&
+                          state.SuppressionReason != "in_app_disabled");
+        return Map(entity, dismissed, suppressed);
     }
 
     public async Task<NotificationReadResponse> MarkReadAsync(Guid id, CancellationToken ct)
@@ -280,18 +336,7 @@ public sealed class NotificationQueryService(
 
         state.ClickedAt ??= now;
         state.UpdatedAt = now;
-        if (notification.EventType == NotificationEventTypes.NoteDerivedCompleted &&
-            notification.ReadAt is null)
-        {
-            notification.ReadAt = now;
-        }
         await db.SaveChangesAsync(ct);
-        if (notification.ReadAt is not null &&
-            notification.EventType == NotificationEventTypes.NoteDerivedCompleted)
-        {
-            await SuppressPendingDeliveriesAsync(
-                userId, [notification.Id], "account_read", "账号已读，其他设备不再弹出", ct);
-        }
         return new NotificationClickedResponse(id, normalizedDeviceId, state.ClickedAt.Value);
     }
 
@@ -365,9 +410,19 @@ public sealed class NotificationQueryService(
                 .IgnoreQueryFilters()
                 .AsNoTracking()
                 .Where(d => d.Id == id && d.UserId == userId)
-                .Select(d => new { d.SubscriptionId, d.Status })
+                .Select(d => new
+                {
+                    d.SubscriptionId,
+                    d.Status,
+                    d.Event.CreatedAt,
+                    d.Event.ExpiresAt
+                })
                 .SingleOrDefaultAsync(ct)
                 ?? throw new DomainException(40401, "投递记录不存在");
+
+            if (current.CreatedAt < now.AddDays(-90) ||
+                current.ExpiresAt is { } expiry && expiry <= now)
+                throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
 
             // A worker claim can land between the read above and the write below. Retry only
             // flips a row that is still DeadLetter/Skipped; once claimed or delivered the
@@ -441,18 +496,22 @@ public sealed class NotificationQueryService(
         var eventEntity = await db.NotificationEvents
             .SingleOrDefaultAsync(x => x.Id == id && x.UserId == userId, ct)
             ?? throw new DomainException(40401, "通知不存在");
+        var now = clock.GetUtcNow();
+        if (eventEntity.CreatedAt < now.AddDays(-90) ||
+            eventEntity.ExpiresAt is { } expiry && expiry <= now)
+            throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
         if (eventEntity.FanoutStatus is not ("DeadLetter" or "Failed"))
             throw new DomainException(40901, "仅分发死信可以重试");
         if (eventEntity.ReadAt is not null || eventEntity.InvalidatedAt is not null)
             throw new DomainException(40901, "已读或失效通知不能重新投递");
         eventEntity.FanoutStatus = "Pending";
         eventEntity.FanoutAttempts = 0;
-        eventEntity.NextFanoutAt = clock.GetUtcNow();
+        eventEntity.NextFanoutAt = now;
         eventEntity.LockedUntil = null;
         eventEntity.LastErrorCode = null;
         eventEntity.LastErrorMessage = null;
         eventEntity.FanoutCompletedAt = null;
-        eventEntity.UpdatedAt = clock.GetUtcNow();
+        eventEntity.UpdatedAt = now;
         await db.SaveChangesAsync(ct);
         return Map(eventEntity);
     }
@@ -480,6 +539,9 @@ public sealed class NotificationQueryService(
             .Include(d => d.Event)
             .SingleOrDefaultAsync(d => d.Id == id && d.UserId == userId, ct)
             ?? throw new DomainException(40401, "投递记录不存在");
+        if (delivery.Event.CreatedAt < now.AddDays(-90) ||
+            delivery.Event.ExpiresAt is { } expiry && expiry <= now)
+            throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
         if (delivery.Status is NotificationDeliveryStatuses.Pending
             or NotificationDeliveryStatuses.Retrying
             or NotificationDeliveryStatuses.Processing)
@@ -530,19 +592,29 @@ public sealed class NotificationQueryService(
         string? deviceId = null)
     {
         var normalizedDeviceId = NotificationDeviceId.NormalizeOptional(deviceId);
+        string[]? enabledCategoryKeys = null;
         if (normalizedDeviceId.Length > 0)
         {
             var device = await NotificationDevicePreferences.LoadAsync(
                 db, userId, normalizedDeviceId, ct);
-            if (!device.InAppEnabled) return [];
+            if (!device.InAppEnabled || !device.NotificationsEnabled) return [];
+            enabledCategoryKeys = device.Categories
+                .Where(item => item.Value)
+                .Select(item => item.Key)
+                .ToArray();
         }
         limit = Math.Clamp(limit, 1, 100);
-        var entities = await db.NotificationEvents
+        var now = clock.GetUtcNow();
+        var query = db.NotificationEvents
             .AsNoTracking()
             .Where(e => e.UserId == userId &&
                         e.InAppVisible &&
-                        (e.ExpiresAt == null || e.ExpiresAt > clock.GetUtcNow()) &&
-                        e.Sequence > afterCursor)
+                        e.CreatedAt >= now.AddDays(-90) &&
+                        (e.ExpiresAt == null || e.ExpiresAt > now) &&
+                        e.Sequence > afterCursor);
+        if (enabledCategoryKeys is not null)
+            query = query.Where(e => enabledCategoryKeys.Contains(e.CategoryKey));
+        var entities = await query
             .OrderBy(e => e.Sequence)
             .Take(limit)
             .ToListAsync(ct);
@@ -551,8 +623,7 @@ public sealed class NotificationQueryService(
             .AsNoTracking()
             .Where(x => x.UserId == userId && x.DeviceId == normalizedDeviceId &&
                         entities.Select(e => e.Id).Contains(x.EventId) &&
-                        (x.DismissedAt != null ||
-                         (x.SuppressedAt != null && x.SuppressionReason != "category_disabled")))
+                        (x.DismissedAt != null || x.SuppressedAt != null))
             .Select(x => x.EventId)
             .ToListAsync(ct);
         return entities.Where(x => !hidden.Contains(x.Id)).Select(entity => Map(entity)).ToList();
@@ -562,10 +633,14 @@ public sealed class NotificationQueryService(
         await db.NotificationEvents
             .AsNoTracking()
             .Where(e => e.UserId == userId && e.InAppVisible &&
+                        e.CreatedAt >= clock.GetUtcNow().AddDays(-90) &&
                         (e.ExpiresAt == null || e.ExpiresAt > clock.GetUtcNow()))
             .MaxAsync(e => (long?)e.Sequence, ct) ?? 0;
 
-    private static NotificationDto Map(NotificationEventEntity entity, bool dismissed = false) =>
+    private static NotificationDto Map(
+        NotificationEventEntity entity,
+        bool dismissed = false,
+        bool deviceSuppressed = false) =>
         new(
             entity.Id,
             entity.Sequence,
@@ -581,7 +656,12 @@ public sealed class NotificationQueryService(
                 : entity.CategoryKey,
             dismissed,
             entity.InvalidatedAt is not null,
-            entity.ResolvedAt);
+            entity.ResolvedAt,
+            entity.SourceNoteId,
+            entity.SourceRunId,
+            entity.SourceVersionId,
+            entity.SourceObjectId,
+            deviceSuppressed);
 
     private static NotificationDeliveryDto MapDelivery(NotificationDeliveryEntity delivery) =>
         new(

@@ -18,7 +18,7 @@ public sealed class NotificationSubscriptionService(
     PimDbContext db,
     ICurrentUserService currentUser,
     ISecretProtector protector,
-    IWebPushTransport transport,
+    IEnumerable<INotificationPushTransport> transports,
     IOptions<WebPushOptions> options,
     TimeProvider clock,
     ILogger<NotificationSubscriptionService> logger)
@@ -28,13 +28,22 @@ public sealed class NotificationSubscriptionService(
         "该推送地址已归属其他账号，本版本仅允许原账号继续使用，不支持跨账号换绑";
 
     private Guid UserId => currentUser.UserId ?? throw new DomainException(40101, "请先登录");
+    private IReadOnlyList<INotificationPushTransport> Providers => transports.ToArray();
 
-    public NotificationCapabilitiesDto GetCapabilities() =>
+    public NotificationCapabilitiesDto GetCapabilities()
+    {
+        var webPush = Providers.FirstOrDefault(p => p.Channel == NotificationChannels.WebPush);
+        var fcm = Providers.FirstOrDefault(p => p.Channel == NotificationChannels.Fcm);
+        var wns = Providers.FirstOrDefault(p => p.Channel == NotificationChannels.Wns);
+        return
         new(
-            transport.IsConfigured,
-            transport.PublicKey,
+            webPush?.IsConfigured == true,
+            webPush?.PublicKey,
+            fcm?.IsConfigured == true,
+            wns?.IsConfigured == true,
             true,
             NotificationEventTypes.All);
+    }
 
     public async Task<IReadOnlyList<NotificationSubscriptionDto>> ListAsync(CancellationToken ct)
     {
@@ -55,19 +64,15 @@ public sealed class NotificationSubscriptionService(
     {
         var userId = UserId;
         var deviceId = NotificationDeviceId.NormalizeRequired(request.DeviceId);
-        if (!string.Equals(request.Channel, NotificationChannels.WebPush, StringComparison.Ordinal))
+        var channel = request.Channel?.Trim() ?? string.Empty;
+        var provider = Providers.FirstOrDefault(p =>
+            string.Equals(p.Channel, channel, StringComparison.Ordinal));
+        if (provider is null)
             throw new DomainException(40001, "不支持的推送通道");
-        if (!WebPushEndpointValidator.TryValidate(
-                request.Endpoint,
-                options.Value.AllowedEndpointHosts,
-                out var endpoint,
-                out var endpointError))
-            throw new DomainException(40001, $"推送地址无效：{endpointError}");
-        var p256Dh = DecodeKey(request.Keys?.P256Dh, 65, "p256dh");
-        var auth = DecodeKey(request.Keys?.Auth, 16, "auth");
+        var (endpoint, endpointHost, p256Dh, auth) = NormalizeSubscription(request, channel);
 
         var now = clock.GetUtcNow();
-        var endpointHash = HashEndpoint(endpoint.AbsoluteUri);
+        var endpointHash = HashEndpoint(endpoint);
         for (var attempt = 1; attempt <= MaxUpsertAttempts; attempt++)
         {
             try
@@ -76,7 +81,7 @@ public sealed class NotificationSubscriptionService(
                     db,
                     userId,
                     () => UpsertOnceAsync(
-                        userId, deviceId, endpoint, endpointHash, p256Dh, auth, now, ct),
+                        userId, deviceId, channel, endpoint, endpointHost, endpointHash, p256Dh, auth, now, ct),
                     ct);
                 logger.LogInformation(
                     "Notification subscription {SubscriptionId} upserted",
@@ -96,7 +101,7 @@ public sealed class NotificationSubscriptionService(
                     continue;
                 }
 
-                return await ResolveFinalUniqueConflictAsync(userId, endpointHash, ct);
+                return await ResolveFinalUniqueConflictAsync(userId, channel, endpointHash, ct);
             }
         }
 
@@ -105,10 +110,11 @@ public sealed class NotificationSubscriptionService(
 
     private async Task<NotificationSubscriptionDto> ResolveFinalUniqueConflictAsync(
         Guid userId,
+        string channel,
         string endpointHash,
         CancellationToken ct)
     {
-        var existing = await ResolveExistingAfterUniqueConflictAsync(userId, endpointHash, ct);
+        var existing = await ResolveExistingAfterUniqueConflictAsync(userId, channel, endpointHash, ct);
         // 同账号并发 upsert 的落败方：另一请求已写入同一 endpoint，按幂等返回现有订阅。
         logger.LogInformation(
             "Notification subscription upsert converged to existing subscription {SubscriptionId}",
@@ -119,7 +125,9 @@ public sealed class NotificationSubscriptionService(
     private async Task<NotificationSubscriptionEntity> UpsertOnceAsync(
         Guid userId,
         string deviceId,
-        Uri endpoint,
+        string channel,
+        string endpoint,
+        string endpointHost,
         string endpointHash,
         byte[] p256Dh,
         byte[] auth,
@@ -129,7 +137,7 @@ public sealed class NotificationSubscriptionService(
         var existing = await db.NotificationSubscriptions
             .IgnoreQueryFilters()
             .SingleOrDefaultAsync(
-                s => s.Channel == NotificationChannels.WebPush && s.EndpointHash == endpointHash,
+                s => s.Channel == channel && s.EndpointHash == endpointHash,
                 ct);
 
         NotificationSubscriptionEntity subscription;
@@ -143,7 +151,7 @@ public sealed class NotificationSubscriptionService(
             if (db.Database.IsNpgsql())
             {
                 var inserted = await TryInsertSubscriptionAsync(
-                    subscription, userId, deviceId, endpoint, endpointHash, p256Dh, auth, now, ct);
+                    subscription, userId, deviceId, channel, endpoint, endpointHost, endpointHash, p256Dh, auth, now, ct);
                 if (inserted)
                 {
                     subscription = await db.NotificationSubscriptions
@@ -154,7 +162,7 @@ public sealed class NotificationSubscriptionService(
                 else
                 {
                     subscription = await ResolveExistingAfterUniqueConflictAsync(
-                        userId, endpointHash, ct);
+                        userId, channel, endpointHash, ct);
                 }
             }
             else
@@ -180,7 +188,7 @@ public sealed class NotificationSubscriptionService(
             .IgnoreQueryFilters()
             .AsNoTracking()
             .Where(s => s.UserId == userId &&
-                        s.Channel == NotificationChannels.WebPush &&
+                        s.Channel == channel &&
                         s.DeviceId == deviceId &&
                         s.Id != subscription.Id &&
                         s.Status == "Active")
@@ -236,10 +244,10 @@ public sealed class NotificationSubscriptionService(
         }
 
         subscription.DeviceId = deviceId;
-        subscription.Channel = NotificationChannels.WebPush;
-        subscription.EndpointCiphertext = protector.Protect(endpoint.AbsoluteUri);
+        subscription.Channel = channel;
+        subscription.EndpointCiphertext = protector.Protect(endpoint);
         subscription.EndpointHash = endpointHash;
-        subscription.EndpointHost = endpoint.IdnHost.ToLowerInvariant();
+        subscription.EndpointHost = endpointHost;
         subscription.P256DhCiphertext = protector.Protect(WebPushCrypto.Base64UrlEncode(p256Dh));
         subscription.AuthCiphertext = protector.Protect(WebPushCrypto.Base64UrlEncode(auth));
         subscription.Status = "Active";
@@ -258,7 +266,12 @@ public sealed class NotificationSubscriptionService(
             {
                 UserId = userId,
                 DeviceId = deviceId,
-                Platform = "web",
+                Platform = channel switch
+                {
+                    NotificationChannels.Fcm => "android",
+                    NotificationChannels.Wns => "windows",
+                    _ => "web"
+                },
                 CreatedAt = now
             };
             db.NotificationDevicePreferences.Add(devicePreference);
@@ -275,13 +288,14 @@ public sealed class NotificationSubscriptionService(
 
     private async Task<NotificationSubscriptionEntity> ResolveExistingAfterUniqueConflictAsync(
         Guid userId,
+        string channel,
         string endpointHash,
         CancellationToken ct)
     {
         var existing = await db.NotificationSubscriptions
             .IgnoreQueryFilters()
             .SingleOrDefaultAsync(
-                s => s.Channel == NotificationChannels.WebPush && s.EndpointHash == endpointHash,
+                s => s.Channel == channel && s.EndpointHash == endpointHash,
                 ct);
         if (existing is not null && existing.UserId == userId)
             return existing;
@@ -297,17 +311,18 @@ public sealed class NotificationSubscriptionService(
         NotificationSubscriptionEntity subscription,
         Guid userId,
         string deviceId,
-        Uri endpoint,
+        string channel,
+        string endpoint,
+        string endpointHost,
         string endpointHash,
         byte[] p256Dh,
         byte[] auth,
         DateTimeOffset now,
         CancellationToken ct)
     {
-        var endpointCiphertext = protector.Protect(endpoint.AbsoluteUri);
+        var endpointCiphertext = protector.Protect(endpoint);
         var p256DhCiphertext = protector.Protect(WebPushCrypto.Base64UrlEncode(p256Dh));
         var authCiphertext = protector.Protect(WebPushCrypto.Base64UrlEncode(auth));
-        var endpointHost = endpoint.IdnHost.ToLowerInvariant();
         var connection = db.Database.GetDbConnection();
         if (connection.State != ConnectionState.Open)
             await connection.OpenAsync(ct);
@@ -328,7 +343,7 @@ public sealed class NotificationSubscriptionService(
         command.Parameters.AddWithValue("id", subscription.Id);
         command.Parameters.AddWithValue("user_id", userId);
         command.Parameters.AddWithValue("device_id", deviceId);
-        command.Parameters.AddWithValue("channel", NotificationChannels.WebPush);
+        command.Parameters.AddWithValue("channel", channel);
         command.Parameters.AddWithValue("endpoint_ciphertext", endpointCiphertext);
         command.Parameters.AddWithValue("endpoint_hash", endpointHash);
         command.Parameters.AddWithValue("endpoint_host", endpointHost);
@@ -422,9 +437,7 @@ public sealed class NotificationSubscriptionService(
     {
         var query = db.NotificationSubscriptions
             .IgnoreQueryFilters()
-            .Where(s => s.UserId == userId &&
-                        s.Channel == NotificationChannels.WebPush &&
-                        s.Status == "Active");
+            .Where(s => s.UserId == userId && s.Status == "Active");
         if (endpointHash is not null && deviceId.Length > 0)
         {
             query = query.Where(s =>
@@ -432,7 +445,8 @@ public sealed class NotificationSubscriptionService(
         }
         else if (endpointHash is not null)
         {
-            query = query.Where(s => s.EndpointHash == endpointHash);
+            query = query.Where(s => s.Channel == NotificationChannels.WebPush &&
+                                     s.EndpointHash == endpointHash);
         }
         else
         {
@@ -542,6 +556,54 @@ public sealed class NotificationSubscriptionService(
             entity.CreatedAt,
             entity.LastSeenAt,
             entity.RevokedAt);
+
+    private (string Endpoint, string EndpointHost, byte[] P256Dh, byte[] Auth)
+        NormalizeSubscription(CreateNotificationSubscriptionRequest request, string channel)
+    {
+        if (channel == NotificationChannels.WebPush)
+        {
+            if (!WebPushEndpointValidator.TryValidate(
+                    request.Endpoint,
+                    options.Value.AllowedEndpointHosts,
+                    out var endpoint,
+                    out var endpointError))
+                throw new DomainException(40001, $"推送地址无效：{endpointError}");
+
+            return (
+                endpoint.AbsoluteUri,
+                endpoint.IdnHost.ToLowerInvariant(),
+                DecodeKey(request.Keys?.P256Dh, 65, "p256dh"),
+                DecodeKey(request.Keys?.Auth, 16, "auth"));
+        }
+
+        if (request.Keys is not null)
+            throw new DomainException(40001, "原生推送通道不接受 Web Push 密钥");
+
+        var value = request.Endpoint?.Trim() ?? string.Empty;
+        if (channel == NotificationChannels.Fcm)
+        {
+            if (value.Length is < 20 or > 4096 ||
+                value.Any(character => character < 0x21 || character > 0x7e))
+                throw new DomainException(40001, "FCM registration token 无效");
+            return (value, "fcm", [], []);
+        }
+
+        if (channel == NotificationChannels.Wns)
+        {
+            if (value.Length > 8192 ||
+                !Uri.TryCreate(value, UriKind.Absolute, out var endpoint) ||
+                endpoint.Scheme != Uri.UriSchemeHttps ||
+                endpoint.Port != 443 ||
+                !string.IsNullOrEmpty(endpoint.UserInfo) ||
+                !string.IsNullOrEmpty(endpoint.Fragment) ||
+                !(endpoint.IdnHost.Equals("notify.windows.com", StringComparison.OrdinalIgnoreCase) ||
+                  endpoint.IdnHost.EndsWith(".notify.windows.com", StringComparison.OrdinalIgnoreCase)))
+                throw new DomainException(40001, "WNS channel URI 无效");
+            return (endpoint.AbsoluteUri, endpoint.IdnHost.ToLowerInvariant(), [], []);
+        }
+
+        throw new DomainException(40001, "不支持的推送通道");
+    }
 
     private static byte[] DecodeKey(string? value, int expectedLength, string name)
     {
