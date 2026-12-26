@@ -37,6 +37,17 @@ public sealed class McpToolParameterNamingTests
         new("get_ai_usage_summary", "fromTime", "from_time", true),
     ];
 
+    public static TheoryData<string, string, string> RemovedAliasRejectionCases
+    {
+        get
+        {
+            var cases = new TheoryData<string, string, string>();
+            foreach (var alias in RemovedAliases)
+                cases.Add(alias.Tool, alias.Legacy, alias.Canonical);
+            return cases;
+        }
+    }
+
     [Fact]
     public void Contract_CanonicalParametersAreCamelCase()
     {
@@ -138,15 +149,7 @@ public sealed class McpToolParameterNamingTests
     }
 
     [Theory]
-    [InlineData("get_report", "report_id", "reportId")]
-    [InlineData("get_task_by_id", "task_id", "taskId")]
-    [InlineData("get_event_by_id", "event_id", "eventId")]
-    [InlineData("get_habit_occurrences", "habit_id", "habitId")]
-    [InlineData("get_calendar_by_id", "calendar_id", "calendarId")]
-    [InlineData("get_quick_note", "note_id", "noteId")]
-    [InlineData("get_quick_note_attachment_meta", "attachment_id", "attachmentId")]
-    [InlineData("get_file", "file_id", "fileId")]
-    [InlineData("get_ai_requests", "from_time", "fromTime")]
+    [MemberData(nameof(RemovedAliasRejectionCases))]
     public void RemovedAlias_IsRejectedWithCamelCaseReplacement(string tool, string legacy, string canonical)
     {
         var error = McpToolInputPolicy.RejectLegacyAliases(tool, [legacy]);

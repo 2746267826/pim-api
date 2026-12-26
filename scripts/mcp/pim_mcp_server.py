@@ -158,6 +158,12 @@ _http_request_headers: contextvars.ContextVar[Optional[Dict[str, str]]] = contex
     "pim_mcp_http_headers", default=None
 )
 
+# Preserve raw MCP argument presence for update_event so explicit JSON null remains
+# distinguishable from an omitted optional field after FastMCP binds defaults.
+_current_tool_arguments: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "pim_mcp_tool_arguments", default=None
+)
+
 # R01: these names are recognized only to report the supported spelling. Keep the
 # mapping scoped to each tool because a historical name can be unrelated to another
 # tool's canonical argument.
@@ -217,7 +223,11 @@ class PimMcpServer(FastMCP):
             replacement = removed_parameters.get(parameter)
             if replacement and self._tool_manager.get_tool(name) is not None:
                 return _removed_parameter_result(name, parameter, replacement)
-        return await super().call_tool(name, arguments, *args, **kwargs)
+        token = _current_tool_arguments.set(arguments)
+        try:
+            return await super().call_tool(name, arguments, *args, **kwargs)
+        finally:
+            _current_tool_arguments.reset(token)
 
 
 if _MCP_SDK_V2:
@@ -313,10 +323,26 @@ def _summarize_params(args: Dict[str, Any]) -> Optional[str]:
     if not args:
         return None
     try:
-        text = json.dumps(args, ensure_ascii=False, default=str, sort_keys=True)
+        text = json.dumps(_sanitize_audit_value("", args), ensure_ascii=False, default=str, sort_keys=True)
     except Exception:
         return None
     return text if len(text) <= 500 else text[:500]
+
+
+def _sanitize_audit_value(key: str, value: Any) -> Any:
+    if key.lower().endswith("base64"):
+        length = len(value) if isinstance(value, str) else 0
+        return f"[redacted base64, {length} chars]"
+    if "url" in key.lower() or key.lower().endswith("link"):
+        return None if value is None else "[redacted URL]"
+    if isinstance(value, dict):
+        return {child_key: _sanitize_audit_value(str(child_key), child_value) for child_key, child_value in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_audit_value(key, child) for child in value]
+    if isinstance(value, str):
+        if "http://" in value.lower() or "https://" in value.lower():
+            return "[redacted URL]"
+    return value
 
 
 async def _resolve_http_identity(tool: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -2708,6 +2734,8 @@ async def create_event(
     rRule: Optional[str] = None,
     uid: Optional[str] = None,
     isAllDay: bool = False,
+    allDayStartDate: Optional[str] = None,
+    allDayEndDateExclusive: Optional[str] = None,
     timeZoneId: Optional[str] = None,
     showAs: Optional[str] = None,
     importance: Optional[str] = None,
@@ -2721,6 +2749,7 @@ async def create_event(
     onlineMeetingProvider: Optional[str] = None,
     onlineMeetingUrl: Optional[str] = None,
     externalLink: Optional[str] = None,
+    clientOperationId: Optional[str] = None,
 ) -> Any:
     """Create a calendar event. Requires write permission create_event. Returns the created EventResponse."""
     for f in ("calendarId", "title", "dtStart", "dtEnd"):
@@ -2729,22 +2758,24 @@ async def create_event(
     body = _clean_params(
         calendarId=calendarId, title=title, dtStart=dtStart, dtEnd=dtEnd,
         description=description, location=location, rRule=rRule, uid=uid,
-        isAllDay=isAllDay, timeZoneId=timeZoneId, showAs=showAs,
+        isAllDay=isAllDay, allDayStartDate=allDayStartDate,
+        allDayEndDateExclusive=allDayEndDateExclusive, timeZoneId=timeZoneId, showAs=showAs,
         importance=importance, sensitivity=sensitivity, categories=categories,
         isReminderOn=isReminderOn, reminderMinutesBeforeStart=reminderMinutesBeforeStart,
         organizer=organizer, attendees=attendees, isOnlineMeeting=isOnlineMeeting,
         onlineMeetingProvider=onlineMeetingProvider, onlineMeetingUrl=onlineMeetingUrl,
         externalLink=externalLink)
-    return await _call_api("POST", "/api/v1/calendar/events", json_body=body)
+    params = _clean_params(clientOperationId=clientOperationId)
+    return await _call_api("POST", "/api/v1/calendar/events", params=params, json_body=body)
 
 
 @mcp.tool()
 async def update_event(
     eventId: str,
-    calendarId: str,
-    title: str,
-    dtStart: str,
-    dtEnd: str,
+    calendarId: Optional[str] = None,
+    title: Optional[str] = None,
+    dtStart: Optional[str] = None,
+    dtEnd: Optional[str] = None,
     scope: Optional[str] = None,
     recurrenceId: Optional[str] = None,
     originalEventId: Optional[str] = None,
@@ -2752,6 +2783,8 @@ async def update_event(
     location: Optional[str] = None,
     rRule: Optional[str] = None,
     isAllDay: Optional[bool] = None,
+    allDayStartDate: Optional[str] = None,
+    allDayEndDateExclusive: Optional[str] = None,
     timeZoneId: Optional[str] = None,
     showAs: Optional[str] = None,
     importance: Optional[str] = None,
@@ -2759,18 +2792,102 @@ async def update_event(
     categories: Optional[List[str]] = None,
     isReminderOn: Optional[bool] = None,
     reminderMinutesBeforeStart: Optional[int] = None,
+    clientOperationId: Optional[str] = None,
+    expectedEtag: Optional[str] = None,
+    expectedUpdatedAt: Optional[str] = None,
 ) -> Any:
-    """Update a calendar event. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event."""
+    """Update only supplied fields. Exception updatedAt and expectedUpdatedAt use the series version."""
     if not eventId:
         return {"error": "eventId is required", "code": 400}
-    params = _clean_params(scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId)
-    body = _clean_params(
-        calendarId=calendarId, title=title, dtStart=dtStart, dtEnd=dtEnd,
-        description=description, location=location, rRule=rRule, isAllDay=isAllDay,
-        timeZoneId=timeZoneId, showAs=showAs, importance=importance,
-        sensitivity=sensitivity, categories=categories, isReminderOn=isReminderOn,
-        reminderMinutesBeforeStart=reminderMinutesBeforeStart)
-    return await _call_api("PUT", f"/api/v1/calendar/events/{eventId}", params=params, json_body=body)
+    updateable_fields = {
+        "calendarId", "title", "dtStart", "dtEnd", "description", "location",
+        "rRule", "isAllDay", "allDayStartDate", "allDayEndDateExclusive", "timeZoneId",
+        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+        "reminderMinutesBeforeStart",
+    }
+    raw_arguments = _current_tool_arguments.get() or {}
+    if raw_arguments:
+        has_event_fields = any(name in raw_arguments for name in updateable_fields)
+        for name in ("dtStart", "dtEnd"):
+            if name in raw_arguments and raw_arguments[name] is None:
+                return {
+                    "error": f"{name} must be an ISO 8601 string with an explicit UTC offset",
+                    "code": 400,
+                }
+    else:
+        has_event_fields = any(value is not None for value in (
+            calendarId, title, dtStart, dtEnd, description, location, rRule, isAllDay,
+            allDayStartDate, allDayEndDateExclusive, timeZoneId, showAs, importance, sensitivity,
+            categories, isReminderOn, reminderMinutesBeforeStart,
+        ))
+    if not has_event_fields:
+        return {"error": "update_event requires at least one event field to update", "code": 400}
+    read_event_id = (originalEventId
+                     if scope and scope.casefold() == "series" and originalEventId
+                     else eventId)
+    existing = await _call_api("GET", f"/api/v1/calendar/events/{read_event_id}")
+    if (scope and scope.casefold() == "this" and originalEventId
+            and isinstance(existing, dict) and existing.get("code") == 404):
+        existing = await _call_api("GET", f"/api/v1/calendar/events/{originalEventId}")
+    if not isinstance(existing, dict) or existing.get("code") != 0 or not isinstance(existing.get("data"), dict):
+        return existing
+
+    body_fields = (
+        "calendarId", "title", "description", "location", "dtStart", "dtEnd",
+        "rRule", "uid", "isAllDay", "timeZoneId", "descriptionFormat",
+        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+        "reminderMinutesBeforeStart", "organizer", "attendees", "isOnlineMeeting",
+        "onlineMeetingProvider", "onlineMeetingUrl", "externalLink",
+        "attachmentReferences", "isSeriesMaster", "isException", "seriesMasterId",
+        "recurrenceId", "isMuted", "allDayStartDate", "allDayEndDateExclusive",
+    )
+    provided = set(_current_tool_arguments.get() or ())
+    if not provided:
+        provided = {
+            name for name, value in (
+                ("calendarId", calendarId), ("title", title), ("dtStart", dtStart), ("dtEnd", dtEnd),
+                ("scope", scope), ("recurrenceId", recurrenceId), ("originalEventId", originalEventId),
+                ("description", description), ("location", location), ("rRule", rRule),
+                ("isAllDay", isAllDay), ("allDayStartDate", allDayStartDate),
+                ("allDayEndDateExclusive", allDayEndDateExclusive), ("timeZoneId", timeZoneId),
+                ("showAs", showAs), ("importance", importance), ("sensitivity", sensitivity),
+                ("categories", categories), ("isReminderOn", isReminderOn),
+                ("reminderMinutesBeforeStart", reminderMinutesBeforeStart),
+                ("clientOperationId", clientOperationId), ("expectedEtag", expectedEtag),
+                ("expectedUpdatedAt", expectedUpdatedAt),
+            ) if value is not None
+        }
+    current = existing["data"]
+    body = {field: current.get(field) for field in body_fields if field in current}
+    values = locals()
+    for field in body_fields:
+        if field in provided and field in values:
+            body[field] = values[field]
+    if (scope and scope.casefold() == "this" and current.get("isException") is True
+            and body.get("recurrenceId") is None and current.get("recurrenceId") is not None):
+        body["recurrenceId"] = current["recurrenceId"]
+    if "timeZoneId" not in provided:
+        body.pop("timeZoneId", None)
+    for required in ("calendarId", "title", "dtStart", "dtEnd"):
+        if required not in body or body[required] is None:
+            return {"error": f"current event is missing {required}", "code": 502}
+
+    write_recurrence_id = recurrenceId
+    if (write_recurrence_id is None and scope and scope.casefold() == "this"
+            and current.get("isException") is True):
+        write_recurrence_id = current.get("recurrenceId")
+
+    params = _clean_params(
+        scope=scope,
+        recurrenceId=write_recurrence_id,
+        originalEventId=originalEventId,
+        clientOperationId=clientOperationId,
+        expectedEtag=expectedEtag if expectedEtag is not None else current.get("outlookEtag"),
+        expectedUpdatedAt=(expectedUpdatedAt if expectedUpdatedAt is not None else current.get("updatedAt")))
+    write_event_id = (originalEventId
+                      if scope and scope.casefold() == "series" and originalEventId
+                      else eventId)
+    return await _call_api("PUT", f"/api/v1/calendar/events/{write_event_id}", params=params, json_body=body)
 
 
 @mcp.tool()
@@ -2779,11 +2896,15 @@ async def delete_event(
     scope: Optional[str] = None,
     recurrenceId: Optional[str] = None,
     originalEventId: Optional[str] = None,
+    clientOperationId: Optional[str] = None,
+    expectedEtag: Optional[str] = None,
 ) -> Any:
     """Delete a calendar event (moves to recycle bin). scope=This/Series for repeating events. Requires write permission delete_event."""
     if not eventId:
         return {"error": "eventId is required", "code": 400}
-    params = _clean_params(scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId)
+    params = _clean_params(
+        scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId,
+        clientOperationId=clientOperationId, expectedEtag=expectedEtag)
     return await _call_api("DELETE", f"/api/v1/calendar/events/{eventId}", params=params)
 
 

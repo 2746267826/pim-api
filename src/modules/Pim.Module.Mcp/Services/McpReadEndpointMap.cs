@@ -3,9 +3,9 @@ using System.Text.RegularExpressions;
 namespace Pim.Module.Mcp.Services;
 
 /// <summary>
-/// Exact native-note GET route ownership. A read-tool token may only access the route that
-/// belongs to its own tool; a generic read token (for example get_tasks) cannot reuse the
-/// broad "all GETs are readable" policy to read native notes.
+/// Exact GET routes that a scoped token may use as read dependencies. Native-note GET routes
+/// belong to their matching read tools, while write tools may declare a narrowly scoped GET
+/// preflight such as the current event read used to preserve omitted update fields.
 /// </summary>
 public static class McpReadEndpointMap
 {
@@ -36,6 +36,10 @@ public static class McpReadEndpointMap
         Add(map, "get_native_note_package", "/api/v1/native-notes/mcp/notes/{id}/package");
         Add(map, "get_native_note_suggestions",
             "/api/v1/native-notes/mcp/notes/{id}/suggestions");
+
+        // update_event reads its current resource before issuing a full PUT so omitted fields
+        // remain unchanged. The write-token middleware accepts only this exact GET route.
+        Add(map, "update_event", "/api/v1/calendar/events/{id}");
         return map;
     }
 
