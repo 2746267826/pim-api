@@ -408,7 +408,10 @@ export const ContinuousMaterialEditor = forwardRef<
   const materialSearchRef = useRef<MaterialSearchDecoration | null>(searchMaterial)
   const materialSearchListenersRef = useRef(new Set<() => void>())
   const lastSelectionRef = useRef<EditorSelectionPoint>({ from: 1, to: 1 })
-  const historyActionRef = useRef({ undo: () => false, redo: () => false })
+  const historyActionRef = useRef<{ undo: () => boolean; redo: () => boolean }>({
+    undo: () => false,
+    redo: () => false,
+  })
   const historyShortcuts = useMemo(() => TiptapExtension.create({
     name: 'sharedNoteHistoryShortcuts',
     priority: 1000,
