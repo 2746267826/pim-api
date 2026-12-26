@@ -10,6 +10,7 @@ using Npgsql;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
@@ -48,7 +49,7 @@ public sealed class NoteAsrRetryingTransactionsTests
         await using (var db = database.NewContext(seed.Owner))
         {
             currentDb = db;
-            var service = Service(db, seed.Owner, factory);
+            var service = Service(db, seed.Owner, factory, database.NewScheduler(seed.Owner));
             first = await StartAsync(service, seed);
         }
 
@@ -62,7 +63,7 @@ public sealed class NoteAsrRetryingTransactionsTests
         await using (var db = database.NewContext(seed.Owner))
         {
             currentDb = db;
-            var service = Service(db, seed.Owner, factory);
+            var service = Service(db, seed.Owner, factory, database.NewScheduler(seed.Owner));
             replay = await StartAsync(service, seed);
         }
 
@@ -233,7 +234,8 @@ public sealed class NoteAsrRetryingTransactionsTests
         }
     }
 
-    private static NoteAsrBatchService Service(PimDbContext db, Guid owner, SyntheticBatchFactory factory) =>
+    private static NoteAsrBatchService Service(PimDbContext db, Guid owner,
+        SyntheticBatchFactory factory, AiProviderDispatchScheduler dispatchScheduler) =>
         new(db, new FixedUser(owner), Tasks(owner), Materials(owner),
             new NoteAsrEvidenceService(db, Tasks(owner), new FixedUser(owner)),
             new EfMimoBatchHandleSink(db), factory, new PassthroughSecrets(),
@@ -242,7 +244,8 @@ public sealed class NoteAsrRetryingTransactionsTests
                 AllowUnverifiedAudioBatch = true,
                 MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
             }),
-            presets: new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]));
+            presets: new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]),
+            dispatchScheduler: dispatchScheduler);
 
     private static async Task<NoteAsrBatchJobDto> StartAsync(NoteAsrBatchService service, Seed seed)
     {
@@ -265,6 +268,7 @@ public sealed class NoteAsrRetryingTransactionsTests
         var prompt = promptTemplate.Snapshot("zh");
         var profileId = Guid.NewGuid();
         var profileRevision = Guid.NewGuid();
+        var providerConnectionId = Guid.NewGuid();
         var attemptId = Guid.NewGuid();
         var routeConfigRevision = Guid.NewGuid();
         var now = DateTimeOffset.UtcNow;
@@ -284,7 +288,14 @@ public sealed class NoteAsrRetryingTransactionsTests
                 Model = "mimo-v2.6-pro", Enabled = true,
                 Capabilities = AiModelCapabilityFlags.Transcription, AsrPresetId = MimoMultimodalPreset.PresetId,
                 AsrBatchBaseUrl = BatchOrigin.AbsoluteUri, ApiKeySecret = "synthetic-key",
+                ProviderConnectionId = providerConnectionId,
                 CreatedAt = now, UpdatedAt = now
+            });
+            db.AiProviderConnections.Add(new AiProviderConnectionEntity
+            {
+                Id = providerConnectionId, Name = "RetryTx " + suffix + " dispatch",
+                NormalizedName = "retry-tx-" + suffix + "-dispatch",
+                StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
             });
             db.AiModelRuntime.Add(new AiModelRuntimeEntity
             {
@@ -680,6 +691,14 @@ public sealed class NoteAsrRetryingTransactionsTests
                 .UseNpgsql(_connectionString, npgsql => npgsql.EnableRetryOnFailure(3))
                 .Options;
             return new PimDbContext(options, user is null ? null : new FixedUser(user.Value));
+        }
+
+        public AiProviderDispatchScheduler NewScheduler(Guid owner)
+        {
+            var options = new DbContextOptionsBuilder<PimDbContext>()
+                .UseNpgsql(_connectionString, npgsql => npgsql.EnableRetryOnFailure(3))
+                .Options;
+            return new AiProviderDispatchScheduler(options, new FixedUser(owner));
         }
 
         public async ValueTask DisposeAsync()

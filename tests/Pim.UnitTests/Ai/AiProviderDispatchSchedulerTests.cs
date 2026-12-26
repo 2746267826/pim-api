@@ -86,6 +86,80 @@ public sealed class AiProviderDispatchSchedulerTests
             (await read.AiProviderDispatchLeases.OrderBy(x => x.RequestKey).Select(x => x.Status).ToListAsync()).ToArray());
     }
 
+    [Fact]
+    public async Task DurableBatchLeaseHasNoExpiryAndUnknownRequestKeyCannotBeReused()
+    {
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .Options;
+        var connectionId = Guid.NewGuid();
+        await using (var seed = new PimDbContext(options))
+        {
+            seed.AiProviderConnections.Add(new AiProviderConnectionEntity
+            {
+                Id = connectionId, Name = "主连接", NormalizedName = "主连接",
+                StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        var scheduler = new AiProviderDispatchScheduler(options, new SystemUser());
+        var lease = await scheduler.AcquireAsync(connectionId, null, "batch-parent", "note-batch",
+            AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2), holdUntilReleased: true);
+
+        await using (var read = new PimDbContext(options))
+        {
+            var row = await read.AiProviderDispatchLeases.SingleAsync();
+            Assert.Equal("running", row.Status);
+            Assert.Null(row.LeaseExpiresAt);
+            Assert.Equal(connectionId, lease.ConnectionId);
+        }
+
+        await scheduler.MarkUnknownAsync(connectionId, "batch-parent", AiProviderDispatchKinds.Batch);
+        await scheduler.MarkUnknownAsync(connectionId, "batch-parent", AiProviderDispatchKinds.Batch);
+
+        await using (var read = new PimDbContext(options))
+        {
+            var row = await read.AiProviderDispatchLeases.SingleAsync();
+            Assert.Equal("unknown", row.Status);
+            Assert.NotNull(row.ReleasedAt);
+        }
+
+        await Assert.ThrowsAsync<Pim.Core.Exceptions.DomainException>(() => scheduler.AcquireAsync(
+            connectionId, null, "batch-parent", "note-batch", AiProviderDispatchKinds.Batch,
+            TimeSpan.FromMinutes(2), CancellationToken.None, holdUntilReleased: true));
+    }
+
+    [Fact]
+    public async Task DurableBatchLeaseReleaseByRequestKeyIsIdempotent()
+    {
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString("N"))
+            .Options;
+        var connectionId = Guid.NewGuid();
+        await using (var seed = new PimDbContext(options))
+        {
+            seed.AiProviderConnections.Add(new AiProviderConnectionEntity
+            {
+                Id = connectionId, Name = "主连接", NormalizedName = "主连接",
+                StandardConcurrencyLimit = 4, BatchConcurrencyLimit = 1
+            });
+            await seed.SaveChangesAsync();
+        }
+
+        var scheduler = new AiProviderDispatchScheduler(options, new SystemUser());
+        await scheduler.AcquireAsync(connectionId, null, "batch-terminal", "note-batch",
+            AiProviderDispatchKinds.Batch, TimeSpan.FromMinutes(2), holdUntilReleased: true);
+
+        await scheduler.ReleaseAsync(connectionId, "batch-terminal", AiProviderDispatchKinds.Batch);
+        await scheduler.ReleaseAsync(connectionId, "batch-terminal", AiProviderDispatchKinds.Batch);
+
+        await using var read = new PimDbContext(options);
+        var row = await read.AiProviderDispatchLeases.SingleAsync();
+        Assert.Equal("released", row.Status);
+        Assert.NotNull(row.ReleasedAt);
+    }
+
     private sealed class SystemUser : ICurrentUserService
     {
         public Guid? UserId => null;

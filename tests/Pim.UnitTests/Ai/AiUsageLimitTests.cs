@@ -22,6 +22,36 @@ public sealed class AiUsageLimitTests
     private static readonly DateTimeOffset Now = new(2026, 11, 24, 16, 30, 0, TimeSpan.Zero);
 
     [Fact]
+    public async Task ProviderConcurrencySettings_UseIndependentSchedulingRevision_AndValidatePositiveLimits()
+    {
+        await using var db = Db();
+        var service = Service(db, new AdminUser());
+        var created = await service.CreateConnectionAsync("调度连接", default);
+        var originalSchedulingRevision = await db.AiProviderConnections
+            .Where(x => x.Id == created.Id).Select(x => x.SchedulingRevision).SingleAsync();
+
+        var updated = await service.UpdateConnectionAsync(created.Id, new SaveAiProviderConnectionRequest(
+            created.Name, created.Revision, StandardConcurrencyLimit: 7, BatchConcurrencyLimit: 3), default);
+
+        Assert.Equal(7, updated.StandardConcurrencyLimit);
+        Assert.Equal(3, updated.BatchConcurrencyLimit);
+        var schedulingRevision = await db.AiProviderConnections
+            .Where(x => x.Id == created.Id).Select(x => x.SchedulingRevision).SingleAsync();
+        Assert.NotEqual(originalSchedulingRevision, schedulingRevision);
+
+        var renamed = await service.UpdateConnectionAsync(created.Id, new SaveAiProviderConnectionRequest(
+            "调度连接改名", updated.Revision), default);
+        Assert.Equal(7, renamed.StandardConcurrencyLimit);
+        Assert.Equal(3, renamed.BatchConcurrencyLimit);
+        Assert.Equal(schedulingRevision, await db.AiProviderConnections
+            .Where(x => x.Id == created.Id).Select(x => x.SchedulingRevision).SingleAsync());
+
+        var invalid = await Assert.ThrowsAsync<DomainException>(() => service.UpdateConnectionAsync(
+            created.Id, new SaveAiProviderConnectionRequest(renamed.Name, renamed.Revision, 0, 1), default));
+        Assert.Equal(40001, invalid.ErrorCode);
+    }
+
+    [Fact]
     public async Task DayAndMonthWindows_UseConnectionTimeZone_StableInitiationAndLegacyFallback()
     {
         await using var db = Db();

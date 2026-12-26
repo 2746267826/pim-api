@@ -81,8 +81,17 @@ public sealed class AiUsageLimitService(
         var normalized = clean.ToUpperInvariant();
         if (await db.AiProviderConnections.AnyAsync(x => x.Id != id && x.NormalizedName == normalized, ct))
             throw Conflict("已有同名AI服务连接");
+        var standardLimit = request.StandardConcurrencyLimit ?? connection.StandardConcurrencyLimit;
+        var batchLimit = request.BatchConcurrencyLimit ?? connection.BatchConcurrencyLimit;
+        if (standardLimit < 1 || batchLimit < 1)
+            throw Invalid("Provider并发上限须为正整数");
+        var schedulingChanged = standardLimit != connection.StandardConcurrencyLimit ||
+                                batchLimit != connection.BatchConcurrencyLimit;
         connection.Name = clean;
         connection.NormalizedName = normalized;
+        connection.StandardConcurrencyLimit = standardLimit;
+        connection.BatchConcurrencyLimit = batchLimit;
+        if (schedulingChanged) connection.SchedulingRevision = Guid.NewGuid();
         connection.Revision = Guid.NewGuid();
         connection.UpdatedAt = Now;
         try { await db.SaveChangesAsync(ct); }
@@ -670,7 +679,8 @@ public sealed class AiUsageLimitService(
 
     private static AiProviderConnectionDto Map(AiProviderConnectionEntity connection,
         AiUsageLimitRuleEntity rule, int modelCount) => new(
-            connection.Id, connection.Revision, connection.Name, modelCount, Map(rule), connection.UpdatedAt);
+            connection.Id, connection.Revision, connection.Name, modelCount,
+            connection.StandardConcurrencyLimit, connection.BatchConcurrencyLimit, Map(rule), connection.UpdatedAt);
 
     private static AiUsageLimitRuleDto Map(AiUsageLimitRuleEntity rule) => new(
         rule.ConnectionId, rule.Revision, rule.Enabled, rule.Period, rule.WarningPercent,

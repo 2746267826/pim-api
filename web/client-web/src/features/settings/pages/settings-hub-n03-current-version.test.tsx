@@ -109,7 +109,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
     expect(sectionsInDom()).toEqual([
       { label: '账户', cards: ['账号安全'] },
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
-      { label: '智能与自动化', cards: ['笔记处理', 'MCP 连接'] },
+      { label: '智能与自动化', cards: ['笔记处理', '通知', 'MCP 连接'] },
       { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询'] },
       { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
       { label: '关于', cards: [] },
@@ -121,6 +121,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
       ['云盘账户', '/settings?view=cloud-accounts'],
       ['Outlook 日历同步', '/settings/microsoft?tab=outlook'],
       ['笔记处理', '/settings/note-processing'],
+      ['通知', '/settings/notifications'],
       ['MCP 连接', '/settings/mcp'],
       ['文件存储', '/files'],
       ['存储与缓存', '/settings/storage'],
@@ -144,7 +145,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
     expect(sectionsInDom()).toEqual([
       { label: '账户', cards: ['账号安全'] },
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
-      { label: '智能与自动化', cards: ['笔记处理', 'AI 与 ASR', 'MCP 连接'] },
+      { label: '智能与自动化', cards: ['笔记处理', '通知', 'AI 与 ASR', 'MCP 连接'] },
       { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询'] },
       { label: '组织', cards: ['用户管理'] },
       { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
@@ -154,6 +155,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
     expect(hrefOf('用户管理')).toBe('/settings/users')
     expect(hrefOf('账号安全')).toBe('/settings/account')
     expect(hrefOf('笔记处理')).toBe('/settings/note-processing')
+    expect(hrefOf('通知')).toBe('/settings/notifications')
     expect(hrefOf('文件存储')).toBe('/files')
     expect(hrefOf('统一回收站')).toBe('/settings/recycle-bin')
   })
