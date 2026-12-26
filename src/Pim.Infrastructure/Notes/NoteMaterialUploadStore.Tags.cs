@@ -347,94 +347,9 @@ public sealed partial class NoteMaterialUploadStore
         Func<Guid, Guid, Guid, CancellationToken, Task<NativeNoteProcessingSummaryDto>> processing,
         CancellationToken ct = default)
     {
-        if (offset < 0 || offset > _options.MaxVersionsPerUser || limit is < 1 or > 50)
-            throw Invalid("笔记分页范围无效，单页最多50篇且起始位置不得超过账号版本上限");
-
-        var page = new List<(Guid NoteId, string Title, Guid VersionId, bool HasConflict,
-            DateTimeOffset CreatedAt, DateTimeOffset? LastModifiedAt,
-            NativeNoteRecordingSummaryDto Audio, Guid? FolderId,
-            IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath,
-            IReadOnlyList<NativeNoteTagSummaryDto> Tags)>();
-        NativeNoteTagDto tag;
-        var total = 0;
-        string? nextCursor = null;
-        await using (var lease = await LockAsync(userId, ct))
-        {
-            var ledger = await LoadLedgerAsync(userId, ct);
-            await PruneAsync(userId, ledger, ct);
-            if (!ledger.Tags.TryGetValue(Key(tagId), out var storedTag) || storedTag.DeletedAt is not null)
-                throw new DomainException(40401, "标签不存在");
-
-            var noteIds = ledger.NoteTags
-                .Where(pair => pair.Value.Contains(tagId))
-                .Select(pair => Guid.ParseExact(pair.Key, "D"))
-                .ToHashSet();
-            var conflicts = ledger.Versions.Values
-                .Where(item => item.Phase == "Conflict" || item.HasConflict)
-                .Select(item => item.NoteId)
-                .ToHashSet();
-            var candidates = ledger.Heads
-                .Select(head => (Head: head, Parsed: Guid.TryParseExact(head.Key, "D", out var id) ? id : Guid.Empty))
-                .Where(item => item.Parsed != Guid.Empty && noteIds.Contains(item.Parsed) &&
-                    ledger.Versions.TryGetValue(Key(item.Head.Value), out var version) &&
-                    version.NoteId == item.Parsed && version.Phase == "Uploaded" &&
-                    !IsRecycled(ledger, item.Parsed) &&
-                    !IsInDeletedFolder(ledger, item.Parsed))
-                .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value,
-                    Entry: ledger.Versions[Key(item.Head.Value)], HasConflict: conflicts.Contains(item.Parsed),
-                    FolderId: NoteFolderId(ledger, item.Parsed)))
-                .ToArray();
-            var changed = false;
-            foreach (var item in candidates)
-            {
-                if (item.Entry.ContentClockResolved) continue;
-                await ResolveContentClockAsync(userId, ledger, item.VersionId, ct);
-                changed = true;
-            }
-            if (changed) await SaveLedgerAsync(userId, ledger, ct);
-
-            var order = sort == NativeNoteSort.RecentCreated
-                ? NoteListPaging.RecentCreated
-                : NoteListPaging.RecentEdited;
-            var rows = candidates.Select(item =>
-            {
-                var entry = ledger.Versions[Key(item.VersionId)];
-                return (Value: (item.NoteId, item.VersionId, Entry: entry,
-                        item.HasConflict, item.FolderId),
-                    Key: NoteListPaging.KeyFor(order, NoteCreationKey(entry),
-                        entry.ContentSavedAtMillis, item.NoteId));
-            }).ToArray();
-            var fingerprint = NoteListPaging.Fingerprint(
-                candidates.Select(item => (item.NoteId, item.VersionId)));
-            var window = NoteListPaging.Read(order, userId, fingerprint, rows,
-                offset, limit, cursor);
-            total = window.Total;
-            nextCursor = window.NextCursor;
-            foreach (var item in window.Items)
-            {
-                var request = await RequestAsync(userId, item.VersionId, ct);
-                _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
-                var metadata = ReadMetadata(request.InputJson);
-                page.Add((item.NoteId, metadata.Title, item.VersionId, item.HasConflict,
-                    metadata.CreatedAt,
-                    item.Entry.ContentSavedAtMillis is { } millis
-                        ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
-                        : null,
-                    metadata.Audio, item.FolderId,
-                    FolderPath(ledger, item.FolderId), TagSummaries(ledger, item.NoteId)));
-            }
-            tag = DescribeTag(ledger, storedTag);
-        }
-
-        var items = new List<NativeNoteDirectoryItemDto>(page.Count);
-        foreach (var item in page)
-        {
-            var summary = await processing(userId, item.NoteId, item.VersionId, ct);
-            items.Add(new NativeNoteDirectoryItemDto(item.NoteId, item.Title, item.VersionId,
-                item.HasConflict, item.CreatedAt, item.LastModifiedAt, item.Audio, summary,
-                item.FolderId, item.FolderPath, item.Tags));
-        }
-        return new NativeNoteTagBrowsePageDto(tag, total, offset, items, nextCursor);
+        var (page, tag) = await ListLibraryAsync(userId, new("tag", TagId: tagId),
+            offset, limit, sort, cursor, processing, ct);
+        return new NativeNoteTagBrowsePageDto(tag!, page.Total, page.Offset, page.Items, page.NextCursor);
     }
 
     private bool ApplyGeneratedTags(Ledger ledger, Guid noteId, string inputJson)

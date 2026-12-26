@@ -49,6 +49,9 @@ const nativeApi = vi.hoisted(() => ({
   asrTasks: vi.fn(),
   asrTask: vi.fn(),
   asrSegments: vi.fn(),
+  recordingMarkers: vi.fn(),
+  updateRecordingMarker: vi.fn(),
+  deleteRecordingMarker: vi.fn(),
   versions: vi.fn(),
   uploadSources: vi.fn(),
   version: vi.fn(),
@@ -324,6 +327,11 @@ beforeEach(() => {
   })
   nativeApi.moveNote.mockResolvedValue({ noteId, folderId: null, folderPath: [] })
   nativeApi.current.mockResolvedValue(material)
+  nativeApi.recordingMarkers.mockImplementation(async (requestedNoteId: string, recordingId: string) => ({
+    noteId: requestedNoteId, recordingId, sampleRateHz: 16_000, items: [],
+  }))
+  nativeApi.updateRecordingMarker.mockRejectedValue(new Error('N01 只读边界：本片不修改录音标记'))
+  nativeApi.deleteRecordingMarker.mockRejectedValue(new Error('N01 只读边界：本片不删除录音标记'))
   nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
   nativeApi.asrTasks.mockResolvedValue([])
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))

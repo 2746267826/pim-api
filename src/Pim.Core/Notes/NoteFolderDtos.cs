@@ -20,7 +20,9 @@ public sealed record NativeNoteDirectoryItemDto(
     NativeNoteProcessingSummaryDto Processing,
     Guid? FolderId,
     IReadOnlyList<NativeNoteFolderPathSegmentDto> FolderPath,
-    IReadOnlyList<NativeNoteTagSummaryDto>? Tags = null);
+    IReadOnlyList<NativeNoteTagSummaryDto>? Tags = null,
+    bool IsPinned = false,
+    bool IsFavorite = false);
 
 public sealed record NativeNoteDirectoryPageDto(
     NativeNoteFolderDto? Folder,

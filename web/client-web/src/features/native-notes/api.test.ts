@@ -3,10 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const apiGet = vi.hoisted(() => vi.fn())
 const apiPost = vi.hoisted(() => vi.fn())
+const apiPut = vi.hoisted(() => vi.fn())
+const apiDelete = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
-  return { ...actual, apiGet, apiPost }
+  return { ...actual, apiGet, apiPost, apiPut, apiDelete }
 })
 
 import { bindNativeNotesApi } from './api'
@@ -14,6 +16,8 @@ import { bindNativeNotesApi } from './api'
 beforeEach(() => {
   apiGet.mockReset()
   apiPost.mockReset()
+  apiPut.mockReset()
+  apiDelete.mockReset()
 })
 
 describe('native notes workspace-bound API', () => {
@@ -95,6 +99,77 @@ describe('native notes workspace-bound API', () => {
     expect(apiGet).toHaveBeenCalledWith(
       '/api/v1/native-notes/asr-tasks/sources?offset=50&limit=25&includeUploading=true',
       expect.objectContaining({ assertActive }),
+    )
+  })
+
+  it('uses the confirmed favorites, marker, lease and bulk HTTP contracts', async () => {
+    const api = bindNativeNotesApi({ assertActive: () => undefined })
+    apiGet.mockResolvedValue({ items: [], total: 0, offset: 0, folders: [], path: [] })
+    apiPut.mockResolvedValue({ noteId: 'note-id', sessionId: 'recording-id', active: true })
+    apiPost.mockResolvedValue({ folderIds: [], noteIds: [] })
+    apiDelete.mockResolvedValue('')
+
+    await api.favorites(0, 50, 'recent_created', null)
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/favorites?offset=0&limit=50&sort=recent_created',
+      expect.any(Object),
+    )
+
+    await api.setMarkers('note-id', { isPinned: true })
+    expect(apiPut).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/markers',
+      { isPinned: true },
+      expect.any(Object),
+    )
+    await api.recordingLease('note-id', { sessionId: 'recording-id', active: true, deviceName: '手机' })
+    expect(apiPut).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recording-lease',
+      { sessionId: 'recording-id', active: true, deviceName: '手机' },
+      expect.any(Object),
+    )
+
+    apiGet.mockResolvedValue({ noteId: 'note-id', recordingId: 'recording-id', sampleRateHz: 16_000, items: [] })
+    await api.recordingMarkers('note-id', 'recording-id')
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers', expect.any(Object),
+    )
+    apiPost.mockResolvedValue({ id: 'marker-id', noteId: 'note-id', recordingId: 'recording-id' })
+    await api.createRecordingMarker('note-id', 'recording-id', {
+      sessionId: 'recording-id', offsetSamples: 16_000, text: '结论',
+    })
+    expect(apiPost).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers',
+      { sessionId: 'recording-id', offsetSamples: 16_000, text: '结论' }, expect.any(Object),
+    )
+    apiPut.mockResolvedValue({ id: 'marker-id', text: '修订结论' })
+    await api.updateRecordingMarker('note-id', 'recording-id', 'marker-id', { text: '修订结论' })
+    expect(apiPut).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers/marker-id',
+      { text: '修订结论' }, expect.any(Object),
+    )
+    await api.deleteRecordingMarker('note-id', 'recording-id', 'marker-id')
+    expect(apiDelete).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/markers/marker-id', expect.any(Object),
+    )
+
+    const scope = { scope: 'search', q: '课堂', match: 'all', noteFields: 'title,body' } as const
+    await api.bulkScope(scope)
+    expect(apiPost).toHaveBeenCalledWith('/api/v1/native-notes/bulk/scope', scope, expect.any(Object))
+
+    const preview = { action: 'move', items: [{ kind: 'note', id: 'note-id' }] }
+    await api.bulkPreview(preview)
+    expect(apiPost).toHaveBeenCalledWith('/api/v1/native-notes/bulk/preview', preview, expect.any(Object))
+  })
+
+  it('preserves an inconclusive receipt lookup error for caller recovery', async () => {
+    const api = bindNativeNotesApi({ assertActive: () => undefined })
+    const notFound = Object.assign(new Error('receipt not found'), { status: 404 })
+    apiGet.mockRejectedValue(notFound)
+
+    await expect(api.bulkReceipt('operation-id', 'attempt-id')).rejects.toBe(notFound)
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/bulk/operation-id/attempt-id',
+      expect.any(Object),
     )
   })
 

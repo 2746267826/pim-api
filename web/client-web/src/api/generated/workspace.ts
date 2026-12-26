@@ -436,6 +436,7 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        NativeNoteFolderPathSegmentDto: SharedComponents["schemas"]["NativeNoteFolderPathSegmentDto"];
         RecycleBinBatchReceiptDto: {
             action: string;
             /** Format: int32 */
@@ -535,8 +536,11 @@ export interface components {
             domain?: string;
             eventOccurrence?: components["schemas"]["SearchEventOccurrence"];
             fieldLocations?: components["schemas"]["SearchFieldLocation"][] | null;
+            folderPath?: components["schemas"]["NativeNoteFolderPathSegmentDto"][] | null;
             hasConflict?: boolean;
             id: string;
+            isFavorite?: boolean | null;
+            isPinned?: boolean | null;
             matchedFields?: string[] | null;
             moduleName: string;
             /** Format: double */

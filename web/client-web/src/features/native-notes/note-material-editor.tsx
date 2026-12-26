@@ -1365,6 +1365,25 @@ function LoadedEditor({
       ? '保存尚未确认完成。重试会继续核对同一次保存，不会另建一份。'
       : ''
 
+  async function loadRecordingMarkers(signal: AbortSignal) {
+    const recordingIds = preservedRecordings.flatMap((recording) => {
+      if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return []
+      const id = (recording as Record<string, unknown>).id
+      return typeof id === 'string' && id ? [id] : []
+    })
+    const snapshots = await Promise.all(recordingIds.map(async (recordingId) => {
+      const response = await api.recordingMarkers(noteId, recordingId, signal)
+      return [recordingId, response.items.map((marker) => ({
+        id: marker.id,
+        offsetSamples: marker.offsetSamples,
+        text: marker.text,
+        createdAtMillis: marker.createdAtMillis,
+        updatedAtMillis: marker.updatedAtMillis,
+      }))] as const
+    }))
+    return Object.fromEntries(snapshots)
+  }
+
   async function save(outcome: 'save' | 'end' = 'save'): Promise<boolean> {
     if (busy || continuousInkOpen || inkPending || !isCurrent || !storageConsent) return false
     let saveBlocks: MaterialDraftBlock[]
@@ -1399,6 +1418,8 @@ function LoadedEditor({
     try {
       let batch = frozen
       if (!batch) {
+        const recordingMarkers = await loadRecordingMarkers(session.controller.signal)
+        assertUploadSessionActive(session)
         batch = await buildMaterialBundle({
           versionId,
           noteId,
@@ -1414,6 +1435,7 @@ function LoadedEditor({
           preservedFiles,
           preserveSourceFiles: Boolean(baseVersionId),
           sourceInputJson,
+          recordingMarkers,
         })
         if (!isUploadSessionActive(session)) return false
         setFrozen(batch)

@@ -151,7 +151,10 @@ public sealed class NoteSearchProvider(
                 UpdatedAt: updatedAt,
                 CreatedAt: createdAt,
                 SortKey: $"{Domain}|{group.Key:D}",
-                HasConflict: hasConflict));
+                HasConflict: hasConflict,
+                IsPinned: display.Source.IsPinned,
+                IsFavorite: display.Source.IsFavorite,
+                FolderPath: display.Source.FolderPath));
         }
 
         return new SearchProviderResponse(Domain, matches.Count, matches);

@@ -19,6 +19,21 @@ export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']
 export type NativeNotePage = components['schemas']['NativeNotePageDto']
 export type NativeNoteDirectoryPage = components['schemas']['NativeNoteDirectoryPageDto']
 export type NativeNoteDirectoryItem = components['schemas']['NativeNoteDirectoryItemDto']
+export type NativeNoteOrganization = components['schemas']['NativeNoteOrganizationDto']
+export type NativeNoteMarkersRequest = components['schemas']['SetNativeNoteMarkersRequest']
+export type NativeNoteRecordingLeaseRequest = components['schemas']['SetNativeNoteRecordingLeaseRequest']
+export type NativeNoteRecordingLease = components['schemas']['NativeNoteRecordingLeaseDto']
+export type NativeNoteRecordingMarker = components['schemas']['NativeNoteRecordingMarkerDto']
+export type NativeNoteRecordingMarkers = components['schemas']['NativeNoteRecordingMarkersDto']
+export type NativeNoteRecordingMarkerRequest = components['schemas']['CreateNativeNoteRecordingMarkerRequest']
+export type NativeNoteRecordingMarkerUpdate = components['schemas']['UpdateNativeNoteRecordingMarkerRequest']
+export type NativeNoteBulkItem = components['schemas']['NativeNoteBulkItem']
+export type NativeNoteBulkScopeRequest = components['schemas']['NativeNoteBulkScopeRequest']
+export type NativeNoteBulkScope = components['schemas']['NativeNoteBulkScopeDto']
+export type NativeNoteBulkPreviewRequest = components['schemas']['NativeNoteBulkPreviewRequest']
+export type NativeNoteBulkPreview = components['schemas']['NativeNoteBulkPreviewDto']
+export type NativeNoteBulkExecuteRequest = components['schemas']['NativeNoteBulkExecuteRequest']
+export type NativeNoteBulkReceipt = components['schemas']['NativeNoteBulkReceiptDto']
 export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
 export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteTag = {
@@ -85,8 +100,8 @@ export type NativeNoteUploadSourcePage = components['schemas']['NoteAsrSourcesSn
 export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
 export type NoteAsrTask = components['schemas']['NoteAsrTaskDto']
 export type NoteAsrSegments = components['schemas']['NoteAsrSegmentsDto']
-export type NoteLibrarySource = NativeNoteSummary
-export type NoteLibrarySources = NativeNotePage
+export type NoteLibrarySource = NativeNoteDirectoryItem
+export type NoteLibrarySources = NativeNoteDirectoryPage
 export type NoteMaterialLimits = components['schemas']['NoteMaterialUploadLimitsDto']
 type BundlePath = paths['/api/v1/native-notes/versions/{versionId}/bundle']['get']['parameters']['path']
 type BundleContentType = keyof paths['/api/v1/native-notes/versions/{versionId}/bundle']['get']['responses'][200]['content']
@@ -192,6 +207,109 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
         options,
       )
     }),
+
+    favorites: (
+      offset: number,
+      limit = 50,
+      order: 'recent_edited' | 'recent_created' = 'recent_edited',
+      cursor: string | null = null,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => {
+      const query = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        sort: order,
+      })
+      if (cursor) query.set('cursor', cursor)
+      return apiGet<NativeNoteDirectoryPage>(
+        `/api/v1/native-notes/favorites?${query.toString()}`,
+        options,
+      )
+    }),
+
+    organization: (noteId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteOrganization>(
+        `/api/v1/native-notes/${encodeURIComponent(noteId)}/organization`, options,
+      )),
+
+    setMarkers: (
+      noteId: string,
+      body: NativeNoteMarkersRequest,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPut<NativeNoteOrganization>(
+      `/api/v1/native-notes/${encodeURIComponent(noteId)}/markers`, body, options,
+    )),
+
+    recordingLease: (
+      noteId: string,
+      body: NativeNoteRecordingLeaseRequest,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPut<NativeNoteRecordingLease>(
+      `/api/v1/native-notes/${encodeURIComponent(noteId)}/recording-lease`, body, options,
+    )),
+
+    recordingMarkers: (noteId: string, recordingId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteRecordingMarkers>(
+        `/api/v1/native-notes/${encodeURIComponent(noteId)}/recordings/${encodeURIComponent(recordingId)}/markers`,
+        options,
+      )),
+
+    createRecordingMarker: (
+      noteId: string,
+      recordingId: string,
+      body: NativeNoteRecordingMarkerRequest,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPost<NativeNoteRecordingMarker>(
+      `/api/v1/native-notes/${encodeURIComponent(noteId)}/recordings/${encodeURIComponent(recordingId)}/markers`,
+      body,
+      options,
+    )),
+
+    updateRecordingMarker: (
+      noteId: string,
+      recordingId: string,
+      markerId: string,
+      body: NativeNoteRecordingMarkerUpdate,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) => apiPut<NativeNoteRecordingMarker>(
+      `/api/v1/native-notes/${encodeURIComponent(noteId)}/recordings/${encodeURIComponent(recordingId)}/markers/${encodeURIComponent(markerId)}`,
+      body,
+      options,
+    )),
+
+    deleteRecordingMarker: (noteId: string, recordingId: string, markerId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiDelete<string>(
+        `/api/v1/native-notes/${encodeURIComponent(noteId)}/recordings/${encodeURIComponent(recordingId)}/markers/${encodeURIComponent(markerId)}`,
+        options,
+      )),
+
+    bulkScope: (body: NativeNoteBulkScopeRequest, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiPost<NativeNoteBulkScope>(
+        '/api/v1/native-notes/bulk/scope', body, options,
+      )),
+
+    bulkPreview: (body: NativeNoteBulkPreviewRequest, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiPost<NativeNoteBulkPreview>(
+        '/api/v1/native-notes/bulk/preview', body, options,
+      )),
+
+    bulkExecute: (body: NativeNoteBulkExecuteRequest, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiPost<NativeNoteBulkReceipt>(
+        '/api/v1/native-notes/bulk/execute', body, options,
+      )),
+
+    bulkReceipt: (operationId: string, attemptId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiGet<NativeNoteBulkReceipt>(
+        `/api/v1/native-notes/bulk/${encodeURIComponent(operationId)}/${encodeURIComponent(attemptId)}`,
+        options,
+      )),
+
+    closeBulkAttempt: (operationId: string, attemptId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => apiPost<NativeNoteBulkReceipt>(
+        `/api/v1/native-notes/bulk/${encodeURIComponent(operationId)}/${encodeURIComponent(attemptId)}/close`,
+        {},
+        options,
+      )),
 
     folders: (signal?: AbortSignal) =>
       scoped(signal, (options) =>
