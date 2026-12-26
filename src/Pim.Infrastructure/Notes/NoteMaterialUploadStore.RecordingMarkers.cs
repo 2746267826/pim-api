@@ -100,7 +100,8 @@ public sealed partial class NoteMaterialUploadStore
             var existing = MarkersFor(state, noteId, recordingId);
             if (existing.Any(marker => marker.OffsetSamples > totalSamples))
                 throw Conflict("录音标记位置超过已保存录音的有效样本总数，请在客户端修正后重试");
-            if (!recording.TryGetProperty("markers", out var markers))
+            if (!recording.TryGetProperty("markers", out var markers) ||
+                markers.ValueKind == JsonValueKind.Null)
             {
                 if (state.KnownRecordings.Add(recordingKey)) changed = true;
                 continue;

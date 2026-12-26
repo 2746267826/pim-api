@@ -206,6 +206,15 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(editedMarker.Id, afterOmittedUpload.Id);
         Assert.Equal(editedMarker.Text, afterOmittedUpload.Text);
 
+        var nullMarkers = WithRecordingMarkers(BuildVersion(noteId, Guid.NewGuid(),
+            omittedMarkers.Request.VersionId, 4, 1, 4, "## 研究方法\n\n录音材料。", 4,
+            recording: (recordingId, 160)), recordingId, markers: null!);
+        await UploadVersion(store, nullMarkers);
+        var afterNullMarkers = Assert.Single((await store.GetRecordingMarkersAsync(
+            _user, noteId, recordingId)).Items);
+        Assert.Equal(editedMarker.Id, afterNullMarkers.Id);
+        Assert.Equal(editedMarker.Text, afterNullMarkers.Text);
+
         await store.DeleteRecordingMarkerAsync(_user, noteId, recordingId, editedMarker.Id);
         var staleMarkers = WithRecordingMarkers(BuildVersion(noteId, Guid.NewGuid(),
             omittedMarkers.Request.VersionId, 5, 1, 5, "## 研究方法\n\n录音材料。", 5,
