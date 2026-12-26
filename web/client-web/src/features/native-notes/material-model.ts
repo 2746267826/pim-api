@@ -2,8 +2,8 @@ import type { components } from '@/api/generated/native-notes'
 import { deriveStrokeId, parseInkDocument, type InkDocument } from './ink-document'
 import { renderInkPreview } from './ink-preview'
 import {
-  createNativeNoteDiagnosticCorrelationId,
-  recordNativeNoteDiagnostic,
+  recordNativeNoteRecoveryFailure,
+  recordNativeNoteRecoveryRetrySuccess,
 } from './native-note-diagnostics'
 import { extractJsonValue, replaceJsonObjectProperties, splitJsonArrayValues } from './raw-json'
 
@@ -13,8 +13,6 @@ export type NoteMaterialUploadFile = components['schemas']['NoteMaterialUploadFi
 
 export type SupportedPhotoMime = 'image/jpeg' | 'image/png' | 'image/webp'
 export type PhotoPlacement = 'inline' | 'materialOnly'
-
-const inkRecoveryDiagnostics = new Map<string, { correlationId: string; attempt: number }>()
 
 export interface NewPhotoInput {
   id: string
@@ -855,39 +853,11 @@ export async function hydrateInkMaterialBlock(
 ): Promise<Extract<MaterialDraftBlock, { kind: 'ink' }>> {
   const rawInkJson = block.rawInkJson ?? JSON.stringify(block.ink)
   const actualInkHash = await sha256Hex(encoder.encode(rawInkJson))
-  const previousDiagnostic = inkRecoveryDiagnostics.get(block.id)
-  let diagnosticCorrelationId = previousDiagnostic?.correlationId
-  let diagnosticAttempt = previousDiagnostic?.attempt ?? 0
-  let recordedFailure = false
   const recordFailure = (stage: string, failure: unknown) => {
-    diagnosticCorrelationId ??= createNativeNoteDiagnosticCorrelationId()
-    diagnosticAttempt += 1
-    recordedFailure = true
-    recordNativeNoteDiagnostic({
-      materialId: block.id,
-      operation: 'ink-recovery',
-      stage,
-      outcome: 'failed',
-      attempt: diagnosticAttempt,
-      correlationId: diagnosticCorrelationId,
-      error: failure instanceof Error ? failure.message : String(failure),
-    })
-    inkRecoveryDiagnostics.set(block.id, {
-      correlationId: diagnosticCorrelationId,
-      attempt: diagnosticAttempt,
-    })
+    recordNativeNoteRecoveryFailure(block.id, stage, failure)
   }
   const recordRetrySuccess = (stage: string) => {
-    if (!diagnosticCorrelationId || (!recordedFailure && !previousDiagnostic)) return
-    recordNativeNoteDiagnostic({
-      materialId: block.id,
-      operation: 'ink-recovery',
-      stage,
-      outcome: 'retry-succeeded',
-      attempt: diagnosticAttempt + 1,
-      correlationId: diagnosticCorrelationId,
-    })
-    inkRecoveryDiagnostics.delete(block.id)
+    recordNativeNoteRecoveryRetrySuccess(block.id, stage)
   }
   let validInk: InkDocument | null = null
   let originalError = ''
