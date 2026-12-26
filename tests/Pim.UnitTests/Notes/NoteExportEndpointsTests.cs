@@ -40,7 +40,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
         using var optionsResponse = await client.GetAsync(
             $"{Root}/{fixture.Request.NoteId}/exports/options");
         Assert.Equal(HttpStatusCode.OK, optionsResponse.StatusCode);
-        Assert.Equal("private, no-store", optionsResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(optionsResponse);
         Assert.Equal("nosniff", optionsResponse.Headers.GetValues("X-Content-Type-Options").Single());
         var options = (await optionsResponse.Content.ReadFromJsonAsync<ApiResponse<NoteExportOptionsDto>>())!.Data!;
         Assert.True(options.Sections.Single(section => section.Section == "original").Available);
@@ -53,7 +53,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
             new NoteExportRequest(options.SnapshotId, ["original"], "markdown"));
         Assert.Equal(HttpStatusCode.OK, exportResponse.StatusCode);
         Assert.Equal("application/zip", exportResponse.Content.Headers.ContentType!.MediaType);
-        Assert.Equal("private, no-store", exportResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(exportResponse);
         Assert.Equal("nosniff", exportResponse.Headers.GetValues("X-Content-Type-Options").Single());
         Assert.Contains(fixture.Request.NoteId.ToString("N"),
             exportResponse.Content.Headers.ContentDisposition!.ToString(), StringComparison.Ordinal);
@@ -71,7 +71,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
             $"{Root}/{fixture.Request.NoteId}/exports",
             new NoteExportRequest(options.SnapshotId, ["summary"], "pdf"));
         Assert.Equal(HttpStatusCode.UnprocessableEntity, unavailableResponse.StatusCode);
-        Assert.Equal("private, no-store", unavailableResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(unavailableResponse);
 
         var binaries = _factory.Services.GetRequiredService<ManagedBinaryStore>();
         var photoPart = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("2/0")))
@@ -82,7 +82,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
             $"{Root}/{fixture.Request.NoteId}/exports",
             new NoteExportRequest(options.SnapshotId, ["original"], "pdf"));
         Assert.Equal(HttpStatusCode.UnprocessableEntity, missingImageResponse.StatusCode);
-        Assert.Equal("private, no-store", missingImageResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(missingImageResponse);
         var missingImage = await missingImageResponse.Content.ReadFromJsonAsync<ApiResponse<string>>();
         Assert.Contains("图片资源", missingImage?.Message ?? string.Empty);
     }
@@ -129,7 +129,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
             "export-invalid-image-owner-" + Guid.NewGuid().ToString("N"));
         using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(
-            photoBytes: Encoding.UTF8.GetBytes("not a valid PNG"));
+            photoBytes: [137, 80, 78, 71, 13, 10, 26, 10, 0]);
         await UploadAllAsync(fixture, owner.UserId);
 
         using var optionsResponse = await client.GetAsync(
@@ -142,7 +142,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
             $"{Root}/{fixture.Request.NoteId}/exports",
             new NoteExportRequest(options.SnapshotId, ["original"], "pdf"));
         Assert.Equal(HttpStatusCode.UnprocessableEntity, exportResponse.StatusCode);
-        Assert.Equal("private, no-store", exportResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(exportResponse);
         var error = await exportResponse.Content.ReadFromJsonAsync<ApiResponse<string>>();
         Assert.Equal(42202, error?.Code);
         Assert.Contains("图片资源无效", error?.Message ?? string.Empty);
@@ -215,7 +215,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
         Assert.Equal(HttpStatusCode.UnprocessableEntity, exportResponse.StatusCode);
         var error = await exportResponse.Content.ReadFromJsonAsync<ApiResponse<string>>();
         Assert.Contains("旧材料版本", error?.Message ?? string.Empty);
-        Assert.Equal("private, no-store", exportResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(exportResponse);
     }
 
     [Fact]
@@ -247,7 +247,7 @@ public sealed class NoteExportEndpointsTests : IDisposable
             $"{Root}/{fixture.Request.NoteId}/exports",
             new NoteExportRequest(options.SnapshotId, ["original"], "markdown"));
         Assert.Equal(HttpStatusCode.Conflict, exportResponse.StatusCode);
-        Assert.Equal("private, no-store", exportResponse.Headers.CacheControl!.ToString());
+        AssertPrivateNoStore(exportResponse);
         var error = await exportResponse.Content.ReadFromJsonAsync<ApiResponse<string>>();
         Assert.Contains("内容发生变化", error?.Message ?? string.Empty);
     }
@@ -295,6 +295,14 @@ public sealed class NoteExportEndpointsTests : IDisposable
             }
         }
         await store.CompleteAsync(owner, fixture.Request.VersionId);
+    }
+
+    private static void AssertPrivateNoStore(HttpResponseMessage response)
+    {
+        var policy = response.Headers.CacheControl;
+        Assert.NotNull(policy);
+        Assert.True(policy!.Private);
+        Assert.True(policy.NoStore);
     }
 
     public void Dispose()
