@@ -470,7 +470,7 @@ def test_update_event_this_existing_exception_uses_exception_snapshot(monkeypatc
                 "dtStart": "2026-09-08T11:00:00Z", "dtEnd": "2026-09-08T12:00:00Z",
                 "isException": True, "seriesMasterId": "master-1",
                 "recurrenceId": "2026-09-08T09:00:00Z",
-                "updatedAt": "2026-09-08T10:00:00Z",
+                "updatedAt": "2026-09-01T08:00:00Z",
             }}
         return {"code": 0, "data": {}}
 
@@ -484,8 +484,10 @@ def test_update_event_this_existing_exception_uses_exception_snapshot(monkeypatc
     assert method == "PUT"
     assert path == "/api/v1/calendar/events/exception-1"
     assert params["originalEventId"] == "master-1"
-    assert params["expectedUpdatedAt"] == "2026-09-08T10:00:00Z"
+    assert params["recurrenceId"] == "2026-09-08T09:00:00Z"
+    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
     assert body["calendarId"] == "cal-exception"
+    assert body["title"] == "Edited occurrence"
     assert body["description"] == "Occurrence description"
     assert body["dtStart"] == "2026-09-08T11:00:00Z"
     assert body["dtEnd"] == "2026-09-08T12:00:00Z"

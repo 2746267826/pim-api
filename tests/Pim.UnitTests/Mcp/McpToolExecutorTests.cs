@@ -1064,10 +1064,10 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Contains("expectedUpdatedAt=2026-09-01T08%3A00%3A00Z", write.Query);
         var body = JsonNode.Parse(write.Body!)!.AsObject();
         Assert.Equal("cal-master", (string?)body["calendarId"]);
-        Assert.Equal("Master title", (string?)body["title"]);
+        Assert.Equal("Edited occurrence", (string?)body["title"]);
         Assert.Equal("2026-09-01T09:00:00Z", (string?)body["dtStart"]);
         Assert.Equal("2026-09-01T10:00:00Z", (string?)body["dtEnd"]);
-        Assert.Equal("2026-09-08T09:00:00Z", (string?)body["recurrenceId"]);
+        Assert.Equal("2026-09-08T09:00:00Z", ParseQuery(write.Query)["recurrenceId"]);
     }
 
     [Fact]
@@ -1075,7 +1075,7 @@ public sealed class McpToolExecutorTests : IDisposable
     {
         CreateExecutor(withWritePermission: true);
         _routes["GET /api/v1/calendar/events/exception-1"] = new(200,
-            "{\"code\":0,\"data\":{\"id\":\"exception-1\",\"calendarId\":\"cal-exception\",\"title\":\"Occurrence title\",\"description\":\"Occurrence description\",\"dtStart\":\"2026-09-08T11:00:00Z\",\"dtEnd\":\"2026-09-08T12:00:00Z\",\"isException\":true,\"seriesMasterId\":\"master-1\",\"recurrenceId\":\"2026-09-08T09:00:00Z\",\"updatedAt\":\"2026-09-08T10:00:00Z\"}}");
+            "{\"code\":0,\"data\":{\"id\":\"exception-1\",\"calendarId\":\"cal-exception\",\"title\":\"Occurrence title\",\"description\":\"Occurrence description\",\"dtStart\":\"2026-09-08T11:00:00Z\",\"dtEnd\":\"2026-09-08T12:00:00Z\",\"isException\":true,\"seriesMasterId\":\"master-1\",\"recurrenceId\":\"2026-09-08T09:00:00Z\",\"updatedAt\":\"2026-09-01T08:00:00Z\"}}");
         _routes["PUT /api/v1/calendar/events/exception-1"] = new(200, "{\"code\":0,\"data\":{}}");
 
         await CallTool("update_event", new Dictionary<string, JsonElement>
@@ -1090,13 +1090,14 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Equal("/api/v1/calendar/events/exception-1", read.Path);
         var write = Assert.Single(_requests.Where(request => request.Method == "PUT"));
         Assert.Equal("/api/v1/calendar/events/exception-1", write.Path);
-        Assert.Contains("expectedUpdatedAt=2026-09-08T10%3A00%3A00Z", write.Query);
+        Assert.Contains("expectedUpdatedAt=2026-09-01T08%3A00%3A00Z", write.Query);
         var body = JsonNode.Parse(write.Body!)!.AsObject();
         Assert.Equal("cal-exception", (string?)body["calendarId"]);
+        Assert.Equal("Edited occurrence", (string?)body["title"]);
         Assert.Equal("Occurrence description", (string?)body["description"]);
         Assert.Equal("2026-09-08T11:00:00Z", (string?)body["dtStart"]);
         Assert.Equal("2026-09-08T12:00:00Z", (string?)body["dtEnd"]);
-        Assert.Equal("2026-09-08T09:00:00Z", (string?)body["recurrenceId"]);
+        Assert.Equal("2026-09-08T09:00:00Z", ParseQuery(write.Query)["recurrenceId"]);
     }
 
     [Fact]

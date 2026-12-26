@@ -220,12 +220,13 @@ public class CalendarService
     {
         var entities = await QueryEventCandidates(start, end).ToListAsync(ct);
         var expanded = _recurrence.ExpandEventsV2(entities, start, end);
+        var seriesVersions = GetSeriesVersions(entities);
 
         return expanded
             .GroupBy(x => x.OccurrenceId)
             .Select(g => g.First())
             .OrderBy(x => x.OccurrenceStart)
-            .Select(EventResponseMapper.MapExpanded)
+            .Select(item => MapExpandedEvent(item, seriesVersions))
             .ToList();
     }
 
@@ -264,25 +265,62 @@ public class CalendarService
         var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
         if (page > totalPages)
             return new PagedResult<EventResponse>([], page, pageSize, totalCount, totalPages);
+        var seriesVersions = GetSeriesVersions(entities);
 
         var items = distinct
             .OrderBy(x => x.OccurrenceStart)
             .ThenBy(x => x.OccurrenceId)
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
-            .Select(EventResponseMapper.MapExpanded)
+            .Select(item => MapExpandedEvent(item, seriesVersions))
             .ToList();
 
         return new PagedResult<EventResponse>(items, page, pageSize, totalCount, totalPages);
     }
 
+    private static Dictionary<Guid, DateTimeOffset> GetSeriesVersions(IEnumerable<EventEntity> entities)
+        => entities
+            .Where(entity => entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule))
+            .ToDictionary(entity => entity.Id, entity => entity.UpdatedAt);
+
+    private static EventResponse MapExpandedEvent(
+        ExpandedEvent expanded,
+        IReadOnlyDictionary<Guid, DateTimeOffset> seriesVersions)
+    {
+        DateTimeOffset? seriesUpdatedAt = null;
+        if (expanded.IsException
+            && expanded.SeriesMasterId is { } seriesMasterId
+            && seriesVersions.TryGetValue(seriesMasterId, out var masterVersion))
+        {
+            seriesUpdatedAt = masterVersion;
+        }
+
+        return EventResponseMapper.MapExpanded(expanded, seriesUpdatedAt);
+    }
+
     public async Task<EventResponse> GetEventAsync(Guid id, CancellationToken ct = default)
     {
-        var entity = await _db.Set<EventEntity>()
+        var snapshot = await _db.Set<EventEntity>()
             .AsNoTracking()
-            .FirstOrDefaultAsync(item => item.Id == id && item.Calendar.UserId == UserId, ct)
+            .Where(item => item.Id == id && item.Calendar.UserId == UserId)
+            .Select(item => new
+            {
+                Entity = item,
+                SeriesUpdatedAt = _db.Set<EventEntity>()
+                    .Where(master => item.IsException
+                        && item.SeriesMasterId.HasValue
+                        && master.Id == item.SeriesMasterId.Value
+                        && master.Calendar.UserId == UserId
+                        && (master.IsSeriesMaster || (master.RRule != null && master.RRule != string.Empty)))
+                    .Select(master => (DateTimeOffset?)master.UpdatedAt)
+                    .FirstOrDefault()
+            })
+            .FirstOrDefaultAsync(ct)
             ?? throw new DomainException(40401, "日程不存在");
-        return EventResponseMapper.Map(entity);
+        var response = EventResponseMapper.Map(snapshot.Entity);
+        return snapshot.Entity.IsException && snapshot.SeriesUpdatedAt.HasValue
+            ? response with { UpdatedAt = snapshot.SeriesUpdatedAt.Value }
+            : response;
     }
 
     public async Task<EventResponse> CreateEventAsync(CreateEventRequest request, CancellationToken ct)
@@ -651,9 +689,36 @@ public class CalendarService
         entity ??= await _db.Set<EventEntity>()
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
+
+        EventEntity? exceptionMaster = null;
+        if (entity.IsException)
+        {
+            if (!entity.SeriesMasterId.HasValue)
+                throw new DomainException(02009, "例外缺少系列主事件");
+
+            exceptionMaster = await _db.Set<EventEntity>()
+                .FirstOrDefaultAsync(master => master.Id == entity.SeriesMasterId.Value
+                    && master.Calendar.UserId == UserId, ct);
+            if (exceptionMaster is null)
+                throw new DomainException(02009, "例外所属的系列主事件不存在");
+            if (expectedUpdatedAt is { } expectedSeriesVersion
+                && exceptionMaster.UpdatedAt != expectedSeriesVersion)
+            {
+                throw new DbUpdateConcurrencyException(
+                    "The event series changed after it was read. Refresh and retry the update.");
+            }
+            if ((!exceptionMaster.IsSeriesMaster && string.IsNullOrWhiteSpace(exceptionMaster.RRule))
+                || ResolveSeriesOccurrence(exceptionMaster, entity.RecurrenceId) is null)
+            {
+                throw new DomainException(02009, "例外不属于当前有效的重复系列");
+            }
+            if (hasOriginal && originalEventIdValue != exceptionMaster.Id)
+                throw new DomainException(02009, "发生项与指定系列主事件不匹配");
+        }
+
         if (isScopeThis && hasOriginal)
         {
-            var master = await _db.Set<EventEntity>()
+            var master = exceptionMaster ?? await _db.Set<EventEntity>()
                 .FirstOrDefaultAsync(e => e.Id == originalEventIdValue && e.Calendar.UserId == UserId, ct);
             if (master is null || (!master.IsSeriesMaster && string.IsNullOrWhiteSpace(master.RRule)))
                 throw new DomainException(02009, "例外所属的系列主事件不存在或已无重复规则");
@@ -671,7 +736,9 @@ public class CalendarService
             if (occurrence is null || (syntheticScopeThis && occurrence.OccurrenceId != id))
                 throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
         }
-        if (expectedUpdatedAt is { } expected && entity.UpdatedAt != expected)
+        if (exceptionMaster is null
+            && expectedUpdatedAt is { } expected
+            && entity.UpdatedAt != expected)
             throw new DbUpdateConcurrencyException("The event changed after it was read. Refresh and retry the update.");
         // Fallback: if requested id is synthetic (not found) but originalEventId is master, entity already resolved
         // Normalize recurrenceId from request / query if needed will be handled by caller
@@ -2079,7 +2146,16 @@ public class CalendarService
             }
             throw;
         }
-        return EventResponseMapper.Map(target);
+        var response = EventResponseMapper.Map(target);
+        if (target.IsException && target.SeriesMasterId is { } seriesMasterId)
+        {
+            var seriesMaster = _db.ChangeTracker.Entries<EventEntity>()
+                .Select(entry => entry.Entity)
+                .FirstOrDefault(master => master.Id == seriesMasterId);
+            if (seriesMaster is not null)
+                response = response with { UpdatedAt = seriesMaster.UpdatedAt };
+        }
+        return response;
     }
 
     private DateTimeOffset NextEventUpdatedAt(EventEntity entity)

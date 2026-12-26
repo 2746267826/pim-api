@@ -2796,7 +2796,7 @@ async def update_event(
     expectedEtag: Optional[str] = None,
     expectedUpdatedAt: Optional[str] = None,
 ) -> Any:
-    """Update only the supplied event fields. Omitted fields keep their current values."""
+    """Update only supplied fields. Exception updatedAt and expectedUpdatedAt use the series version."""
     if not eventId:
         return {"error": "eventId is required", "code": 400}
     updateable_fields = {
@@ -2863,14 +2863,24 @@ async def update_event(
     for field in body_fields:
         if field in provided and field in values:
             body[field] = values[field]
+    if (scope and scope.casefold() == "this" and current.get("isException") is True
+            and body.get("recurrenceId") is None and current.get("recurrenceId") is not None):
+        body["recurrenceId"] = current["recurrenceId"]
     if "timeZoneId" not in provided:
         body.pop("timeZoneId", None)
     for required in ("calendarId", "title", "dtStart", "dtEnd"):
         if required not in body or body[required] is None:
             return {"error": f"current event is missing {required}", "code": 502}
 
+    write_recurrence_id = recurrenceId
+    if (write_recurrence_id is None and scope and scope.casefold() == "this"
+            and current.get("isException") is True):
+        write_recurrence_id = current.get("recurrenceId")
+
     params = _clean_params(
-        scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId,
+        scope=scope,
+        recurrenceId=write_recurrence_id,
+        originalEventId=originalEventId,
         clientOperationId=clientOperationId,
         expectedEtag=expectedEtag if expectedEtag is not None else current.get("outlookEtag"),
         expectedUpdatedAt=(expectedUpdatedAt if expectedUpdatedAt is not None else current.get("updatedAt")))

@@ -534,6 +534,16 @@ public sealed class McpToolExecutor
             if (!mergedArgs.ContainsKey(field) && current.TryGetPropertyValue(field, out var value))
                 mergedArgs[field] = value?.DeepClone();
         }
+        if (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
+            && current["isException"] is JsonValue exceptionValue
+            && exceptionValue.TryGetValue<bool>(out var isException)
+            && isException
+            && current.TryGetPropertyValue("recurrenceId", out var currentRecurrenceId)
+            && mergedArgs.TryGetPropertyValue("recurrenceId", out var providedRecurrenceId)
+            && providedRecurrenceId is null)
+        {
+            mergedArgs["recurrenceId"] = currentRecurrenceId?.DeepClone();
+        }
         if (!args.ContainsKey("timeZoneId"))
             mergedArgs.Remove("timeZoneId");
 
