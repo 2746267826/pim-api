@@ -628,6 +628,41 @@ describe('native note material model', () => {
     expect(next.inputJson).toContain('"x":12.0')
   })
 
+  it('keeps legacy source ink JSON byte-for-byte when another block changes', async () => {
+    const sourceInkJson = '{"width":320.0,"height":240.0,"rootExtension":{"keep":true},"strokes":[{"strokeExtension":"keep","points":[{"x":12.0,"y":18.0,"pointExtension":"keep"}]}]}'
+    const sourceHash = await sha256Hex(encoder.encode(sourceInkJson))
+    const sourceNoteJson = '{"schemaVersion":1,"id":"' + noteId +
+      '","revision":3,"title":"源手写","createdAtMillis":1,"blocks":[{"id":"' + assetId +
+      '","kind":"ink","ink":' + sourceInkJson + '}]}'
+    const sourceInputJson = '{"schemaVersion":1,"id":"' + versionId +
+      '","createdAtMillis":2,"note":' + sourceNoteJson + ',"recordings":[]}'
+    const previewBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 5])
+    const next = await buildMaterialBundle({
+      versionId: '99999999-9999-4999-8999-999999999999',
+      noteId,
+      baseVersionId: versionId,
+      revision: 4,
+      title: '源手写续写',
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 3,
+      blocks: [
+        {
+          id: assetId,
+          kind: 'ink',
+          ink: JSON.parse(sourceInkJson),
+          bytes: previewBytes,
+          sha256: sourceHash,
+        },
+        { id: '88888888-8888-4888-8888-888888888888', kind: 'markdown', text: '新增正文' },
+      ],
+      sourceInputJson,
+      preserveSourceFiles: false,
+    })
+
+    expect(extractJsonValue(next.inputJson, ['note', 'blocks', 0, 'ink'])).toBe(sourceInkJson)
+    expect(next.files.find((file) => file.kind === 'InkPreview')?.path).toBe('assets/' + assetId + '-' + sourceHash + '.png')
+  })
+
   it.each([
     {
       name: 'duplicate stroke IDs',

@@ -20,6 +20,7 @@ let currentFillStyle = ''
 const context = {
   arc: vi.fn(),
   beginPath: vi.fn(),
+  closePath: vi.fn(),
   fill: vi.fn(),
   fillRect: vi.fn(),
   lineTo: vi.fn(),
@@ -51,6 +52,7 @@ afterEach(() => {
   currentFillStyle = ''
   context.arc.mockClear()
   context.beginPath.mockClear()
+  context.closePath.mockClear()
   context.fill.mockClear()
   context.fillRect.mockClear()
   context.lineTo.mockClear()

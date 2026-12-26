@@ -401,11 +401,7 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
     }
     const sourceUnchanged = sourceNormalized !== undefined &&
       jsonValuesEqual(sourceNormalized, normalizedInk)
-    const inkJson = sourceUnchanged
-      ? input.preserveSourceFiles
-        ? sourceInkJson!
-        : preserveSourceInkJson(sourceInkJson!, normalizedInk)
-      : JSON.stringify(normalizedInk)
+    const inkJson = sourceUnchanged ? sourceInkJson! : JSON.stringify(normalizedInk)
     if (sourceUnchanged) {
       parseInkDocument(JSON.parse(inkJson) as Record<string, unknown>, (index) => deriveStrokeId(block.id, index))
     }
@@ -777,51 +773,6 @@ export function jsonValuesEqual(left: unknown, right: unknown): boolean {
   const rightKeys = Object.keys(rightRecord)
   return leftKeys.length === rightKeys.length &&
     leftKeys.every((key) => hasOwn(rightRecord, key) && jsonValuesEqual(leftRecord[key], rightRecord[key]))
-}
-
-function preserveSourceInkJson(sourceJson: string, normalized: InkDocument): string {
-  const source = JSON.parse(sourceJson) as Record<string, unknown>
-  const sourceStrokes = Array.isArray(source.strokes)
-    ? source.strokes as Array<Record<string, unknown>>
-    : []
-  const rootReplacements: Record<string, string> = {}
-  if (!hasOwn(source, 'strokeIds')) rootReplacements.strokeIds = JSON.stringify(normalized.strokeIds)
-  if (!hasOwn(source, 'strokeStyles')) rootReplacements.strokeStyles = JSON.stringify(normalized.strokeStyles)
-  let result = Object.keys(rootReplacements).length
-    ? replaceJsonObjectProperties(sourceJson, rootReplacements)
-    : sourceJson
-
-  let strokesChanged = false
-  const patchedStrokes = splitJsonArrayValues(extractJsonValue(result, ['strokes'])).map((strokeJson, index) => {
-    const sourceStroke = sourceStrokes[index] ?? {}
-    const normalizedStroke = normalized.strokes[index]!
-    const strokeReplacements: Record<string, string> = {}
-    if (!hasOwn(sourceStroke, 'color')) strokeReplacements.color = JSON.stringify(normalizedStroke.color)
-    if (!hasOwn(sourceStroke, 'width')) strokeReplacements.width = JSON.stringify(normalizedStroke.width)
-    let next = Object.keys(strokeReplacements).length
-      ? replaceJsonObjectProperties(strokeJson, strokeReplacements)
-      : strokeJson
-    if (Object.keys(strokeReplacements).length) strokesChanged = true
-
-    const sourcePoints = Array.isArray(sourceStroke.points)
-      ? sourceStroke.points as Array<Record<string, unknown>>
-      : []
-    let pointsChanged = false
-    const patchedPoints = splitJsonArrayValues(extractJsonValue(next, ['points'])).map((pointJson, pointIndex) => {
-      if (hasOwn(sourcePoints[pointIndex] ?? {}, 'pressure')) return pointJson
-      pointsChanged = true
-      return replaceJsonObjectProperties(pointJson, { pressure: '1' })
-    })
-    if (pointsChanged) {
-      next = replaceJsonObjectProperties(next, { points: `[${patchedPoints.join(',')}]` })
-      strokesChanged = true
-    }
-    return next
-  })
-  if (strokesChanged) {
-    result = replaceJsonObjectProperties(result, { strokes: `[${patchedStrokes.join(',')}]` })
-  }
-  return result
 }
 
 function hasOwn(value: object, key: string): boolean {
