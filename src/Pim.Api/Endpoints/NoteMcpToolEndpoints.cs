@@ -174,7 +174,7 @@ public static partial class NoteMcpEndpoints
             var derivedTasks = (await derived.ListAsync(noteId, ct)).Count;
             var suggestedObjects = (await suggestions.ListForMcpAsync(noteId, null, ct)).Total;
             var preview = new NativeNoteMcpPurgePreviewDto(noteId, snapshot.Revision,
-                deleted.DeletedAt, snapshot.TotalVersions, asrTasks, derivedTasks,
+                deleted.DeletedAt, snapshot.Total, asrTasks, derivedTasks,
                 suggestedObjects, true);
             return Results.Ok(ApiResponse<NativeNoteMcpPurgePreviewDto>.Ok(preview));
         })
