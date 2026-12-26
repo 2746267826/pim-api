@@ -6,6 +6,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Pim.Core.Common;
 using Pim.Infrastructure.Storage;
 using Pim.Module.Files.DTOs;
+using Pim.Module.Files.Providers.Local;
+using Pim.Module.Files.Services;
 using Pim.UnitTests.Harness.RealDb;
 using Xunit;
 
