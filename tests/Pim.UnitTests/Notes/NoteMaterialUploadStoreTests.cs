@@ -101,6 +101,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var deleted = await reopened.DeleteRecordingMarkerAsync(
             _user, noteId, recordingIds[0], firstMarker.Id);
         Assert.Equal(firstMarker.Id, deleted.Id);
+        await reopened.DeleteRecordingMarkerAsync(_user, noteId, recordingIds[0], stillActiveMarker.Id);
         Assert.Empty((await reopened.GetRecordingMarkersAsync(_user, noteId, recordingIds[0])).Items);
     }
 
