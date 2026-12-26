@@ -42,6 +42,10 @@ import {
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
 import {
+  createNativeNoteDiagnosticCorrelationId,
+  recordNativeNoteDiagnostic,
+} from './native-note-diagnostics'
+import {
   clearNoteDraft,
   clearNoteDraftForSnapshot,
   clearPageNoteDraft,
@@ -619,6 +623,7 @@ function LoadedEditor({
   const draftDirtyRef = useRef(Boolean(initialRestoredDraft) || previewRepairPending)
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
+  const inkRecoveryRetryRef = useRef(new Map<string, { correlationId: string; attempt: number }>())
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
   const onLocalDraftChangeRef = useRef(onLocalDraftChange)
   const editGenerationRef = useRef(0)
@@ -1432,25 +1437,56 @@ function LoadedEditor({
     if (!startingBlock || !isExistingInkBlock(startingBlock)) return undefined
     const startingHash = startingBlock.sha256
     const startingInk = JSON.stringify(startingBlock.ink)
-    const material = await api.version(expectedVersionId, session.controller.signal)
-    assertUploadSessionActive(session)
-    if (baseVersionId !== expectedVersionId) return undefined
-    const parsed = parseMaterialVersion(material)
-    const parsedBlock = parsed.blocks.find((block) => block.id === blockId)
-    if (!parsedBlock || parsedBlock.kind !== 'ink') {
-      throw new Error('当前固定版本中找不到这张手写卡片，未替换正文内容')
+    try {
+      const material = await api.version(expectedVersionId, session.controller.signal)
+      assertUploadSessionActive(session)
+      if (baseVersionId !== expectedVersionId) return undefined
+      const parsed = parseMaterialVersion(material)
+      const parsedBlock = parsed.blocks.find((block) => block.id === blockId)
+      if (!parsedBlock || parsedBlock.kind !== 'ink') {
+        throw new Error('当前固定版本中找不到这张手写卡片，未替换正文内容')
+      }
+      const recovered = await hydrateInkMaterialBlock(
+        parsedBlock,
+        (fileIndex) => api.fileBytes(expectedVersionId, fileIndex, session.controller.signal),
+      )
+      assertUploadSessionActive(session)
+      if (baseVersionId !== expectedVersionId) return undefined
+      const latestBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
+      const latestBlock = latestBlocks.find((block) => block.id === blockId)
+      if (!latestBlock || !isExistingInkBlock(latestBlock) || latestBlock.sha256 !== startingHash ||
+          JSON.stringify(latestBlock.ink) !== startingInk) return undefined
+      const diagnostic = inkRecoveryRetryRef.current.get(blockId)
+      if (diagnostic && !recovered.recoveryError) {
+        recordNativeNoteDiagnostic({
+          materialId: blockId,
+          operation: 'ink-recovery',
+          stage: 'restore-read',
+          outcome: 'retry-succeeded',
+          attempt: diagnostic.attempt + 1,
+          correlationId: diagnostic.correlationId,
+        })
+        inkRecoveryRetryRef.current.delete(blockId)
+      }
+      return recovered
+    } catch (failure) {
+      const previous = inkRecoveryRetryRef.current.get(blockId) ?? {
+        correlationId: createNativeNoteDiagnosticCorrelationId(),
+        attempt: 0,
+      }
+      const diagnostic = { ...previous, attempt: previous.attempt + 1 }
+      inkRecoveryRetryRef.current.set(blockId, diagnostic)
+      recordNativeNoteDiagnostic({
+        materialId: blockId,
+        operation: 'ink-recovery',
+        stage: 'restore-read',
+        outcome: 'failed',
+        attempt: diagnostic.attempt,
+        correlationId: diagnostic.correlationId,
+        error: failure instanceof Error ? failure.message : '手写原稿恢复失败',
+      })
+      throw failure
     }
-    const recovered = await hydrateInkMaterialBlock(
-      parsedBlock,
-      (fileIndex) => api.fileBytes(expectedVersionId, fileIndex, session.controller.signal),
-    )
-    assertUploadSessionActive(session)
-    if (baseVersionId !== expectedVersionId) return undefined
-    const latestBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
-    const latestBlock = latestBlocks.find((block) => block.id === blockId)
-    if (!latestBlock || !isExistingInkBlock(latestBlock) || latestBlock.sha256 !== startingHash ||
-        JSON.stringify(latestBlock.ink) !== startingInk) return undefined
-    return recovered
   }
 
   const isUploadSessionActive = (session: EditorUploadSession) =>
