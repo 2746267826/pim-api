@@ -402,7 +402,7 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       rendered.push(previewUnavailable
         ? '手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）'
         : '![手写卡片](' + path + ')\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->')
-      if (preservedPreview) {
+      if (preservedPreview && !previewUnavailable) {
         files.push({
           path,
           kind: 'InkPreview',
