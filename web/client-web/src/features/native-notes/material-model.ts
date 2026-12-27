@@ -162,6 +162,13 @@ export interface BuildMaterialInput {
   preservedFiles?: PreservedMaterialFile[]
   preserveSourceFiles?: boolean
   sourceInputJson?: string
+  recordingMarkers?: Record<string, Array<{
+    id: string
+    offsetSamples: number
+    text: string
+    createdAtMillis: number
+    updatedAtMillis: number
+  }>>
 }
 
 const encoder = new TextEncoder()
@@ -201,7 +208,14 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
   if (!input.blocks.length) throw new Error('笔记至少需要一个正文块')
 
   const sourceInput = input.sourceInputJson
-  const recordings = input.preservedRecordings ?? input.recordings ?? []
+  const recordings = (input.preservedRecordings ?? input.recordings ?? []).map((recording) => {
+    if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return recording
+    const value = recording as Record<string, unknown>
+    const id = value.id
+    if (typeof id !== 'string' || !input.recordingMarkers ||
+        !Object.prototype.hasOwnProperty.call(input.recordingMarkers, id)) return recording
+    return { ...value, markers: input.recordingMarkers[id] }
+  })
   const recordingIds = new Set(recordings.flatMap((recording) => {
     if (!recording || typeof recording !== 'object' || Array.isArray(recording)) return []
     const id = (recording as Record<string, unknown>).id

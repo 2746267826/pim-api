@@ -34,6 +34,11 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        NativeNoteFolderPathSegmentDto: {
+            /** Format: uuid */
+            folderId: string;
+            name: string;
+        };
         OperationConfirmationDto: {
             afterJson?: string | null;
             aiRecommendation?: string | null;

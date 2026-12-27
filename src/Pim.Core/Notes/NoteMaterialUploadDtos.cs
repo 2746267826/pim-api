@@ -94,7 +94,9 @@ public sealed record NativeNoteSummaryDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset? LastModifiedAt,
     NativeNoteRecordingSummaryDto Audio,
-    NativeNoteProcessingSummaryDto Processing);
+    NativeNoteProcessingSummaryDto Processing,
+    bool IsPinned = false,
+    bool IsFavorite = false);
 
 public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items,
     string? NextCursor = null);
