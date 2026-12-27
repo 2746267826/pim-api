@@ -16,7 +16,10 @@ import {
   type NoteMaterialUpload,
   type ParsedNoteMaterial,
 } from './material-model'
-import type { NativeNotesClient } from './api'
+import type {
+  NativeNoteEditHistoryOperation,
+  NativeNotesClient,
+} from './api'
 import { loadTranscriptSource } from './transcript-source'
 import { cacheNoteContent, cacheNoteTranscript } from '@/features/search/local-note-search'
 import type { PromoteVersionOutcome } from './note-version-panel'
@@ -103,6 +106,7 @@ export interface NoteEditorPaneProps {
   onPromoteVersion: (versionId: string) => Promise<PromoteVersionOutcome>
   onRecoverDraft?: (draft: StoredNoteDraft) => void
   onLocalDraftChange?: () => void
+  onEditHistoryChanged?: () => Promise<unknown>
 }
 
 interface LoadedEditorProps {
@@ -133,6 +137,7 @@ interface LoadedEditorProps {
   promotingVersionId: string
   onPromoteVersion: (versionId: string) => Promise<PromoteVersionOutcome>
   onLocalDraftChange?: () => void
+  onEditHistoryChanged?: () => Promise<unknown>
   serverTitle?: string
   serverBlocks?: MaterialDraftBlock[]
   draftScope?: NoteDraftScope
@@ -182,6 +187,7 @@ export function NoteEditorPane({
   onPromoteVersion,
   onRecoverDraft,
   onLocalDraftChange,
+  onEditHistoryChanged,
 }: NoteEditorPaneProps) {
   const scrollMemoryKey = `pim:native-notes:editor-scroll:${ownerId}:${serverBinding}:${seed?.noteId ?? versionId ?? ''}`
   useEffect(() => {
@@ -335,6 +341,7 @@ export function NoteEditorPane({
       promotingVersionId={promotingVersionId}
       onPromoteVersion={onPromoteVersion}
       onLocalDraftChange={onLocalDraftChange}
+      onEditHistoryChanged={onEditHistoryChanged}
     />
   }
 
@@ -424,6 +431,7 @@ export function NoteEditorPane({
       promotingVersionId={promotingVersionId}
       onPromoteVersion={onPromoteVersion}
       onLocalDraftChange={onLocalDraftChange}
+      onEditHistoryChanged={onEditHistoryChanged}
     />
   </>
 }
@@ -554,6 +562,7 @@ function LoadedEditor({
   promotingVersionId,
   onPromoteVersion,
   onLocalDraftChange,
+  onEditHistoryChanged,
   serverTitle: serverDisplayTitle = initialTitle,
   serverBlocks: serverDisplayBlocks = initialBlocks,
   draftScope,
@@ -570,6 +579,8 @@ function LoadedEditor({
   const [frozen, setFrozen] = useState<MaterialBundle | null>(null)
   const [progress, setProgress] = useState<MaterialUploadProgress | null>(null)
   const [busy, setBusy] = useState(false)
+  const [editHistoryBusy, setEditHistoryBusy] = useState(false)
+  const [editHistoryActionError, setEditHistoryActionError] = useState('')
   const [exporting, setExporting] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [error, setError] = useState('')
@@ -581,6 +592,12 @@ function LoadedEditor({
   const [continuousInkOpen, setContinuousInkOpen] = useState(false)
   const [hasEditorContent, setHasEditorContent] = useState(initialBlocks.some((block) =>
     block.kind !== 'markdown' || block.text.trim().length > 0))
+  const editHistory = useQuery({
+    queryKey: ['native-note-edit-history', ownerId, serverBinding, noteId],
+    queryFn: ({ signal }) => api.editHistory(noteId, signal),
+    enabled: Boolean(initialBaseVersionId && isCurrent),
+    refetchOnWindowFocus: true,
+  })
   const [draftGate, setDraftGate] = useState<DraftGate>(initialDraftGate)
   const [draftStorageError, setDraftStorageError] = useState<NoteDraftStorageError | null>(null)
   const [draftLocalSavedAt, setDraftLocalSavedAt] = useState<string | null>(initialRestoredDraft?.updatedAt ?? null)
@@ -603,11 +620,55 @@ function LoadedEditor({
   const recordEdit = useCallback(() => {
     editGenerationRef.current += 1
   }, [])
+  async function applySharedEditHistory(action: 'undo' | 'redo') {
+    if (editHistoryBusy || dirty || busy || !baseVersionId || !isCurrent) return
+    setEditHistoryBusy(true)
+    setEditHistoryActionError('')
+    try {
+      const latest = await api.editHistory(noteId)
+      if (action === 'undo' ? !latest.canUndo : !latest.canRedo) {
+        await editHistory.refetch()
+        return
+      }
+      const request: NativeNoteEditHistoryOperation = {
+        operationId: createMaterialId(),
+        expectedUserId: ownerId,
+        expectedHistoryRevision: latest.revision,
+      }
+      if (action === 'undo') await api.undoEditHistory(noteId, request)
+      else await api.redoEditHistory(noteId, request)
+      await editHistory.refetch()
+      setMessage(action === 'undo' ? '已撤销上一步笔记修改。' : '已重做上一步笔记修改。')
+      if (onEditHistoryChanged) {
+        try {
+          await onEditHistoryChanged()
+        } catch (refreshFailure) {
+          setEditHistoryActionError('修改已提交，但页面回读失败：' + errorText(refreshFailure))
+        }
+      }
+    } catch (failure) {
+      setEditHistoryActionError((action === 'undo' ? '撤销' : '重做') +
+        '状态未确认：' + errorText(failure))
+      await editHistory.refetch()
+      if (onEditHistoryChanged) {
+        try {
+          await onEditHistoryChanged()
+        } catch {
+          // The operation result remains uncertain. The visible error keeps the user in place.
+        }
+      }
+    } finally {
+      setEditHistoryBusy(false)
+    }
+  }
   const editable = !exporting && isCurrent && (!frozen || busy)
   const titleRef = useRef<HTMLInputElement>(null)
   const editorSurfaceRef = useRef<HTMLDivElement>(null)
   const mobileActionDockRef = useRef<HTMLDivElement>(null)
   const [keyboardInset, setKeyboardInset] = useState(0)
+  const useSharedEditHistory = Boolean(baseVersionId && isCurrent && !dirty && !busy && !frozen)
+  const editHistoryReadError = editHistoryActionError ||
+    (editHistory.isError ? errorText(editHistory.error) : '')
   const targetNoticeRef = useRef<HTMLDivElement>(null)
   const revealFrameRef = useRef<number | null>(null)
   const revealGenerationRef = useRef(0)
@@ -1652,6 +1713,36 @@ function LoadedEditor({
     }
   }
 
+  async function downloadCompleteBundle() {
+    if (!baseVersionId || downloading) return
+    let session: EditorUploadSession
+    try {
+      session = requireUploadSession()
+    } catch {
+      return
+    }
+    setDownloading(true)
+    setError('')
+    try {
+      const download = await api.downloadCompleteBundle(baseVersionId, session.controller.signal)
+      assertUploadSessionActive(session)
+      const url = URL.createObjectURL(download.blob)
+      try {
+        const link = document.createElement('a')
+        link.href = url
+        link.download = download.filename
+        link.click()
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
+      }
+      setMessage('已下载包含当前转写结果和原始材料的完整包。下载不修改笔记。')
+    } catch (failure) {
+      if (isUploadSessionActive(session)) setError(errorText(failure) + '。未创建下载；本机草稿保持不变。')
+    } finally {
+      if (isUploadSessionActive(session)) setDownloading(false)
+    }
+  }
+
   async function promote() {
     if (!baseVersionId || busy || promoteInFlight) return
     setError('')
@@ -1853,6 +1944,12 @@ function LoadedEditor({
           onInkEditorChange={setContinuousInkOpen}
           onInkPendingChange={setInkPending}
           recordings={preservedRecordings}
+          sharedHistoryCanUndo={editHistory.data?.canUndo ?? false}
+          sharedHistoryCanRedo={editHistory.data?.canRedo ?? false}
+          sharedHistoryEnabled={useSharedEditHistory}
+          sharedHistoryBusy={editHistoryBusy}
+          onSharedHistoryUndo={() => void applySharedEditHistory('undo')}
+          onSharedHistoryRedo={() => void applySharedEditHistory('redo')}
           searchHitBlockId={targetField === 'body' && targetStatus === 'found' ? targetBlockId : null}
           searchMaterial={targetMaterialBlockId &&
             (targetField === 'image' || targetField === 'handwriting') && searchTarget?.sourceMaterialId
@@ -1878,6 +1975,17 @@ function LoadedEditor({
           onError={setError}
         />
       </div>
+      {editHistoryReadError && baseVersionId && isCurrent && !dirty && <InlineAlert
+        className="mt-3" tone="crit" title="笔记修改历史读取或回执异常">
+        <p>{editHistoryReadError}</p>
+        <Button className="mt-2" size="sm" variant="secondary" loading={editHistory.isFetching}
+          onClick={() => {
+            setEditHistoryActionError('')
+            void editHistory.refetch()
+          }}>
+          重新核对
+        </Button>
+      </InlineAlert>}
 
       <section className="space-y-3 rounded-card border border-border bg-surface p-4" aria-labelledby="note-save-heading">
         <div>
@@ -1958,6 +2066,9 @@ function LoadedEditor({
           )}
           {showVersionDetails && baseVersionId && <Button size="sm" variant="secondary" disabled={downloading} loading={downloading} onClick={() => void downloadOriginalBundle()}>
             <Download className="size-4" aria-hidden />下载完整原始材料包
+          </Button>}
+          {showVersionDetails && baseVersionId && <Button size="sm" variant="secondary" disabled={downloading} loading={downloading} onClick={() => void downloadCompleteBundle()}>
+            <Download className="size-4" aria-hidden />下载完整包（含转写）
           </Button>}
           <Button size="sm" variant="ghost" disabled={busy || exporting || continuousInkOpen || inkPending} loading={exporting} onClick={() => void exportPackage()}>
             <Download className="size-4" aria-hidden />导出 Android 笔记包

@@ -14,6 +14,8 @@ import type { components, paths } from '@/api/generated/native-notes'
 import type { NoteMaterialUpload, NoteMaterialVersion } from './material-model'
 
 export type NativeNoteSummary = components['schemas']['NativeNoteSummaryDto']
+export type NativeNoteEditHistory = components['schemas']['NoteAsrTranscriptHistoryDto']
+export type NativeNoteEditHistoryOperation = components['schemas']['NoteAsrTranscriptHistoryOperationRequest']
 // 契约已导出可空 nextCursor：新服务端显式返回 null 结束本轮，
 // 旧服务端完全没有该字段，客户端据此区分「末页」与「尚未部署游标」。
 export type NativeNotePage = components['schemas']['NativeNotePageDto']
@@ -444,6 +446,29 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
+    editHistory: (noteId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NativeNoteEditHistory>(
+          '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/edit-history',
+          options,
+        )),
+
+    undoEditHistory: (noteId: string, body: NativeNoteEditHistoryOperation) =>
+      scoped(undefined, (options) =>
+        apiPost<NativeNoteEditHistory>(
+          '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/edit-history/undo',
+          body,
+          options,
+        )),
+
+    redoEditHistory: (noteId: string, body: NativeNoteEditHistoryOperation) =>
+      scoped(undefined, (options) =>
+        apiPost<NativeNoteEditHistory>(
+          '/api/v1/native-notes/' + encodeURIComponent(noteId) + '/edit-history/redo',
+          body,
+          options,
+        )),
+
     processingStatus: (noteId: string, versionId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>
         apiGet<NoteProcessingStatus>(
@@ -595,6 +620,19 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           },
         )
       }),
+
+    downloadCompleteBundle: (versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) => fetchBoundedDownload(
+        "/api/v1/native-notes/versions/" + encodeURIComponent(versionId) + "/complete-bundle",
+        options.signal,
+        {
+          refreshOn401: true,
+          assertActive: options.assertActive,
+          expectedFilename: versionId.toLowerCase() + ".pimnote.complete.zip",
+          expectedContentType: "application/zip",
+          maxBytes: MAX_BOUNDED_DOWNLOAD_BYTES,
+        },
+      )),
   }
 }
 

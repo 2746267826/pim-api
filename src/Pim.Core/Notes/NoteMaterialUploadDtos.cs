@@ -63,9 +63,9 @@ public sealed record NoteMaterialVersionDto(
     string InputJson,
     string ManifestJson);
 
-public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId);
+public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId, Guid OperationId = default);
 
-public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId);
+public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId, Guid OperationId = default);
 
 public sealed record CloneNoteMaterialVersionRequest(
     Guid? ExpectedCurrentVersionId,

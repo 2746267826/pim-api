@@ -58,10 +58,24 @@ beforeEach(() => {
   installProseMirrorLayoutStubs()
 })
 
-function Harness({ initial = blocks, recordings = [], onDirty = () => undefined }: {
+function Harness({
+  initial = blocks,
+  recordings = [],
+  onDirty = () => undefined,
+  sharedHistoryEnabled = false,
+  sharedHistoryCanUndo = false,
+  sharedHistoryCanRedo = false,
+  onSharedHistoryUndo = () => undefined,
+  onSharedHistoryRedo = () => undefined,
+}: {
   initial?: MaterialDraftBlock[]
   recordings?: unknown[]
   onDirty?: () => void
+  sharedHistoryEnabled?: boolean
+  sharedHistoryCanUndo?: boolean
+  sharedHistoryCanRedo?: boolean
+  onSharedHistoryUndo?: () => void
+  onSharedHistoryRedo?: () => void
 }) {
   const ref = useRef<ContinuousMaterialEditorHandle>(null)
   const [read, setRead] = useState<MaterialDraftBlock[]>([])
@@ -78,6 +92,11 @@ function Harness({ initial = blocks, recordings = [], onDirty = () => undefined 
       onInkPendingChange={() => undefined}
       recordings={recordings}
       onError={() => undefined}
+      sharedHistoryEnabled={sharedHistoryEnabled}
+      sharedHistoryCanUndo={sharedHistoryCanUndo}
+      sharedHistoryCanRedo={sharedHistoryCanRedo}
+      onSharedHistoryUndo={onSharedHistoryUndo}
+      onSharedHistoryRedo={onSharedHistoryRedo}
     />
     <button type="button" onClick={() => setRead(ref.current?.getBlocks() ?? [])}>读取正文原稿</button>
     <pre data-testid="read-blocks">{JSON.stringify(read)}</pre>
@@ -85,6 +104,29 @@ function Harness({ initial = blocks, recordings = [], onDirty = () => undefined 
 }
 
 describe('continuous native-note material editor', () => {
+  it('routes clean document undo and redo through note-level history', async () => {
+    Object.defineProperties(URL, {
+      createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },
+      revokeObjectURL: { configurable: true, value: vi.fn() },
+    })
+    const undo = vi.fn()
+    const redo = vi.fn()
+    render(<Harness
+      sharedHistoryEnabled
+      sharedHistoryCanUndo
+      sharedHistoryCanRedo
+      onSharedHistoryUndo={undo}
+      onSharedHistoryRedo={redo}
+    />)
+
+    await screen.findByLabelText('笔记正文')
+    await userEvent.click(screen.getByRole('button', { name: '撤销' }))
+    await userEvent.click(screen.getByRole('button', { name: '重做' }))
+
+    expect(undo).toHaveBeenCalledTimes(1)
+    expect(redo).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps one continuous document and round-trips markdown, photo and ink identities in order', async () => {
     Object.defineProperties(URL, {
       createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },

@@ -1606,6 +1606,7 @@ public sealed class NoteAsrBatchPersistenceTests
             await gateReached.Task.WaitAsync(TimeSpan.FromSeconds(5));
             stop = RealNoteAsr(stopDb, seed.Owner).StopForOwnerAsync(
                 seed.Owner, seed.TaskId, CancellationToken.None);
+            await stop;
         }
         finally
         {
