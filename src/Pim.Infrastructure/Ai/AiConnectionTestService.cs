@@ -256,8 +256,9 @@ public sealed class AiConnectionTestService(
                         row.ContentRedacted = row.ContentRedacted == true || redacted;
                         return safe;
                     });
+                    providerAttempted = true;
                     var result = await asrPreset.TranscribeAsync(connection, audio, "auto", linked.Token);
-                    providerAttempted = wire.ProviderAttempted;
+                    providerAttempted |= wire.ProviderAttempted;
                     var accepted = TranscriptMatches(result.Text);
                     row.ResponseText = Safe(result.Text, key, out var asrRedacted);
                     row.ResponseRawJson = SafeJson(ValidJson(result.RawJson), key, out var asrRawRedacted);
@@ -340,6 +341,7 @@ public sealed class AiConnectionTestService(
                 }
                 else
                 {
+                    providerAttempted = true;
                     var response = await client.Client.GetResponseAsync([message],
                         new ChatOptions { MaxOutputTokens = ChatTestOutputTokens }, linked.Token);
                     responseText = response.Text;
@@ -355,7 +357,7 @@ public sealed class AiConnectionTestService(
                             response.Messages, response.Usage
                         }, Json);
                 }
-                providerAttempted = wire.ProviderAttempted;
+                providerAttempted |= wire.ProviderAttempted;
                 row.ResponseText = Safe(responseText, key, out var replyRedacted);
                 row.ResponseRawJson = SafeJson(raw, key, out var rawRedacted);
                 row.ContentRedacted = row.ContentRedacted == true || replyRedacted || rawRedacted;

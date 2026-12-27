@@ -4,6 +4,7 @@ using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Auth;
 
 namespace Pim.Infrastructure.Ai;
 
@@ -103,7 +104,13 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             return new AiRequestDetailView(Complete(l, FromStorageStatus(l.Status)), null);
         }
 
-        return new AiRequestDetailView(null, Diagnostic(probe));
+        var requesterRole = await db.Users.AsNoTracking()
+            .Where(x => x.Id == requesterUserId)
+            .Select(x => x.Role)
+            .SingleOrDefaultAsync(ct);
+        return string.Equals(requesterRole, AdminBootstrap.AdminRole, StringComparison.Ordinal)
+            ? new AiRequestDetailView(null, Diagnostic(probe))
+            : null;
     }
 
     public async Task<AiRequestLogDetailDto?> GetOwnedRequestDetailAsync(

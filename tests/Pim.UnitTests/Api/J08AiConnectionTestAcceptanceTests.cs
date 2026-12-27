@@ -302,7 +302,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
     public async Task AudioUnderstandingProbeSendsThreeSecondSpeechAndChecksItsMeaning()
     {
         var host = await HostAsync();
-        var admin = await SeedAdminAsync(host, "j08-audio-understanding-admin");
+        var admin = await SeedAdminAsync(host, "j08-audio-admin");
         var secret = "j08-audio-understanding-secret-" + Guid.NewGuid().ToString("N");
         var model = await CreateModelAsync(admin, host.Provider, "audio-understanding-match",
             secret,
@@ -355,7 +355,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
     public async Task AudioUnderstandingProbeFailsWhenResponseDoesNotDescribeTheSample()
     {
         var host = await HostAsync();
-        var admin = await SeedAdminAsync(host, "j08-audio-understanding-mismatch-admin");
+        var admin = await SeedAdminAsync(host, "j08-audio-mismatch-admin");
         var model = await CreateModelAsync(admin, host.Provider, "audio-understanding-mismatch",
             "j08-audio-understanding-mismatch-secret-" + Guid.NewGuid().ToString("N"),
             capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);

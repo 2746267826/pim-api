@@ -162,7 +162,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             : audioMode ? "未选择有效音频上下文模型"
                 : vision ? "未选择有效视觉模型" : "未选择有效文本模型";
         else if (!profile.Enabled || !AiModelCapabilityFlags.Has(profile.Capabilities,
-                     vision ? AiModelCapability.Vision : audioMode ? AiModelCapability.AudioUnderstanding : AiModelCapability.Text))
+                     vision ? AiModelCapability.Vision : AiModelCapability.Text))
             configurationError = "模型未启用或未声明对应能力";
         else if (vision && visionMaterials is null) configurationError = "图片材料存储尚不可用";
         else
@@ -854,6 +854,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     await AiPricingService.MarkSentAsync(db, row, Now, linked.Token);
                 });
             var materialsReady = !vision;
+            bool? outcomeKnown = null;
             try
             {
                 if (vision)
@@ -876,6 +877,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 row.FinishReason = response.FinishReason?.Value;
                 row.PromptTokens = Count(response.Usage?.InputTokenCount); row.CompletionTokens = Count(response.Usage?.OutputTokenCount);
                 row.TotalTokens = Count(response.Usage?.TotalTokenCount);
+                outcomeKnown = true;
                 // Missing usage/cost stays unknown; no invented token counts, prices or currency.
                 if (response.FinishReason == ChatFinishReason.Stop && !string.IsNullOrEmpty(response.Text)) row.Status = "succeeded";
                 else
@@ -900,6 +902,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             {
                 var providerMayHaveReceivedRequest = wire.ProviderAttempted;
                 if (!providerMayHaveReceivedRequest) wire.DiscardRequestBody();
+                outcomeKnown = !providerMayHaveReceivedRequest;
                 row.Status = ct.IsCancellationRequested && !providerMayHaveReceivedRequest
                     ? "cancelled" : ct.IsCancellationRequested ? "incomplete" : "timed_out";
                 row.ErrorCode = row.Status == "incomplete" ? "provider_outcome_unknown" : row.Status;
@@ -913,6 +916,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             }
             catch (ClientResultException error)
             {
+                outcomeKnown = true;
                 row.Status = "failed"; row.ErrorCode = "upstream_http_" + error.Status;
                 row.ErrorMessage = "模型服务返回HTTP " + error.Status + "，请核对配置或稍后发起新调用";
                 var body = error.GetRawResponse()?.Content?.ToString();
@@ -924,12 +928,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             }
             catch (AiProviderCircuitOpenException error)
             {
+                outcomeKnown = false;
                 row.Status = "blocked";
                 row.ErrorCode = "circuit_open";
                 row.ErrorMessage = error.Message;
             }
             catch (Exception)
             {
+                outcomeKnown = wire.ProviderAttempted ? null : true;
                 row.Status = "failed"; row.ErrorCode = materialsReady ? "provider_error" : "image_prepare_failed";
                 row.ErrorMessage = materialsReady ? "模型连接、格式或响应大小异常；本次未自动重试，请核对调用记录" : "图片材料未能完整保存，本次未发送模型，请核对文件来源和调用记录";
             }
@@ -973,6 +979,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     responseBodyComplete = wire.ResponseBodyComplete,
                     responseTooLarge = wire.ResponseTooLarge,
                     providerAttempted = wire.ProviderAttempted,
+                    outcomeKnown,
                     imageEncoding = vision ? "sha256-reference" : null, destinationConsent = consent,
                     imageInputsStored = vision ? imageRows.All(x => x.ObjectKey is not null) : (bool?)null,
                     audioEncoding = audioMode ? "sha256-reference" : null,

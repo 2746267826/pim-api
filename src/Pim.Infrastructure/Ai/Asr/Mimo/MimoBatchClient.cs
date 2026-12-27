@@ -141,7 +141,7 @@ public sealed class MimoBatchClient
                 // The create may have succeeded; without a verified handle this is UNKNOWN.
                 return new MimoBatchCreateOutcome.Unknown("create_response_unverified");
             }
-            catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException)
+            catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)
             {
                 // The request may already have created a batch; without a verified id this is UNKNOWN.
                 return new MimoBatchCreateOutcome.Unknown("create_response_unverified");

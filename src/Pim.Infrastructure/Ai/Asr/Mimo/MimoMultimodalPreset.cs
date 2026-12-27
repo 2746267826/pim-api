@@ -75,7 +75,7 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
         }
         else if (!MimoAudioFormats.MatchesDataUrl(audio.Format, data, audio.Bytes)) throw Mismatch();
         if (input["format"]?.GetValue<string>() != audio.Format ||
-            root["stream"]?.GetValue<bool>() is not false)
+            root["stream"] is not null && root["stream"]!.GetValue<bool>() is not false)
             throw Mismatch();
         if (!root.TryGetPropertyValue("max_completion_tokens", out var maxTokens) ||
             maxTokens?.GetValue<int>() != connection.MaxOutputTokens) throw Mismatch();
@@ -111,12 +111,18 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
         using var callerScope = AiProviderCircuitBreaker.EnterCallerScopeIfUnscoped(ct);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(connection.TimeoutSeconds));
+        var wire = AiTextWireCapture.Current;
+        var payloadBytes = Encoding.UTF8.GetBytes(payload);
         try
         {
+            wire?.Request(payloadBytes);
+            if (wire is not null) await wire.AttemptAsync();
             using var content = BinaryContent.Create(BinaryData.FromString(payload));
             var requestOptions = new RequestOptions { CancellationToken = timeout.Token };
             var response = await client.CompleteChatAsync(content, requestOptions);
-            var raw = response.GetRawResponse().Content.ToString();
+            var rawBytes = response.GetRawResponse().Content.ToMemory();
+            wire?.Response(rawBytes.Span, complete: true);
+            var raw = Encoding.UTF8.GetString(rawBytes.Span);
             return MimoMultimodalResponseParser.Parse(raw, audio, connection.Model);
         }
         catch (ClientResultException error) when (error.Status is >= 300 and <= 399)

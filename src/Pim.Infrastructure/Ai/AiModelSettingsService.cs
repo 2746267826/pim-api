@@ -59,7 +59,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         {
             if (await db.AiModelProfiles.CountAsync(ct) >= 64) throw Invalid("最多保存64个模型配置");
             if (string.IsNullOrEmpty(key)) throw Invalid("新模型需要API Key；无鉴权本地服务可填写非空占位值");
-            row = new(); db.AiModelProfiles.Add(row);
+            row = new();
         }
         if (row.AsrPresetId is not null && capabilities != AiModelCapabilityFlags.Transcription)
             throw Invalid("ASR独立配置不可改为文本/视觉配置，请另建模型以隔离凭据");
@@ -129,6 +129,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
             row.AsrPrompt = prompt!.Text == AiAsrPromptTemplate.DefaultText ? null : prompt.Text;
         row.MaxOutputTokens = request.MaxOutputTokens; row.Revision = Guid.NewGuid(); row.UpdatedAt = DateTimeOffset.UtcNow;
         if (key is not null) row.ApiKeySecret = secrets.Protect(key);
+        if (id is null) db.AiModelProfiles.Add(row);
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException)
         {

@@ -73,7 +73,7 @@ public static class AiEndpoints
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(500);
 
-        group.MapGet("/requests/{id:guid}", async (
+        ownerGroup.MapGet("/requests/{id:guid}", async (
             Guid id,
             [FromServices] IAiUsageService usage,
             [FromServices] ICurrentUserService currentUser,
