@@ -110,6 +110,7 @@ public sealed class NotificationCategoryTests
         var succeeded = AsrState(owner, "Succeeded", now);
         var needsAttention = AsrState(owner, "Failed", now);
         var derivedSucceeded = DerivedState(owner, "Succeeded", now);
+        derivedSucceeded.Coverage = derivedSucceeded.Coverage with { Complete = true };
         var derivedAttention = DerivedState(owner, "Failed", now);
         var watermark = now.AddMinutes(-1);
 
@@ -128,7 +129,8 @@ public sealed class NotificationCategoryTests
             NotificationCategories.ForEventType(attention.EventType));
 
         var summary = Assert.IsType<NotificationEventDraft>(
-            NotificationScanPolicy.ForDerived(derivedSucceeded, watermark));
+            NotificationScanPolicy.ForDerived(derivedSucceeded, watermark,
+                completeResultValidated: true));
         Assert.Equal(NotificationEventTypes.NoteDerivedCompleted, summary.EventType);
         Assert.Equal(
             NotificationCategoryKeys.NotesSummaryReady,
@@ -151,9 +153,9 @@ public sealed class NotificationCategoryTests
         var derived = DerivedState(owner, "Succeeded", now);
 
         Assert.Null(NotificationScanPolicy.ForTranscription(asr, now));
-        Assert.Null(NotificationScanPolicy.ForDerived(derived, now.AddMinutes(1)));
+        Assert.Null(NotificationScanPolicy.ForDerived(derived, now.AddMinutes(1), true));
         Assert.NotNull(NotificationScanPolicy.ForTranscription(asr, now.AddTicks(-1)));
-        Assert.NotNull(NotificationScanPolicy.ForDerived(derived, now.AddTicks(-1)));
+        Assert.Null(NotificationScanPolicy.ForDerived(derived, now.AddTicks(-1)));
     }
 
     [Fact]

@@ -31,11 +31,20 @@ public sealed class AiSdkTextCallTests : IDisposable
     private AiTextCallService Caller => new(_db, _secrets, new AiProfileChatClientFactory(_wire), _owner, _gate);
     private AiTextCallService LimitedCaller => new(_db, _secrets, new AiProfileChatClientFactory(_wire),
         _owner, _gate, usageLimits: UsageLimits);
+    private AiTextCallService RecoveryCaller => new(_db, _secrets, new AiProfileChatClientFactory(_wire),
+        _owner, _gate, dispatchScheduler: new AiProviderDispatchScheduler(_options, _owner));
 
     public AiSdkTextCallTests() => _db = new(_options);
-    private async Task<AiModelDto> Model(int timeout = 60, AiModelCapability[]? capabilities = null) =>
-        await Settings.SaveAsync(null, new("模型" + Guid.NewGuid().ToString("N"), "https://fixture.invalid/v1", "fixture-model", true,
+    private async Task<AiModelDto> Model(int timeout = 60, AiModelCapability[]? capabilities = null,
+        bool withProviderConnection = false)
+    {
+        var settings = withProviderConnection
+            ? new AiModelSettingsService(_db, _secrets, usageLimits: UsageLimits)
+            : Settings;
+        return await settings.SaveAsync(null, new("模型" + Guid.NewGuid().ToString("N"),
+            "https://fixture.invalid/v1", "fixture-model", true,
             capabilities ?? [AiModelCapability.Text], timeout, 123, Key), default);
+    }
     private async Task Enable(AiModelDto model)
     {
         var current = await Settings.GetSettingsAsync(default);
@@ -380,6 +389,167 @@ public sealed class AiSdkTextCallTests : IDisposable
         var result = await Caller.CallAsync(request, default);
         Assert.Equal(AiRequestStatus.Incomplete, result.Status); Assert.True(result.Replayed); Assert.Equal(0, _wire.Calls);
         Assert.Equal("outcome_unknown", (await _db.AiRequestLogs.AsNoTracking().SingleAsync()).ErrorCode);
+    }
+
+    [Fact]
+    public async Task RestartRecoveryResumesDurableQueuedTextAndReleasesItsLease()
+    {
+        var model = await Model(withProviderConnection: true);
+        await Enable(model);
+        await EnsureOwnerAsync();
+        var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
+        var logId = Guid.NewGuid();
+        _db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId, UserId = _owner.UserId, ModelProfileId = profile.Id,
+            ProviderConnectionId = profile.ProviderConnectionId, Model = profile.Model,
+            ModelRevision = profile.Revision, ModelEndpoint = profile.BaseUrl,
+            Purpose = "ai.text-call", SourceObjectType = "ai-model", SourceObjectId = profile.Id.ToString(),
+            Provider = "openai-compatible", CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = "queued", StartedAt = DateTimeOffset.UtcNow, AttemptNumber = 1, MaxAttempts = 1,
+            InputHash = "recovery", RequestMessagesJson = JsonSerializer.Serialize(new[]
+            {
+                new { role = "system", content = "保持上下文" },
+                new { role = "user", content = "进程重启后继续" }
+            }),
+            RequestPayloadJson = "{}",
+            MetadataJson = "{\"recordFormat\":\"sdk-text-v1\",\"providerAttempted\":false}"
+        });
+        await _db.SaveChangesAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(logId, default);
+
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == logId);
+        Assert.Equal("succeeded", log.Status);
+        Assert.Equal(1, _wire.Calls);
+        Assert.Contains("进程重启后继续", _wire.Requests.Single(), StringComparison.Ordinal);
+        Assert.Equal("released", await _db.AiProviderDispatchLeases
+            .Where(x => x.RequestLogId == logId).Select(x => x.Status).SingleAsync());
+    }
+
+    [Fact]
+    public async Task RestartRecoveryClosesAmbiguousQueuedTextWithoutCallingProvider()
+    {
+        var model = await Model(withProviderConnection: true);
+        await EnsureOwnerAsync();
+        var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
+        var logId = Guid.NewGuid();
+        _db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId, UserId = _owner.UserId, ModelProfileId = profile.Id,
+            ProviderConnectionId = profile.ProviderConnectionId, Model = profile.Model,
+            ModelRevision = profile.Revision, ModelEndpoint = profile.BaseUrl,
+            Purpose = "ai.text-call", SourceObjectType = "ai-model", SourceObjectId = profile.Id.ToString(),
+            Provider = "openai-compatible", CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = "queued", StartedAt = DateTimeOffset.UtcNow, AttemptNumber = 1, MaxAttempts = 1,
+            InputHash = "recovery-ambiguous", RequestMessagesJson = "[{\"role\":\"user\",\"content\":\"不确定\"}]",
+            RequestPayloadJson = "{}",
+            MetadataJson = "{\"recordFormat\":\"sdk-text-v1\",\"providerAttempted\":null}"
+        });
+        await _db.SaveChangesAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(logId, default);
+
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == logId);
+        Assert.Equal("incomplete", log.Status);
+        Assert.Equal("outcome_unknown", log.ErrorCode);
+        Assert.Equal(0, _wire.Calls);
+        Assert.Empty(await _db.AiProviderDispatchLeases.Where(x => x.RequestLogId == logId).ToListAsync());
+    }
+
+    [Theory]
+    [InlineData("cancelled", "cancelled", "cancelled")]
+    [InlineData("running", "incomplete", "outcome_unknown")]
+    [InlineData("released", "incomplete", "outcome_unknown")]
+    [InlineData("unknown", "incomplete", "outcome_unknown")]
+    public async Task RestartRecoveryNeverResendsWithACompletedOrActiveLease(
+        string leaseStatus, string expectedStatus, string expectedCode)
+    {
+        var model = await Model(withProviderConnection: true);
+        await EnsureOwnerAsync();
+        var profile = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
+        var logId = Guid.NewGuid();
+        _db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId, UserId = _owner.UserId, ModelProfileId = profile.Id,
+            ProviderConnectionId = profile.ProviderConnectionId, Model = profile.Model,
+            ModelRevision = profile.Revision, ModelEndpoint = profile.BaseUrl,
+            Purpose = "ai.text-call", SourceObjectType = "ai-model", SourceObjectId = profile.Id.ToString(),
+            Provider = "openai-compatible", CorrelationId = Guid.NewGuid().ToString("N"),
+            Status = "queued", StartedAt = DateTimeOffset.UtcNow, AttemptNumber = 1, MaxAttempts = 1,
+            InputHash = "recovery-lease-" + leaseStatus,
+            RequestMessagesJson = JsonSerializer.Serialize(new[]
+            {
+                new { role = "user", content = "不重复发送" }
+            }),
+            RequestPayloadJson = "{}",
+            MetadataJson = JsonSerializer.Serialize(new { recordFormat = "sdk-text-v1", providerAttempted = false })
+        });
+        _db.AiProviderDispatchLeases.Add(new AiProviderDispatchLeaseEntity
+        {
+            ConnectionId = profile.ProviderConnectionId!.Value, RequestLogId = logId,
+            RequestKey = logId.ToString("N"), DispatchGroup = "ai-model:" + profile.Id,
+            Kind = AiProviderDispatchKinds.Standard, Status = leaseStatus,
+            SchedulingRevision = Guid.NewGuid(), LeaseDurationSeconds = 60
+        });
+        await _db.SaveChangesAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(logId, default);
+
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == logId);
+        Assert.Equal(expectedStatus, log.Status);
+        Assert.Equal(expectedCode, log.ErrorCode);
+        Assert.Contains($"\"providerAttempted\":{(expectedStatus == "cancelled" ? "false" : "true")}",
+            log.MetadataJson);
+        Assert.Equal(0, _wire.Calls);
+        var expectedLeaseStatus = leaseStatus == "running" ? "unknown" : leaseStatus;
+        Assert.Equal(expectedLeaseStatus, await _db.AiProviderDispatchLeases
+            .Where(x => x.RequestLogId == logId).Select(x => x.Status).SingleAsync());
+    }
+
+    [Fact]
+    public async Task PromotionRejectsAStaleRowWhenItsConnectionDiffersFromTheCurrentRequest()
+    {
+        var requestConnection = Guid.NewGuid();
+        var staleConnection = Guid.NewGuid();
+        var logId = Guid.NewGuid();
+        var leaseId = Guid.NewGuid();
+        var revision = Guid.NewGuid();
+        var ownerToken = "recovery-owner";
+        var now = DateTimeOffset.UtcNow;
+        var metadata = AiCallRecovery.SetDispatchClaimMetadata(
+            "{\"recordFormat\":\"sdk-text-v1\",\"providerAttempted\":false}",
+            ownerToken, "recovery", now.AddMinutes(1));
+        _db.AiRequestLogs.Add(new AiRequestLogEntity
+        {
+            Id = logId, ProviderConnectionId = requestConnection, Status = "queued",
+            StartedAt = now.AddMinutes(-1), SourceObjectType = "ai-model",
+            Purpose = "ai.text-call", MetadataJson = metadata, InputHash = "promotion-mismatch"
+        });
+        _db.AiProviderDispatchLeases.Add(new AiProviderDispatchLeaseEntity
+        {
+            Id = leaseId, ConnectionId = staleConnection, RequestLogId = logId,
+            RequestKey = logId.ToString("N"), DispatchGroup = "ordinary",
+            Kind = AiProviderDispatchKinds.Standard, Status = "running",
+            SchedulingRevision = revision, LeaseDurationSeconds = 60,
+            LeaseExpiresAt = now.AddMinutes(1)
+        });
+        await _db.SaveChangesAsync();
+
+        var staleRow = new AiRequestLogEntity
+        {
+            Id = logId, ProviderConnectionId = staleConnection, Status = "queued",
+            SourceObjectType = "ai-model", Purpose = "ai.text-call", MetadataJson = metadata
+        };
+        var lease = new AiProviderDispatchLease(leaseId, staleConnection,
+            AiProviderDispatchKinds.Standard, revision);
+
+        var promoted = await RecoveryCaller.TryPromoteQueuedAsync(staleRow, lease, ownerToken,
+            "recovery", now.AddMinutes(1), default);
+
+        Assert.False(promoted);
+        Assert.Equal("queued", await _db.AiRequestLogs.Where(x => x.Id == logId)
+            .Select(x => x.Status).SingleAsync());
     }
 
     public void Dispose() { _db.Dispose(); _wire.Dispose(); }

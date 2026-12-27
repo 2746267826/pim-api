@@ -27,14 +27,16 @@ internal static class NotificationScanPolicy
 
     public static NotificationEventDraft? ForDerived(
         NoteDerivedTaskState state,
-        DateTimeOffset watermark)
+        DateTimeOffset watermark,
+        bool completeResultValidated = false)
     {
         if (state.UpdatedAt <= watermark) return null;
         var phase = NoteDerivedStore.DescribePhase(state);
         return phase switch
         {
-            "Succeeded" => NotificationEventDrafts.NoteDerivedCompleted(
+            "Succeeded" when completeResultValidated && state.Coverage.Complete => NotificationEventDrafts.NoteDerivedCompleted(
                 state.Request.TaskId, state.NoteId, state.Request.VersionId),
+            "Succeeded" => null,
             "NeedsAttention" => NotificationEventDrafts.NoteDerivedAttention(
                 state.Request.TaskId, state.NoteId, state.Revision),
             _ => null

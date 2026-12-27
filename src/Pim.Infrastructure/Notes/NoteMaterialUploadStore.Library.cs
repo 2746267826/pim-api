@@ -173,7 +173,7 @@ public sealed partial class NoteMaterialUploadStore
                 if (scope.Tag is null) changed |= ApplyGeneratedTags(ledger, head.NoteId, material.InputJson);
                 var metadata = ReadMetadata(material.InputJson);
                 var saved = ledger.Versions[Key(head.VersionId)].ContentSavedAtMillis;
-                page.Add((new NativeNoteListEntry(head.NoteId, metadata.Title, head.VersionId,
+                page.Add((new NativeNoteListEntry(head.NoteId, CurrentTitle(ledger, head.NoteId, metadata.Title), head.VersionId,
                     conflicts.Contains(head.NoteId), metadata.CreatedAt,
                     saved.HasValue ? DateTimeOffset.FromUnixTimeMilliseconds(saved.Value) : null,
                     metadata.Audio), Organization(ledger, head.NoteId), TagSummaries(ledger, head.NoteId)));

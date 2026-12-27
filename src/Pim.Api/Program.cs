@@ -113,6 +113,7 @@ builder.Services.AddSwaggerGen(c =>
     // Native-note material download streams immutable source bytes with an integrity header.
     // Document the actual binary schema and headers so generated Windows clients can consume it.
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteMaterialFileContentOperationFilter>();
+    c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteExportFileContentOperationFilter>();
     // Native-note MCP packages are range-capable ZIP streams; 206/416 and integrity headers
     // cannot be inferred from Results.File.
     c.OperationFilter<Pim.Api.Infrastructure.OpenApi.NoteMcpPackageContentOperationFilter>();
@@ -263,6 +264,7 @@ builder.Services.AddScoped<Pim.Infrastructure.Ai.Asr.Mimo.IMimoBatchHandleSink, 
 builder.Services.AddSingleton<Pim.Infrastructure.Ai.Asr.Mimo.IMimoBatchClientFactory,
     Pim.Infrastructure.Ai.Asr.Mimo.MimoBatchClientFactory>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedService>();
+builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteExportService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteProcessingService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteMcpService>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NativeNoteRecycleService>();

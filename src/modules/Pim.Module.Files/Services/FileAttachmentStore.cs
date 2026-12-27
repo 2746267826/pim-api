@@ -10,6 +10,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
 using Pim.Module.Files.Providers.Abstractions;
+using Pim.Module.Files.Providers.Google;
 using Pim.Module.Files.Providers.Local;
 
 namespace Pim.Module.Files.Services;
@@ -19,15 +20,16 @@ namespace Pim.Module.Files.Services;
 /// 附件按约定目录 <c>/PIM/{objectKey}</c> 存入用户的**默认账号**（≤4MB 简单上传），
 /// 返回远端条目 id + 账号句柄作为后续读/删的定位；内容读取瞬态经过，不落盘。
 ///
-/// 多账号（F2）：写入时选定并记录账号；读取时优先用记录的账号，
-/// 老数据（没记账号）在该用户的其余已连接账号里逐一回退查找 ——
-/// 远端条目 id 在各自账号内唯一，因此回退是确定的，而不是「猜」。
+/// 普通读取优先使用记录的账号。原绑定缺失或已断开时可按来源回退，
+/// 永久清理也按同一规则保护仍可读取的引用。固定材料只使用原账号。
 /// </summary>
 public sealed class FileAttachmentStore(
     PimDbContext db,
     FileProviderSessionFactory sessions,
     ILogger<FileAttachmentStore>? logger = null,
-    FileProviderSyncGate? syncGate = null) : IFileAttachmentStore, IBoundedFileAttachmentStore, IPermanentFileAttachmentStore
+    FileProviderSyncGate? syncGate = null,
+    GoogleDriveClient? google = null,
+    FileProviderTokenService? tokens = null) : IFileAttachmentStore, IBoundedFileAttachmentStore, IPermanentFileAttachmentStore
 {
     /// <summary>附件在网盘中的根目录（与用户文件树区分开）。</summary>
     public const string AttachmentRoot = "/PIM";
@@ -99,7 +101,8 @@ public sealed class FileAttachmentStore(
         CancellationToken ct = default)
     {
         if (maxBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
-        foreach (var provider in await CandidateProvidersAsync(userId, reference, ct))
+        foreach (var provider in await CandidateProvidersAsync(
+                     userId, reference, ct, fallbackForUnavailableBinding: true))
         {
             var session = await sessions.OpenAsync(provider, ct);
             try
@@ -108,6 +111,8 @@ public sealed class FileAttachmentStore(
                     reference.ObjectKey, maxBytes, ct);
                 if (downloaded is not null)
                 {
+                    if (reference.RequireExactAccount)
+                        await ValidateReferenceAsync(userId, reference, ct);
                     return new MemoryStream(downloaded.Bytes);
                 }
             }
@@ -156,8 +161,12 @@ public sealed class FileAttachmentStore(
 
     public async Task DeleteAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default)
     {
+        var candidates = await CandidateProvidersAsync(userId, reference, ct);
+        if (candidates.Count == 0)
+            throw new DomainException(40901, "附件原始存储账号当前不可用，无法确认删除结果");
+
         var deleted = false;
-        foreach (var provider in await CandidateProvidersAsync(userId, reference, ct))
+        foreach (var provider in candidates)
         {
             var session = await sessions.OpenAsync(provider, ct);
             try
@@ -168,7 +177,15 @@ public sealed class FileAttachmentStore(
             }
             catch (ProviderItemNotFoundException)
             {
-                continue;
+                // Strict callers still verify the result on this same account.
+            }
+
+            if (reference.RequireExactAccount)
+            {
+                if (!await IsDeletedAsync(provider, session, reference.ObjectKey, ct))
+                    throw new DomainException(40901, "原账号中的附件仍可用，无法确认删除结果");
+                // The account may have disconnected while the provider call was in flight.
+                await ValidateReferenceAsync(userId, reference, ct);
             }
         }
 
@@ -176,6 +193,38 @@ public sealed class FileAttachmentStore(
         {
             logger?.LogInformation("Attachment deleted: user {UserId}, object {ObjectKey}", userId, reference.ObjectKey);
         }
+    }
+
+    private async Task<bool> IsDeletedAsync(FileProviderEntity provider, IFileProviderSession session,
+        string objectKey, CancellationToken ct)
+    {
+        // Google Drive still returns trashed items by ID. RemoteItem omits that flag.
+        if (string.Equals(provider.Provider, GoogleFileProvider.Key, StringComparison.OrdinalIgnoreCase)
+            && google is not null && tokens is not null)
+        {
+            var token = await tokens.GetAccessTokenAsync(provider.Id, ct);
+            var file = await google.GetFileAsync(token, objectKey, ct);
+            return file is null || (file.Id == objectKey && file.Trashed);
+        }
+
+        return await session.Content.GetItemAsync(objectKey, ct) is null;
+    }
+
+    public Task ValidateReferenceAsync(Guid userId, FileAttachmentRef reference, CancellationToken ct = default) =>
+        RequireConnectedProviderAsync(userId, reference, ct);
+
+    private async Task<FileProviderEntity> RequireConnectedProviderAsync(
+        Guid userId, FileAttachmentRef reference, CancellationToken ct)
+    {
+        if (userId == Guid.Empty || reference.ProviderId is not { } providerId || providerId == Guid.Empty ||
+            string.IsNullOrWhiteSpace(reference.ProviderKey) || string.IsNullOrWhiteSpace(reference.ObjectKey))
+            throw new DomainException(40901, "附件缺少原始存储账号或对象标识，无法核实来源");
+
+        var provider = await db.Set<FileProviderEntity>().AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == providerId && x.UserId == userId && x.Status == "connected", ct);
+        if (provider is null || !string.Equals(provider.Provider, reference.ProviderKey, StringComparison.OrdinalIgnoreCase))
+            throw new DomainException(40901, "附件的原始存储账号与当前用户或来源不匹配");
+        return provider;
     }
 
     public Task ValidatePurgeAsync(Guid userId, FileAttachmentRef reference,
@@ -276,16 +325,21 @@ public sealed class FileAttachmentStore(
            ?? throw new DomainException(5320, "尚未绑定网盘账号，附件功能不可用");
 
     /// <summary>
-    /// 候选账号：句柄里记了账号就只用那个（确定性）；
-    /// 没记账号（本列引入之前写入的老数据）则在该用户的全部已连接账号里回退查找。
+    /// 固定材料在实际读删时重新解析原账号，避免预检后失效的绑定触发回退。
     /// </summary>
     private async Task<IReadOnlyList<FileProviderEntity>> CandidateProvidersAsync(
         Guid userId,
         FileAttachmentRef reference,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool fallbackForUnavailableBinding = false)
     {
-        var connected = await db.Set<FileProviderEntity>()
-            .Where(row => row.UserId == userId && row.Status == "connected")
+        if (reference.RequireExactAccount)
+            return [await RequireConnectedProviderAsync(userId, reference, ct)];
+
+        var query = db.Set<FileProviderEntity>().Where(row => row.UserId == userId && row.Status == "connected");
+        if (!fallbackForUnavailableBinding && reference.ProviderId is { } accountId)
+            query = query.Where(row => row.Id == accountId);
+        var connected = await query
             .OrderByDescending(row => row.IsDefault)
             .ThenBy(row => row.CreatedAt)
             .ToListAsync(ct);

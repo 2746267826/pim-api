@@ -112,6 +112,9 @@ export type ConnectionTestResult = AiComponents['schemas']['AiConnectionTestResu
 export type ConnectionTestSummary = AiComponents['schemas']['AiConnectionTestSummaryDto']
 export type AiPurpose = NativeNotesComponents['schemas']['AiPurpose']
 
+const noteAsrSegmentPath = (id: string, index: number) =>
+  '/api/v1/native-notes/asr-tasks/' + encodeURIComponent(id) + '/segments/' + index
+
 export const aiApi = {
   noteAsrSources: (offset: number, signal?: AbortSignal) => apiGet<NoteAsrSources>(`/api/v1/native-notes/asr-tasks/sources?offset=${offset}&limit=20`, { signal }),
   noteAsrDestinations: (signal?: AbortSignal) => apiGet<NoteAsrDestinations>('/api/v1/native-notes/asr-tasks/destinations', { signal }),
@@ -134,6 +137,14 @@ export const aiApi = {
   noteAsrSegments: (id: string, offset: number, signal?: AbortSignal) => apiGet<NoteAsrSegments>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/segments?offset=${offset}&limit=10`, { signal }),
   noteAsrStop: (id: string) => apiPost<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/stop`, {}),
   noteAsrRetry: (id: string, body: NoteAsrRetry) => apiPost<NoteAsrTask>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(id)}/retry`, body),
+  noteAsrRetranscribe: (id: string, index: number, body: NoteAsrRetry) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/retranscribe', body),
+  noteAsrSegmentDisposition: (id: string, index: number, restore: boolean, body: NativeNotesComponents['schemas']['NoteAsrSegmentDispositionRequest']) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + (restore ? '/restore-no-content' : '/no-content'), body),
+  noteAsrEditTranscript: (id: string, index: number, body: NativeNotesComponents['schemas']['NoteAsrSegmentTranscriptRequest']) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript', body),
+  noteAsrResolveTranscript: (id: string, index: number, body: NativeNotesComponents['schemas']['NoteAsrSegmentResultRequest']) =>
+    apiPost<NoteAsrTask>(noteAsrSegmentPath(id, index) + '/transcript-result', body),
   asrReprocessHistory: (sourceTaskId: string, expectedUserId: string, offset = 0, limit = 20, signal?: AbortSignal) =>
     apiGet<NoteAsrReprocessHistory>(`/api/v1/native-notes/asr-tasks/${encodeURIComponent(sourceTaskId)}/reprocess-history?expectedUserId=${encodeURIComponent(expectedUserId)}&offset=${offset}&limit=${limit}`, { signal }),
   asrReprocess: (sourceTaskId: string, body: NoteAsrReprocessRequest) =>

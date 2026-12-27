@@ -104,6 +104,7 @@ public sealed partial class NoteMaterialUploadStore
             ledger.DeletedFolders[folderKey] = deleted with { NoteFolders = remainingNotes };
         }
         ledger.NoteFolders.Remove(noteKey);
+        ledger.OrganizationPreferences.Remove(noteKey);
         await SaveLedgerAsync(userId, ledger, ct);
         return true;
     }
@@ -300,6 +301,7 @@ public sealed partial class NoteMaterialUploadStore
             ledger.RecordingLeases.Remove(session.Key);
         ledger.ManualTagAssignments.Remove(noteKey);
         ledger.ManualTagAssignmentFingerprints.Remove(noteKey);
+        ledger.Titles.Remove(noteKey);
 
         foreach (var (folderKey, deleted) in ledger.DeletedFolders.ToArray())
         {

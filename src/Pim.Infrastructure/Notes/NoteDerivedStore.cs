@@ -9,7 +9,8 @@ namespace Pim.Infrastructure.Notes;
 
 /// <summary>
 /// Immutable derived versions plus per-artifact head pointers on the persistent NativeNotes volume.
-/// Generated versions never advance a head; only explicit manual revisions/selections do.
+/// The first generated version becomes the initial head. Later generation advances an unchanged
+/// model baseline and leaves edited content available for explicit comparison and selection.
 /// </summary>
 public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options, TimeProvider? clock = null,
     NoteMaterialUploadStore? materials = null)
@@ -516,6 +517,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         await using var lifecycle = verifiedReceipt
             ? await _materials.LockResultWriteAsync(owner, artifact.NoteId, ct)
             : await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
+        var head = artifact.HeadVersionId is { } headId
+            ? await TryReadVersionAsync(owner, artifact, headId, ct)
+            : null;
+        var modelBaseline = await ResolveModelBaselineAsync(owner, artifact, head, ct);
         var contentHash = Hash(draft.ContentMarkdown);
         var version = new NoteDerivedVersionState
         {
@@ -532,6 +537,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             SourceVersionId = draft.SourceVersionId,
             GenerationTaskId = draft.GenerationTaskId,
             ContentMarkdown = draft.ContentMarkdown,
+            TitleSuggestion = draft.TitleSuggestion,
+            Tags = draft.Tags.ToList(),
+            OverviewModules = draft.OverviewModules.ToList(),
+            Recommendations = draft.Recommendations?.ToList(),
             ContentSha256 = contentHash,
             InputSha256 = draft.InputSha256,
             ManifestSha256 = draft.ManifestSha256,
@@ -545,6 +554,15 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             CreatedAt = _clock.GetUtcNow()
         };
         await SaveVersionAsync(version, ct);
+        var mayAdopt = head is null ||
+            modelBaseline is not null && head.ContentSha256 == modelBaseline.ContentSha256 ||
+            head is not null && head.ContentSha256 == contentHash;
+        if (mayAdopt)
+        {
+            artifact.HeadVersionId = version.VersionId;
+            artifact.HeadRevision = Guid.NewGuid();
+            artifact.ModelBaselineVersionId = version.VersionId;
+        }
         artifact.UpdatedAt = version.CreatedAt;
         await SaveArtifactAsync(artifact, ct);
         return version;
@@ -597,6 +615,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             SourceVersionId = parent.SourceVersionId,
             GenerationTaskId = null,
             ContentMarkdown = request.ContentMarkdown,
+            TitleSuggestion = parent.TitleSuggestion,
+            Tags = parent.Tags?.ToList() ?? [],
+            OverviewModules = parent.OverviewModules?.ToList() ?? [],
+            Recommendations = parent.Recommendations?.ToList(),
             ContentSha256 = contentHash,
             InputSha256 = parent.InputSha256,
             ManifestSha256 = parent.ManifestSha256,
@@ -632,6 +654,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
             artifact.HeadVersionId = version.VersionId;
             artifact.HeadRevision = Guid.NewGuid();
+            if (version.Author == NoteDerivedVersionAuthor.Model)
+                artifact.ModelBaselineVersionId = version.VersionId;
             artifact.UpdatedAt = _clock.GetUtcNow();
             await SaveArtifactAsync(artifact, ct);
         }
@@ -651,6 +675,51 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         var version = await TryReadVersionAsync(owner, artifact, versionId, ct)
             ?? throw new DomainException(40401, "派生版本不存在");
         return DescribeVersion(artifact, version);
+    }
+
+    internal async Task<string> GetSourceReferenceCorpusAsync(Guid owner, Guid artifactId,
+        Guid versionId, CancellationToken ct)
+    {
+        var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
+        if (artifact.Kind is not (NoteDerivedArtifactKind.CompleteRecord or
+            NoteDerivedArtifactKind.IndependentAnalysis))
+            throw Invalid("来源引用正文只能读取完整记录或独立分析产物");
+
+        var version = await TryReadVersionAsync(owner, artifact, versionId, ct)
+            ?? throw new DomainException(40401, "派生版本不存在");
+        var visited = new HashSet<Guid>();
+        while (true)
+        {
+            if (!visited.Add(version.VersionId))
+                throw new InvalidDataException("Derived version parent chain contains a cycle");
+            if (version.Author == NoteDerivedVersionAuthor.Model &&
+                version.GenerationTaskId is { } taskId)
+            {
+                var task = await ReadTaskAsync(owner, taskId, ct);
+                var taskArtifactId = artifact.Kind == NoteDerivedArtifactKind.CompleteRecord
+                    ? task.CompleteRecordArtifactId : task.IndependentAnalysisArtifactId;
+                if (task.NoteId != artifact.NoteId || taskArtifactId != artifact.ArtifactId ||
+                    task.Request.VersionId != version.SourceVersionId)
+                    throw new InvalidDataException("Derived source task does not match its version");
+                return SourceReferenceCorpus(task.Plan.Input);
+            }
+
+            if (version.ParentVersionId is not { } parentVersionId)
+                throw new DomainException(40401, "派生版本没有可核对的固定源正文");
+            version = await TryReadVersionAsync(owner, artifact, parentVersionId, ct)
+                ?? throw new DomainException(40401, "派生版本的原始生成版本不存在");
+        }
+    }
+
+    private static string SourceReferenceCorpus(NoteDerivedInputSnapshot input)
+    {
+        var sections = new List<string>(1 + input.Transcripts.Count);
+        if (!string.IsNullOrWhiteSpace(input.NoteMarkdown))
+            sections.Add(input.NoteMarkdown);
+        else
+            sections.AddRange(input.TextBlocks.OrderBy(item => item.Ordinal).Select(item => item.Text));
+        sections.AddRange(input.Transcripts.OrderBy(item => item.Ordinal).Select(item => item.Text));
+        return string.Join("\n\n", sections.Where(value => !string.IsNullOrWhiteSpace(value)));
     }
 
     internal async Task<NoteDerivedArtifactDto> DescribeArtifactAsync(Guid owner, Guid artifactId,
@@ -710,7 +779,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         state.UpdatedAt,
         state.StopRequested,
         IsCanonicalInitial: false,
-        AwaitingAsr: state.AwaitingAsr);
+        AwaitingAsr: state.AwaitingAsr,
+        OrganizationMode: state.Request.Organization?.Mode ?? NoteOrganizationMode.Auto);
 
     internal static NoteDerivedStepDto DescribeStep(NoteDerivedStepState step) => new(
         step.Key,
@@ -863,6 +933,31 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         return version;
     }
 
+    private async Task<NoteDerivedVersionState?> ResolveModelBaselineAsync(Guid owner,
+        NoteDerivedArtifactState artifact, NoteDerivedVersionState? head, CancellationToken ct)
+    {
+        if (artifact.ModelBaselineVersionId is { } baselineId)
+        {
+            var stored = await TryReadVersionAsync(owner, artifact, baselineId, ct);
+            if (stored?.Author == NoteDerivedVersionAuthor.Model) return stored;
+            artifact.ModelBaselineVersionId = null;
+        }
+
+        var candidate = head;
+        var visited = new HashSet<Guid>();
+        while (candidate is not null && visited.Add(candidate.VersionId))
+        {
+            if (candidate.Author == NoteDerivedVersionAuthor.Model)
+            {
+                artifact.ModelBaselineVersionId = candidate.VersionId;
+                return candidate;
+            }
+            if (candidate.ParentVersionId is not { } parentId) break;
+            candidate = await TryReadVersionAsync(owner, artifact, parentId, ct);
+        }
+        return null;
+    }
+
     private Task SaveVersionAsync(NoteDerivedVersionState version, CancellationToken ct) =>
         WriteAsync(VersionPath(version.Owner, version.NoteId, version.Kind, version.VersionId), version, ct);
 
@@ -916,7 +1011,11 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         version.Coverage,
         version.HasConflict,
         version.CreatedAt,
-        artifact.HeadVersionId == version.VersionId);
+        artifact.HeadVersionId == version.VersionId,
+        version.TitleSuggestion,
+        version.Tags ?? [],
+        version.OverviewModules ?? [],
+        version.Recommendations);
 
     private async Task<NoteDerivedTaskState?> TryReadTaskAsync(Guid owner, Guid taskId, CancellationToken ct)
     {

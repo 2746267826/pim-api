@@ -58,6 +58,11 @@ internal sealed class AiTextNoteTaskSuggestionModelClient(
                         log.Status == "running"), ct);
             if (!allowed) throw new AiProviderSendRejectedException();
             ct.ThrowIfCancellationRequested();
+            var receipt = await db.AiRequestLogs.SingleOrDefaultAsync(x =>
+                x.UserId == owner && x.ClientRequestId == extraction.Id && x.Status == "running", ct);
+            if (receipt is null) throw new AiProviderSendRejectedException();
+            await AiPricingService.MarkSentAsync(db, receipt, DateTimeOffset.UtcNow, ct,
+                providerAttempted: true);
             response = dispatch();
         }
         catch (DomainException error) when (error.ErrorCode is 40401 or 40901)

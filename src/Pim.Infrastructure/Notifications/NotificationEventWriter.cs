@@ -144,6 +144,7 @@ public sealed class NotificationEventWriter(
     public async Task<bool> UpdateSummaryAfterTranscriptionAsync(
         Guid userId,
         Guid noteId,
+        Guid sourceVersionId,
         CancellationToken ct)
     {
         var now = clock.GetUtcNow();
@@ -151,6 +152,7 @@ public sealed class NotificationEventWriter(
             .Where(x => x.UserId == userId &&
                         x.EventType == NotificationEventTypes.NoteDerivedCompleted &&
                         x.SourceNoteId == noteId &&
+                        x.SourceVersionId == sourceVersionId &&
                         x.InvalidatedAt == null)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Title, "笔记处理完成")

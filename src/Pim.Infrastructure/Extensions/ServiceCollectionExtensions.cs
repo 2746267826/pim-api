@@ -72,6 +72,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<AiAsrPresetRegistry>();
         services.AddScoped<AiTextCallService>();
         services.AddScoped<AiProviderDispatchScheduler>();
+        services.AddHostedService<AiProviderRequestRecoveryWorker>();
         services.AddScoped<IAiPurposeTextCallService>(sp => sp.GetRequiredService<AiTextCallService>());
         services.AddScoped<AiVisionMaterialService>();
         services.AddScoped<AiAsrMaterialService>();

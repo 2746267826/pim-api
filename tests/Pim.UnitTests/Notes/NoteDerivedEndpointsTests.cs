@@ -21,6 +21,9 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
 {
     private const string Tasks = "/api/v1/native-notes/derived-tasks";
     private const string Artifacts = "/api/v1/native-notes/derived-artifacts";
+    private static string OrganizationPreferences(Guid noteId) =>
+        $"/api/v1/native-notes/{noteId:D}/organization-preferences";
+    private static string Title(Guid noteId) => $"/api/v1/native-notes/{noteId:D}/title";
     private readonly string _root = Path.Combine(Path.GetTempPath(), "pim-note-derived-http",
         Guid.NewGuid().ToString("N"));
     private readonly WebApplicationFactory<Program> _factory;
@@ -49,6 +52,80 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.Equal(200_000, limits.MaxSynthesisInputChars);
         var sources = await Data<NoteAsrSourcesDto>(await client.GetAsync(Tasks + "/sources"));
         Assert.Equal(0, sources.Total);
+    }
+
+    [Fact]
+    public async Task OrganizationPreferencesAreNoteScopedAndUseRevisionCompareAndSwap()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "derived-organization-owner-" + Guid.NewGuid().ToString("N"));
+        var other = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "derived-organization-other-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        using var otherClient = AuthRegistrationTestHost.Authed(_factory, other.AccessToken);
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+        await NoteDerivedFixture.UploadAsync(
+            _factory.Services.GetRequiredService<NoteMaterialUploadStore>(), owner.UserId, material);
+
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await _factory.CreateClient().GetAsync(OrganizationPreferences(material.NoteId))).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await otherClient.GetAsync(OrganizationPreferences(material.NoteId))).StatusCode);
+        var defaults = await Data<NoteOrganizationPreferencesDto>(
+            await client.GetAsync(OrganizationPreferences(material.NoteId)));
+        Assert.Equal(NoteOrganizationMode.Auto, defaults.Mode);
+        Assert.Equal(Guid.Empty, defaults.Revision);
+
+        var saved = await Data<NoteOrganizationPreferencesDto>(await client.PutAsJsonAsync(
+            OrganizationPreferences(material.NoteId),
+            new SaveNoteOrganizationPreferencesRequest(defaults.Revision,
+                NoteOrganizationMode.Meeting, "区分已定事项与待确认问题\\n保留来源")));
+        Assert.NotEqual(Guid.Empty, saved.Revision);
+        Assert.Equal(NoteOrganizationMode.Meeting, saved.Mode);
+        Assert.Equal("区分已定事项与待确认问题\\n保留来源", saved.Instruction);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsJsonAsync(
+            OrganizationPreferences(material.NoteId),
+            new SaveNoteOrganizationPreferencesRequest(defaults.Revision,
+                NoteOrganizationMode.General, string.Empty))).StatusCode);
+        var reloaded = await Data<NoteOrganizationPreferencesDto>(
+            await client.GetAsync(OrganizationPreferences(material.NoteId)));
+        Assert.Equal(saved, reloaded);
+    }
+
+    [Fact]
+    public async Task TitleSaveUsesRevisionAndProtectsHumanValueFromModelSuggestion()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "derived-title-owner-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+        await NoteDerivedFixture.UploadAsync(
+            _factory.Services.GetRequiredService<NoteMaterialUploadStore>(), owner.UserId, material);
+
+        var initial = await Data<NoteTitleDto>(await client.GetAsync(Title(material.NoteId)));
+        Assert.Equal("Derived fixture", initial.Title);
+        var saved = await Data<NoteTitleDto>(await client.PutAsJsonAsync(Title(material.NoteId),
+            new SaveNoteTitleRequest(initial.Revision, "用户手工标题")));
+        Assert.True(saved.IsModelModified);
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsJsonAsync(Title(material.NoteId),
+            new SaveNoteTitleRequest(initial.Revision, "过时写入"))).StatusCode);
+
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var applied = await materials.ApplyGeneratedTitleSuggestionAsync(owner.UserId,
+            material.NoteId, material.VersionId, "模型标题");
+        Assert.False(applied);
+        var suggested = await Data<NoteTitleDto>(await client.GetAsync(Title(material.NoteId)));
+        Assert.Equal("用户手工标题", suggested.Title);
+        Assert.Equal("模型标题", suggested.SuggestedTitle);
+        Assert.True(suggested.IsModelModified);
+
+        var accepted = await Data<NoteTitleMutationDto>(await client.PostAsJsonAsync(
+            $"{Title(material.NoteId)}/apply-suggestion",
+            new ApplyNoteTitleSuggestionRequest(suggested.Revision, material.VersionId,
+                "模型标题")));
+        Assert.True(accepted.Applied);
+        Assert.Equal("模型标题", accepted.Current.Title);
+        Assert.False(accepted.Current.IsModelModified);
     }
 
     [Fact]
@@ -580,6 +657,41 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
             (await otherClient.GetAsync($"{Artifacts}/{artifact.ArtifactId}")).StatusCode);
         Assert.Equal(HttpStatusCode.NotFound,
             (await otherClient.GetAsync($"{Artifacts}/{artifact.ArtifactId}/versions/{stale.RevisionId}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task VersionEndpointPreservesStructuredEmptyAndLegacyNullRecommendations()
+    {
+        var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
+            "derived-recommendation-version-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
+        var store = _factory.Services.GetRequiredService<NoteDerivedStore>();
+
+        var structured = await store.EnsureArtifactAsync(owner.UserId, Guid.NewGuid(),
+            NoteDerivedArtifactKind.CompleteRecord, default);
+        var structuredVersionId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(owner.UserId, structured.ArtifactId,
+            Draft(owner.UserId, structured, structuredVersionId, "结构化正文") with
+            {
+                Recommendations = []
+            }, default);
+        var structuredVersion = await Data<NoteDerivedVersionDto>(await client.GetAsync(
+            $"{Artifacts}/{structured.ArtifactId}/versions/{structuredVersionId}"));
+
+        Assert.Empty(Assert.IsAssignableFrom<IReadOnlyList<NoteDerivedTaskSuggestionDraft>>(
+            structuredVersion.Recommendations));
+        Assert.Equal("结构化正文", structuredVersion.ContentMarkdown);
+
+        var legacy = await store.EnsureArtifactAsync(owner.UserId, Guid.NewGuid(),
+            NoteDerivedArtifactKind.CompleteRecord, default);
+        var legacyVersionId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(owner.UserId, legacy.ArtifactId,
+            Draft(owner.UserId, legacy, legacyVersionId, "旧式 Markdown 正文"), default);
+        var legacyVersion = await Data<NoteDerivedVersionDto>(await client.GetAsync(
+            $"{Artifacts}/{legacy.ArtifactId}/versions/{legacyVersionId}"));
+
+        Assert.Null(legacyVersion.Recommendations);
+        Assert.Equal("旧式 Markdown 正文", legacyVersion.ContentMarkdown);
     }
 
     [Fact]
