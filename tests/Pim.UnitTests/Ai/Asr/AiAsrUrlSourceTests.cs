@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
@@ -20,6 +21,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
+using Pim.Infrastructure.Storage;
 using Xunit;
 
 namespace Pim.UnitTests.Ai.Asr;
@@ -256,7 +258,7 @@ public sealed class AiAsrUrlSourceTests
         {
             choices = new[]
             {
-                new { message = new { content = "safe transcript" }, finish_reason = sourceUrl }
+                new { message = new { content = "safe transcript FR and Z9 labels" }, finish_reason = sourceUrl }
             },
             usage = new { prompt_tokens_details = new { audio_tokens = 3 } }
         })));
@@ -283,9 +285,10 @@ public sealed class AiAsrUrlSourceTests
             row.ResponseRawJson, row.ResponseText, row.ErrorMessage, row.MetadataJson, row.FinishReason);
         foreach (var sensitive in new[]
                  {
-                     sourceUrl, "sig=FR", "opaque=Z9", "FR", "Z9", Uri.EscapeDataString(sourceUrl)
+                     sourceUrl, "sig=FR", "opaque=Z9", Uri.EscapeDataString(sourceUrl)
                  })
             Assert.DoesNotContain(sensitive, durable, StringComparison.Ordinal);
+        Assert.Contains("FR and Z9 labels", durable, StringComparison.Ordinal);
         using var responseAudit = JsonDocument.Parse(row.ResponseRawJson);
         Assert.Equal("https://audio.example.test/private/finish.wav",
             responseAudit.RootElement.GetProperty("choices")[0].GetProperty("finish_reason").GetString());
@@ -295,6 +298,119 @@ public sealed class AiAsrUrlSourceTests
         Assert.Equal("wav", storedAudio.Format);
         Assert.DoesNotContain(sourceUrl, request.ToString(), StringComparison.Ordinal);
         Assert.DoesNotContain(sourceUrl, request.Audio.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Large_provider_echo_in_finish_reason_is_redacted_before_response_blob_storage()
+    {
+        var sourceUrl = "https://audio.example.test/private/large-finish.wav?sig=FR&opaque=Z9";
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new { message = new { content = "safe transcript FR and Z9 labels" }, finish_reason = sourceUrl }
+            },
+            usage = new { prompt_tokens_details = new { audio_tokens = 3 } },
+            padding = new string('x', AiTextResponseLimitHandler.MaxBytes)
+        });
+        var handler = new CountingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(responseBody, Encoding.UTF8, "application/json")
+        }));
+        var fixture = await FixtureAsync("https://api.synthetic.invalid/v1/");
+        var (preset, registry) = Registry(() => new HttpClient(new AiTextResponseLimitHandler
+        {
+            InnerHandler = handler
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        });
+        var fetcher = new StaticFetcher(Download(sourceUrl, BuildWave(8_000)));
+        var root = Path.Combine(Path.GetTempPath(), "pim-asr-url-response-" + Guid.NewGuid().ToString("N"));
+        var store = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions { Root = root }));
+        try
+        {
+            var baseRequest = Request(fixture, preset.Descriptor);
+            var request = baseRequest with { Audio = baseRequest.Audio with { Name = sourceUrl } };
+            var result = await Service(fixture, registry, fetcher, responseContentStore: store)
+                .CallUrlAsync(request, CancellationToken.None);
+
+            Assert.Equal(AiRequestStatus.Incomplete, result.Status);
+            var row = await fixture.Db.AiRequestLogs.AsNoTracking().SingleAsync();
+            using var metadata = JsonDocument.Parse(row.MetadataJson);
+            var content = metadata.RootElement.GetProperty("responseContent");
+            Assert.True(content.GetProperty("complete").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("responseContentRedacted").GetBoolean());
+            var path = store.ObjectPath(fixture.Owner.UserId!.Value, ManagedBinaryStore.AiResponses, row.Id,
+                content.GetProperty("key").GetString()!);
+            var durableResponse = await File.ReadAllTextAsync(path);
+            foreach (var sensitive in new[] { sourceUrl, "sig=FR", "opaque=Z9", Uri.EscapeDataString(sourceUrl) })
+                Assert.DoesNotContain(sensitive, durableResponse, StringComparison.Ordinal);
+            Assert.Contains("FR and Z9 labels", durableResponse, StringComparison.Ordinal);
+            using var responseAudit = JsonDocument.Parse(durableResponse);
+            Assert.Equal("https://audio.example.test/private/large-finish.wav",
+                responseAudit.RootElement.GetProperty("choices")[0].GetProperty("finish_reason").GetString());
+            var detail = await new AiUsageService(fixture.Db, store).GetOwnedRequestDetailAsync(
+                row.Id, fixture.Owner.UserId!.Value);
+            Assert.NotNull(detail);
+            Assert.Equal(durableResponse, detail.ResponseRawJson);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Large_provider_response_store_failure_is_recorded_after_complete_body_receipt()
+    {
+        var sourceUrl = "https://audio.example.test/private/storage-failure.wav?sig=SF&opaque=Q8";
+        var responseBody = JsonSerializer.Serialize(new
+        {
+            choices = new[]
+            {
+                new { message = new { content = "safe transcript" }, finish_reason = sourceUrl }
+            },
+            usage = new { prompt_tokens_details = new { audio_tokens = 3 } },
+            padding = new string('x', AiTextResponseLimitHandler.MaxBytes)
+        });
+        var handler = new CountingHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(responseBody, Encoding.UTF8, "application/json")
+        }));
+        var fixture = await FixtureAsync("https://api.synthetic.invalid/v1/");
+        var (preset, registry) = Registry(() => new HttpClient(new AiTextResponseLimitHandler
+        {
+            InnerHandler = handler
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        });
+        var fetcher = new StaticFetcher(Download(sourceUrl, BuildWave(8_000)));
+        var rootFile = Path.Combine(Path.GetTempPath(), "pim-asr-response-store-blocker-" + Guid.NewGuid().ToString("N"));
+        await File.WriteAllTextAsync(rootFile, "storage root is intentionally a file");
+        var store = new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions { Root = rootFile }));
+        try
+        {
+            var baseRequest = Request(fixture, preset.Descriptor);
+            var request = baseRequest with { Audio = baseRequest.Audio with { Name = sourceUrl } };
+            var result = await Service(fixture, registry, fetcher, responseContentStore: store)
+                .CallUrlAsync(request, CancellationToken.None);
+
+            Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+            var row = await fixture.Db.AiRequestLogs.AsNoTracking().SingleAsync();
+            using var metadata = JsonDocument.Parse(row.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("responseStorageFailure").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, metadata.RootElement.GetProperty("responseContent").ValueKind);
+            Assert.Contains("responseBodyUnavailable", row.ResponseRawJson, StringComparison.Ordinal);
+            Assert.Contains("storage_failure", row.ResponseRawJson, StringComparison.Ordinal);
+            Assert.Contains("safe transcript", row.ResponseText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            if (File.Exists(rootFile)) File.Delete(rootFile);
+        }
     }
 
     [Fact]
@@ -804,9 +920,10 @@ public sealed class AiAsrUrlSourceTests
 
     private static AiAsrCallService Service(Fixture fixture, AiAsrPresetRegistry registry,
         IRemoteAudioFetcher fetcher, AiUsageLimitService? usageLimits = null,
-        AiTextCallGate? gate = null) =>
+        AiTextCallGate? gate = null, ManagedBinaryStore? responseContentStore = null) =>
         new(fixture.Db, fixture.Secrets, fixture.Owner, gate ?? new AiTextCallGate(), registry,
-            new AiAsrMaterialService(fixture.Db, fixture.Files, fixture.Owner, registry), fetcher, usageLimits);
+            new AiAsrMaterialService(fixture.Db, fixture.Files, fixture.Owner, registry), fetcher, usageLimits,
+            responseContentStore: responseContentStore);
 
     private static async Task<AiUsageLimitService> EnableUsageLimitAsync(Fixture fixture)
     {

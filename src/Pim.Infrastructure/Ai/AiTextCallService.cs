@@ -15,6 +15,7 @@ using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
+using Pim.Infrastructure.Storage;
 using static Pim.Infrastructure.Ai.AiCallAudit;
 using ChatMessage = Microsoft.Extensions.AI.ChatMessage;
 using ChatFinishReason = Microsoft.Extensions.AI.ChatFinishReason;
@@ -25,7 +26,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     ICurrentUserService currentUser, AiTextCallGate gate, AiVisionMaterialService? visionMaterials = null,
     AiUsageLimitService? usageLimits = null, TimeProvider? clock = null,
     AiProviderDispatchScheduler? dispatchScheduler = null,
-    DbContextOptions<PimDbContext>? isolatedOptions = null) : IAiPurposeTextCallService
+    DbContextOptions<PimDbContext>? isolatedOptions = null,
+    ManagedBinaryStore? responseContentStore = null) : IAiPurposeTextCallService
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly ConcurrentDictionary<Guid, SemaphoreSlim> PromotionLocks = new();
@@ -843,6 +845,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 };
             using var wire = new AiTextWireCapture(audio: audio,
                 beforeProviderDispatch: guardedBeforeProviderDispatch);
+            AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key);
             activeWire = wire;
             // The note task's custom dispatch path persists the same marker under its owner lease.
             if (beforeProviderDispatch is null)
@@ -964,7 +967,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     row.ContentRedacted = row.ContentRedacted == true || redacted;
                 }
                 if (wire.ResponseTooLarge)
-                { row.Status = "failed"; row.ErrorCode = "response_too_large"; row.ErrorMessage = "响应超过4MiB上限，未保存为完整结果"; }
+                {
+                    row.Status = "failed";
+                    row.ErrorCode = "response_too_large";
+                    row.ErrorMessage = $"响应超过 {wire.ResponseLimitBytes} 字节的单次审计上限；已接收部分状态已记录";
+                }
+                AiResponseContentAudit.ApplyToLog(row, wire);
                 if (wire.RequestRejected)
                 {
                     row.Status = "failed";
@@ -977,7 +985,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
                     requestBodyCaptured = wire.RequestBody is not null || requestPayloadCaptured,
                     responseBodyComplete = wire.ResponseBodyComplete,
+                    responseLimitBytes = wire.ResponseLimitBytes,
                     responseTooLarge = wire.ResponseTooLarge,
+                    responseStorageFailure = wire.ResponseStorageFailed,
+                    responseStorageFailureKind = wire.ResponseStorageFailureKind,
+                    responseContent = AiResponseContentAudit.Reference(wire, row.Id),
+                    responseContentRedacted = wire.ResponseContentRedacted,
                     providerAttempted = wire.ProviderAttempted,
                     outcomeKnown,
                     imageEncoding = vision ? "sha256-reference" : null, destinationConsent = consent,

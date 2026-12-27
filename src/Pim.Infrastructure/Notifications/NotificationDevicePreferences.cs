@@ -224,6 +224,7 @@ internal static class NotificationPreferencePolicy
             NotificationEventTypes.NoteDerivedCompleted => noteDerivedCompleted,
             NotificationEventTypes.NoteDerivedAttention => noteDerivedCompleted,
             NotificationEventTypes.Test => true,
+            NotificationEventTypes.AiUsageLimitReminder => true,
             _ => false
         };
 

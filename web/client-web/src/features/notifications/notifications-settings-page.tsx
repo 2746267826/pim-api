@@ -48,6 +48,7 @@ const DEFAULT_PREFERENCES: Omit<NotificationPreferences, 'updatedAt'> = {
     'uploads.attention_digest': true,
     'calendar.task_completed': true,
     'calendar.reminder_due': true,
+    'ai.usage.limit_reminder': true,
   },
 }
 
@@ -69,6 +70,7 @@ const CATEGORY_ROWS = [
   ['uploads.attention_digest', '上传需关注', '本设备接收后台上传问题汇总通知'],
   ['calendar.task_completed', '任务完成', '本设备接收任务完成通知'],
   ['calendar.reminder_due', '日历提醒', '本设备接收日历提醒通知'],
+  ['ai.usage.limit_reminder', 'AI 用量提醒', '本设备接收服务连接用量阈值提醒'],
 ] as const
 
 function base64UrlBytes(value: string): Uint8Array<ArrayBuffer> {

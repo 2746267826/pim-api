@@ -10,6 +10,7 @@ using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Storage;
 
 namespace Pim.Infrastructure.Notes;
 
@@ -28,7 +29,8 @@ public sealed class NativeNoteRecycleService(
     ILogger<NativeNoteRecycleService>? logger = null,
     NoteProcessingStore? processing = null,
     IEnumerable<INotePurgeContributor>? purgeContributors = null,
-    NoteProcessingService? processingService = null)
+    NoteProcessingService? processingService = null,
+    ManagedBinaryStore? responseContentStore = null)
 {
     private const string AsrSourceType = "native-note-asr-task";
     private const string DerivedSourceType = "native-note-derived-task";
@@ -619,8 +621,11 @@ public sealed class NativeNoteRecycleService(
                 db.AiCallImages.RemoveRange(images);
                 db.AiCallAudio.RemoveRange(audio);
                 foreach (var log in logs)
+                {
+                    await AiResponseContentAudit.DeleteAsync(responseContentStore, log, ct);
                     AiRequestContentPurger.ClearLog(log, DateTimeOffset.UtcNow,
                         "native_note_permanently_deleted");
+                }
             }
 
             // The material ledger keeps the tombstone until PostgreSQL commits below.

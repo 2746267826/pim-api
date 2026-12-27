@@ -89,17 +89,25 @@ public class AiUsageServiceTests
     {
         await using var db = CreateDb();
         var boundary = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        var requestAtBoundary = MakeLog("ai", "succeeded", 10,
+            startedAt: boundary.AddHours(-4), initiatedAt: boundary);
         db.AiRequestLogs.AddRange(
             MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(4), initiatedAt: boundary.AddMinutes(-1)),
-            MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(-4), initiatedAt: boundary),
+            requestAtBoundary,
             MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(8), initiatedAt: boundary.AddHours(1)),
             MakeLog("ai", "succeeded", 10, startedAt: boundary.AddMinutes(30), initiatedAt: null));
         await db.SaveChangesAsync();
 
-        var summary = await CreateService(db).GetUsageSummaryAsync(boundary, boundary.AddHours(1));
+        var service = CreateService(db);
+        var summary = await service.GetUsageSummaryAsync(boundary, boundary.AddHours(1));
+        var requests = await service.ListRequestsAsync(new AiRequestLogFilter(
+            From: boundary, To: boundary.AddHours(1), Module: null, Purpose: null,
+            SourceObjectType: null, SourceObjectId: null, Model: null, Status: null, UserId: null));
 
         Assert.Equal(1, summary.RequestCount);
         Assert.Equal(1, summary.SuccessCount);
+        Assert.Equal(summary.RequestCount, requests.TotalCount);
+        Assert.Equal(requestAtBoundary.Id, Assert.Single(requests.Items).Id);
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using System.Data;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -9,10 +10,11 @@ using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Auth;
 using Npgsql;
 using NpgsqlTypes;
+using Pim.Infrastructure.Storage;
 
 namespace Pim.Infrastructure.Ai;
 
-public sealed class AiUsageService(PimDbContext db) : IAiUsageService
+public sealed class AiUsageService(PimDbContext db, ManagedBinaryStore? responseContentStore = null) : IAiUsageService
 {
     private const int SummaryPageSize = 256;
 
@@ -105,7 +107,8 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
                 return null;
             }
 
-            return new AiRequestDetailView(Complete(l, FromStorageStatus(l.Status)), null);
+            return new AiRequestDetailView(
+                await CompleteAsync(l, FromStorageStatus(l.Status), ct), null);
         }
 
         var requesterRole = await db.Users.AsNoTracking()
@@ -125,11 +128,14 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var row = await db.AiRequestLogs.AsNoTracking()
             .SingleOrDefaultAsync(log => log.Id == id && log.UserId == requesterUserId, ct);
-        return row is null ? null : Complete(row, FromStorageStatus(row.Status));
+        return row is null ? null : await CompleteAsync(row, FromStorageStatus(row.Status), ct);
     }
 
-    private static AiRequestLogDetailDto Complete(AiRequestLogEntity l, AiRequestStatus status) =>
-        new(
+    private async Task<AiRequestLogDetailDto> CompleteAsync(AiRequestLogEntity l,
+        AiRequestStatus status, CancellationToken ct)
+    {
+        var responseRawJson = await ReadStoredResponseContentAsync(l, ct);
+        return new AiRequestLogDetailDto(
             l.Id,
             l.UserId,
             l.Module,
@@ -148,7 +154,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             l.DurationMs,
             l.RequestMessagesJson,
             l.RequestPayloadJson,
-            l.ResponseRawJson,
+            responseRawJson,
             l.ResponseText,
             l.ParsedOutputJson,
             l.SchemaName,
@@ -168,6 +174,49 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             l.ContentRedacted,
             l.ProviderConnectionId,
             l.InitiatedAt);
+    }
+
+    private async Task<string> ReadStoredResponseContentAsync(AiRequestLogEntity row, CancellationToken ct)
+    {
+        if (AiRequestContentPurger.IsPurged(row.MetadataJson)) return row.ResponseRawJson;
+        if (!AiResponseContentAudit.TryReadReference(row, out var reference))
+            return AiResponseContentAudit.DeclaresReference(row.MetadataJson)
+                ? UnavailableResponseBody("content_reference_invalid")
+                : row.ResponseRawJson;
+        if (responseContentStore is null || row.UserId is not { } ownerId)
+            return UnavailableResponseBody("content_store_unavailable");
+
+        string path;
+        try
+        {
+            path = responseContentStore.ObjectPath(ownerId, reference.Scope, reference.CollectionId,
+                reference.Key);
+            await using (var verify = File.OpenRead(path))
+            {
+                if (verify.Length != reference.SizeBytes ||
+                    !string.Equals(Convert.ToHexString(await SHA256.HashDataAsync(verify, ct))
+                        .ToLowerInvariant(), reference.Sha256, StringComparison.Ordinal))
+                    return UnavailableResponseBody("content_integrity_check_failed");
+            }
+
+            await using var body = File.OpenRead(path);
+            using var reader = new StreamReader(body, System.Text.Encoding.UTF8,
+                detectEncodingFromByteOrderMarks: false, leaveOpen: false);
+            return await reader.ReadToEndAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            Pim.Core.Exceptions.DomainException)
+        {
+            return UnavailableResponseBody("content_unavailable");
+        }
+    }
+
+    private static string UnavailableResponseBody(string reason) =>
+        JsonSerializer.Serialize(new { responseBodyUnavailable = reason });
 
     private static string PublicMetadataJson(string metadataJson)
     {
@@ -578,14 +627,14 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         IQueryable<AiRequestLogEntity> query,
         AiRequestLogFilter filter)
     {
-        if (filter.From is not null)
+        if (filter.From is { } fromAt)
         {
-            query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) >= filter.From);
+            query = query.Where(l => l.InitiatedAt.HasValue && l.InitiatedAt.Value >= fromAt);
         }
 
-        if (filter.To is not null)
+        if (filter.To is { } toAt)
         {
-            query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) < filter.To);
+            query = query.Where(l => l.InitiatedAt.HasValue && l.InitiatedAt.Value < toAt);
         }
 
         if (!string.IsNullOrWhiteSpace(filter.Module))

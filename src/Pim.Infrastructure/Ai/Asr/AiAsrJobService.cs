@@ -13,6 +13,7 @@ using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Secrets;
+using Pim.Infrastructure.Storage;
 using static Pim.Infrastructure.Ai.AiCallAudit;
 
 namespace Pim.Infrastructure.Ai.Asr;
@@ -33,7 +34,8 @@ public sealed class AiAsrJobService(
     IServiceScopeFactory scopeFactory,
     ILogger<AiAsrJobService> logger,
     AiUsageLimitService? usageLimits = null, TimeProvider? clock = null,
-    AiProviderDispatchScheduler? dispatchScheduler = null)
+    AiProviderDispatchScheduler? dispatchScheduler = null,
+    ManagedBinaryStore? responseContentStore = null)
 {
     // Measured from the #552 reproduction: 2,318 completion tokens for 507.924 seconds of audio.
     private const double EstimatedCompletionTokensPerAudioSecond = 2318d / 507.924d;
@@ -446,6 +448,7 @@ public sealed class AiAsrJobService(
             {
                 BeforeFirstSend = () => MarkProviderAttemptedAsync(job, log, key)
             };
+            AiResponseContentAudit.Configure(wire, responseContentStore, owner, log.Id, key);
             wire.SetAsrAudit(body =>
             {
                 var audited = preset.AuditRequest(body, connection, audio, audioRow.Id,
@@ -1069,8 +1072,10 @@ public sealed class AiAsrJobService(
                     log.ResponseText is null ? null : log.ResponseRawJson, wireJson);
             }
             var requestPayloadCaptured = CaptureRequest(log, responseSecret);
+            var wire = AiTextWireCapture.Current;
+            AiResponseContentAudit.ApplyToLog(log, wire);
             log.MetadataJson = JobMetadata(job, attempted, job.ResponseBodyComplete,
-                requestPayloadCaptured, responseTooLarge, reportedSeconds);
+                requestPayloadCaptured, responseTooLarge, reportedSeconds, wire);
             if (attempted) AiRequestBilling.Record(log, log.ResponseRawJson, job.EstimatedAudioSeconds);
         }
 
@@ -1308,7 +1313,7 @@ public sealed class AiAsrJobService(
 
     private static string JobMetadata(AiAsrJobEntity job, bool providerAttempted,
         bool responseBodyComplete, bool requestPayloadCaptured, bool responseTooLarge,
-        double? reportedSeconds) => JsonSerializer.Serialize(new
+        double? reportedSeconds, AiTextWireCapture? wire = null) => JsonSerializer.Serialize(new
     {
         recordFormat = "sdk-asr-job-v1",
         asrPresetId = job.PresetId,
@@ -1328,8 +1333,13 @@ public sealed class AiAsrJobService(
         providerAttempted,
         requestBodyCaptured = requestPayloadCaptured,
         responseBodyComplete,
+        responseLimitBytes = wire?.ResponseLimitBytes,
         reportedAudioSeconds = reportedSeconds,
         responseTooLarge,
+        responseStorageFailure = wire?.ResponseStorageFailed == true,
+        responseStorageFailureKind = wire?.ResponseStorageFailureKind,
+        responseContent = AiResponseContentAudit.Reference(wire, job.LogId),
+        responseContentRedacted = wire?.ResponseContentRedacted == true,
         transportRetries = 0,
         abortSource = job.AbortSource,
         outcomeKnown = job.OutcomeKnown,

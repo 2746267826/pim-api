@@ -9,6 +9,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Storage;
 
 namespace Pim.Infrastructure.Ai;
 
@@ -18,7 +19,8 @@ public sealed class AiRequestContentService(
     NoteMaterialUploadStore materials,
     IFileAttachmentStore? attachments = null,
     TimeProvider? clock = null,
-    ILogger<AiRequestContentService>? logger = null)
+    ILogger<AiRequestContentService>? logger = null,
+    ManagedBinaryStore? responseContentStore = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private TimeProvider Clock { get; } = clock ?? TimeProvider.System;
@@ -130,6 +132,7 @@ public sealed class AiRequestContentService(
         var job = await db.AiAsrJobs.SingleOrDefaultAsync(item => item.LogId == row.Id, ct);
         if (job is not null) AiRequestContentPurger.ClearJob(job);
 
+        await AiResponseContentAudit.DeleteAsync(responseContentStore, row, ct);
         AiRequestContentPurger.ClearLog(row, Clock.GetUtcNow(), reason);
         await ClearBatchContentAsync(row, ct);
         await db.SaveChangesAsync(ct);

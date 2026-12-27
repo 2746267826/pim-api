@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Ai.Asr;
@@ -12,7 +13,9 @@ using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
+using Pim.Infrastructure.Storage;
 using static Pim.Infrastructure.Ai.AiCallAudit;
 
 namespace Pim.Infrastructure.Ai;
@@ -41,7 +44,10 @@ public sealed class AiConnectionTestService(
     AiTextCallGate gate,
     AiUsageLimitService? usageLimits = null,
     AiProviderDispatchScheduler? dispatchScheduler = null,
-    IMimoBatchClientFactory? batchClients = null) : IAiConnectionTestService
+    IMimoBatchClientFactory? batchClients = null,
+    ManagedBinaryStore? responseContentStore = null,
+    NoteMaterialUploadStore? noteMaterials = null,
+    AiAsrMaterialService? callAudioMaterials = null) : IAiConnectionTestService
 {
     private const int ChatTestOutputTokens = 16;
     private const int AsrTestOutputTokens = 128;
@@ -52,6 +58,9 @@ public sealed class AiConnectionTestService(
         "Which two objects are mentioned, and where is the kite relative to the cup? Reply briefly.";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private IMimoBatchClientFactory? BatchClients { get; } = batchClients;
+    private NoteMaterialUploadStore AudioMaterials { get; } = noteMaterials ??
+        new NoteMaterialUploadStore(Options.Create(new NoteMaterialUploadOptions()));
+    private AiAsrMaterialService? CallAudioMaterials { get; } = callAudioMaterials;
 
     public async Task<AiConnectionTestResultDto> TestAsync(Guid modelId, AiConnectionTestRequest request,
         CancellationToken ct)
@@ -220,9 +229,7 @@ public sealed class AiConnectionTestService(
             using var callerScope = AiProviderCircuitBreaker.EnterCallerScope(ct);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(profile.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, ct);
-            using var wire = new AiTextWireCapture(audio: isAudioUnderstanding
-                    ? [ConnectionTestMedia.AudioUnderstandingInput(row.Id, owner)]
-                    : null)
+            using var wire = new AiTextWireCapture()
             {
                 BeforeFirstSend = async () =>
                 {
@@ -238,6 +245,7 @@ public sealed class AiConnectionTestService(
                     await AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token);
                 }
             };
+            AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key);
             try
             {
                 if (isAsr)
@@ -245,18 +253,22 @@ public sealed class AiConnectionTestService(
                     var asrPreset = presets.Resolve(profile.AsrPresetId);
                     asrPreset.ValidateModel(profile.Model);
                     var endpoint = asrPreset.NormalizeEndpoint(profile.BaseUrl);
-                    var audio = new AiAsrInput("connection-test.mp3", "mp3", ConnectionTestMedia.Audio,
-                        ConnectionTestMedia.AudioSha256);
+                    var audio = await PrepareAsrProbeAudioAsync(asrPreset.Descriptor, linked.Token);
+                    var storedAudio = await StoreProbeAudioAsync(owner, row.Id, audio, linked.Token);
+                    wire.SetAudio([AudioContextInput(owner, row.Id, audio.Source,
+                        storedAudio.Provider, audio.Provider)]);
+                    row.RequestMessagesJson = ProbeAudioSnapshot(storedAudio.Source,
+                        storedAudio.Provider, audio.Provider);
                     var connection = new AiModelConnection(endpoint, profile.Model, key,
                         profile.TimeoutSeconds, AsrTestOutputTokens);
                     wire.SetAsrAudit(body =>
                     {
-                        var audited = asrPreset.AuditRequest(body, connection, audio, row.Id, "auto");
+                        var audited = asrPreset.AuditRequest(body, connection, audio,
+                            storedAudio.Provider.Id, "auto");
                         var safe = SafeJson(audited, key, out var redacted);
                         row.ContentRedacted = row.ContentRedacted == true || redacted;
                         return safe;
                     });
-                    providerAttempted = true;
                     var result = await asrPreset.TranscribeAsync(connection, audio, "auto", linked.Token);
                     providerAttempted |= wire.ProviderAttempted;
                     var accepted = TranscriptMatches(result.Text);
@@ -281,6 +293,20 @@ public sealed class AiConnectionTestService(
                 if (isVision)
                     wire.SetImages([new AiVisionAuditImage(row.Id,
                         "data:image/png;base64," + Convert.ToBase64String(ConnectionTestMedia.Png))]);
+                if (isAudioUnderstanding)
+                {
+                    var source = ConnectionTestMedia.AudioUnderstandingInput(row.Id, owner);
+                    var audio = new ProbeAudio(
+                        new AiAsrInput("j08-audio-understanding-sample.ogg", "ogg",
+                            source.Bytes, source.Sha256),
+                        new AiAsrInput("j08-audio-understanding-sample.ogg", "ogg",
+                            source.Bytes, source.Sha256));
+                    var storedAudio = await StoreProbeAudioAsync(owner, row.Id, audio, linked.Token);
+                    wire.SetAudio([AudioContextInput(owner, row.Id, audio.Source,
+                        storedAudio.Provider, audio.Provider)]);
+                    row.RequestMessagesJson = ProbeAudioSnapshot(storedAudio.Source,
+                        storedAudio.Provider, audio.Provider);
+                }
                 using var client = clients.Create(new AiModelConnection(profile.BaseUrl, profile.Model, key,
                     profile.TimeoutSeconds, isAudioUnderstanding
                         ? AudioUnderstandingTestOutputTokens : ChatTestOutputTokens));
@@ -294,7 +320,7 @@ public sealed class AiConnectionTestService(
                         ? new ChatMessage(ChatRole.User,
                         [
                             new TextContent(AudioUnderstandingQuestion),
-                            new DataContent(ConnectionTestMedia.AudioUnderstanding, "audio/wav")
+                            new DataContent(ConnectionTestMedia.AudioUnderstanding, "audio/ogg")
                         ])
                         : new ChatMessage(ChatRole.User, "Reply with only OK.");
                 string? responseText;
@@ -323,8 +349,8 @@ public sealed class AiConnectionTestService(
                                         type = "input_audio",
                                         input_audio = new
                                         {
-                                            data = MimoAudioFormats.DataUrl("wav", ConnectionTestMedia.AudioUnderstanding),
-                                            format = "wav"
+                                            data = MimoAudioFormats.DataUrl("ogg", ConnectionTestMedia.AudioUnderstanding),
+                                            format = "ogg"
                                         }
                                     }
                                 }
@@ -572,7 +598,11 @@ public sealed class AiConnectionTestService(
 
             var prompt = AiAsrPromptTemplate.Normalize(profile.AsrPrompt).Snapshot("auto").Text;
             var batchName = BatchName(row.Id);
-            var requestBody = BuildBatchRequest(profile.Model, prompt);
+            var preset = presets.Resolve(profile.AsrPresetId);
+            preset.ValidateModel(profile.Model);
+            var audio = await PrepareAsrProbeAudioAsync(preset.Descriptor, ct);
+            var storedAudio = await StoreProbeAudioAsync(row.UserId!.Value, row.Id, audio, ct);
+            var requestBody = BuildBatchRequest(profile.Model, prompt, audio.Provider);
             var line = JsonSerializer.Serialize(new
             {
                 custom_id = "connection-test",
@@ -581,8 +611,10 @@ public sealed class AiConnectionTestService(
                 body = requestBody
             }, Json);
             var bytes = Encoding.UTF8.GetBytes(line + "\n");
-            row.RequestPayloadJson = BuildBatchAuditRequest(row.Id, profile.Model, prompt);
-            row.RequestMessagesJson = BatchAuditMessages(row.Id, prompt);
+            row.RequestPayloadJson = BuildBatchAuditRequest(row.Id, profile.Model, prompt,
+                audio.Provider, storedAudio.Provider.Id);
+            row.RequestMessagesJson = ProbeAudioSnapshot(storedAudio.Source,
+                storedAudio.Provider, audio.Provider);
             SetBatchMetadata(row, BatchMetadata(row, profile, "uploading", false, null, null,
                 null, null, false, 0, retainCredentialSnapshot: true));
             await db.SaveChangesAsync(ct);
@@ -837,7 +869,7 @@ public sealed class AiConnectionTestService(
         return ResultFromRow(row, AiConnectionTestExecutionMode.Batch);
     }
 
-    private static object BuildBatchRequest(string model, string prompt) =>
+    private static object BuildBatchRequest(string model, string prompt, AiAsrInput audio) =>
         new
         {
             model,
@@ -849,7 +881,7 @@ public sealed class AiConnectionTestService(
                     content = new object[]
                     {
                         new { type = "input_audio", input_audio = new
-                        { data = MimoAudioFormats.DataUrl("mp3", ConnectionTestMedia.Audio), format = "mp3" } },
+                        { data = MimoAudioFormats.DataUrl(audio.Format, audio.Bytes), format = audio.Format } },
                         new { type = "text", text = prompt }
                     }
                 }
@@ -858,7 +890,8 @@ public sealed class AiConnectionTestService(
             stream = false
         };
 
-    private static string BuildBatchAuditRequest(Guid logId, string model, string prompt) =>
+    private static string BuildBatchAuditRequest(Guid logId, string model, string prompt,
+        AiAsrInput audio, Guid audioId) =>
         JsonSerializer.Serialize(new
         {
             custom_id = "connection-test",
@@ -867,18 +900,15 @@ public sealed class AiConnectionTestService(
             body = new
             {
                 model,
-                messages = BatchAuditMessageParts(logId, prompt),
+                messages = BatchAuditMessageParts(audio, audioId, prompt),
                 max_completion_tokens = AsrTestOutputTokens,
                 stream = false
             }
         }, Json);
 
-    private static string BatchAuditMessages(Guid logId, string prompt) =>
-        JsonSerializer.Serialize(BatchAuditMessageParts(logId, prompt), Json);
-
     private static string BatchName(Guid logId) => $"pim-connection-test-{logId:N}";
 
-    private static object[] BatchAuditMessageParts(Guid logId, string prompt) =>
+    private static object[] BatchAuditMessageParts(AiAsrInput audio, Guid audioId, string prompt) =>
     [
         new
         {
@@ -890,16 +920,76 @@ public sealed class AiConnectionTestService(
                     type = "input_audio",
                     input_audio = new
                     {
-                        data = $"pim-ai-audio:{logId:N}",
-                        format = "mp3",
-                        sha256 = ConnectionTestMedia.AudioSha256,
-                        bytes = ConnectionTestMedia.Audio.Length
+                        data = $"pim-ai-audio:{audioId:D}",
+                        format = audio.Format,
+                        sha256 = audio.Sha256,
+                        bytes = audio.Bytes.Length
                     }
                 },
                 new { type = "text", text = prompt }
             }
         }
     ];
+
+    private async Task<ProbeAudio> PrepareAsrProbeAudioAsync(AiAsrPresetDto preset, CancellationToken ct)
+    {
+        var source = new AiAsrInput("j08-connection-test-speech.ogg", "ogg",
+            ConnectionTestMedia.SpeechSample, ConnectionTestMedia.SpeechSampleSha256);
+        if (preset.Formats.Contains(source.Format, StringComparer.Ordinal))
+            return new(source, source);
+
+        if (!preset.Formats.Contains("wav", StringComparer.Ordinal))
+            throw new DomainException(40001,
+                "此 ASR 预设不支持 Ogg，也未声明可安全使用的 WAV 音频格式，未发送测试请求");
+
+        var decoded = await AudioMaterials.DecodeConnectionTestOpusToWavAsync(source.Bytes,
+            NoteAudioFormats.MaxOpusSamplesPerChunk, ct);
+        if (decoded.Length > preset.MaxAudioBytes)
+            throw new DomainException(40001,
+                "Ogg 测试样例解码后的 WAV 超出此 ASR 预设的单文件上限，未发送测试请求");
+
+        var provider = new AiAsrInput("j08-connection-test-speech.wav", "wav", decoded, Hash(decoded));
+        return new(source, provider);
+    }
+
+    private async Task<StoredProbeAudio> StoreProbeAudioAsync(Guid owner, Guid logId,
+        ProbeAudio audio, CancellationToken ct)
+    {
+        var provider = AiAsrMaterialService.Describe(logId, audio.Provider);
+        db.AiCallAudio.Add(provider);
+        await db.SaveChangesAsync(ct);
+        if (CallAudioMaterials is not null)
+            await CallAudioMaterials.StoreForOwnerAsync(owner, provider, audio.Provider, ct);
+        return new(audio.Source, provider);
+    }
+
+    private static AiAudioContextInput AudioContextInput(Guid owner, Guid logId, AiAsrInput source,
+        AiCallAudioEntity storedProvider, AiAsrInput provider) =>
+        new(provider.Name, provider.ContentType, source.Sha256, provider.Sha256,
+            provider.Bytes.LongLength, owner, logId, logId, storedProvider.Id,
+            0, 0, 0, 0, 0, "connection-test", provider.Bytes);
+
+    private static string ProbeAudioSnapshot(AiAsrInput source, AiCallAudioEntity storedProvider,
+        AiAsrInput provider) => JsonSerializer.Serialize(new
+        {
+            recordFormat = "connection-test-audio-v1",
+            source = new
+            {
+                name = source.Name,
+                format = source.Format,
+                sha256 = source.Sha256,
+                bytes = source.Bytes.Length
+            },
+            provider = new
+            {
+                audioId = storedProvider.Id,
+                name = provider.Name,
+                format = provider.Format,
+                sha256 = provider.Sha256,
+                bytes = provider.Bytes.Length,
+                data = $"pim-ai-audio:{storedProvider.Id:D}"
+            }
+        }, Json);
 
     private static string BatchMetadata(AiRequestLogEntity row, AiModelProfileEntity? profile,
         string submissionState, bool providerAttempted, string? batchId, string? inputFileId,
@@ -999,6 +1089,16 @@ public sealed class AiConnectionTestService(
         row.OutputChars = row.ResponseText?.Length ?? 0;
         row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
         var wire = AiTextWireCapture.Current;
+        if (wire?.ResponseTooLarge == true)
+        {
+            status = AiConnectionTestStatus.Failed;
+            preview = null;
+            errorCode = "response_too_large";
+            errorMessage = $"服务商响应超过 {wire.ResponseLimitBytes} 字节的单次审计上限；已接收部分状态已记录";
+            row.Status = "failed";
+            row.ErrorCode = errorCode;
+            row.ErrorMessage = errorMessage;
+        }
         if (wire?.ResponseBody is { } responseBody)
         {
             row.ResponseRawJson = SafeJson(ValidJson(responseBody), secret, out var responseRedacted);
@@ -1006,12 +1106,7 @@ public sealed class AiConnectionTestService(
         }
         if (providerAttempted)
             AiRequestBilling.Record(row, AiTextWireCapture.Current?.ResponseBody ?? row.ResponseRawJson);
-        if (row.ResponseRawJson.Length > 512 * 1024)
-            row.ResponseRawJson = JsonSerializer.Serialize(new
-            {
-                truncated = true,
-                note = "connection-test response retained only as preview"
-            }, Json);
+        AiResponseContentAudit.ApplyToLog(row, wire);
         var capturedRequest = wire?.RequestBody;
         if (!string.IsNullOrWhiteSpace(capturedRequest))
         {
@@ -1038,6 +1133,12 @@ public sealed class AiConnectionTestService(
             providerAttempted,
             requestBodyCaptured = !string.IsNullOrWhiteSpace(capturedRequest),
             responseBodyComplete = wire?.ResponseBodyComplete == true,
+            responseLimitBytes = wire?.ResponseLimitBytes,
+            responseTooLarge = wire?.ResponseTooLarge == true,
+            responseStorageFailure = wire?.ResponseStorageFailed == true,
+            responseStorageFailureKind = wire?.ResponseStorageFailureKind,
+            responseContent = AiResponseContentAudit.Reference(wire, row.Id),
+            responseContentRedacted = wire?.ResponseContentRedacted == true,
             method = "saved-model-connection-test",
             responsePreviewChars = preview?.Length ?? 0
         }, Json);
@@ -1213,8 +1314,8 @@ public sealed class AiConnectionTestService(
     {
         AiModelCapability.Text => "text-minimal",
         AiModelCapability.Vision => "vision-32x32-png",
-        AiModelCapability.Transcription => "asr-speech-mp3",
-        AiModelCapability.AudioUnderstanding => "audio-understanding-wav-3s",
+        AiModelCapability.Transcription => "asr-speech-adaptive",
+        AiModelCapability.AudioUnderstanding => "audio-understanding-ogg",
         _ => "unknown"
     };
 
@@ -1241,7 +1342,7 @@ public sealed class AiConnectionTestService(
                     {
                         model = "saved-model",
                         audio = "pim-connection-test-audio",
-                        format = "mp3",
+                        format = "ogg",
                         prompt = "saved-ASR-prompt",
                         maxCompletionTokens = AsrTestOutputTokens
                     }
@@ -1269,10 +1370,10 @@ public sealed class AiConnectionTestService(
             new
             {
                 kind = "connection-test-audio",
-                name = "connection-test.mp3",
-                format = "mp3",
-                sha256 = ConnectionTestMedia.AudioSha256,
-                bytes = ConnectionTestMedia.Audio.Length
+                name = "j08-connection-test-speech.ogg",
+                format = "ogg",
+                sha256 = ConnectionTestMedia.SpeechSampleSha256,
+                bytes = ConnectionTestMedia.SpeechSample.Length
             }
         }, Json),
         AiModelCapability.AudioUnderstanding => JsonSerializer.Serialize(new[]
@@ -1284,7 +1385,7 @@ public sealed class AiConnectionTestService(
                 {
                     new { type = "text", text = AudioUnderstandingQuestion },
                     new { type = "input_audio", input_audio = new
-                    { data = "pim-connection-test-audio", format = "wav" } }
+                    { data = "pim-connection-test-audio", format = "ogg" } }
                 }
             }
         }, Json),
@@ -1394,31 +1495,35 @@ public sealed class AiConnectionTestService(
 
     private static DomainException Invalid(string message) => new(40001, message);
 
+    private sealed record ProbeAudio(AiAsrInput Source, AiAsrInput Provider);
+
+    private sealed record StoredProbeAudio(AiAsrInput Source, AiCallAudioEntity Provider);
+
     internal static class ConnectionTestMedia
     {
         // 32x32 opaque red PNG; a synthetic fixture, never user material.
         internal static readonly byte[] Png = Convert.FromBase64String(
             "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42mO4o6FBU8QwasGoBaMWjFowasGoBaMWjFowasGoBaMWDBULAIahsD0l4r5QAAAAAElFTkSuQmCC");
-        // 1.3s synthetic English speech ("Connection test.") generated once with FFmpeg's
-        // libflite source; the expected words let a 2xx response with empty/unrelated text fail.
-        internal static readonly byte[] Audio = Convert.FromBase64String(
-            "SUQzBAAAAAAAIlRTU0UAAAAOAAADTGF2ZjYyLjMuMTAwAAAAAAAAAAAAAAD/4zjAAAAAAAAAAAAASW5mbwAAAA8AAAAVAAAMqAAcHBwcJycnJyczMzMzMz4+Pj4+SUlJSVVVVVVVYGBgYGBsbGxsbHd3d3eCgoKCgo6Ojo6OmZmZmZmkpKSksLCwsLC7u7u7u8fHx8fH0tLS0t3d3d3d6enp6en09PT09P////8AAAAATGF2YzYyLjExAAAAAAAAAAAAAAAAJARRAAAAAAAADKilnanpAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/4yjEABaowjhcYYZkCWFEwAvXr17QCAo6dK4jvLFixYsuvXnZPaCI8YTJ3d3aIgiv2GAABxQYlC59+EQ/KYJ5PbvlBPLn/63zgObJ/5PBCoMVg/n4nPwx/6z59RwPoynBDuEGUDHggoMKqViDJgBpkjZM5RI7Dm2+yijgtnEHkfnhRUcfBtRduZRw9S62C5v/4yjEKBnhBkQCelBk1u9RcPX3QoOW87Ab6T2+j6Mn9qlh/O1vQXfZaLzhfFcmWvQBTlLVJvL0KmRj4qNCrkuRcwXWcIlnVWosYt3xaotVAAAQZewRgoIld3APz1dE+bm4pOv1516tp7BLlP5/P9e/Nfft+X//35O955f+T8GUifl5i/9Hrt9adK7N5NtGvQn/4yjEQxS7jlg2SES8vNrgqHGF0E7qnU6cT9MhNQiTABebU0xkDQECJnBgH/jQHPLuxL1IEUahA75wbsoY3m+/v5zfHe6dGHq+v2/9H8SnvL6W/0Zvftf0/b1/+p7ki1Kna2v01aKspTo3q25BY9SR8VB1YqfWAx4+CAQurT2pkQWWrXZbqAAO74tn4MI4eJv/4yjEcxjDokw0egokZWvRW/flvUR9a9H+z/6v//td/Zo+GMNZx2B2mvkiFiq02m0Wm2Wq1Wu2ubO7Lebj8aQJR+TMsaGlzj3P8zh5Ow0Sdl7cTnQtoV8cXQFiTgt51kkivzQRj8uCo0HsICPBsJSeIRiEo5HkdWROq4ERRv1UpUgIUcbUpowkiEMpfH8yw5b/4yjEkwvINoG/QhAAzrj7zDjqxrZyXEGfsU6EszSJiXS7yBXLbtQLttmv1BW+4Gt/jhRSGm69TiKV8O0+E4jDugZcNQKd48v/mHH370pp5EwzoY0LK6Zl95V4u4GmlwZJIDZe7pD2KaXWqUp/73373/8TTLaE233itNw4skXDjM6h1iOlqR5TEOzBAT8mX17/4yjE5jlzwrZZj3gAvc7/I6uyCItVjsoHDr3W841FHYbdKDLsv5Jo27LXn6dq+8TlR+HezdFRx+TNKa899+A4rKotYpb9bvj6g6qul+Wymok326bgq8o6at6iGEERRaBKHuJAVPRzyPgUgt6d0iOpOmVnS/qtri+EZavhUS1gsVaupNMs5pFkEZotDiaXNYv/4yjEgygrVqwB2EAAMgaMSBFbGC4462QfSXNRNcmqPCVlwiY0Qlq+6ailoAIDREACkw03K9OA7h3u389pQ4QYBB0fHwpWEcouxkND17t4dQmhLGBWTKSeRxG+LmTsb7CL4TM4hcJEgSknydLmMyRKFuLiYRwivnnRUrqRSQbj1JSdKZfuUHR/ExSUictMear/4yjEZS7UDrYseg0YLOWLHHioqDYwkRhoNw/MBXR6puMlJREVGTTh50iEl5ffieJ+Y9+9/u+YmFSpIIq3hJZeZvpq65tW+a7m/eaauo6u4qTLBE3rl4T614S6Bbss0LOMJZrVgAABoD8AcWKBBypLn807ruaGnA1S3jGYUFJI7E8KjWuEEaNWVyViUNcAcjr/4yjELCWTzr41T0ABVarWVhZUUXKNum6MylBcLXExa81xdCxwsq6jBZrZVpmv/iVX+dVr+edVWmGhyDY5iha4uNfqGa/X2b/9deWaV///+G4Zv4b/1qGba1Wvbv/Xba/X+G//+ob4FjlFVVVFRVQoKSoTeBR3AVVT9071p62//MQTaRJz//wFp+72//3pnyb/4yjEGCJTuqgBhlgBVlYeR9aia///vfT30+DVF0tc3///PrJnyYqbjoOPNYuuWUVmn///4BAJhw+bvZVmhIJgIIAJk21KaoamD/////HWuwdZvde+GPs1JxOXeP5MIg2F6Gj//////7//hjD7733yiUXNJSSgHhaRx7P6hYMV/5uBu12TKXbH1n8q2yB99Az/4yjEER48AsDLwTgBzvMZKf/////+n2p63rf/8xv26vbdlY09ENNUmeWOGRoNxEOGoyD8VkwcEhaJcfHwfnE43MLIIg1F7muOx80gxYkaNyxQaiWLDCYPBqKCxQipzDLqcqCcslzV0ONLmnOYcYehpcC7g/b/+IOW762dEtHNb0KgsENpO7YvqlC9iH047gr/4yjEGxuZusjKYEbqDED4cEUtkgnn44IuOzM7ffs2/P3/gSAZzet4KWkBL4O7ICEkR3cOLMgRJEAEjBUMC/dq/j+OChE3PiIKLDqDqzq5Iq/brbqqg1YKblKPJfJLU8TVzSRCtaqLwAEHc7DtXmAeV7RVYpQ1TNJGc4LtUwZtPH7c9UqppHorp/Bexf/WCyv/4yjELxzRmspfTxgA7dt2tb+Nsx6r0suMGVYxw5/6qv6l7M2wYCAssdTniJ46HYlOljySXgrnSx4Sg1EXLA0/XEIaxKeBUFXYiPfGnfjzv4iV7eyuSaX3pTD44BGhfeVrmFqWU7voD+KZlv8+YfqMRCcXIICA7D2IIIKyEKSJoVIH1YqyyF1YfIMw+3mhxFH/4yjEPixDuqABmJgBUpJAQjEpk6K0FaDsImOv63/TWyBbTQK5cPF8yMDIZcXOM32v2zEiZfIoVEj6lrQjmk2TpHF1JVFM3N//+mgovzcwWospGxMFwuIE+Zl80Jw0JN1kUMrf/+ZksTZPmKajI8p6DqZApkOKxec0ZqZmy3nljef//qH+d3jjALEL3N2dM+v/4yjEEB1h4sgB2EAAGXNbrtn3ha++vN5Ku/zd8WM6uqamnnReac+zjVkEv+8YDdPrErffj6n6R6/afjWh/1KhwUpUlHAQJFqJoWWaWqMsjFkUuc85YzScjwxaHHoEDVCU1AQWtCTvVzuzLd1oVSgKP9SFwgAcj9YBdwpAmKWf/1RSS5K9jS2qxih3/qhUS5H/4yjEHRwTAs20SMTMpE2FTMpdcBE+cYyFDwMKczcNKh/AqwlwzPS2Zrm3RpNC72DAUxtH0Qxj5grOhUt9U+R/Xzf7Gf0N6lL6sWuDOUkyiZRr5RjaPWp0CAMVcXjbgtpVKdlkdbcIUf5yZ1VAGXsTdKkWEulGyjcJpZVI0KGGeo5PP0pZHyvMl4dJWOlPOxT/4yjELxzKArpZSRgAKEK0ssfNeUqRsyw/lzI5ciQ8s+Vih6ktgOyp6BEDgUiNxgbFg3YK/9TRVYoLonr07qp4eKoNRC9RkQAY5YCZJUeBHNcqAZwaERiUYcCIjadOzT8m7vRI4sPC2qo01CzAIYmnyed3M6ZPFVq8vpNy4WzFrBbv//y/H6mBjGigmJFzPsv/4yjEPiy7epW5jHgAdGfbx8Y1/+WwgCMOhjVRkTkgSr6t7WtChW+cfWP/+uT0RjJnafUyw2qZYvFaqvXuYuK6hf/////zXZ0+uIrin2xCnScN48LbgwYsK0sWDMxVRX//////8gcBWEvTquWNY1OyP2OR4cb05tMUb1x/8/Oa1bVbK+AAGh1sbDhKgTSJUyn/4yjEDhHwUmwXyRgA1YNyYcqPBUaIg6HSQsik9trlt8KuQsk2CxoOuCtyNFv03//1akYa3s5iU0LTsuv6KEwlW4c0RbFqsW2wAqrFYIhSwZGR9iU9FEqPCSgIKeZnmkdgqGqnnjomDvwaqiUFXVP8tK79Q//+DQcwaiWS5bLflXf5Ys8O2+JRh7/rOyv53ln/4yjESRIwckAUYYwgTEFNRVVVVUxBTUUzLjEwMSAoYmV0YSAzKVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVX/4yjEfAAAA0gAAAAAVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVU=");
-        internal static readonly string AudioSha256 =
-            Convert.ToHexString(SHA256.HashData(Audio)).ToLowerInvariant();
+        internal static readonly byte[] SpeechSample = ReadResource(
+            "Pim.Infrastructure.Ai.Resources.j08-connection-test-speech.ogg");
+        internal static readonly string SpeechSampleSha256 =
+            Convert.ToHexString(SHA256.HashData(SpeechSample)).ToLowerInvariant();
         internal static readonly byte[] AudioUnderstanding = ReadAudioUnderstanding();
         internal static readonly string AudioUnderstandingSha256 =
             Convert.ToHexString(SHA256.HashData(AudioUnderstanding)).ToLowerInvariant();
 
         internal static AiAudioContextInput AudioUnderstandingInput(Guid requestId, Guid ownerId) => new(
-            "connection-test-audio-understanding.wav", "audio/wav", AudioUnderstandingSha256,
+            "j08-audio-understanding-sample.ogg", "audio/ogg", AudioUnderstandingSha256,
             AudioUnderstandingSha256, AudioUnderstanding.LongLength, ownerId, requestId, requestId,
             requestId, 0, 0, 0, 0, 0, "connection-test", AudioUnderstanding);
 
         private static byte[] ReadAudioUnderstanding()
+            => ReadResource("Pim.Infrastructure.Ai.Resources.j08-audio-understanding-sample.ogg");
+
+        private static byte[] ReadResource(string name)
         {
-            using var stream = typeof(AiConnectionTestService).Assembly.GetManifestResourceStream(
-                "Pim.Infrastructure.Ai.Resources.j08-audio-understanding-sample.wav")
-                ?? throw new InvalidOperationException("J08 audio-understanding sample resource is missing");
+            using var stream = typeof(AiConnectionTestService).Assembly.GetManifestResourceStream(name)
+                ?? throw new InvalidOperationException($"J08 sample resource is missing: {name}");
             using var buffer = new MemoryStream();
             stream.CopyTo(buffer);
             return buffer.ToArray();

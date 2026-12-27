@@ -37,7 +37,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <EmbeddedResource Include="Ai/Resources/j08-audio-understanding-sample.wav" />
+    <EmbeddedResource Include="Ai/Resources/j08-audio-understanding-sample.ogg" />
+    <EmbeddedResource Include="Ai/Resources/j08-connection-test-speech.ogg" />
   </ItemGroup>
 
 </Project>

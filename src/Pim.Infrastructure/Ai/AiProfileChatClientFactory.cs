@@ -5,6 +5,7 @@ using System.ClientModel;
 using System.ClientModel.Primitives;
 using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json.Nodes;
 using Pim.Core.Ai;
 
@@ -43,6 +44,13 @@ public sealed class AiTextWireCapture : IDisposable
     public string? ResponseBody { get; private set; }
     public bool ResponseBodyComplete { get; private set; }
     public bool ResponseTooLarge { get; private set; }
+    public AiStoredResponseContent? StoredResponseContent { get; private set; }
+    public bool ResponseContentRedacted { get; private set; }
+    public bool ResponseStorageFailed { get; private set; }
+    public string? ResponseStorageFailureKind { get; private set; }
+    public long ResponseLimitBytes => CanStoreResponse
+        ? AiTextResponseLimitHandler.HardMaxBytes
+        : AiTextResponseLimitHandler.MaxBytes;
     public bool RequestRejected { get; private set; }
     public bool ProviderAttempted { get; private set; }
     // A durable worker commits its send marker and starts HTTP dispatch under one owner lease.
@@ -50,8 +58,11 @@ public sealed class AiTextWireCapture : IDisposable
     internal Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
         BeforeProviderDispatch { private get; init; }
     private IReadOnlyList<AiVisionAuditImage>? _images;
-    private readonly IReadOnlyList<AiAudioContextInput>? _audio;
+    private IReadOnlyList<AiAudioContextInput>? _audio;
     private Func<byte[], string>? _requestAudit;
+    private Func<Stream, CancellationToken, Task<AiStoredResponseContent>>? _storeResponse;
+    private string? _responseCredential;
+    private IReadOnlyList<AiResponseRedactionRule> _responseRedactions = [];
     private long _requestLimitBytes = 8 * 1024 * 1024;
     public long MaxRequestBytes => _requestAudit is not null ? _requestLimitBytes
         : _audio is not null ? 16 * 1024 * 1024
@@ -62,6 +73,46 @@ public sealed class AiTextWireCapture : IDisposable
             beforeProviderDispatch = null)
     { _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch; Slot.Value = this; }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
+    public void SetAudio(IReadOnlyList<AiAudioContextInput> audio) => _audio = audio;
+    internal void SetResponseContentStore(string? credential,
+        IReadOnlyList<AiResponseRedactionRule> redactions,
+        Func<Stream, CancellationToken, Task<AiStoredResponseContent>> store)
+    {
+        _responseCredential = credential;
+        _responseRedactions = redactions;
+        _storeResponse = store;
+    }
+    internal string? ResponseCredential => _responseCredential;
+    internal IReadOnlyList<AiResponseRedactionRule> ResponseRedactions => _responseRedactions;
+    internal bool CanStoreResponse => _storeResponse is not null;
+    internal void MarkResponseStorageFailed(Exception error)
+    {
+        ResponseStorageFailed = true;
+        ResponseStorageFailureKind = error.GetType().Name;
+    }
+    internal void MarkResponseBodyComplete(bool complete) => ResponseBodyComplete = complete;
+    internal async Task PersistResponseAsync(string path, bool complete, bool redacted)
+    {
+        ResponseBodyComplete = complete;
+        if (_storeResponse is null)
+        {
+            ResponseStorageFailed = true;
+            ResponseStorageFailureKind = "store_unavailable";
+            return;
+        }
+
+        try
+        {
+            await using var stream = File.OpenRead(path);
+            StoredResponseContent = await _storeResponse(stream, CancellationToken.None);
+            ResponseContentRedacted = redacted;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            ResponseStorageFailed = true;
+            ResponseStorageFailureKind = error.GetType().Name;
+        }
+    }
     internal void SetBeforeFirstSend(Func<Task> beforeFirstSend) => BeforeFirstSend = beforeFirstSend;
     public void SetAsrAudit(Func<byte[], string> audit, long maxRequestBytes = 8L * 1024 * 1024)
     {
@@ -91,7 +142,8 @@ public sealed class AiTextWireCapture : IDisposable
                 var data = input?["data"]?.GetValue<string>();
                 var expected = Convert.ToBase64String(_audio[index].Bytes);
                 if (data != expected && data != $"data:{_audio[index].ContentType};base64,{expected}") RejectAudio();
-                if (input?["format"] is JsonNode format && format.GetValue<string>() != "wav") RejectAudio();
+                if (input?["format"] is JsonNode format &&
+                    format.GetValue<string>() != _audio[index].AudioFormat) RejectAudio();
                 input!["data"] = $"pim-ai-audio:{index + 1:D5}";
             }
             RequestBody = audioBody.ToJsonString();
@@ -157,6 +209,11 @@ public sealed class AiTextWireCapture : IDisposable
     public void TooLarge() => ResponseTooLarge = true;
     public void Dispose() => Slot.Value = _previous;
 }
+
+public sealed record AiStoredResponseContent(string Key, string Sha256, long SizeBytes);
+
+internal sealed record AiResponseRedactionRule(string Value, string Replacement,
+    bool AppliesToTranscript = true, bool ExactMatchOnly = false);
 
 /// <summary>Only binds saved settings to the official SDK; protocol/JSON parsing remain in the SDK.</summary>
 public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiProfileChatClientFactory
@@ -252,6 +309,7 @@ public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiPro
 public sealed class AiTextResponseLimitHandler : DelegatingHandler
 {
     public const int MaxBytes = 4 * 1024 * 1024;
+    public const long HardMaxBytes = 64L * 1024 * 1024;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var capture = AiTextWireCapture.Current;
@@ -269,8 +327,7 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
         try
         {
             var original = response.Content;
-            var bytes = await ReadResponseAsync(original, MaxBytes, capture, ct);
-            var replacement = new ByteArrayContent(bytes);
+            var replacement = await ReadResponseAsync(original, capture, ct);
             foreach (var header in original.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             response.Content = replacement; original.Dispose(); return response;
         }
@@ -291,42 +348,319 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
         return memory.ToArray();
     }
 
-    private static async Task<byte[]> ReadResponseAsync(HttpContent content, long max,
+    private static async Task<HttpContent> ReadResponseAsync(HttpContent content,
         AiTextWireCapture? capture, CancellationToken ct)
     {
         await using var stream = await content.ReadAsStreamAsync(ct);
         using var memory = new MemoryStream();
         var buffer = new byte[64 * 1024];
+        var maySpill = capture?.CanStoreResponse == true;
+        var max = maySpill ? HardMaxBytes : MaxBytes;
+        string? path = null;
+        FileStream? file = null;
+        long length = 0;
+        var contentTransferred = false;
         try
         {
             while (true)
             {
-                var remaining = max - memory.Length;
+                var remaining = max - length;
                 var readLimit = (int)Math.Min(buffer.Length, remaining + 1);
                 var read = await stream.ReadAsync(buffer.AsMemory(0, readLimit), ct);
                 if (read == 0)
                 {
-                    var complete = memory.ToArray();
-                    capture?.Response(complete, complete: true);
-                    return complete;
+                    if (file is null)
+                    {
+                        var complete = memory.ToArray();
+                        capture?.Response(complete, complete: true);
+                        contentTransferred = true;
+                        return new ByteArrayContent(complete);
+                    }
+
+                    try
+                    {
+                        await file.FlushAsync(ct);
+                        file.Flush(flushToDisk: true);
+                    }
+                    catch (Exception error) when (error is not OperationCanceledException)
+                    {
+                        capture?.MarkResponseStorageFailed(error);
+                        throw;
+                    }
+                    await PersistLargeResponseAsync(path!, capture!, complete: true);
+                    var replacement = new FileBackedResponseContent(path!, length);
+                    contentTransferred = true;
+                    return replacement;
                 }
 
                 if (read > remaining)
                 {
-                    if (remaining > 0) memory.Write(buffer, 0, (int)remaining);
-                    var partial = memory.ToArray();
-                    capture?.Response(partial, complete: false);
+                    if (remaining > 0)
+                    {
+                        (path, file) = await WriteResponseBytesAsync(buffer.AsMemory(0, (int)remaining),
+                            memory, path, file, maySpill, capture, ct);
+                        length += remaining;
+                    }
                     capture?.TooLarge();
                     throw new InvalidDataException("AI响应超过大小上限");
                 }
 
-                memory.Write(buffer, 0, read);
+                (path, file) = await WriteResponseBytesAsync(buffer.AsMemory(0, read), memory, path,
+                    file, maySpill, capture, ct);
+                length += read;
             }
         }
-        catch (Exception error) when (error is OperationCanceledException or IOException)
+        catch (Exception error) when (error is OperationCanceledException or IOException or UnauthorizedAccessException ||
+                                      capture?.ResponseStorageFailed == true)
         {
-            capture?.Response(memory.ToArray(), complete: false);
+            if (error is InvalidDataException) capture?.TooLarge();
+            if (file is null || capture?.ResponseStorageFailed == true)
+                capture?.Response(memory.ToArray(), complete: false);
+            else
+            {
+                try
+                {
+                    await file.FlushAsync(CancellationToken.None);
+                    file.Flush(flushToDisk: true);
+                    await PersistLargeResponseAsync(path!, capture!, complete: false);
+                    if (capture?.ResponseStorageFailed == true)
+                        capture.Response(memory.ToArray(), complete: false);
+                }
+                catch (Exception storageError) when (storageError is not OperationCanceledException)
+                {
+                    capture?.MarkResponseStorageFailed(storageError);
+                    capture?.Response(memory.ToArray(), complete: false);
+                }
+                finally
+                {
+                    try { await file.DisposeAsync(); }
+                    catch (Exception storageError) when (storageError is not OperationCanceledException)
+                    {
+                        capture?.MarkResponseStorageFailed(storageError);
+                    }
+                    file = null;
+                }
+            }
             throw;
+        }
+        finally
+        {
+            if (file is not null) await file.DisposeAsync();
+            if (!contentTransferred && path is not null && File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    private static async Task<(string? Path, FileStream? File)> WriteResponseBytesAsync(
+        ReadOnlyMemory<byte> bytes, MemoryStream memory, string? path, FileStream? file,
+        bool maySpill, AiTextWireCapture? capture, CancellationToken ct)
+    {
+        if (file is null && memory.Length + bytes.Length <= MaxBytes)
+        {
+            await memory.WriteAsync(bytes, ct);
+            return (path, file);
+        }
+
+        if (!maySpill)
+            throw new InvalidDataException("AI响应超过内存捕获上限，受控内容存储不可用");
+
+        try
+        {
+            if (file is null)
+            {
+                path = Path.Combine(Path.GetTempPath(), "pim-ai-response-" + Guid.NewGuid().ToString("N") + ".tmp");
+                file = CreatePrivateTemporaryFile(path, FileShare.Read | FileShare.Delete,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
+                memory.Position = 0;
+                await memory.CopyToAsync(file, ct);
+            }
+
+            await file.WriteAsync(bytes, ct);
+            return (path, file);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            capture?.MarkResponseStorageFailed(error);
+            throw;
+        }
+    }
+
+    private static async Task PersistLargeResponseAsync(string path, AiTextWireCapture capture, bool complete)
+    {
+        capture.MarkResponseBodyComplete(complete);
+        string? redactedPath = null;
+        try
+        {
+            var redacted = await RedactResponseToFileAsync(path, capture.ResponseCredential,
+                capture.ResponseRedactions);
+            redactedPath = redacted.Path;
+            await capture.PersistResponseAsync(redacted.Path, complete, redacted.Redacted);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            capture.MarkResponseStorageFailed(error);
+        }
+        finally
+        {
+            if (redactedPath is not null && File.Exists(redactedPath)) File.Delete(redactedPath);
+        }
+    }
+
+    private static async Task<(string Path, bool Redacted)> RedactResponseToFileAsync(
+        string sourcePath, string? credential, IReadOnlyList<AiResponseRedactionRule> responseRedactions)
+    {
+        var destinationPath = Path.Combine(Path.GetTempPath(),
+            "pim-ai-response-safe-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            try
+            {
+                await using var jsonSource = File.OpenRead(sourcePath);
+                using var document = await System.Text.Json.JsonDocument.ParseAsync(jsonSource,
+                    cancellationToken: CancellationToken.None);
+                await using var jsonDestination = CreatePrivateTemporaryFile(destinationPath, FileShare.None,
+                    FileOptions.Asynchronous | FileOptions.SequentialScan);
+                var redacted = AiResponseContentAudit.WriteSanitizedJson(document, jsonDestination,
+                    credential, responseRedactions);
+                await jsonDestination.FlushAsync(CancellationToken.None);
+                return (destinationPath, redacted);
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // Provider error bodies can be plain text. The byte pass below still masks
+                // credentials and URL/query material when no JSON structure is available.
+                if (File.Exists(destinationPath)) File.Delete(destinationPath);
+            }
+
+            var patterns = BuildResponseRedactionPatterns(credential, responseRedactions);
+
+            await using var source = File.OpenRead(sourcePath);
+            await using var destination = CreatePrivateTemporaryFile(destinationPath, FileShare.None,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (patterns.Length == 0)
+            {
+                await source.CopyToAsync(destination, CancellationToken.None);
+                return (destinationPath, false);
+            }
+
+            var maxPatternLength = patterns.Max(pattern => pattern.Value.Length);
+            var patternsByFirstByte = patterns.GroupBy(pattern => pattern.Value[0])
+                .ToDictionary(group => group.Key, group => group.ToArray());
+            var input = new byte[64 * 1024];
+            var carry = Array.Empty<byte>();
+            var redacted = false;
+            while (true)
+            {
+                var read = await source.ReadAsync(input, CancellationToken.None);
+                var combined = new byte[carry.Length + read];
+                carry.CopyTo(combined, 0);
+                input.AsSpan(0, read).CopyTo(combined.AsSpan(carry.Length));
+                var endOfFile = read == 0;
+                var safeLength = endOfFile
+                    ? combined.Length
+                    : Math.Max(0, combined.Length - maxPatternLength + 1);
+                using var output = new MemoryStream(safeLength);
+                var index = 0;
+                while (index < safeLength)
+                {
+                    ByteResponseRedaction? pattern = null;
+                    if (patternsByFirstByte.TryGetValue(combined[index], out var candidates))
+                        pattern = candidates.FirstOrDefault(candidate =>
+                            index + candidate.Value.Length <= combined.Length &&
+                            combined.AsSpan(index, candidate.Value.Length).SequenceEqual(candidate.Value));
+                    if (pattern is null)
+                    {
+                        output.WriteByte(combined[index++]);
+                        continue;
+                    }
+
+                    output.Write(pattern.Replacement);
+                    index += pattern.Value.Length;
+                    redacted = true;
+                }
+                await destination.WriteAsync(output.ToArray(), CancellationToken.None);
+                carry = combined.AsSpan(index).ToArray();
+                if (endOfFile) break;
+            }
+            return (destinationPath, redacted);
+        }
+        catch
+        {
+            if (File.Exists(destinationPath)) File.Delete(destinationPath);
+            throw;
+        }
+    }
+
+    private static ByteResponseRedaction[] BuildResponseRedactionPatterns(string? credential,
+        IReadOnlyList<AiResponseRedactionRule> responseRedactions)
+    {
+        var patterns = new List<ByteResponseRedaction>();
+        if (!string.IsNullOrEmpty(credential))
+        {
+            var replacement = Encoding.UTF8.GetBytes("[REDACTED_CREDENTIAL]");
+            patterns.Add(new(Encoding.UTF8.GetBytes(credential), replacement));
+            patterns.Add(new(Encoding.UTF8.GetBytes(
+                System.Text.Json.JsonEncodedText.Encode(credential).ToString()), replacement));
+        }
+
+        foreach (var redaction in responseRedactions)
+            if (redaction.Value.Length > 0)
+                patterns.Add(new(Encoding.UTF8.GetBytes(redaction.Value),
+                    Encoding.UTF8.GetBytes(redaction.Replacement)));
+
+        if (patterns.Any(pattern => pattern.Value.Length > 4096))
+            throw new InvalidDataException("response_redaction_pattern_too_large");
+
+        return patterns.Where(pattern => pattern.Value.Length > 0)
+            .OrderByDescending(pattern => pattern.Value.Length)
+            .ToArray();
+    }
+
+    private sealed record ByteResponseRedaction(byte[] Value, byte[] Replacement);
+
+    private static FileStream CreatePrivateTemporaryFile(string path, FileShare share, FileOptions options)
+    {
+        var settings = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = share,
+            BufferSize = 64 * 1024,
+            Options = options
+        };
+        if (!OperatingSystem.IsWindows())
+            settings.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(path, settings);
+    }
+
+    private sealed class FileBackedResponseContent(string path, long length) : HttpContent
+    {
+        private FileStream? _stream = new(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete);
+        protected override bool TryComputeLength(out long computedLength)
+        {
+            computedLength = length;
+            return true;
+        }
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) =>
+            (_stream ?? throw new ObjectDisposedException(nameof(FileBackedResponseContent)))
+                .CopyToAsync(stream);
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context,
+            CancellationToken cancellationToken) =>
+            (_stream ?? throw new ObjectDisposedException(nameof(FileBackedResponseContent)))
+                .CopyToAsync(stream, cancellationToken);
+        protected override Task<Stream> CreateContentReadStreamAsync() =>
+            Task.FromResult<Stream>(_stream ?? throw new ObjectDisposedException(nameof(FileBackedResponseContent)));
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) =>
+            CreateContentReadStreamAsync();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _stream?.Dispose();
+                _stream = null;
+                if (File.Exists(path)) File.Delete(path);
+            }
+            base.Dispose(disposing);
         }
     }
 }

@@ -1,12 +1,15 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
+using Pim.Core.Notifications;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notifications;
 using Pim.UnitTests.Harness.RealDb;
 using Xunit;
 
@@ -472,6 +475,56 @@ public sealed class AiUsageLimitTests
         var row = Assert.Single(rows);
         Assert.Equal(AiUsageLimitLevels.Warning, row.Level);
         Assert.Contains("tokens", row.MetricsJson);
+    }
+
+    [Fact]
+    public async Task ReminderNotificationJob_EnqueuesOneEventForEachActiveAdminAndRetriesMissingRecipients()
+    {
+        await using var db = Db();
+        var admin = new UserEntity
+        {
+            Id = Guid.NewGuid(), Username = "admin-one", Role = "admin", IsActive = true
+        };
+        var inactiveAdmin = new UserEntity
+        {
+            Id = Guid.NewGuid(), Username = "admin-disabled", Role = "admin", IsActive = false
+        };
+        var ordinary = new UserEntity
+        {
+            Id = Guid.NewGuid(), Username = "ordinary", Role = "user", IsActive = true
+        };
+        var connectionId = Guid.NewGuid();
+        var reminderId = Guid.NewGuid();
+        db.Users.AddRange(admin, inactiveAdmin, ordinary);
+        db.AiProviderConnections.Add(new AiProviderConnectionEntity
+        {
+            Id = connectionId, Name = "主模型连接", NormalizedName = "主模型连接"
+        });
+        db.AiUsageReminderEvents.Add(new AiUsageReminderEventEntity
+        {
+            Id = reminderId, ConnectionId = connectionId, Period = AiUsageLimitPeriods.Month,
+            CycleKey = "2026-11", Level = AiUsageLimitLevels.Warning, CreatedAt = Now
+        });
+        await db.SaveChangesAsync();
+
+        var clock = new FixedTimeProvider(Now);
+        var writer = new NotificationEventWriter(db, clock,
+            NullLogger<NotificationEventWriter>.Instance);
+        var job = new AiUsageReminderJob(db, Service(db, new AdminUser(), clock), writer,
+            NullLogger<AiUsageReminderJob>.Instance, clock);
+
+        await job.RunAsync(default);
+        await job.RunAsync(default);
+
+        var notification = Assert.Single(await db.NotificationEvents.AsNoTracking().ToListAsync());
+        Assert.Equal(admin.Id, notification.UserId);
+        Assert.Equal(NotificationEventTypes.AiUsageLimitReminder, notification.EventType);
+        Assert.Equal(NotificationCategoryKeys.AiUsageLimitReminder, notification.CategoryKey);
+        Assert.Equal(reminderId, notification.SourceObjectId);
+        Assert.Contains("2026-11", notification.DetailUrl);
+        Assert.Contains(reminderId.ToString("D"), notification.DetailUrl);
+        Assert.DoesNotContain("Token", notification.Body, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CNY", notification.Body, StringComparison.OrdinalIgnoreCase);
     }
 
     [SkippableFact]
