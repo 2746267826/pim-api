@@ -888,7 +888,6 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         private int _providerDurationCount;
         private double _batchWaitTotal;
         private int _batchWaitCount;
-        private int _unknownTokenUsageCount;
 
         public int RequestCount { get; private set; }
         public int SuccessCount { get; private set; }
@@ -933,7 +932,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
                 if (log.CompletionTokens is null) UnknownCompletionTokenUsageCount++;
                 if (log.TotalTokens is null) UnknownTotalTokenUsageCount++;
                 if (log.PromptTokens is null || log.CompletionTokens is null || log.TotalTokens is null)
-                    _unknownTokenUsageCount++;
+                    UnknownTokenUsageCount++;
             }
 
             AddCosts(log);
@@ -1002,7 +1001,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             var costs = CostTotals();
             return new AiUsageGroupDto(
                 key, RequestCount, SuccessCount, FailureCount, PromptTokens, CompletionTokens, TotalTokens,
-                LegacySingleCost(costs), RunningCount, _unknownTokenUsageCount, KnownCostRequestCount,
+                LegacySingleCost(costs), RunningCount, UnknownTokenUsageCount, KnownCostRequestCount,
                 Average(_providerDurationTotal, _providerDurationCount), providerConnectionId, modelProfileId,
                 PendingCount, ResultUnknownCount, CancelledCount, SubmissionUnknownCount, costs);
         }
@@ -1017,7 +1016,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             return new AiUsageSummaryDto(
                 RequestCount, SuccessCount, FailureCount, PromptTokens, CompletionTokens, TotalTokens,
                 LegacySingleCost(costs), byModule, byPurpose, byModel, byStatus, RunningCount,
-                _unknownTokenUsageCount, KnownCostRequestCount, providerAverage, RequestCount, PendingCount,
+                UnknownTokenUsageCount, KnownCostRequestCount, providerAverage, RequestCount, PendingCount,
                 ResultUnknownCount, CancelledCount, SuccessCount + FailureCount, FailureCount, costs,
                 providerAverage, Average(_batchWaitTotal, _batchWaitCount), NotSubmittedCount,
                 SubmissionUnknownCount, UnknownPromptTokenUsageCount, UnknownCompletionTokenUsageCount,

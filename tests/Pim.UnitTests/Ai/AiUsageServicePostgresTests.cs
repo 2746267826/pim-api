@@ -70,6 +70,7 @@ public sealed class AiUsageServicePostgresTests
         Assert.Equal(2, summary.PendingCount);
         Assert.Equal(1, summary.ResultUnknownCount);
         Assert.Equal(1, summary.CancelledCount);
+        Assert.Equal(4, summary.UnknownTokenUsageCount);
         Assert.Equal(1, summary.NotSubmittedCount);
         Assert.Equal(2, summary.SubmissionUnknownCount);
         Assert.Equal(2, summary.ConfirmedRequestCount);
@@ -87,6 +88,8 @@ public sealed class AiUsageServicePostgresTests
             group.ProviderConnectionId == connectionA && group.RequestCount == 3);
         Assert.Contains(summary.ByConnection!, group =>
             group.ProviderConnectionId == connectionB && group.RequestCount == 1);
+        Assert.Contains(summary.ByConnection!, group =>
+            group.ProviderConnectionId == connectionB && group.UnknownTokenUsageCount == 3);
         Assert.Contains(summary.ByStatus, group => group.GroupKey == "outcome_unknown");
         Assert.Contains(summary.ByStatus, group => group.GroupKey == "submission_unknown");
         Assert.Contains(summary.ByStatus, group => group.GroupKey == "pending");
