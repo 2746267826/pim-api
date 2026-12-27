@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -2019,6 +2020,39 @@ public sealed class NoteAsrTests : IAsyncLifetime
             new NoteAsrSegmentResultRequest(Guid.NewGuid(), _owner, task.Revision, "current")));
         firstSegment = (await Segments(task.TaskId)).Items[0];
         Assert.All(firstSegment.Sentences!, sentence => Assert.Equal(teacherId, sentence.SpeakerId));
+    }
+
+    [Fact]
+    public async Task CompleteBundleKeepsSentenceTimesRecordingRelativeForLaterSegments()
+    {
+        _responseOverride = "0-0.5 | A: 后续录音片中的句子";
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61));
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+
+        using var response = await _client.GetAsync(
+            $"/api/v1/native-notes/versions/{fixture.Request.VersionId}/complete-bundle");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var archiveStream = new MemoryStream(await response.Content.ReadAsByteArrayAsync());
+        using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read);
+
+        var transcriptEntry = archive.GetEntry("results/transcript.json");
+        Assert.NotNull(transcriptEntry);
+        await using var transcriptStream = transcriptEntry!.Open();
+        var transcript = await JsonSerializer.DeserializeAsync<NoteAsrTranscriptExportDto>(transcriptStream, Json);
+        Assert.NotNull(transcript);
+        Assert.Equal(2, transcript!.Segments.Count);
+        var laterSentence = Assert.Single(transcript.Segments[1].Sentences);
+        Assert.Equal(960_000, laterSentence.RecordingStartSamplesEstimate);
+        Assert.Equal(968_000, laterSentence.RecordingEndSamplesEstimate);
+
+        var markdownEntry = archive.GetEntry("results/transcript.md");
+        Assert.NotNull(markdownEntry);
+        await using var markdownStream = markdownEntry!.Open();
+        using var markdownReader = new StreamReader(markdownStream, Encoding.UTF8);
+        var markdown = await markdownReader.ReadToEndAsync();
+        Assert.Contains("≈01:00.000–01:00.500", markdown, StringComparison.Ordinal);
     }
 
     [Fact]

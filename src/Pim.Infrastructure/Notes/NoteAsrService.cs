@@ -1477,9 +1477,9 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var sentences = (segment.Sentences ?? []).Select(sentence =>
                 new NoteAsrTranscriptExportSentenceDto(
                     sentence.Id, sentence.Ordinal,
-                    segment.RecordingOffsetSamples + (long)Math.Round(
+                    (long)Math.Round(
                         sentence.StartSeconds * NoteAsrPlan.SampleRate, MidpointRounding.AwayFromZero),
-                    segment.RecordingOffsetSamples + (long)Math.Round(
+                    (long)Math.Round(
                         sentence.EndSeconds * NoteAsrPlan.SampleRate, MidpointRounding.AwayFromZero),
                     sentence.Text, sentence.ModelSpeaker, sentence.SpeakerId, sentence.SpeakerName,
                     sentence.HasSpeakerOverride ? "manual" : sentence.ModelSpeaker is null ? "unlabeled" : "model",
