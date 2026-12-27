@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Exceptions;
@@ -237,8 +239,9 @@ public sealed class McpClientService
                 ["clientName"] = client.Name,
                 ["tool"] = tool!,
             };
-            if (!string.IsNullOrWhiteSpace(paramsSummary))
-                metadata["params"] = paramsSummary!.Length > 500 ? paramsSummary[..500] : paramsSummary!;
+            var safeParamsSummary = SanitizeParamsSummary(paramsSummary);
+            if (!string.IsNullOrWhiteSpace(safeParamsSummary))
+                metadata["params"] = safeParamsSummary.Length > 500 ? safeParamsSummary[..500] : safeParamsSummary;
             try
             {
                 await _auditLog.RecordAsync(new CreateAuditLogRequest(
@@ -271,6 +274,58 @@ public sealed class McpClientService
             accessToken,
             isWrite));
     }
+
+    private static string? SanitizeParamsSummary(string? paramsSummary)
+    {
+        if (string.IsNullOrWhiteSpace(paramsSummary))
+            return null;
+
+        try
+        {
+            var value = JsonNode.Parse(paramsSummary);
+            return SanitizeAuditValue(string.Empty, value)?.ToJsonString() ?? "null";
+        }
+        catch (JsonException)
+        {
+            return ContainsUrl(paramsSummary)
+                ? "[redacted params summary containing URL]"
+                : paramsSummary;
+        }
+    }
+
+    private static JsonNode? SanitizeAuditValue(string key, JsonNode? value)
+    {
+        if (key.Contains("url", StringComparison.OrdinalIgnoreCase)
+            || key.EndsWith("link", StringComparison.OrdinalIgnoreCase))
+        {
+            return value is null ? null : JsonValue.Create("[redacted URL]");
+        }
+
+        if (value is JsonObject objectValue)
+        {
+            var sanitized = new JsonObject();
+            foreach (var (childKey, childValue) in objectValue)
+                sanitized[childKey] = SanitizeAuditValue(childKey, childValue);
+            return sanitized;
+        }
+
+        if (value is JsonArray arrayValue)
+        {
+            var sanitized = new JsonArray();
+            foreach (var childValue in arrayValue)
+                sanitized.Add(SanitizeAuditValue(key, childValue));
+            return sanitized;
+        }
+
+        if (value is JsonValue scalar && scalar.TryGetValue<string>(out var text) && ContainsUrl(text))
+            return JsonValue.Create("[redacted URL]");
+
+        return value?.DeepClone();
+    }
+
+    private static bool ContainsUrl(string value)
+        => value.Contains("http://", StringComparison.OrdinalIgnoreCase)
+            || value.Contains("https://", StringComparison.OrdinalIgnoreCase);
 
     public McpCatalogDto Catalog() => new(
         McpToolCatalog.ReadTools.ToList(),
