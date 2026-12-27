@@ -58,6 +58,49 @@ public sealed class AiRequestContentPurgerTests
     }
 
     [Fact]
+    public void ClearLog_RetainsOnlyTheBatchControlIdentityNeededForReconciliation()
+    {
+        var row = new AiRequestLogEntity
+        {
+            Status = "incomplete",
+            RequestPayloadJson = "{\"model\":\"private model payload\"}",
+            ResponseRawJson = "{\"error\":\"private provider output\"}",
+            ResponseText = "private provider output",
+            ErrorMessage = "private provider output",
+            MetadataJson = JsonSerializer.Serialize(new
+            {
+                probe = "asr-batch-single-audio",
+                capability = "Transcription",
+                executionMode = "Batch",
+                providerAttempted = true,
+                outcomeKnown = false,
+                submissionState = "unknown",
+                batchName = "pim-connection-test-0123456789abcdef0123456789abcdef",
+                inputFileId = "file-synthetic",
+                batchBaseUrl = "https://batch-api-us.xiaomimimo.com/v1",
+                credentialSecretProtected = "protected-synthetic-secret",
+                requestPayload = "private provider input"
+            })
+        };
+
+        AiRequestContentPurger.ClearLog(row, DateTimeOffset.UtcNow, "owner_requested");
+
+        Assert.Equal("{}", row.RequestPayloadJson);
+        Assert.Equal("{}", row.ResponseRawJson);
+        Assert.Null(row.ResponseText);
+        Assert.Null(row.ErrorMessage);
+        using var metadata = JsonDocument.Parse(row.MetadataJson);
+        var root = metadata.RootElement;
+        Assert.True(root.GetProperty("contentPurged").GetBoolean());
+        Assert.Equal("unknown", root.GetProperty("submissionState").GetString());
+        Assert.Equal("pim-connection-test-0123456789abcdef0123456789abcdef",
+            root.GetProperty("batchName").GetString());
+        Assert.Equal("file-synthetic", root.GetProperty("inputFileId").GetString());
+        Assert.Equal("protected-synthetic-secret", root.GetProperty("credentialSecretProtected").GetString());
+        Assert.False(root.TryGetProperty("requestPayload", out _));
+    }
+
+    [Fact]
     public void ClearJob_RemovesPromptAndAudioIdentityWhileKeepingRequestState()
     {
         var job = new AiAsrJobEntity

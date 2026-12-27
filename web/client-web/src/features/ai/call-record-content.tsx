@@ -19,6 +19,23 @@ const flag = (value: unknown, yes: string, no: string) =>
 const field = (value: unknown) => typeof value === 'string' || typeof value === 'number' ? value : '—'
 
 const roleNames: Record<string, string> = { system: '系统提示', developer: '开发者提示', user: '用户提示', assistant: '助手消息', tool: '工具消息' }
+const batchSubmissionNames: Record<string, string> = {
+  uploading: '上传输入文件', creating: '创建批次', accepted: '已受理', polled: '等待结果',
+  terminal: '已结束', unknown: '创建结果未确认', rejected: '创建被拒绝', not_submitted: '未创建批次',
+}
+
+export function BatchCallControl({ metadataJson }: { metadataJson: string | null | undefined }) {
+  const meta = jsonObject(metadataJson)
+  if (meta.probe !== 'asr-batch-single-audio') return null
+  const submissionState = typeof meta.submissionState === 'string' ? meta.submissionState : ''
+  return <section aria-label="Batch 提交信息" className="space-y-1 rounded-ctl border border-border p-3 text-xs text-text-3">
+    <h3 className="text-sm font-semibold text-text-1">Batch 提交信息</h3>
+    <p>状态：{batchSubmissionNames[submissionState] ?? (submissionState || '未知')}</p>
+    <p className="break-all">批次名称：{field(meta.batchName)} · 输入文件 ID：{field(meta.inputFileId)}</p>
+    {typeof meta.batchId === 'string' && <p className="break-all">服务商批次 ID：{meta.batchId}</p>}
+    {submissionState === 'unknown' && <p>保留这些原提交标识以便在服务商控制台核对。请勿用新请求标识重复提交。</p>}
+  </section>
+}
 
 function readMessages(json: string | null | undefined) {
   if (!json) return null
@@ -77,6 +94,7 @@ export function CallRecordContent({ row, viewer, allowMaterials = true }: {
   const vision = row.purpose === 'ai.vision-call' || meta.recordFormat === 'sdk-vision-v1'
   const running = row.status === 'Running'
   return <>
+    <BatchCallControl metadataJson={row.metadataJson} />
     <p className="break-all text-xs text-text-3">用途：{row.purpose} · 记录格式：{field(meta.recordFormat)}</p>
     <p className="text-xs text-text-3">请求正文捕获：{evidence.request} · 回复完整性：{evidence.response}</p>
     <p className="text-xs text-text-3">尝试发送：{flag(meta.providerAttempted, '是', '否')} · 结束原因：{row.finishReason ?? '—'}</p>

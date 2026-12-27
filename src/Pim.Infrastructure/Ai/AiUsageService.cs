@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Ai;
 using Pim.Core.Common;
@@ -154,7 +155,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             new AiTokenUsage(l.PromptTokens, l.CompletionTokens, l.TotalTokens, l.EstimatedCost, l.Currency),
             l.ErrorCode,
             l.ErrorMessage,
-            l.MetadataJson,
+            PublicMetadataJson(l.MetadataJson),
             l.ClientRequestId,
             l.ModelProfileId,
             l.ModelProfileName,
@@ -164,6 +165,20 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             l.ContentRedacted,
             l.ProviderConnectionId,
             l.InitiatedAt);
+
+    private static string PublicMetadataJson(string metadataJson)
+    {
+        try
+        {
+            if (JsonNode.Parse(metadataJson) is not JsonObject metadata) return metadataJson;
+            metadata.Remove("credentialSecretProtected");
+            return metadata.ToJsonString();
+        }
+        catch (JsonException)
+        {
+            return metadataJson;
+        }
+    }
 
     /// <summary>
     /// Minimal ownership/diagnostic projection. Only the whitelisted diagnostic
@@ -325,7 +340,6 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         Guid? modelProfileId = null,
         string? purpose = null)
     {
-        await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var query = db.AiRequestLogs.AsNoTracking();
         if (from is not null) query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) >= from);
         if (to is not null) query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) < to);

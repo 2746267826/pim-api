@@ -532,6 +532,8 @@ public sealed class AiConnectionTestService(
 
         AiProviderDispatchLease? dispatchLease = null;
         var gateEntered = false;
+        var createDispatchStarted = false;
+        string? uploadedFileId = null;
         var requestKey = row.ClientRequestId!.Value.ToString("N");
         try
         {
@@ -569,6 +571,7 @@ public sealed class AiConnectionTestService(
             }
 
             var prompt = AiAsrPromptTemplate.Normalize(profile.AsrPrompt).Snapshot("auto").Text;
+            var batchName = BatchName(row.Id);
             var requestBody = BuildBatchRequest(profile.Model, prompt);
             var line = JsonSerializer.Serialize(new
             {
@@ -579,38 +582,54 @@ public sealed class AiConnectionTestService(
             }, Json);
             var bytes = Encoding.UTF8.GetBytes(line + "\n");
             row.RequestPayloadJson = BuildBatchAuditRequest(row.Id, profile.Model, prompt);
-            row.RequestMessagesJson = RequestSnapshot(capability, AiConnectionTestExecutionMode.Batch);
-            row.BillingJson = await AiPricingService.FreezeAsync(db, profile.Id, true, ct);
-            row.InitiatedAt = DateTimeOffset.UtcNow;
-            row.MetadataJson = BatchMetadata(row, profile, submissionState: "uploading",
-                providerAttempted: true, batchId: null, inputFileId: null, outputFileId: null, errorFileId: null,
-                statusRaw: null, outcomeKnown: false, malformedLines: 0);
+            row.RequestMessagesJson = BatchAuditMessages(row.Id, prompt);
+            SetBatchMetadata(row, BatchMetadata(row, profile, "uploading", false, null, null,
+                null, null, false, 0, retainCredentialSnapshot: true));
             await db.SaveChangesAsync(ct);
 
             using var clientLease = BatchClients.Create(batchAddress, secret);
             await using (var content = new MemoryStream(bytes, writable: false))
             {
                 var uploaded = await clientLease.Client.UploadJsonlAsync(content, bytes.Length,
-                    $"pim-connection-test-{row.Id:N}.jsonl", ct);
-                row.MetadataJson = BatchMetadata(row, profile, "creating", true, null, uploaded.FileId,
-                    null, null, false, 0);
-                await db.SaveChangesAsync(ct);
+                    $"{batchName}.jsonl", ct);
+                uploadedFileId = uploaded.FileId;
                 var created = await clientLease.Client.CreateBatchAsync(uploaded.FileId,
-                    MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-connection-test-{row.Id:N}",
-                    MimoBatchDefaults.CompletionWindow, containsAudio: true, ct);
+                    MimoBatchDefaults.ChatCompletionsEndpoint, batchName,
+                    MimoBatchDefaults.CompletionWindow, containsAudio: true, ct, beforeDispatch: async () =>
+                    {
+                        var current = await db.AiModelProfiles.AsNoTracking()
+                            .Where(item => item.Id == profile.Id)
+                            .Select(item => new
+                            {
+                                item.Revision,
+                                item.ProviderConnectionId,
+                                item.Enabled,
+                                item.AsrBatchBaseUrl,
+                                item.ApiKeySecret
+                            })
+                            .SingleOrDefaultAsync(CancellationToken.None);
+                        var runtimeEnabled = await db.AiModelRuntime.AsNoTracking()
+                            .AnyAsync(item => item.Enabled, CancellationToken.None);
+                        if (current is null || current.Revision != profile.Revision ||
+                            current.ProviderConnectionId != profile.ProviderConnectionId || !current.Enabled ||
+                            !runtimeEnabled || !string.Equals(current.AsrBatchBaseUrl, profile.AsrBatchBaseUrl,
+                                StringComparison.Ordinal) ||
+                            !string.Equals(current.ApiKeySecret, profile.ApiKeySecret, StringComparison.Ordinal))
+                            throw new AiProviderSendRejectedException();
+
+                        row.Status = "running";
+                        row.InitiatedAt = DateTimeOffset.UtcNow;
+                        row.BillingJson = await AiPricingService.FreezeAsync(db, profile.Id, true,
+                            CancellationToken.None);
+                        SetBatchMetadata(row, BatchMetadata(row, profile, "creating", true, null,
+                            uploaded.FileId, null, null, false, 0, retainCredentialSnapshot: true));
+                        await db.SaveChangesAsync(CancellationToken.None);
+                        createDispatchStarted = true;
+                    });
                 if (created is MimoBatchCreateOutcome.Unknown unknown)
                 {
-                    row.Status = "incomplete";
-                    row.ErrorCode = "batch_create_unknown";
-                    row.ErrorMessage = $"Batch 创建结果未确认（{unknown.Reason}）；请核对原请求，不要自动重发。";
-                    row.FinishedAt = DateTimeOffset.UtcNow;
-                    row.MetadataJson = BatchMetadata(row, profile, "unknown", true, null,
-                        uploaded.FileId, null, null, false, 0, unknown.Reason);
-                    await db.SaveChangesAsync(CancellationToken.None);
-                    if (dispatchLease is not null)
-                        await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
-                            requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
-                    return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+                    return await FinishBatchUnknownAsync(row, profile, probe, unknown.Reason,
+                        uploaded.FileId, dispatchLease, requestKey);
                 }
 
                 var batch = created is MimoBatchCreateOutcome.Known known
@@ -619,65 +638,58 @@ public sealed class AiConnectionTestService(
                 row.Status = "running";
                 row.ErrorCode = "batch_accepted";
                 row.ErrorMessage = "Batch 已受理，等待最终结果；请稍后用同一请求标识核对。";
-                row.MetadataJson = BatchMetadata(row, profile, "accepted", true, batch.BatchId,
-                    uploaded.FileId, batch.OutputFileId, batch.ErrorFileId, false, 0, batch.StatusRaw);
+                SetBatchMetadata(row, BatchMetadata(row, profile, "accepted", true, batch.BatchId,
+                    uploaded.FileId, batch.OutputFileId, batch.ErrorFileId, false, 0, batch.StatusRaw,
+                    retainCredentialSnapshot: true));
                 await db.SaveChangesAsync(CancellationToken.None);
             }
 
-            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+            return ResultFromRow(row, AiConnectionTestExecutionMode.Batch);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            row.Status = "incomplete";
-            row.ErrorCode = "batch_submit_unknown";
-            row.ErrorMessage = "Batch 提交结果未确认；请核对原请求，不要自动重发。";
-            row.FinishedAt = DateTimeOffset.UtcNow;
-            row.MetadataJson = AiRequestContentPurger.PreservePurgeMarker(row.MetadataJson,
-                BatchMetadata(row, profile, "unknown", true, null, null, null, null, false, 0));
-            await db.SaveChangesAsync(CancellationToken.None);
-            if (dispatchLease is not null)
-                await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
-                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
-            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+            if (!createDispatchStarted)
+                return await FinishBatchKnownOutcomeAsync(row, profile, probe,
+                    AiConnectionTestStatus.Cancelled, "batch_cancelled_before_create",
+                    "Batch 输入上传或排队阶段已取消，未创建模型请求。", false, uploadedFileId,
+                    dispatchLease, requestKey, secret);
+            return await FinishBatchUnknownAsync(row, profile, probe, "create_cancelled_unverified",
+                uploadedFileId, dispatchLease, requestKey);
+        }
+        catch (AiProviderSendRejectedException)
+        {
+            return await FinishBatchKnownOutcomeAsync(row, profile, probe, AiConnectionTestStatus.Blocked,
+                "configuration_changed_before_send",
+                "模型或 Batch 配置在提交前发生变化，本次未创建模型请求。请刷新并重新测试。",
+                false, uploadedFileId, dispatchLease, requestKey, secret);
         }
         catch (MimoBatchException error) when (IsBatchUncertain(error))
         {
-            row.Status = "incomplete";
-            row.ErrorCode = "batch_submit_unknown";
-            row.ErrorMessage = "Batch 提交结果未确认；请核对原请求，不要自动重发。";
-            row.FinishedAt = DateTimeOffset.UtcNow;
-            row.MetadataJson = BatchMetadata(row, profile, "unknown", true, null, null, null, null, false, 0);
-            await db.SaveChangesAsync(CancellationToken.None);
-            if (dispatchLease is not null)
-                await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
-                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
-            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+            if (!createDispatchStarted)
+                return await FinishBatchKnownOutcomeAsync(row, profile, probe,
+                    AiConnectionTestStatus.Failed, "batch_upload_failed",
+                    "Batch 输入文件上传失败，模型请求尚未创建。", false, uploadedFileId,
+                    dispatchLease, requestKey, secret);
+            return await FinishBatchUnknownAsync(row, profile, probe, "create_response_unverified",
+                uploadedFileId, dispatchLease, requestKey);
         }
         catch (MimoBatchException error)
         {
-            row.Status = "failed";
-            row.ErrorCode = "batch_submit_rejected";
-            row.ErrorMessage = AiRedactor.RedactPlainText(error.Message);
-            row.FinishedAt = DateTimeOffset.UtcNow;
-            row.MetadataJson = BatchMetadata(row, profile, "rejected", true, null, null, null, null, true, 0);
-            await db.SaveChangesAsync(CancellationToken.None);
-            if (dispatchLease is not null)
-                await dispatchScheduler!.ReleaseAsync(profile.ProviderConnectionId!.Value,
-                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
-            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+            return await FinishBatchKnownOutcomeAsync(row, profile, probe, AiConnectionTestStatus.Failed,
+                createDispatchStarted ? "batch_submit_rejected" : "batch_upload_failed",
+                createDispatchStarted ? AiRedactor.RedactPlainText(error.Message)
+                    : "Batch 输入文件上传失败，模型请求尚未创建。",
+                createDispatchStarted, uploadedFileId, dispatchLease, requestKey, secret);
         }
         catch (Exception error) when (error is HttpRequestException or InvalidOperationException or JsonException)
         {
-            row.Status = "incomplete";
-            row.ErrorCode = "batch_submit_unknown";
-            row.ErrorMessage = "Batch 提交结果未确认；请核对原请求，不要自动重发。";
-            row.FinishedAt = DateTimeOffset.UtcNow;
-            row.MetadataJson = BatchMetadata(row, profile, "unknown", true, null, null, null, null, false, 0);
-            await db.SaveChangesAsync(CancellationToken.None);
-            if (dispatchLease is not null)
-                await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value,
-                    requestKey, AiProviderDispatchKinds.Batch, CancellationToken.None);
-            return ResultFromRow(row, profile, AiConnectionTestExecutionMode.Batch);
+            if (!createDispatchStarted)
+                return await FinishBatchKnownOutcomeAsync(row, profile, probe,
+                    AiConnectionTestStatus.Failed, "batch_upload_failed",
+                    "Batch 输入文件上传失败，模型请求尚未创建。", false, uploadedFileId,
+                    dispatchLease, requestKey, secret);
+            return await FinishBatchUnknownAsync(row, profile, probe, "create_transport_unverified",
+                uploadedFileId, dispatchLease, requestKey);
         }
         finally
         {
@@ -688,27 +700,40 @@ public sealed class AiConnectionTestService(
     private async Task<AiRequestLogEntity?> PollBatchAsync(Guid logId, CancellationToken ct)
     {
         var row = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == logId, ct);
-        if (row is null || row.Status is not ("running" or "preparing")) return row;
+        if (row is null) return null;
         var metadata = BatchMetadataOf(row.MetadataJson);
+        var mayPollRecoveredHandle = row.Status == "incomplete" &&
+            !string.IsNullOrWhiteSpace(metadata.BatchId) && metadata.SubmissionState != "terminal";
+        if (row.Status is not ("running" or "preparing") && !mayPollRecoveredHandle) return row;
         if (string.IsNullOrWhiteSpace(metadata.BatchId) || BatchClients is null) return row;
         var profile = row.ModelProfileId is { } modelId
             ? await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == modelId, ct)
             : null;
-        if (profile is null || string.IsNullOrWhiteSpace(profile.AsrBatchBaseUrl)) return row;
+        var batchBaseUrl = metadata.BatchBaseUrl ?? profile?.AsrBatchBaseUrl;
+        var credentialSecretProtected = metadata.CredentialSecretProtected ?? profile?.ApiKeySecret;
+        if (string.IsNullOrWhiteSpace(batchBaseUrl) || string.IsNullOrWhiteSpace(credentialSecretProtected)) return row;
         string secret;
-        try { secret = secrets.Unprotect(profile.ApiKeySecret); }
+        try { secret = secrets.Unprotect(credentialSecretProtected); }
         catch (Exception error) when (error is CryptographicException or FormatException)
         { return row; }
         if (string.IsNullOrWhiteSpace(secret)) return row;
-        using var clientLease = BatchClients.Create(new Uri(profile.AsrBatchBaseUrl), secret);
+        if (!Uri.TryCreate(batchBaseUrl, UriKind.Absolute, out var batchAddress)) return row;
+        using var clientLease = BatchClients.Create(batchAddress, secret);
         try
         {
             var batch = await clientLease.Client.GetBatchAsync(metadata.BatchId, ct);
-            row.MetadataJson = BatchMetadata(row, profile, "polled", true, batch.BatchId,
+            SetBatchMetadata(row, BatchMetadata(row, profile, "polled", true, batch.BatchId,
                 metadata.InputFileId, batch.OutputFileId ?? metadata.OutputFileId,
-                batch.ErrorFileId ?? metadata.ErrorFileId, false, metadata.MalformedLines, batch.StatusRaw);
+                batch.ErrorFileId ?? metadata.ErrorFileId, false, metadata.MalformedLines, batch.StatusRaw,
+                metadata, retainCredentialSnapshot: true));
             if (!batch.IsTerminal)
             {
+                row.Status = "running";
+                row.ErrorCode = "batch_accepted";
+                row.ErrorMessage = "Batch 已受理，等待最终结果；请稍后用同一请求标识核对。";
+                row.FinishedAt = null;
+                row.DurationMs = null;
+                row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddHours(24);
                 await db.SaveChangesAsync(ct);
                 return row;
             }
@@ -719,6 +744,12 @@ public sealed class AiConnectionTestService(
             var reconciliation = MimoBatchResultParser.Reconcile(["connection-test"], output, errors,
                 credential: secret);
             var item = reconciliation.Items.Single(x => x.CustomId == "connection-test");
+            var latestMetadata = await db.AiRequestLogs.AsNoTracking()
+                .Where(saved => saved.Id == row.Id)
+                .Select(saved => saved.MetadataJson)
+                .SingleAsync(CancellationToken.None);
+            var contentPurged = AiRequestContentPurger.IsPurged(latestMetadata);
+            if (contentPurged) row.MetadataJson = latestMetadata;
             row.FinishedAt = DateTimeOffset.UtcNow;
             row.DurationMs = row.InitiatedAt is { } initiated
                 ? Math.Max(0, (long)(row.FinishedAt.Value - initiated).TotalMilliseconds) : null;
@@ -735,20 +766,25 @@ public sealed class AiConnectionTestService(
                 (item.Disposition == MimoBatchItemDisposition.AsrSucceeded
                     ? "服务商返回的转写未包含内置语音样例的可核对文字。"
                     : "Batch 结果未通过连接探测核对。"), secret, out var errorRedacted);
-            row.ErrorMessage = accepted ? null : safeErrorMessage;
-            row.ResponseText = Safe(item.Content, secret, out var textRedacted);
-            row.ResponseRawJson = SafeJson(item.RawJsonl ?? item.RawBody ?? "{}", secret, out var rawRedacted);
-            row.ContentRedacted = row.ContentRedacted == true || item.ContentRedacted || errorRedacted ||
-                textRedacted || rawRedacted;
-            row.OutputChars = row.ResponseText?.Length ?? 0;
-            row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
-            row.MetadataJson = BatchMetadata(row, profile, "terminal", true, batch.BatchId,
+            row.ErrorMessage = accepted || contentPurged ? null : safeErrorMessage;
+            if (!contentPurged)
+            {
+                row.ResponseText = Safe(item.Content, secret, out var textRedacted);
+                row.ResponseRawJson = SafeJson(item.RawJsonl ?? item.RawBody ?? "{}", secret, out var rawRedacted);
+                row.ContentRedacted = row.ContentRedacted == true || item.ContentRedacted || errorRedacted ||
+                    textRedacted || rawRedacted;
+                row.OutputChars = row.ResponseText?.Length ?? 0;
+                row.OutputHash = Hash(row.ResponseText ?? row.ResponseRawJson);
+            }
+            SetBatchMetadata(row, BatchMetadata(row, profile, "terminal", true, batch.BatchId,
                 metadata.InputFileId, batch.OutputFileId, batch.ErrorFileId, !ambiguous,
-                reconciliation.MalformedLines, batch.StatusRaw);
+                reconciliation.MalformedLines, batch.StatusRaw, metadata, retainCredentialSnapshot: false));
             AiRequestBilling.Record(row, item.RawBody ?? item.FailureUsageJson);
             await db.SaveChangesAsync(CancellationToken.None);
-            if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
-                await dispatchScheduler.ReleaseAsync(connectionId, row.ClientRequestId!.Value.ToString("N"),
+            var connectionId = metadata.DispatchConnectionId ?? row.ProviderConnectionId;
+            if (connectionId is { } savedConnectionId && dispatchScheduler is not null)
+                await dispatchScheduler.ReleaseAsync(savedConnectionId,
+                    metadata.DispatchRequestKey ?? row.ClientRequestId!.Value.ToString("N"),
                     AiProviderDispatchKinds.Batch, CancellationToken.None);
             if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
             return row;
@@ -761,6 +797,44 @@ public sealed class AiConnectionTestService(
         {
             return row;
         }
+    }
+
+    private async Task<AiConnectionTestResultDto> FinishBatchKnownOutcomeAsync(
+        AiRequestLogEntity row, AiModelProfileEntity profile, string probe, AiConnectionTestStatus status,
+        string errorCode, string errorMessage, bool providerAttempted, string? inputFileId,
+        AiProviderDispatchLease? dispatchLease, string requestKey, string? secret = null)
+    {
+        var result = await FinishAsync(row, profile, probe, AiModelCapability.Transcription, status, null,
+            errorCode, errorMessage, providerAttempted, secret, AiConnectionTestExecutionMode.Batch);
+        SetBatchMetadata(row, BatchMetadata(row, profile,
+            providerAttempted ? "rejected" : "not_submitted", providerAttempted, null, inputFileId,
+            null, null, true, 0, retainCredentialSnapshot: false));
+        await db.SaveChangesAsync(CancellationToken.None);
+        if (dispatchLease is not null)
+            await dispatchScheduler!.ReleaseAsync(profile.ProviderConnectionId!.Value, requestKey,
+                AiProviderDispatchKinds.Batch, CancellationToken.None);
+        return result;
+    }
+
+    private async Task<AiConnectionTestResultDto> FinishBatchUnknownAsync(
+        AiRequestLogEntity row, AiModelProfileEntity profile, string probe, string reason,
+        string? inputFileId, AiProviderDispatchLease? dispatchLease, string requestKey)
+    {
+        row.Status = "incomplete";
+        row.ErrorCode = "batch_submit_unknown";
+        row.ErrorMessage = $"Batch 创建结果未确认（{AiRedactor.RedactPlainText(reason)}）；请核对原请求，不要自动重发。";
+        row.FinishedAt = DateTimeOffset.UtcNow;
+        row.DurationMs = row.InitiatedAt is { } initiatedAt
+            ? Math.Max(0, (long)(row.FinishedAt.Value - initiatedAt).TotalMilliseconds)
+            : null;
+        var snapshot = BatchMetadataOf(row.MetadataJson);
+        SetBatchMetadata(row, BatchMetadata(row, profile, "unknown", true, null, inputFileId,
+            null, null, false, 0, reason, snapshot, retainCredentialSnapshot: true));
+        await db.SaveChangesAsync(CancellationToken.None);
+        if (dispatchLease is not null)
+            await dispatchScheduler!.MarkUnknownAsync(profile.ProviderConnectionId!.Value, requestKey,
+                AiProviderDispatchKinds.Batch, CancellationToken.None);
+        return ResultFromRow(row, AiConnectionTestExecutionMode.Batch);
     }
 
     private static object BuildBatchRequest(string model, string prompt) =>
@@ -793,17 +867,45 @@ public sealed class AiConnectionTestService(
             body = new
             {
                 model,
-                messages = new[] { new { role = "user", content = "pim-connection-test-audio" } },
-                prompt,
+                messages = BatchAuditMessageParts(logId, prompt),
                 max_completion_tokens = AsrTestOutputTokens,
                 stream = false
             }
         }, Json);
 
-    private static string BatchMetadata(AiRequestLogEntity row, AiModelProfileEntity profile,
+    private static string BatchAuditMessages(Guid logId, string prompt) =>
+        JsonSerializer.Serialize(BatchAuditMessageParts(logId, prompt), Json);
+
+    private static string BatchName(Guid logId) => $"pim-connection-test-{logId:N}";
+
+    private static object[] BatchAuditMessageParts(Guid logId, string prompt) =>
+    [
+        new
+        {
+            role = "user",
+            content = new object[]
+            {
+                new
+                {
+                    type = "input_audio",
+                    input_audio = new
+                    {
+                        data = $"pim-ai-audio:{logId:N}",
+                        format = "mp3",
+                        sha256 = ConnectionTestMedia.AudioSha256,
+                        bytes = ConnectionTestMedia.Audio.Length
+                    }
+                },
+                new { type = "text", text = prompt }
+            }
+        }
+    ];
+
+    private static string BatchMetadata(AiRequestLogEntity row, AiModelProfileEntity? profile,
         string submissionState, bool providerAttempted, string? batchId, string? inputFileId,
         string? outputFileId, string? errorFileId, bool outcomeKnown, int malformedLines,
-        string? statusRaw = null) => JsonSerializer.Serialize(new
+        string? statusRaw = null, ConnectionTestBatchMetadata? snapshot = null,
+        bool retainCredentialSnapshot = false) => JsonSerializer.Serialize(new
         {
             probe = "asr-batch-single-audio",
             capability = AiModelCapability.Transcription.ToString(),
@@ -816,14 +918,22 @@ public sealed class AiConnectionTestService(
             inputFileId,
             outputFileId,
             errorFileId,
-            batchBaseUrl = profile.AsrBatchBaseUrl,
-            dispatchConnectionId = profile.ProviderConnectionId,
+            batchName = snapshot?.BatchName ?? BatchName(row.Id),
+            batchBaseUrl = snapshot?.BatchBaseUrl ?? profile?.AsrBatchBaseUrl,
+            credentialSecretProtected = retainCredentialSnapshot
+                ? snapshot?.CredentialSecretProtected ?? profile?.ApiKeySecret
+                : null,
+            dispatchConnectionId = snapshot?.DispatchConnectionId ?? profile?.ProviderConnectionId ??
+                row.ProviderConnectionId,
             dispatchRequestKey = row.ClientRequestId?.ToString("N"),
             submissionState,
             statusRaw,
             outcomeKnown,
             malformedLines
         }, Json);
+
+    private static void SetBatchMetadata(AiRequestLogEntity row, string metadata) =>
+        row.MetadataJson = AiRequestContentPurger.PreservePurgeMarker(row.MetadataJson, metadata);
 
     private static ConnectionTestBatchMetadata BatchMetadataOf(string json)
     {
@@ -832,14 +942,17 @@ public sealed class AiConnectionTestService(
     }
 
     private static AiConnectionTestResultDto ResultFromRow(AiRequestLogEntity row,
-        AiModelProfileEntity profile, AiConnectionTestExecutionMode mode) => new(
-        row.ClientRequestId!.Value, profile.Id, profile.Revision, AiModelCapability.Transcription,
+        AiConnectionTestExecutionMode mode) => new(
+        row.ClientRequestId!.Value, row.ModelProfileId!.Value, row.ModelRevision ?? Guid.Empty,
+        AiModelCapability.Transcription,
         StatusOf(row.Status, row.ErrorCode), "asr-batch-single-audio", Preview(row.ResponseText),
         row.ErrorCode, row.ErrorMessage, row.Id, row.DurationMs ?? 0, false,
         row.FinishedAt ?? row.StartedAt, Metadata(row.MetadataJson).ProviderAttempted, mode);
 
     private sealed record ConnectionTestBatchMetadata(string? BatchId = null, string? InputFileId = null,
         string? OutputFileId = null, string? ErrorFileId = null, string? BatchBaseUrl = null,
+        string? CredentialSecretProtected = null,
+        string? BatchName = null,
         Guid? DispatchConnectionId = null, string? DispatchRequestKey = null,
         string? SubmissionState = null, string? StatusRaw = null, bool OutcomeKnown = false,
         int MalformedLines = 0);
@@ -997,7 +1110,9 @@ public sealed class AiConnectionTestService(
             if (metadata.Capability != capability ||
                 executionMode is { } requestedMode && metadata.ExecutionMode != requestedMode) continue;
             if (metadata.ExecutionMode == AiConnectionTestExecutionMode.Batch &&
-                currentRow.Status is "running" or "preparing")
+                (currentRow.Status is "running" or "preparing" ||
+                 currentRow.Status == "incomplete" && BatchMetadataOf(currentRow.MetadataJson) is
+                     { BatchId: { Length: > 0 }, SubmissionState: not "terminal" }))
             {
                 await PollBatchAsync(currentRow.Id, ct);
                 currentRow = await db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == currentRow.Id, ct);

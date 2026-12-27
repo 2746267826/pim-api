@@ -47,6 +47,44 @@ public class AiUsageServiceTests
     }
 
     [Fact]
+    public async Task GetUsageSummaryAsync_IsReadOnlyAndDoesNotRecoverExpiredCalls()
+    {
+        await using var db = CreateDb();
+        var row = MakeLog("ai", "running", 0, startedAt: DateTimeOffset.UtcNow.AddHours(-2),
+            initiatedAt: DateTimeOffset.UtcNow.AddHours(-2),
+            metadata: """{"providerAttempted":true,"outcomeKnown":false}""");
+        row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        db.AiRequestLogs.Add(row);
+        await db.SaveChangesAsync();
+
+        var summary = await CreateService(db).GetUsageSummaryAsync(null, null);
+        var saved = await db.AiRequestLogs.AsNoTracking().SingleAsync(item => item.Id == row.Id);
+
+        Assert.Equal(1, summary.PendingCount);
+        Assert.Equal("running", saved.Status);
+        Assert.Null(saved.FinishedAt);
+    }
+
+    [Fact]
+    public async Task GetOwnedRequestDetailAsync_DoesNotExposeProtectedBatchCredentialMetadata()
+    {
+        await using var db = CreateDb();
+        var ownerId = Guid.NewGuid();
+        var row = MakeLog("ai.connection-test", "incomplete", 0,
+            metadata: """{"probe":"asr-batch-single-audio","submissionState":"accepted","batchName":"pim-connection-test-synthetic","credentialSecretProtected":"protected-synthetic-secret"}""");
+        row.UserId = ownerId;
+        db.AiRequestLogs.Add(row);
+        await db.SaveChangesAsync();
+
+        var detail = await CreateService(db).GetOwnedRequestDetailAsync(row.Id, ownerId);
+
+        Assert.NotNull(detail);
+        Assert.Contains("pim-connection-test-synthetic", detail.MetadataJson);
+        Assert.DoesNotContain("credentialSecretProtected", detail.MetadataJson);
+        Assert.DoesNotContain("protected-synthetic-secret", detail.MetadataJson);
+    }
+
+    [Fact]
     public async Task GetUsageSummaryAsync_UsesInitiatedAtAndHalfOpenRange()
     {
         await using var db = CreateDb();

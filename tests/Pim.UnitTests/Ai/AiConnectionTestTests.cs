@@ -679,10 +679,109 @@ public sealed class AiConnectionTestTests : IDisposable
         Assert.DoesNotContain(Key, JsonSerializer.Serialize(log));
     }
 
+    [Fact]
+    public async Task BatchUploadFailureDoesNotMarkModelSubmissionOrCreateABatch()
+    {
+        var (model, presets) = await BatchModel();
+        var batch = new BatchFactory(HttpStatusCode.InternalServerError, HttpStatusCode.OK);
+
+        var result = await Service(batchClients: batch, presets: presets).TestAsync(model.Id,
+            new(Guid.NewGuid(), model.Revision, AiModelCapability.Transcription,
+                AiConnectionTestExecutionMode.Batch), default);
+
+        Assert.Equal(AiConnectionTestStatus.Failed, result.Status);
+        Assert.Equal("batch_upload_failed", result.ErrorCode);
+        Assert.False(result.ProviderAttempted);
+        Assert.Equal(1, batch.RequestCount);
+        Assert.Equal(0, batch.CreateCount);
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.Equal("failed", log.Status);
+        Assert.Null(log.InitiatedAt);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.Equal("not_submitted", metadata.RootElement.GetProperty("submissionState").GetString());
+        Assert.Equal("pim-connection-test-" + log.Id.ToString("N"),
+            metadata.RootElement.GetProperty("batchName").GetString());
+    }
+
+    [Fact]
+    public async Task UnknownBatchCreateRetainsOriginalIdentityAndReplaysWithoutResubmission()
+    {
+        var (model, presets) = await BatchModel();
+        var batch = new BatchFactory(HttpStatusCode.OK, HttpStatusCode.ServiceUnavailable);
+        var requestId = Guid.NewGuid();
+        var service = Service(batchClients: batch, presets: presets);
+        var request = new AiConnectionTestRequest(requestId, model.Revision,
+            AiModelCapability.Transcription, AiConnectionTestExecutionMode.Batch);
+
+        var result = await service.TestAsync(model.Id, request, default);
+        var replay = await service.TestAsync(model.Id, request, default);
+
+        Assert.Equal(AiConnectionTestStatus.Unknown, result.Status);
+        Assert.Equal(AiConnectionTestStatus.Unknown, replay.Status);
+        Assert.True(replay.Replayed);
+        Assert.Equal(result.LogId, replay.LogId);
+        Assert.True(result.ProviderAttempted);
+        Assert.Equal(2, batch.RequestCount);
+        Assert.Equal(1, batch.CreateCount);
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.NotNull(log.InitiatedAt);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.Equal("unknown", metadata.RootElement.GetProperty("submissionState").GetString());
+        Assert.Equal("file-synthetic", metadata.RootElement.GetProperty("inputFileId").GetString());
+        Assert.Equal("pim-connection-test-" + log.Id.ToString("N"),
+            metadata.RootElement.GetProperty("batchName").GetString());
+    }
+
+    [Fact]
+    public async Task RecoveredBatchPollCompletesWithoutRestoringPurgedResponseContent()
+    {
+        var (model, presets) = await BatchModel();
+        var batch = new BatchFactory(HttpStatusCode.OK, HttpStatusCode.OK, completeOnPoll: true);
+        var requestId = Guid.NewGuid();
+        var service = Service(batchClients: batch, presets: presets);
+        var request = new AiConnectionTestRequest(requestId, model.Revision,
+            AiModelCapability.Transcription, AiConnectionTestExecutionMode.Batch);
+
+        var accepted = await service.TestAsync(model.Id, request, default);
+        Assert.Equal(AiConnectionTestStatus.Running, accepted.Status);
+
+        var log = await _db.AiRequestLogs.SingleAsync();
+        AiRequestContentPurger.ClearLog(log, DateTimeOffset.UtcNow, "owner_requested");
+        log.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await _db.SaveChangesAsync();
+
+        var completed = await service.GetLatestAsync(model.Id, model.Revision,
+            AiModelCapability.Transcription, default, requestId, AiConnectionTestExecutionMode.Batch);
+
+        Assert.NotNull(completed);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, completed.Status);
+        var saved = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.Null(saved.ResponseText);
+        Assert.Equal("{}", saved.ResponseRawJson);
+        using var metadata = JsonDocument.Parse(saved.MetadataJson);
+        Assert.True(metadata.RootElement.GetProperty("contentPurged").GetBoolean());
+        Assert.Equal("terminal", metadata.RootElement.GetProperty("submissionState").GetString());
+    }
+
+    private async Task<(AiModelDto Model, AiAsrPresetRegistry Presets)> BatchModel()
+    {
+        var preset = new MimoMultimodalPreset(_ => new HttpClient());
+        var presets = new AiAsrPresetRegistry([preset]);
+        var settings = new AiModelSettingsService(_db, _secrets, presets);
+        var model = await settings.SaveAsync(null, new("MiMo Batch " + Guid.NewGuid().ToString("N"),
+            "https://fixture.invalid/v1/", MimoMultimodalPreset.FlashModel, true,
+            [AiModelCapability.Transcription], 5, 128, Key,
+            AsrPresetId: MimoMultimodalPreset.PresetId,
+            AsrBatchBaseUrl: "https://batch-api-us.xiaomimimo.com/v1/"), default);
+        var current = await settings.GetSettingsAsync(default);
+        await settings.SaveSettingsAsync(new(current.Revision, true, null, null, model.Id), default);
+        return (model, presets);
+    }
+
     private AiConnectionTestService Service(AiUsageLimitService? usageLimits = null,
-        AiAsrPresetRegistry? presets = null) =>
+        AiAsrPresetRegistry? presets = null, IMimoBatchClientFactory? batchClients = null) =>
         new(_db, _secrets, new AiProfileChatClientFactory(_wire), _owner,
-            presets ?? new AiAsrPresetRegistry([_asr]), _gate, usageLimits);
+            presets ?? new AiAsrPresetRegistry([_asr]), _gate, usageLimits, batchClients: batchClients);
 
     private async Task<AiModelDto> Model(int timeout = 60) =>
         await _settings.SaveAsync(null, new("模型" + Guid.NewGuid().ToString("N"),
@@ -716,6 +815,69 @@ public sealed class AiConnectionTestTests : IDisposable
     {
         public Guid? UserId { get; } = Guid.NewGuid();
         public string Role => "admin";
+    }
+
+    private sealed class BatchFactory(HttpStatusCode uploadStatus, HttpStatusCode createStatus,
+        bool completeOnPoll = false)
+        : IMimoBatchClientFactory
+    {
+        private HttpStatusCode UploadStatus { get; } = uploadStatus;
+        private HttpStatusCode CreateStatus { get; } = createStatus;
+        private bool CompleteOnPoll { get; } = completeOnPoll;
+        public int RequestCount { get; private set; }
+        public int CreateCount { get; private set; }
+
+        public IMimoBatchClientLease Create(Uri baseAddress, string apiKey)
+        {
+            var http = new HttpClient(new BatchHandler(this))
+            {
+                BaseAddress = baseAddress,
+                Timeout = Timeout.InfiniteTimeSpan
+            };
+            http.DefaultRequestHeaders.Authorization =
+                new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
+            return new BatchLease(http, new MimoBatchClient(http,
+                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(5), AudioBatchEnabled: true)));
+        }
+
+        private sealed class BatchLease(HttpClient http, MimoBatchClient client) : IMimoBatchClientLease
+        {
+            public HttpClient Http { get; } = http;
+            public MimoBatchClient Client { get; } = client;
+            public void Dispose() => Http.Dispose();
+        }
+
+        private sealed class BatchHandler(BatchFactory owner) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
+                CancellationToken cancellationToken)
+            {
+                owner.RequestCount++;
+                var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+                var isUpload = path.EndsWith("/v1/files", StringComparison.Ordinal);
+                var isCreate = path.EndsWith("/v1/batches", StringComparison.Ordinal);
+                var isPoll = path.EndsWith("/v1/batches/batch-synthetic", StringComparison.Ordinal);
+                var isDownload = path.EndsWith("/v1/files/file-output/content", StringComparison.Ordinal);
+                if (isCreate) owner.CreateCount++;
+                var status = isUpload ? owner.UploadStatus : isCreate ? owner.CreateStatus :
+                    isPoll || isDownload ? HttpStatusCode.OK : HttpStatusCode.NotFound;
+                var body = status == HttpStatusCode.OK && isUpload
+                    ? """{"id":"file-synthetic","purpose":"batch","expire_at":1780038877}"""
+                    : status == HttpStatusCode.OK && isCreate
+                        ? """{"id":"batch-synthetic","status":"validating"}"""
+                    : status == HttpStatusCode.OK && isPoll && owner.CompleteOnPoll
+                        ? """{"id":"batch-synthetic","status":"completed","output_file_id":"file-output"}"""
+                    : status == HttpStatusCode.OK && isPoll
+                        ? """{"id":"batch-synthetic","status":"validating"}"""
+                    : status == HttpStatusCode.OK && isDownload && owner.CompleteOnPoll
+                        ? """{"custom_id":"connection-test","response":{"status_code":200,"body":{"choices":[{"message":{"content":"Connection test."},"finish_reason":"stop"}]}}}"""
+                        : """{"error":{"message":"synthetic failure"}}""";
+                return Task.FromResult(new HttpResponseMessage(status)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                });
+            }
+        }
     }
 
     private sealed class Wire : HttpMessageHandler, IHttpClientFactory

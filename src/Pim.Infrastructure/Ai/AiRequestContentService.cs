@@ -265,7 +265,14 @@ internal static class AiRequestContentPurger
                 {
                     "providerAttempted", "outcomeKnown", "recordFormat",
                     "requestBodyCaptured", "responseBodyComplete", "responseTruncated",
-                    "finishReason", "transportObservationKind", "upstreamStatus"
+                    "finishReason", "transportObservationKind", "upstreamStatus",
+                    // Keep only the Batch control identity needed to reconcile the original
+                    // submission. The encrypted credential snapshot remains private metadata
+                    // until that submission reaches a confirmed terminal result.
+                    "probe", "capability", "executionMode", "submissionState",
+                    "batchName", "batchId", "inputFileId", "outputFileId", "errorFileId",
+                    "batchBaseUrl", "credentialSecretProtected", "dispatchConnectionId",
+                    "dispatchRequestKey", "statusRaw", "malformedLines"
                 })
                 {
                     if (document.RootElement.TryGetProperty(key, out var value) &&
