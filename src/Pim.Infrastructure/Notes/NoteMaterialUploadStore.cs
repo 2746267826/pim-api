@@ -348,7 +348,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
                     pendingRequest.InputJson, pending.ContentSavedAtMillis,
                     pending.CreatedAt, false, true,
-                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(), null));
+                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(),
+                    ledger.PinnedNotes.Contains(noteId), ledger.FavoriteNotes.Contains(noteId),
+                    FolderPath(ledger, NoteFolderId(ledger, noteId))));
             }
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
