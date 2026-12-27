@@ -198,6 +198,38 @@ public sealed class McpClientServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task VerifyAsync_SanitizesUrlCredentialsAtAuditBoundary()
+    {
+        var created = await _service.CreateAsync("WriterWithUrl", _owner);
+        var permissions = created.Client.Permissions;
+        permissions["write"]["create_task"] = true;
+        await _service.UpdateAsync(created.Client.Id, null, permissions, _owner);
+
+        await _service.VerifyAsync(
+            created.Token,
+            "create_task",
+            "{\"title\":\"Planning\",\"onlineMeetingUrl\":\"https://userinfo-secret@meet.example.test/room?sig=query-secret#fragment-secret\",\"details\":\"see https://files.example.test/item?token=embedded-secret\"}");
+        await _service.VerifyAsync(
+            created.Token,
+            "create_task",
+            "unstructured summary https://files.example.test/item?signature=raw-secret");
+
+        var audits = _db.AuditLogs.Where(item => item.Action == "mcp.write.create_task").ToList();
+        Assert.Equal(2, audits.Count);
+        var joinedMetadata = string.Join("\n", audits.Select(item => item.MetadataJson));
+        foreach (var secret in new[]
+        {
+            "userinfo-secret", "query-secret", "fragment-secret", "embedded-secret", "raw-secret"
+        })
+        {
+            Assert.DoesNotContain(secret, joinedMetadata);
+        }
+        Assert.Contains("Planning", joinedMetadata);
+        Assert.Contains("[redacted URL]", joinedMetadata);
+        Assert.Contains("[redacted params summary containing URL]", joinedMetadata);
+    }
+
+    [Fact]
     public async Task UpdateAsync_RenamesAndSanitizesPermissions()
     {
         var created = await _service.CreateAsync("Old", _owner);

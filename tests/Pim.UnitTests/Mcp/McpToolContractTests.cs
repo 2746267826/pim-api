@@ -171,8 +171,15 @@ public sealed class McpToolContractTests
         }
 
         var updateEvent = byName["update_event"];
+        Assert.Equal(
+            new[] { "eventId" },
+            updateEvent.InputSchema.GetProperty("required").EnumerateArray().Select(item => item.GetString()));
         foreach (var name in new[] { "allDayStartDate", "allDayEndDateExclusive" })
             Assert.True(updateEvent.InputSchema.GetProperty("properties").TryGetProperty(name, out _));
+        foreach (var name in new[] { "clientOperationId", "expectedEtag", "expectedUpdatedAt" })
+            Assert.True(updateEvent.InputSchema.GetProperty("properties").TryGetProperty(name, out _));
+        foreach (var name in new[] { "clientOperationId", "allDayStartDate", "allDayEndDateExclusive" })
+            Assert.True(createEvent.InputSchema.GetProperty("properties").TryGetProperty(name, out _));
 
         foreach (var name in new[] { "create_event", "update_event" })
         {
