@@ -519,10 +519,10 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
                     cancellationToken: CancellationToken.None);
                 await using var jsonDestination = CreatePrivateTemporaryFile(destinationPath, FileShare.None,
                     FileOptions.Asynchronous | FileOptions.SequentialScan);
-                var redacted = AiResponseContentAudit.WriteSanitizedJson(document, jsonDestination,
+                var jsonRedacted = AiResponseContentAudit.WriteSanitizedJson(document, jsonDestination,
                     credential, responseRedactions);
                 await jsonDestination.FlushAsync(CancellationToken.None);
-                return (destinationPath, redacted);
+                return (destinationPath, jsonRedacted);
             }
             catch (System.Text.Json.JsonException)
             {

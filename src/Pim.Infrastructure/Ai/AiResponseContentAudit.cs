@@ -82,7 +82,7 @@ internal static class AiResponseContentAudit
             if (queryUri.Query.Length <= 1) continue;
             foreach (var sourcePair in queryUri.Query[1..].Split('&', StringSplitOptions.RemoveEmptyEntries))
             {
-                var decodedPair = Uri.UnescapeDataString(sourcePair);
+                var decodedPair = DecodeOrOriginal(sourcePair);
                 AddQueryPair(sourcePair);
                 if (!string.Equals(decodedPair, sourcePair, StringComparison.Ordinal)) AddQueryPair(decodedPair);
             }
@@ -105,7 +105,7 @@ internal static class AiResponseContentAudit
 
             var value = pair[(separator + 1)..];
             AddSensitiveValue(value);
-            var decodedValue = Uri.UnescapeDataString(value);
+            var decodedValue = DecodeOrOriginal(value);
             if (!string.Equals(decodedValue, value, StringComparison.Ordinal)) AddSensitiveValue(decodedValue);
         }
 
@@ -117,6 +117,12 @@ internal static class AiResponseContentAudit
                 Add(value, "[REDACTED_QUERY_VALUE]", appliesToTranscript: false);
             var encodedValue = Uri.EscapeDataString(value);
             Add(encodedValue, "[REDACTED_QUERY_VALUE]", appliesToTranscript: false, exactMatchOnly: true);
+        }
+
+        static string DecodeOrOriginal(string value)
+        {
+            try { return Uri.UnescapeDataString(value); }
+            catch (UriFormatException) { return value; }
         }
     }
 

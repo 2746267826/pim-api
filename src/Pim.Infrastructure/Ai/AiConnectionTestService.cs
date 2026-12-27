@@ -263,13 +263,13 @@ public sealed class AiConnectionTestService(
                         profile.TimeoutSeconds, AsrTestOutputTokens);
                     wire.SetAsrAudit(body =>
                     {
-                        var audited = asrPreset.AuditRequest(body, connection, audio,
+                        var audited = asrPreset.AuditRequest(body, connection, audio.Provider,
                             storedAudio.Provider.Id, "auto");
                         var safe = SafeJson(audited, key, out var redacted);
                         row.ContentRedacted = row.ContentRedacted == true || redacted;
                         return safe;
                     });
-                    var result = await asrPreset.TranscribeAsync(connection, audio, "auto", linked.Token);
+                    var result = await asrPreset.TranscribeAsync(connection, audio.Provider, "auto", linked.Token);
                     providerAttempted |= wire.ProviderAttempted;
                     var accepted = TranscriptMatches(result.Text);
                     row.ResponseText = Safe(result.Text, key, out var asrRedacted);
@@ -948,7 +948,8 @@ public sealed class AiConnectionTestService(
             throw new DomainException(40001,
                 "Ogg 测试样例解码后的 WAV 超出此 ASR 预设的单文件上限，未发送测试请求");
 
-        var provider = new AiAsrInput("j08-connection-test-speech.wav", "wav", decoded, Hash(decoded));
+        var provider = new AiAsrInput("j08-connection-test-speech.wav", "wav", decoded,
+            Convert.ToHexString(SHA256.HashData(decoded)).ToLowerInvariant());
         return new(source, provider);
     }
 

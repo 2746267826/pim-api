@@ -762,6 +762,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             beforeProviderDispatch,
         bool recovery, bool cancelQueuedOnCancellation)
     {
+        var owner = row.UserId ?? throw new InvalidOperationException(
+            "A persisted AI request must have an owner before provider execution");
         var gateEntered = false;
         AiProviderDispatchLease? dispatchLease = null;
         CancellationTokenSource? dispatchClaimStop = null;

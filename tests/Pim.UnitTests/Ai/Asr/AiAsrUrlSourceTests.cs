@@ -231,6 +231,7 @@ public sealed class AiAsrUrlSourceTests
         Assert.Equal(1, handler.Calls);
         fixture.Db.ChangeTracker.Clear();
         var row = await fixture.Db.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.True(row.ContentRedacted);
         var durable = string.Join("\n", row.RequestMessagesJson, row.RequestPayloadJson,
             row.ResponseRawJson, row.ResponseText, row.ErrorMessage, row.MetadataJson);
         foreach (var sensitive in new[]
@@ -281,6 +282,7 @@ public sealed class AiAsrUrlSourceTests
         var row = await fixture.Db.AiRequestLogs.AsNoTracking().SingleAsync();
         Assert.Equal("incomplete", row.FinishReason);
         Assert.Equal("incomplete_output", row.ErrorCode);
+        Assert.True(row.ContentRedacted);
         var durable = string.Join("\n", row.RequestMessagesJson, row.RequestPayloadJson,
             row.ResponseRawJson, row.ResponseText, row.ErrorMessage, row.MetadataJson, row.FinishReason);
         foreach (var sensitive in new[]

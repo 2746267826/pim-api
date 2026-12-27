@@ -243,7 +243,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         {
             BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
         };
-        AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key, sourceUrl);
+        AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key, sourceUrl.AbsoluteUri);
         string? providerReceipt = null;
         double? reportedSeconds = null;
         try
@@ -587,6 +587,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         }
         var gateEntered = false;
         AiProviderDispatchLease? dispatchLease = null;
+        Guid? responseLogId = null;
         try
         {
             var now = DateTimeOffset.UtcNow;
@@ -605,6 +606,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     ? now.AddSeconds(profile.TimeoutSeconds + 60) : null,
                 AttemptNumber = 1, MaxAttempts = 1,
                 ErrorCode = configurationError is null ? null : "configuration_unavailable", ErrorMessage = configurationError };
+            responseLogId = row.Id;
             var storedAudio = AiAsrMaterialService.Describe(row.Id, audio);
             row.RequestMessagesJson = JsonSerializer.Serialize(new[] { new { kind = "audio-input", reference = $"pim-ai-audio:{storedAudio.Id:D}",
                 audio.Format, audio.Sha256, sizeBytes = audio.Bytes.Length, language = request.Language } }, Json);
@@ -865,7 +867,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             responseLimitBytes = wire?.ResponseLimitBytes, reportedAudioSeconds = seconds,
             responseTooLarge = tooLarge, responseStorageFailure = wire?.ResponseStorageFailed == true,
             responseStorageFailureKind = wire?.ResponseStorageFailureKind,
-            responseContent = AiResponseContentAudit.Reference(wire, row.Id),
+            responseContent = AiResponseContentAudit.Reference(wire, responseLogId ?? Guid.Empty),
             responseContentRedacted = wire?.ResponseContentRedacted == true,
             transportRetries = 0, destinationConsent = request.Consent,
             abortSource = currentAbortSource, outcomeKnown = currentOutcomeKnown,
