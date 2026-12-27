@@ -342,7 +342,7 @@ describe('InkCanvasEditor', () => {
     })
   })
 
-  it('preserves the sampled pen stroke when system input cancels or loses capture', async () => {
+  it('discards the sampled pen stroke when system input cancels or loses capture', async () => {
     const onDirty = vi.fn()
     render(<InkCanvasEditor onCancel={vi.fn()} onSave={vi.fn()} onDirty={onDirty} />)
     const canvas = screen.getByTestId('ink-canvas')
@@ -354,8 +354,8 @@ describe('InkCanvasEditor', () => {
       pointerId: 74, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 90, clientY: 100, pressure: 0.8,
     })
     fireEvent.pointerCancel(canvas, { pointerId: 74, pointerType: 'pen', isPrimary: true, button: 0, buttons: 0 })
-    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(1)
-    expect(onDirty).toHaveBeenCalledOnce()
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(0)
+    expect(onDirty).not.toHaveBeenCalled()
 
     fireEvent.pointerDown(canvas, {
       pointerId: 75, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 120, clientY: 130, pressure: 0.4,
@@ -364,10 +364,19 @@ describe('InkCanvasEditor', () => {
       pointerId: 75, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 180, clientY: 190, pressure: 0.8,
     })
     fireEvent.lostPointerCapture(canvas, { pointerId: 75, pointerType: 'pen', isPrimary: true, button: 0, buttons: 0 })
-    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(2)
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(0)
+
+    fireEvent.pointerDown(canvas, {
+      pointerId: 76, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 120, clientY: 130, pressure: 0.4,
+    })
+    fireEvent.pointerMove(canvas, {
+      pointerId: 76, pointerType: 'pen', isPrimary: true, button: 0, buttons: 1, clientX: 180, clientY: 190, pressure: 0.8,
+    })
+    fireEvent.pointerUp(canvas, { pointerId: 76, pointerType: 'pen', isPrimary: true, button: 0, buttons: 0 })
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(1)
 
     await userEvent.click(screen.getByRole('button', { name: '撤销最近一笔' }))
-    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(1)
+    expect(canvas.querySelectorAll('[data-stroke-id]')).toHaveLength(0)
   })
 
   it('keeps per-stroke styles and identities through theme changes, save-reopen, and PNG rendering', async () => {
@@ -698,7 +707,7 @@ describe('InkCanvasEditor', () => {
     ])
   })
 
-  it('preserves an in-progress erasure on pointer cancel and restores it with one undo', async () => {
+  it('rolls back an in-progress erasure when its pointer is cancelled', async () => {
     stubPngCanvas()
     localStorage.setItem(FINGER_WRITING_KEY, 'true')
     const onSave = vi.fn()
@@ -728,10 +737,9 @@ describe('InkCanvasEditor', () => {
     fireEvent.pointerCancel(canvas, {
       pointerId: 34, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0,
     })
-    expect(canvas.querySelectorAll('path')).toHaveLength(2)
+    expect(canvas.querySelectorAll('path')).toHaveLength(1)
     expect(onPendingChange.mock.calls).toEqual([[true], [false]])
 
-    await userEvent.click(screen.getByRole('button', { name: '撤销最近一笔' }))
     await clickSave()
     await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
     const [ink] = onSave.mock.calls[0] as [InkDocument, Uint8Array]

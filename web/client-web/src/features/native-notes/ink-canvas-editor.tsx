@@ -612,6 +612,17 @@ export function InkCanvasEditor({
     }
   }
 
+  function discardInkingGesture(pointerId: number) {
+    const gesture = gestureRef.current
+    if (!gesture || (gesture.kind !== 'draw' && gesture.kind !== 'erase') || gesture.pointerId !== pointerId) return
+    gestureRef.current = null
+    setGestureActive(false)
+    setActivePoints([])
+    setEraserPoint(null)
+    if (gesture.kind === 'erase' && gesture.changed) commitInk(gesture.baseInk)
+    pendingChangeRef.current?.(false)
+  }
+
   function cancelGesture(pointerId: number, pointerType: string) {
     const currentGesture = gestureRef.current
     if (currentGesture?.kind === 'resize' && currentGesture.pointerId === pointerId) {
@@ -634,13 +645,14 @@ export function InkCanvasEditor({
       }
       if ((gesture?.kind === 'draw' && gesture.pointerType === 'touch' && gesture.pointerId === pointerId) ||
         (gesture?.kind === 'erase' && gesture.pointerType === 'touch' && gesture.pointerId === pointerId)) {
-        finishGesture(pointerId)
+        discardInkingGesture(pointerId)
         if (touchPointsRef.current.size) startTouchNavigation()
       }
       return
     }
     if (!currentGesture || currentGesture.kind === 'touchNavigation' || currentGesture.pointerId !== pointerId) return
-    finishGesture(pointerId)
+    discardInkingGesture(pointerId)
+    if (pointerType === 'pen' && touchPointsRef.current.size) startTouchNavigation()
   }
 
   function handlePointerUp(pointerId: number, pointerType: string) {
@@ -789,7 +801,7 @@ export function InkCanvasEditor({
   }
 
   function handleSvgPointerLostCapture(event: ReactPointerEvent<SVGSVGElement>) {
-    handlePointerUp(event.pointerId, event.pointerType)
+    cancelGesture(event.pointerId, event.pointerType)
   }
 
   function handleResizePointerLostCapture(event: ReactPointerEvent<HTMLButtonElement>) {

@@ -1,7 +1,7 @@
 /// <reference types="node" />
 
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import {
@@ -26,6 +26,15 @@ const versionId = '22222222-2222-4222-8222-222222222222'
 const assetId = '33333333-3333-4333-8333-333333333333'
 const inkStrokeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const encoder = new TextEncoder()
+
+function stubDiagnosticLocalStorage(): void {
+  const values = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value) },
+    removeItem: (key: string) => { values.delete(key) },
+  })
+}
 
 function asMaterialVersion(bundle: Awaited<ReturnType<typeof buildMaterialBundle>>): NoteMaterialVersion {
   return {
@@ -67,6 +76,7 @@ function asMaterialVersion(bundle: Awaited<ReturnType<typeof buildMaterialBundle
 describe('native note material model', () => {
   it('records handwriting recovery failures and links a later retry to the same operation', async () => {
     const diagnosticScope = 'material-model-ink-recovery-test'
+    stubDiagnosticLocalStorage()
     configureDiagnosticQueue({ ownerScope: diagnosticScope, appVersion: 'test', autoFlush: false })
     try {
       const ink = { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 12 }] }] }
@@ -94,11 +104,13 @@ describe('native note material model', () => {
       })
     } finally {
       diagnosticQueue.detach()
+      vi.unstubAllGlobals()
     }
   })
 
   it('shares handwriting recovery diagnostics with a later editor save failure', () => {
     const diagnosticScope = 'material-model-ink-recovery-shared-test'
+    stubDiagnosticLocalStorage()
     configureDiagnosticQueue({ ownerScope: diagnosticScope, appVersion: 'test', autoFlush: false })
     try {
       const materialId = '99999999-9999-4999-8999-999999999999'
@@ -122,6 +134,7 @@ describe('native note material model', () => {
       })
     } finally {
       diagnosticQueue.detach()
+      vi.unstubAllGlobals()
     }
   })
 
@@ -985,6 +998,72 @@ describe('native note material model', () => {
       sizeBytes: preview.length,
       preserved: true,
     })
+  })
+
+  it('saves other edits while marking a missing ink preview unavailable', async () => {
+    const beforeId = '44444444-4444-4444-8444-444444444444'
+    const inkId = '55555555-5555-4555-8555-555555555555'
+    const afterId = '66666666-6666-4666-8666-666666666666'
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 0,
+      title: '手写预览缺失',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: beforeId, kind: 'markdown', text: '修改前的正文' },
+        {
+          id: inkId,
+          kind: 'ink',
+          ink: { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 10 }] }] },
+          bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1]),
+        },
+        { id: afterId, kind: 'markdown', text: '仍然可编辑的后文' },
+      ],
+    })
+    const material = asMaterialVersion(bundle)
+    const parsed = parseMaterialVersion(material)
+    const hydrated = await hydrateParsedPhotos(
+      parsed,
+      material,
+      async (_sourceVersionId, fileIndex) => {
+        if (parsed.manifestFiles[fileIndex]?.kind === 'InkPreview') {
+          throw new Error('预览对象已不可读')
+        }
+        return new Uint8Array()
+      },
+      async () => { throw new Error('画布不可用') },
+    )
+    const edited = hydrated.map((block) => block.id === beforeId && block.kind === 'markdown'
+      ? { ...block, text: '已修改并保存的正文' }
+      : block)
+
+    const saved = await buildMaterialBundle({
+      versionId: '77777777-7777-4777-8777-777777777777',
+      noteId,
+      baseVersionId: versionId,
+      revision: 1,
+      title: '手写预览缺失',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 30,
+      blocks: edited,
+      preservedFiles: parsed.manifestFiles,
+      preserveSourceFiles: false,
+      sourceInputJson: material.inputJson,
+    })
+    const input = JSON.parse(saved.inputJson) as { note: { blocks: Array<Record<string, unknown>> } }
+    const savedInk = input.note.blocks.find((block) => block.id === inkId)
+
+    expect(input.note.blocks.find((block) => block.id === beforeId)?.text).toBe('已修改并保存的正文')
+    expect(input.note.blocks.find((block) => block.id === afterId)?.text).toBe('仍然可编辑的后文')
+    expect(savedInk).toMatchObject({ kind: 'ink', previewUnavailable: true })
+    expect(saved.files.filter((file) => file.kind === 'InkPreview')).toHaveLength(0)
+    expect(new TextDecoder().decode(saved.files.find((file) => file.kind === 'Markdown')!.bytes))
+      .toContain('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）')
+    expect(parseMaterialVersion(asMaterialVersion(saved)).blocks.find((block) => block.id === inkId))
+      .toMatchObject({ kind: 'ink', fileIndex: -1, recoveryStage: 'preview', recoveryReadOnly: false })
   })
 
   it('deduplicates shared photo assets while preserving each body block identity', async () => {

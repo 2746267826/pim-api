@@ -105,8 +105,22 @@ internal static partial class NoteMaterialManifestValidator
                 var ink = block.GetProperty("ink");
                 ValidateInk(ink);
                 var inkPath = $"assets/{blockId:D}-{Hash(ink.GetRawText())}.png";
-                expected.Add(inkPath, new("InkPreview", BlockId: blockId.ToString("D")));
-                markdown.Add($"![手写卡片]({inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+                var previewUnavailable = false;
+                if (block.TryGetProperty("previewUnavailable", out var previewStatus))
+                {
+                    Require(previewStatus.ValueKind is JsonValueKind.True or JsonValueKind.False,
+                        "手写预览状态无效");
+                    previewUnavailable = previewStatus.GetBoolean();
+                }
+                if (previewUnavailable)
+                {
+                    markdown.Add("手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）");
+                }
+                else
+                {
+                    expected.Add(inkPath, new("InkPreview", BlockId: blockId.ToString("D")));
+                    markdown.Add($"![手写卡片]({inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+                }
             }
             var exportedMarkdown = string.Join("\n\n", markdown);
             expected["document.md"] = new("Markdown", Hash(exportedMarkdown), SizeBytes: Encoding.UTF8.GetByteCount(exportedMarkdown));
