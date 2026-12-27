@@ -391,8 +391,12 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
 
     private static async Task<HttpClient> SeedAdminAsync(J08AcceptanceHost host, string prefix)
     {
+        const int maximumUsernameLength = 50;
+        var suffix = Guid.NewGuid().ToString("N");
+        var prefixLength = Math.Min(prefix.Length, maximumUsernameLength - suffix.Length - 1);
+        var safePrefix = prefix[..prefixLength];
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory,
-            prefix + "-" + Guid.NewGuid().ToString("N"), "admin");
+            safePrefix + "-" + suffix, "admin");
         return AuthRegistrationTestHost.Authed(host.Factory, session.AccessToken);
     }
 
@@ -421,12 +425,34 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.True(bytes.Length >= 44);
         Assert.Equal("RIFF", Encoding.ASCII.GetString(bytes, 0, 4));
         Assert.Equal("WAVE", Encoding.ASCII.GetString(bytes, 8, 4));
-        var sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(24, 4));
-        var dataBytes = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40, 4));
-        var channels = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(22, 2));
-        var bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(34, 2));
-        var bytesPerSecond = sampleRate * channels * bitsPerSample / 8.0;
-        return dataBytes / bytesPerSecond;
+        uint? bytesPerSecond = null;
+        uint? dataBytes = null;
+        var offset = 12;
+        while (offset + 8 <= bytes.Length)
+        {
+            var chunkName = Encoding.ASCII.GetString(bytes, offset, 4);
+            var chunkSize = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(offset + 4, 4));
+            Assert.True(chunkSize <= int.MaxValue);
+            var chunkOffset = offset + 8;
+            var chunkEnd = chunkOffset + (int)chunkSize;
+            Assert.True(chunkEnd <= bytes.Length);
+
+            if (chunkName == "fmt ")
+            {
+                Assert.True(chunkSize >= 16);
+                bytesPerSecond = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(chunkOffset + 8, 4));
+            }
+            else if (chunkName == "data")
+            {
+                dataBytes = chunkSize;
+            }
+
+            offset = chunkEnd + (int)(chunkSize % 2);
+        }
+
+        Assert.True(bytesPerSecond is > 0);
+        Assert.NotNull(dataBytes);
+        return dataBytes.Value / (double)bytesPerSecond.Value;
     }
 
     private static async Task<AiModelDto> CreateModelAsync(HttpClient admin, J08LoopbackProvider provider,

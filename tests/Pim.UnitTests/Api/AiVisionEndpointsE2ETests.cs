@@ -86,15 +86,29 @@ public sealed class AiVisionEndpointsE2ETests(AiVisionEndpointFixture host) : IC
     }
 
     [Fact]
-    public async Task AnonymousAndOrdinaryUsersCannotUseAnyVisionOrImageEndpoint()
+    public async Task VisionCallsRequireAdministratorAndImageReadsRequireAuthenticatedOwner()
     {
         using var anonymous = host.Factory.CreateClient();
-        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.PostAsJsonAsync("/api/v1/ai/vision-calls", new { })).StatusCode);
-        var user = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory, "vision-user-" + Guid.NewGuid().ToString("N"));
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.PostAsJsonAsync("/api/v1/ai/vision-calls", new { })).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync($"/api/v1/ai/vision-calls/{Guid.NewGuid()}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/images")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/images/{Guid.NewGuid()}")).StatusCode);
+
+        var user = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            host.Factory, "vision-user-" + Guid.NewGuid().ToString("N"));
         using var client = AuthRegistrationTestHost.Authed(host.Factory, user.AccessToken);
-        foreach (var path in new[] { $"/api/v1/ai/vision-calls/{Guid.NewGuid()}", $"/api/v1/ai/requests/{Guid.NewGuid()}/images", $"/api/v1/ai/requests/{Guid.NewGuid()}/images/{Guid.NewGuid()}" })
-            Assert.Equal(HttpStatusCode.Forbidden, (await client.GetAsync(path)).StatusCode);
-        Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/v1/ai/vision-calls", new { })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.GetAsync($"/api/v1/ai/vision-calls/{Guid.NewGuid()}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.PostAsJsonAsync("/api/v1/ai/vision-calls", new { })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await client.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/images")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await client.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/images/{Guid.NewGuid()}")).StatusCode);
     }
 
     [Fact]
