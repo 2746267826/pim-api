@@ -495,7 +495,7 @@ export function Statistics({ prefix, connections, models, initialFilters, onFilt
     setApplied(cleared)
     onFiltersChange(cleared)
   }
-  const historyFilters = (overrides: Partial<UsageFilters> = {}) => ({
+  const historyFilters = (overrides: Partial<UsageFilters> & { model?: string } = {}) => ({
     from: applied.from || undefined,
     to: applied.to || undefined,
     connectionId: applied.connectionId || undefined,

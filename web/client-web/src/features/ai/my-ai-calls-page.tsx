@@ -27,7 +27,7 @@ function errorText(error: unknown) {
 
 function contentWasPurged(row: CallDetail) {
   try {
-    const metadata: unknown = JSON.parse(row.metadataJson)
+    const metadata: unknown = JSON.parse(row.metadataJson ?? '{}')
     return metadata !== null && typeof metadata === 'object' &&
       'contentPurged' in metadata && metadata.contentPurged === true
   } catch {

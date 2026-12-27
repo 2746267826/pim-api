@@ -9,7 +9,7 @@ export type AiPriceRate = AiComponents['schemas']['AiPriceRateDto']
 export type AiModelPricing = AiComponents['schemas']['AiModelPricingDto']
 export type SaveAiModelPricing = AiComponents['schemas']['SaveAiModelPricingRequest']
 export type ModelSettings = Omit<AiComponents['schemas']['AiModelSettingsDto'], 'callContentRetentionDays'> & {
-  callContentRetentionDays: number
+  callContentRetentionDays?: number | null
 }
 export type SaveModel = Omit<AiComponents['schemas']['SaveAiModelRequest'], 'capabilities'> & { capabilities: Capability[] }
 export type SaveSettings = Omit<AiComponents['schemas']['SaveAiModelSettingsRequest'], 'callContentRetentionDays'> & {

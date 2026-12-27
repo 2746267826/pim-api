@@ -21,7 +21,7 @@ import { Statistics } from './ai-settings-page'
 const initialFilters = {
   from: '2026-12-26',
   to: '2026-12-26',
-  range: 'today',
+  range: 'today' as const,
   connectionId: '',
   modelProfileId: '',
   purpose: '',
