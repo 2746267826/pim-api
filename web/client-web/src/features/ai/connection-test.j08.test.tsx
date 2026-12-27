@@ -305,7 +305,7 @@ describe('J08 连接测试对话框', () => {
 
     const body = fixture.api.testConnection.mock.calls[0]?.[1] as Record<string, unknown>
     expect(JSON.stringify(body)).not.toContain(secret)
-    expect(Object.keys(body).sort()).toEqual(['capability', 'clientRequestId', 'expectedRevision'])
+    expect(Object.keys(body).sort()).toEqual(['capability', 'clientRequestId', 'executionMode', 'expectedRevision'])
     expect(document.body.textContent).not.toContain(secret)
   })
 

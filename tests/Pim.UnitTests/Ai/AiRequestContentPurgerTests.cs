@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Data.Entities;
+using Xunit;
 
 namespace Pim.UnitTests.Ai;
 

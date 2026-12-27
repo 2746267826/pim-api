@@ -246,8 +246,8 @@ describe('AI文字调用完整页面', () => {
     await userEvent.click(screen.getByRole('button', { name: '返回调用记录' }))
     await userEvent.click(screen.getByText('统计', { exact: true }))
     await screen.findByText('50.0%')
-    expect(screen.getByText(/2 条未完整上报/)).toBeTruthy()
-    expect(screen.getByText(/费用未提供，不能按零费用解释/)).toBeTruthy()
+    expect(screen.getByText(/2 条输入未上报/)).toBeTruthy()
+    expect(screen.getByText('暂无可确认的费用。')).toBeTruthy()
   })
 
   it.each(['another-owner', null])('归属为 %s 时仅展示排障字段，正文及自由文本错误不进入详情', async userId => {
@@ -757,6 +757,7 @@ describe('AI文字调用完整页面', () => {
     await userEvent.clear(within(dialog).getByLabelText('转写提示词'))
     await userEvent.type(within(dialog).getByLabelText('转写提示词'), '逐字转写，不要分析或总结')
     await userEvent.type(within(dialog).getByLabelText('MiMo Batch API 根地址（可选）'), 'https://batch-api-test.xiaomimimo.com/v1')
+    await userEvent.type(within(dialog).getByLabelText('API Key（已保存）'), 'fixture-batch-key')
     await userEvent.click(within(dialog).getByRole('button', { name: '保存模型' }))
     await waitFor(() => expect(fixture.api.saveModel).toHaveBeenCalledOnce())
     expect(fixture.api.saveModel).toHaveBeenCalledWith(asrId, expect.objectContaining({
