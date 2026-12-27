@@ -110,13 +110,13 @@ internal static class AiResponseContentAudit
             if (separator <= 0) return;
             var key = pair[..separator];
             var replacement = key + "=[REDACTED_QUERY_VALUE]";
-            Add(pair, replacement, appliesToTranscript: false);
-            Add(JsonEncodedText.Encode(pair).ToString(), replacement, appliesToTranscript: false);
-            Add(pair.Replace("=", "\\u003d", StringComparison.Ordinal), replacement, appliesToTranscript: false);
-            Add(pair.Replace("&", "\\u0026", StringComparison.Ordinal), replacement, appliesToTranscript: false);
+            Add(pair, replacement);
+            Add(JsonEncodedText.Encode(pair).ToString(), replacement);
+            Add(pair.Replace("=", "\\u003d", StringComparison.Ordinal), replacement);
+            Add(pair.Replace("&", "\\u0026", StringComparison.Ordinal), replacement);
             var encodedPair = Uri.EscapeDataString(pair);
-            Add(encodedPair, replacement, appliesToTranscript: false);
-            Add(encodedPair.ToLowerInvariant(), replacement, appliesToTranscript: false);
+            Add(encodedPair, replacement);
+            Add(encodedPair.ToLowerInvariant(), replacement);
 
             var value = pair[(separator + 1)..];
             AddSensitiveValue(value);

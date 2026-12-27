@@ -270,7 +270,10 @@ public sealed class AiAsrUrlSourceTests
         });
         var fetcher = new StaticFetcher(Download(sourceUrl, BuildWave(8_000)));
         var baseRequest = Request(fixture, preset.Descriptor);
-        var request = baseRequest with { Audio = baseRequest.Audio with { Name = sourceUrl } };
+        var request = baseRequest with
+        {
+            Audio = baseRequest.Audio with { Name = sourceUrl, Url = sourceUrl }
+        };
         var service = Service(fixture, registry, fetcher);
 
         var result = await service.CallUrlAsync(request, CancellationToken.None);
@@ -333,7 +336,10 @@ public sealed class AiAsrUrlSourceTests
         try
         {
             var baseRequest = Request(fixture, preset.Descriptor);
-            var request = baseRequest with { Audio = baseRequest.Audio with { Name = sourceUrl } };
+            var request = baseRequest with
+            {
+                Audio = baseRequest.Audio with { Name = sourceUrl, Url = sourceUrl }
+            };
             var result = await Service(fixture, registry, fetcher, responseContentStore: store)
                 .CallUrlAsync(request, CancellationToken.None);
 
