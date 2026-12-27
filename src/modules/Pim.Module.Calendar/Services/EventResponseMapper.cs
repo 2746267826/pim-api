@@ -8,8 +8,9 @@ public static class EventResponseMapper
     public static EventResponse Map(EventEntity e)
         => Map(e, e.DtStart, e.DtEnd, e.AllDayStartDate, e.AllDayEndDateExclusive);
 
-    public static EventResponse MapExpanded(ExpandedEvent ex)
-        => Map(
+    public static EventResponse MapExpanded(ExpandedEvent ex, DateTimeOffset? seriesUpdatedAt = null)
+    {
+        var response = Map(
             ex.Entity,
             ex.OccurrenceStart,
             ex.OccurrenceEnd,
@@ -22,6 +23,10 @@ public static class EventResponseMapper
             ex.SeriesMasterId,
             ex.IsCancelled,
             ex.Entity.Id);
+        return ex.IsException && seriesUpdatedAt.HasValue
+            ? response with { UpdatedAt = seriesUpdatedAt.Value }
+            : response;
+    }
 
     private static EventResponse Map(
         EventEntity e,
@@ -79,6 +84,7 @@ public static class EventResponseMapper
             LocalEnd: localEnd,
             DisplayTimeZoneId: EventTimeZoneResolver.DefaultDisplayTimeZoneId,
             DisplayLocalStart: isAllDay ? null : EventTimeZoneResolver.FormatLocal(start),
-            DisplayLocalEnd: isAllDay ? null : EventTimeZoneResolver.FormatLocal(end));
+            DisplayLocalEnd: isAllDay ? null : EventTimeZoneResolver.FormatLocal(end),
+            UpdatedAt: e.UpdatedAt);
     }
 }

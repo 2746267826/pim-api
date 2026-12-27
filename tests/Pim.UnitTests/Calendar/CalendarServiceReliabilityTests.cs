@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
@@ -213,6 +214,61 @@ public class CalendarServiceReliabilityTests
         Assert.Equal("Original location", evt.Location);
         Assert.Equal(new DateTimeOffset(2026, 7, 20, 9, 0, 0, TimeSpan.Zero), evt.DtStart);
         Assert.Equal(new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero), evt.DtEnd);
+    }
+
+    [Fact]
+    public async Task UpdateEventAsync_RejectsAnEventChangedAfterItsVersionWasRead()
+    {
+        await using var db = CreateDb();
+        var calendar = SeedCalendar(db, "My Calendar", "calendar");
+        var evt = SeedEvent(db, calendar, "Original event");
+        await db.SaveChangesAsync();
+        var expectedUpdatedAt = evt.UpdatedAt;
+
+        var ex = await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() =>
+            CreateService(db).UpdateEventAsync(
+                evt.Id,
+                new UpdateEventRequest(
+                    calendar.Id, "Updated", null, null, evt.DtStart, evt.DtEnd, null),
+                scope: null,
+                originalEventId: null,
+                expectedUpdatedAt: expectedUpdatedAt.AddMinutes(-1),
+                ct: CancellationToken.None));
+
+        Assert.Contains("changed after it was read", ex.Message);
+        Assert.Equal("Original event", evt.Title);
+    }
+
+    [Fact]
+    public async Task UpdateEventAsync_RejectsConcurrentWriteBetweenReadAndSave()
+    {
+        var databaseName = $"calendar-event-race-{Guid.NewGuid()}";
+        Guid eventId = Guid.Empty;
+        var interceptor = new ConcurrentEventUpdateInterceptor(async cancellationToken =>
+        {
+            await using var concurrentDb = CreateDb(databaseName);
+            var concurrentEvent = await concurrentDb.Set<EventEntity>()
+                .SingleAsync(entity => entity.Id == eventId, cancellationToken);
+            concurrentEvent.Title = "Concurrent change";
+            concurrentEvent.UpdatedAt = concurrentEvent.UpdatedAt.AddMinutes(1);
+            await concurrentDb.SaveChangesAsync(cancellationToken);
+        });
+
+        await using var db = CreateDb(databaseName, interceptor);
+        var calendar = SeedCalendar(db, "My Calendar", "calendar");
+        var evt = SeedEvent(db, calendar, "Original event");
+        eventId = evt.Id;
+        await db.SaveChangesAsync();
+
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() =>
+            CreateService(db).UpdateEventAsync(
+                evt.Id,
+                new UpdateEventRequest(calendar.Id, "Stale update", null, null, evt.DtStart, evt.DtEnd, null),
+                CancellationToken.None));
+
+        await using var verificationDb = CreateDb(databaseName);
+        Assert.Equal("Concurrent change",
+            (await verificationDb.Set<EventEntity>().SingleAsync(entity => entity.Id == evt.Id)).Title);
     }
 
     // ========== CreateTaskAsync ==========
@@ -1237,13 +1293,14 @@ public class CalendarServiceReliabilityTests
 
     // --- Helpers ---
 
-    private static PimDbContext CreateDb()
+    private static PimDbContext CreateDb(string? databaseName = null, IInterceptor? interceptor = null)
     {
         PimDbContext.RegisterModuleAssembly(typeof(EventEntity).Assembly);
         var options = new DbContextOptionsBuilder<PimDbContext>()
-            .UseInMemoryDatabase($"calendar-reliability-{Guid.NewGuid()}")
-            .Options;
-        return new PimDbContext(options);
+            .UseInMemoryDatabase(databaseName ?? $"calendar-reliability-{Guid.NewGuid()}");
+        if (interceptor is not null)
+            options.AddInterceptors(interceptor);
+        return new PimDbContext(options.Options);
     }
 
     private static CalendarService CreateService(PimDbContext db)
@@ -1287,6 +1344,27 @@ public class CalendarServiceReliabilityTests
         configure?.Invoke(task);
         db.Set<TaskEntity>().Add(task);
         return task;
+    }
+
+    private sealed class ConcurrentEventUpdateInterceptor(Func<CancellationToken, Task> updateBeforeSave)
+        : SaveChangesInterceptor
+    {
+        private Func<CancellationToken, Task>? _updateBeforeSave = updateBeforeSave;
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context?.ChangeTracker.Entries<EventEntity>()
+                    .Any(entry => entry.State == EntityState.Modified) == true
+                && Interlocked.Exchange(ref _updateBeforeSave, null) is { } update)
+            {
+                await update(cancellationToken);
+            }
+
+            return result;
+        }
     }
 
     private sealed class FixedCurrentUserService(Guid userId) : ICurrentUserService

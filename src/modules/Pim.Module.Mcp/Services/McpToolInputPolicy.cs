@@ -7,6 +7,13 @@ public static class McpToolInputPolicy
 {
     private static readonly string[] TaskStatuses = ["NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"];
     private static readonly string[] UnsupportedEventTimezoneArgs = ["timezone", "timeZone", "timeZoneId"];
+    private static readonly HashSet<string> EventUpdateableFields = new(StringComparer.Ordinal)
+    {
+        "calendarId", "title", "description", "location", "dtStart", "dtEnd",
+        "rRule", "isAllDay", "allDayStartDate", "allDayEndDateExclusive", "timeZoneId",
+        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+        "reminderMinutesBeforeStart",
+    };
 
     /// <summary>
     /// R01 removed snake_case aliases. They have no compatibility window: any call
@@ -163,8 +170,11 @@ public static class McpToolInputPolicy
             && NormalizeSearchEventWindow(args, DateTimeOffset.UtcNow) is { } searchWindowError)
             return searchWindowError;
 
+        if (toolName == "update_event" && !args.Any(pair => EventUpdateableFields.Contains(pair.Key)))
+            return Error("update_event requires at least one event field to update");
+
         if (toolName is "create_event" or "update_event"
-            && NormalizeEventWriteArgs(args) is { } eventWriteError)
+            && NormalizeEventWriteArgs(toolName, args) is { } eventWriteError)
             return eventWriteError;
 
         if (toolName == "get_today_sections" && args.ContainsKey("sectionId"))
@@ -229,10 +239,12 @@ public static class McpToolInputPolicy
         return null;
     }
 
-    private static JsonObject? NormalizeEventWriteArgs(JsonObject args)
+    private static JsonObject? NormalizeEventWriteArgs(string toolName, JsonObject args)
     {
         foreach (var name in new[] { "dtStart", "dtEnd" })
         {
+            if (!args.ContainsKey(name) && toolName == "update_event")
+                continue;
             if (args[name] is not { } node)
                 return Error($"{name} is required as an ISO 8601 string with an explicit UTC offset");
             if (node.GetValueKind() != JsonValueKind.String)
@@ -250,6 +262,20 @@ public static class McpToolInputPolicy
                 return Error($"{name} must be an ISO 8601 date/time: {parseError}");
 
             args[name] = McpTimeRange.ToUtcQueryValue(parsed);
+        }
+
+        if (args["expectedUpdatedAt"] is { } expectedUpdatedAtNode)
+        {
+            if (expectedUpdatedAtNode.GetValueKind() != JsonValueKind.String)
+                return Error("expectedUpdatedAt must be an ISO 8601 date/time with an explicit UTC offset");
+
+            var expectedUpdatedAt = expectedUpdatedAtNode.GetValue<string>();
+            if (!McpTimeRange.HasExplicitOffset(expectedUpdatedAt))
+                return Error("expectedUpdatedAt must include an explicit UTC offset or Z");
+            if (!McpTimeRange.TryParse(expectedUpdatedAt, out var parsedExpectedUpdatedAt, out var parseError))
+                return Error($"expectedUpdatedAt must be an ISO 8601 date/time: {parseError}");
+
+            args["expectedUpdatedAt"] = McpTimeRange.ToUtcQueryValue(parsedExpectedUpdatedAt);
         }
 
         if (args["timeZoneId"] is { } zoneNode)
