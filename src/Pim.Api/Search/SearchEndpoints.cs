@@ -68,12 +68,7 @@ public static class SearchEndpoints
                 throw new DomainException(40001, "resultSetRevision 只接受续页的 64 位十六进制结果版本");
 
             var trimmed = q?.Trim() ?? string.Empty;
-            if (trimmed.Length > MaxQueryLength)
-                throw new DomainException(40001, $"搜索关键词最多 {MaxQueryLength} 个字符");
-
-            var terms = SplitTerms(trimmed);
-            if (terms.Count > MaxTerms)
-                throw new DomainException(40001, $"搜索关键词最多 {MaxTerms} 个词");
+            var terms = ValidatedTerms(trimmed);
 
             var generatedAt = DateTimeOffset.UtcNow;
             if (terms.Count == 0)
@@ -514,12 +509,34 @@ public static class SearchEndpoints
         return AllDomains.Where(selected.Contains).ToArray();
     }
 
-    private static IReadOnlyList<string> SplitTerms(string query)
-        => query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+    private static IReadOnlyList<string> ValidatedTerms(string query)
+    {
+        if (query.Length > MaxQueryLength)
+            throw new DomainException(40001, $"搜索关键词最多 {MaxQueryLength} 个字符");
+        var terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
             .Select(term => term.Trim())
             .Where(term => term.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
+        if (terms.Length > MaxTerms)
+            throw new DomainException(40001, $"搜索关键词最多 {MaxTerms} 个词");
+        return terms;
+    }
+
+    internal static async Task<Guid[]> SelectAllNotesAsync(string? q, string? match, string? noteFields,
+        IServiceScopeFactory scopeFactory, HttpContext http, ILoggerFactory loggerFactory, CancellationToken ct)
+    {
+        var trimmed = q?.Trim() ?? string.Empty;
+        var terms = ValidatedTerms(trimmed);
+        if (terms.Count == 0) throw new DomainException(40001, "请先输入搜索关键词");
+        var query = new SearchProviderQuery(trimmed, terms, ParseMatch(match), ParseNoteFields(noteFields));
+        var correlation = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString() ?? http.TraceIdentifier;
+        var run = await RunDomainAsync("note", scopeFactory, query, correlation,
+            loggerFactory.CreateLogger("Pim.Api.Search"), ct);
+        if (run.Response is null || run.Response.Items.Count != run.Response.Total)
+            throw new DomainException(50301, "未能取得完整搜索范围，请重试全选");
+        return run.Response.Items.Select(item => Guid.Parse(item.Id)).Distinct().ToArray();
+    }
 
     private static string FormatDomains(IReadOnlyList<string> domains)
         => domains.Count == AllDomains.Length ? "all" : string.Join(',', domains);

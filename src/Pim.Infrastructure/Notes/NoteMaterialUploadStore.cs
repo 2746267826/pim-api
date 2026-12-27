@@ -207,7 +207,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             var status = await processing(userId, item.NoteId, item.VersionId, ct);
             items.Add(new(item.NoteId, item.Title, item.VersionId, item.HasConflict,
-                item.CreatedAt, item.LastModifiedAt, item.Audio, status));
+                item.CreatedAt, item.LastModifiedAt, item.Audio, status, item.IsPinned, item.IsFavorite));
         }
         return new(notes.Total, notes.Offset, items, notes.NextCursor);
     }
@@ -219,7 +219,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         bool HasConflict,
         DateTimeOffset CreatedAt,
         DateTimeOffset? LastModifiedAt,
-        NativeNoteRecordingSummaryDto Audio);
+        NativeNoteRecordingSummaryDto Audio,
+        bool IsPinned = false,
+        bool IsFavorite = false);
 
     internal sealed record NativeNoteListPage(
         int Total,
@@ -252,7 +254,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             .Where(item => item.Parsed != Guid.Empty &&
                 ledger.Versions.TryGetValue(Key(item.Head.Value), out var version) &&
                 version.NoteId == item.Parsed && version.Phase == "Uploaded" &&
-                !IsRecycled(ledger, item.Parsed))
+                !IsRecycled(ledger, item.Parsed) && !IsInDeletedFolder(ledger, item.Parsed))
             .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value, Entry: ledger.Versions[Key(item.Head.Value)],
                 HasConflict: conflicts.Contains(item.Parsed))).ToArray();
         var ledgerChanged = false;
@@ -289,7 +291,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 item.Entry.ContentSavedAtMillis is { } millis
                     ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
                     : null,
-                value.Audio));
+                value.Audio, ledger.PinnedNotes.Contains(item.NoteId), ledger.FavoriteNotes.Contains(item.NoteId)));
         }
         return new(window.Total, offset, page, window.NextCursor);
     }
@@ -324,6 +326,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
                 version.ContentSavedAtMillis, version.CreatedAt, true, false,
                 TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(),
+                ledger.PinnedNotes.Contains(noteId), ledger.FavoriteNotes.Contains(noteId),
+                FolderPath(ledger, NoteFolderId(ledger, noteId)),
                 ledger.Titles.GetValueOrDefault(Key(noteId))?.Title));
             // A conflict version is a pending candidate that the user can still search. It is
             // never the note's current content and never replaces the head for display metadata.
@@ -344,7 +348,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
                     pendingRequest.InputJson, pending.ContentSavedAtMillis,
                     pending.CreatedAt, false, true,
-                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(), null));
+                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(),
+                    ledger.PinnedNotes.Contains(noteId), ledger.FavoriteNotes.Contains(noteId),
+                    FolderPath(ledger, NoteFolderId(ledger, noteId))));
             }
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
@@ -1150,6 +1156,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, fileIndex, files[fileIndex], ct);
         if (entry.Phase == "Uploading")
         {
+            await SynchronizeRecordingMarkersFromMaterialAsync(userId, entry.NoteId, request.InputJson, ct);
             var current = Current(ledger, entry.NoteId);
             var conflict = current != entry.BaseVersionId;
             var firstCurrent = current is null && !conflict;
@@ -1833,13 +1840,20 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return await DeletedItemAsync(userId, noteId, ledger, ct)
                 ?? throw new DomainException(40401, "笔记不存在或已永久删除");
 
+        RequireRecordingStopped(ledger, noteId);
         var now = NextLifecycleTime(ledger, noteId);
         var stored = await ReadDeletionAsync(userId, noteId, ledger, now, ct)
             ?? throw new DomainException(40401, "笔记不存在或上传已过期");
-        ledger.Notes[Key(noteId)] = new StoredNoteState("Recycled", now, now);
-        ledger.DeletedNotes[Key(noteId)] = stored;
+        StageNoteDeletion(ledger, stored);
         await SaveLedgerAsync(userId, ledger, ct);
         return Public(stored);
+    }
+
+    private static void StageNoteDeletion(Ledger ledger, StoredNoteDeletion stored)
+    {
+        var key = Key(stored.NoteId);
+        ledger.Notes[key] = new StoredNoteState("Recycled", stored.DeletedAt, stored.DeletedAt);
+        ledger.DeletedNotes[key] = stored;
     }
 
     public Task<bool> RestoreSoftDeletedAsync(
@@ -2040,6 +2054,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (currentStatus == targetStatus)
             return new NativeNoteMcpRecycleDto(currentStatus, RevisionOf(ledger, noteId), UpdatedAtOf(ledger, noteId));
 
+        if (recycled) RequireRecordingStopped(ledger, noteId);
         var now = NextLifecycleTime(ledger, noteId);
         if (!recycled && NoteDeletedAt(ledger, noteId) is { } deletedAt)
         {
@@ -2855,6 +2870,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredDeletedFolder> DeletedFolders { get; init; } = new(StringComparer.Ordinal);
         public HashSet<Guid> PurgedFolderIds { get; init; } = [];
         public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<Guid> PinnedNotes { get; init; } = [];
+        public HashSet<Guid> FavoriteNotes { get; init; } = [];
+        public Dictionary<Guid, StoredRecordingLease> RecordingLeases { get; init; } = [];
+        public Dictionary<string, StoredBulkAttempt> BulkAttempts { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredOrganizationPreferences> OrganizationPreferences { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredTitleState> Titles { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredTag> Tags { get; init; } = new(StringComparer.Ordinal);
@@ -2922,4 +2941,7 @@ internal sealed record NativeNoteSearchSource(
     bool IsCurrent,
     bool Pending,
     IReadOnlyList<string>? OrganizationTags = null,
+    bool IsPinned = false,
+    bool IsFavorite = false,
+    IReadOnlyList<NativeNoteFolderPathSegmentDto>? FolderPath = null,
     string? CurrentTitle = null);

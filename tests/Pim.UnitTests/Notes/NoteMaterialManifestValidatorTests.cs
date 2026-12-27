@@ -91,6 +91,41 @@ public sealed class NoteMaterialManifestValidatorTests
     }
 
     [Fact]
+    public void AcceptsRecordingMarkersAtTheFinalSampleAndRejectsOutOfRangeOrDuplicateIds()
+    {
+        var recordingId = Guid.NewGuid();
+        var markerId = Guid.NewGuid().ToString("D");
+        var recording = new NoteSegmentSampleLimitFixture.Recording(recordingId, 1,
+            [new NoteSegmentSampleLimitFixture.Chunk(1, 1, 16_000)],
+            [new { id = markerId, offsetSamples = 16_000, text = "结论", createdAtMillis = 10L, updatedAtMillis = 10L }]);
+        var request = NoteSegmentSampleLimitFixture.Create(recording);
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Contains(files, file => file.Kind == "RecordingManifest" && file.RecordingId == recordingId.ToString("D"));
+
+        var tooLate = recording with
+        {
+            Markers = [new { id = markerId, offsetSamples = 16_001, text = "越界", createdAtMillis = 10L, updatedAtMillis = 10L }],
+        };
+        var offsetError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(NoteSegmentSampleLimitFixture.Create(tooLate), Options));
+        Assert.Equal(40001, offsetError.ErrorCode);
+
+        var duplicate = recording with
+        {
+            Markers =
+            [
+                new { id = markerId, offsetSamples = 100, text = "甲", createdAtMillis = 10L, updatedAtMillis = 10L },
+                new { id = markerId, offsetSamples = 200, text = "乙", createdAtMillis = 11L, updatedAtMillis = 11L },
+            ],
+        };
+        var duplicateError = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(NoteSegmentSampleLimitFixture.Create(duplicate), Options));
+        Assert.Equal(40001, duplicateError.ErrorCode);
+    }
+
+    [Fact]
     public void AcceptsCanonicalInkStylesIdsAndDefaults()
     {
         var strokeId = Guid.NewGuid().ToString("D");
