@@ -228,8 +228,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, mismatchResult.StatusCode);
         Assert.NotNull(mismatchResult.Result);
         Assert.Equal(AiConnectionTestStatus.Failed, mismatchResult.Result!.Status);
-        Assert.True(mismatchResult.Result.ProviderAttempted);
-        Assert.Equal(1, host.Provider.Calls("asr-mismatch"));
+        await AssertProviderDispatchAsync(admin, host.Provider, "asr-mismatch", mismatchResult.Result);
         Assert.Equal("asr_probe_mismatch", mismatchResult.Result.ErrorCode);
         Assert.Equal("asr-speech-adaptive", mismatchResult.Result.Probe);
         Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
@@ -358,8 +357,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         var transcriptionResult = await PostTestAsync(admin, transcription.Id, Guid.NewGuid(),
             transcription.Revision, AiModelCapability.Transcription);
         Assert.Equal(AiConnectionTestStatus.Failed, transcriptionResult.Result!.Status);
-        Assert.True(transcriptionResult.Result.ProviderAttempted);
-        Assert.Equal(1, host.Provider.Calls("asr-truncated"));
+        await AssertProviderDispatchAsync(admin, host.Provider, "asr-truncated", transcriptionResult.Result);
         Assert.Equal("incomplete_response", transcriptionResult.Result.ErrorCode);
 
         var audioUnderstanding = await CreateModelAsync(admin, host.Provider,
@@ -509,6 +507,19 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
             provider.GetProperty("sha256").GetString());
         var audioId = provider.GetProperty("audioId").GetGuid();
         Assert.Equal($"pim-ai-audio:{audioId:D}", provider.GetProperty("data").GetString());
+    }
+
+    private static async Task AssertProviderDispatchAsync(HttpClient admin, J08LoopbackProvider provider,
+        string scenario, AiConnectionTestResultDto result)
+    {
+        var detail = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{result.LogId}"));
+        using var metadata = JsonDocument.Parse(detail.MetadataJson);
+        var requestCaptured = metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean();
+        Assert.True(result.ProviderAttempted,
+            $"ASR probe did not reach dispatch: scenario={scenario}, calls={provider.Calls(scenario)}, " +
+            $"errorCode={result.ErrorCode}, errorMessage={result.ErrorMessage}, requestCaptured={requestCaptured}");
+        Assert.Equal(1, provider.Calls(scenario));
     }
 
     private static double ReadOggOpusSeconds(byte[] bytes)
