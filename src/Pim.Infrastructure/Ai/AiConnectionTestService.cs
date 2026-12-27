@@ -271,7 +271,9 @@ public sealed class AiConnectionTestService(
                     });
                     var result = await asrPreset.TranscribeAsync(connection, audio.Provider, "auto", linked.Token);
                     providerAttempted |= wire.ProviderAttempted;
-                    var accepted = TranscriptMatches(result.Text);
+                    row.FinishReason = result.FinishReason;
+                    var completed = HasSuccessfulFinishReason(result.FinishReason);
+                    var accepted = completed && TranscriptMatches(result.Text);
                     row.ResponseText = Safe(result.Text, key, out var asrRedacted);
                     row.ResponseRawJson = SafeJson(ValidJson(result.RawJson), key, out var asrRawRedacted);
                     row.ContentRedacted = row.ContentRedacted == true || asrRedacted || asrRawRedacted;
@@ -285,8 +287,11 @@ public sealed class AiConnectionTestService(
                             "语音转写测试成功：服务商返回了与内置语音样例匹配的可读转写。",
                             providerAttempted, key)
                         : await FinishAsync(row, profile, probe, request.Capability,
-                            AiConnectionTestStatus.Failed, null, "asr_probe_mismatch",
-                            "服务商已响应，但转写未包含内置语音样例的可核对文字；本次不计为通过，请核对ASR预设、模型、语言与账号权限。",
+                            AiConnectionTestStatus.Failed, Preview(row.ResponseText),
+                            completed ? "asr_probe_mismatch" : "incomplete_response",
+                            completed
+                                ? "服务商已响应，但转写未包含内置语音样例的可核对文字；本次不计为通过，请核对ASR预设、模型、语言与账号权限。"
+                                : "服务商回复未以正常结束原因完成；本次不计为通过，请核对服务商响应后再测试。",
                             providerAttempted, key);
                 }
 
@@ -313,7 +318,7 @@ public sealed class AiConnectionTestService(
                 var message = isVision
                     ? new ChatMessage(ChatRole.User,
                     [
-                        new TextContent("Reply with only OK. This is a connection-test image."),
+                        new TextContent("Describe the dominant color and shape of this image in a short phrase."),
                         new DataContent(ConnectionTestMedia.Png, "image/png")
                     ])
                     : isAudioUnderstanding
@@ -396,8 +401,18 @@ public sealed class AiConnectionTestService(
                 row.PromptTokens = inputTokens;
                 row.CompletionTokens = outputTokens;
                 row.TotalTokens = totalTokens;
+                if (!HasSuccessfulFinishReason(finishReason))
+                    return await FinishAsync(row, profile, probe, request.Capability,
+                        AiConnectionTestStatus.Failed, Preview(row.ResponseText), "incomplete_response",
+                        "服务商回复未以正常结束原因完成；本次不计为通过，请核对服务商响应后再测试。",
+                        providerAttempted, key);
                 if (isAudioUnderstanding)
                 {
+                    if (!HasRequiredAudioUsageEvidence(profile.BaseUrl, raw))
+                        return await FinishAsync(row, profile, probe, request.Capability,
+                            AiConnectionTestStatus.Failed, Preview(row.ResponseText), "audio_input_not_confirmed",
+                            "MiMo 响应未提供已处理音频的用量证据；本次不计为通过。",
+                            providerAttempted, key);
                     var understood = AudioUnderstandingMatches(row.ResponseText);
                     return understood
                         ? await FinishAsync(row, profile, probe, request.Capability,
@@ -410,6 +425,11 @@ public sealed class AiConnectionTestService(
                             "服务商已响应，但未能核对内置语音中的两个物体及其位置关系；本次不计为通过。",
                             providerAttempted, key);
                 }
+                if (isVision && !VisionResponseMatches(row.ResponseText))
+                    return await FinishAsync(row, profile, probe, request.Capability,
+                        AiConnectionTestStatus.Failed, Preview(row.ResponseText), "vision_probe_mismatch",
+                        "服务商已响应，但没有核对内置图片中的红色正方形；本次不计为通过。",
+                        providerAttempted, key);
 
                 return string.IsNullOrWhiteSpace(row.ResponseText)
                     ? await FinishAsync(row, profile, probe, request.Capability,
@@ -419,7 +439,7 @@ public sealed class AiConnectionTestService(
                     : await FinishAsync(row, profile, probe, request.Capability,
                         AiConnectionTestStatus.Succeeded, Preview(row.ResponseText), null,
                         isVision
-                            ? "连接与最小图片请求可用，不代表真实图片识别质量；服务商已接受图片并返回响应。"
+                            ? "连接与最小图片探测成功：服务商正确识别了内置图片中的红色正方形，不代表真实图片识别质量。"
                             : "文本测试成功：服务商已返回最小真实响应。",
                         providerAttempted, key);
             }
@@ -1361,7 +1381,7 @@ public sealed class AiConnectionTestService(
                 role = "user",
                 content = new object[]
                 {
-                    new { type = "text", text = "Reply with only OK. This is a connection-test image." },
+                    new { type = "text", text = "Describe the dominant color and shape of this image in a short phrase." },
                     new { type = "image_url", image_url = new { url = "pim-connection-test:red-32x32-png" } }
                 }
             }
@@ -1424,6 +1444,54 @@ public sealed class AiConnectionTestService(
                 (normalized.Contains("连接", StringComparison.Ordinal) &&
                     normalized.Contains("测试", StringComparison.Ordinal));
     }
+
+    internal static bool HasSuccessfulFinishReason(string? finishReason) =>
+        string.Equals(finishReason, "stop", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool VisionResponseMatches(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var normalized = text.ToLowerInvariant();
+        var describesRed = normalized.Contains("red", StringComparison.Ordinal) ||
+            normalized.Contains("红", StringComparison.Ordinal);
+        var describesSquare = normalized.Contains("square", StringComparison.Ordinal) ||
+            normalized.Contains("方形", StringComparison.Ordinal) ||
+            normalized.Contains("方块", StringComparison.Ordinal);
+        var rejectsRed = normalized.Contains("not red", StringComparison.Ordinal) ||
+            normalized.Contains("not a red", StringComparison.Ordinal) ||
+            normalized.Contains("isn't red", StringComparison.Ordinal) ||
+            normalized.Contains("不是红", StringComparison.Ordinal) ||
+            normalized.Contains("并非红", StringComparison.Ordinal);
+        var rejectsSquare = normalized.Contains("not square", StringComparison.Ordinal) ||
+            normalized.Contains("not a square", StringComparison.Ordinal) ||
+            normalized.Contains("isn't a square", StringComparison.Ordinal) ||
+            normalized.Contains("不是正方形", StringComparison.Ordinal) ||
+            normalized.Contains("不是方块", StringComparison.Ordinal) ||
+            normalized.Contains("并非正方形", StringComparison.Ordinal) ||
+            normalized.Contains("并非方块", StringComparison.Ordinal);
+        return describesRed && describesSquare && !rejectsRed && !rejectsSquare;
+    }
+
+    internal static bool HasRequiredAudioUsageEvidence(string baseUrl, string responseJson)
+    {
+        // MiMo's multimodal contract exposes input processing through the canonical audio token
+        // field. Other OpenAI-compatible providers do not all report that vendor-specific field.
+        if (!IsMimoEndpoint(baseUrl)) return true;
+        try
+        {
+            using var document = JsonDocument.Parse(responseJson);
+            return MimoMultimodalResponseParser.Inspect(document.RootElement).AudioTokens is > 0;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsMimoEndpoint(string baseUrl) =>
+        Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri) &&
+        (string.Equals(uri.IdnHost, "xiaomimimo.com", StringComparison.OrdinalIgnoreCase) ||
+         uri.IdnHost.EndsWith(".xiaomimimo.com", StringComparison.OrdinalIgnoreCase));
 
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();

@@ -52,15 +52,31 @@ public sealed class AiRequestContentService(
         if (retentionDays == 0) return 0;
 
         var cutoff = Clock.GetUtcNow().AddDays(-retentionDays);
-        var candidates = await db.AiRequestLogs.AsNoTracking()
-            .Where(row => row.FinishedAt != null && row.FinishedAt <= cutoff &&
-                (row.Status == "succeeded" || row.Status == "failed" || row.Status == "blocked" ||
-                 row.Status == "timed_out" || row.Status == "failed_validation" ||
-                 row.Status == "cancelled" || row.Status == "incomplete"))
-            .OrderBy(row => row.FinishedAt).ThenBy(row => row.Id)
-            .Select(row => row.Id)
-            .Take(100)
-            .ToListAsync(ct);
+        var candidates = new List<Guid>(100);
+        var offset = 0;
+        // Purged rows remain terminal and expired. Page past them so they cannot monopolize
+        // every future 100-record cleanup batch.
+        while (candidates.Count < 100)
+        {
+            var page = await db.AiRequestLogs.AsNoTracking()
+                .Where(row => row.FinishedAt != null && row.FinishedAt <= cutoff &&
+                    (row.Status == "succeeded" || row.Status == "failed" || row.Status == "blocked" ||
+                     row.Status == "timed_out" || row.Status == "failed_validation" ||
+                     row.Status == "cancelled" || row.Status == "incomplete"))
+                .OrderBy(row => row.FinishedAt).ThenBy(row => row.Id)
+                .Skip(offset)
+                .Take(100)
+                .Select(row => new { row.Id, row.MetadataJson })
+                .ToListAsync(ct);
+            if (page.Count == 0) break;
+
+            candidates.AddRange(page
+                .Where(row => !AiRequestContentPurger.IsPurged(row.MetadataJson))
+                .Take(100 - candidates.Count)
+                .Select(row => row.Id));
+            if (page.Count < 100) break;
+            offset += page.Count;
+        }
 
         var cleared = 0;
         foreach (var id in candidates)

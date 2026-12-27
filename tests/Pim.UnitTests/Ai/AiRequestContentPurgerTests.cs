@@ -1,12 +1,61 @@
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Xunit;
 
 namespace Pim.UnitTests.Ai;
 
 public sealed class AiRequestContentPurgerTests
 {
+    [Fact]
+    public async Task PurgeExpiredSkipsOldPurgedRowsBeforeFillingTheNextBatch()
+    {
+        await using var db = new PimDbContext(new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase("ai-request-purge-pages-" + Guid.NewGuid().ToString("N"))
+            .Options);
+        var ownerId = Guid.NewGuid();
+        var firstFinishedAt = DateTimeOffset.UtcNow.AddDays(-60);
+        var retained = new AiRequestLogEntity
+        {
+            Id = Guid.NewGuid(),
+            UserId = ownerId,
+            Status = "succeeded",
+            FinishedAt = firstFinishedAt.AddMinutes(100),
+            MetadataJson = "{}",
+            RequestPayloadJson = "{\"prompt\":\"expired content\"}"
+        };
+        for (var index = 0; index < 100; index++)
+        {
+            db.AiRequestLogs.Add(new AiRequestLogEntity
+            {
+                Id = Guid.NewGuid(),
+                UserId = ownerId,
+                Status = "succeeded",
+                FinishedAt = firstFinishedAt.AddMinutes(index),
+                MetadataJson = "{\"contentPurged\": true}"
+            });
+        }
+        db.AiRequestLogs.Add(retained);
+        await db.SaveChangesAsync();
+
+        var storageRoot = Path.Combine(Path.GetTempPath(), "pim-ai-purge-" + Guid.NewGuid().ToString("N"));
+        var materials = new NoteMaterialUploadStore(Options.Create(
+            new NoteMaterialUploadOptions { StorageRoot = storageRoot }));
+        var service = new AiRequestContentService(db, new TestCurrentUser(ownerId), materials);
+
+        var purged = await service.PurgeExpiredAsync();
+
+        Assert.Equal(1, purged);
+        var stored = await db.AiRequestLogs.AsNoTracking().SingleAsync(row => row.Id == retained.Id);
+        Assert.Equal("{}", stored.RequestPayloadJson);
+        Assert.True(AiRequestContentPurger.IsPurged(stored.MetadataJson));
+    }
+
     [Fact]
     public void ClearLog_RetainsUsageAndTerminalClassificationWithoutRetainingPayloadMetadata()
     {
@@ -129,5 +178,11 @@ public sealed class AiRequestContentPurgerTests
         Assert.Equal("provider_error", job.ErrorCode);
         Assert.Null(job.ErrorMessage);
         Assert.Null(job.NextAction);
+    }
+
+    private sealed class TestCurrentUser(Guid userId) : ICurrentUserService
+    {
+        public Guid? UserId { get; } = userId;
+        public string? Role => "admin";
     }
 }
