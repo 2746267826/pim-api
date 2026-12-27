@@ -304,7 +304,7 @@ public static class McpToolTable
             W("cancel_native_note_upload", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/cancel-upload", req: R("noteId", "requestId", "versionId")),
             W("restore_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/restore", req: R("noteId", "requestId", "expectedRevision")),
             W("delete_note", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/recycle", req: R("noteId", "requestId", "expectedRevision")),
-            W("process_note", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/start", req: R("noteId", "requestId", "recordingScope")),
+            W("process_note", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/start", req: R("noteId", "requestId")),
             W("retry_note_processing", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/retry", req: R("noteId", "requestId", "expectedRevision")),
             W("adopt_note_result", "POST", "/api/v1/native-notes/mcp/tool/notes/{noteId}/results/{artifactId}/adopt", req: R("noteId", "artifactId", "requestId", "versionId", "expectedHeadRevision", "expectedContentSha256")),
             W("generate_note_suggestions", "POST", "/api/v1/native-notes/mcp/notes/{noteId}/suggestions/extractions", req: R("noteId", "requestId", "artifactId", "versionId", "expectedContentSha256", "consent")),

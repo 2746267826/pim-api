@@ -30,11 +30,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         Path.Combine(Folder(owner), "transcript-edit-history", noteId.ToString("D") + ".json");
     internal async Task<NoteAsrState> CreateAsync(Guid owner, StartNoteAsrRequest request,
         NoteMaterialVersionDto version, List<NoteAsrStep> steps, NoteAsrRouteConsent? route,
-        string? executionMode, int samplesPerCall, CancellationToken ct, NoteAsrSegmentRetry? segmentRetry = null)
+        string? executionMode, int samplesPerCall, CancellationToken ct,
+        NoteAsrSegmentRetry? segmentRetry = null, string recordingScope = "all_recordings")
     {
+        if (recordingScope is not ("all_recordings" or "new_recordings"))
+            throw new DomainException(40001, "录音处理范围无效");
         await using var lease = await LockAsync(owner, ct);
         await using var lifecycle = await Materials.LockActiveNoteAsync(owner, version.Upload.NoteId, ct);
-        var hash = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
+        var hash = Fingerprint(request, recordingScope);
         var path = FilePath(owner, request.TaskId);
         var initial = request.ParentTaskId is null;
         var chained = initial
@@ -48,7 +51,8 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
                 if (collision.Fingerprint != hash)
                     throw new DomainException(40901, "任务标识已绑定另一份输入；原任务保留");
             }
-            if (!SameInitialRequest(chained.Request, request))
+            if (!SameInitialRequest(chained.Request, request) ||
+                !string.Equals(chained.RecordingScope, recordingScope, StringComparison.Ordinal))
                 throw new DomainException(40901,
                     $"同一材料版本已有转写任务 {chained.Request.TaskId:D}；请使用原任务或显式重跑");
             return chained;
@@ -111,9 +115,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             RouteConsentVersion = route?.ConsentVersion ?? "", ExecutionMode = executionMode,
             ParentTaskId = request.ParentTaskId, ReprocessReason = request.ReprocessReason,
             SamplesPerCall = samplesPerCall, SegmentRetry = segmentRetry,
-            SourceExecutionEpoch = sourceStep?.ExecutionEpoch, SourceSamplesPerCall = source?.SamplesPerCall };
+            SourceExecutionEpoch = sourceStep?.ExecutionEpoch, SourceSamplesPerCall = source?.SamplesPerCall,
+            RecordingScope = recordingScope, DirectBaseVersionId = version.Upload.BaseVersionId };
         if (source is not null)
             state.Speakers = source.Speakers.Select(CloneSpeaker).ToList();
+        state.PlanIdentity = NoteAsrPlan.TaskPlanIdentity(state);
+        if (segmentRetry is null && request.ParentTaskId is null &&
+            recordingScope == "new_recordings")
+            await ReuseFromDirectBaseAsync(owner, version, state, ct);
         if (segmentRetry is null && request.ParentTaskId is { } parentTaskId)
         {
             var parent = await ReadAsync(owner, parentTaskId, ct);
@@ -134,6 +143,115 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         await SaveAsync(state, ct);
         if (initial) await WriteChainUnlockedAsync(owner, request.VersionId, request.TaskId, ct);
         return state;
+    }
+
+    internal static string Fingerprint(StartNoteAsrRequest request, string recordingScope)
+    {
+        var serialized = JsonSerializer.Serialize(request, Json);
+        if (recordingScope == "all_recordings")
+            return NoteMaterialManifestValidator.Hash(serialized);
+        return NoteMaterialManifestValidator.Hash(serialized + "|recordingScope:" + recordingScope);
+    }
+
+    private async Task ReuseFromDirectBaseAsync(Guid owner, NoteMaterialVersionDto version,
+        NoteAsrState target, CancellationToken ct)
+    {
+        if (version.Upload.BaseVersionId is not { } baseVersionId) return;
+        var source = await TryReadInitialUnlockedAsync(owner, baseVersionId, ct);
+        if (source is null || source.NoteId != version.Upload.NoteId ||
+            source.Request.VersionId != baseVersionId ||
+            !string.Equals(NoteAsrPlan.TaskPlanIdentity(source), target.PlanIdentity,
+                StringComparison.Ordinal))
+            return;
+
+        var sourceSteps = source.Steps;
+        var matchedAny = false;
+        foreach (var targetStep in target.Steps)
+        {
+            var matches = sourceSteps.Where(step =>
+                NoteAsrPlan.SameReuseAudioPlan(step, targetStep)).Take(2).ToArray();
+            if (matches.Length != 1) continue;
+            var sourceStep = matches[0];
+            if (sourceStep.NoContentMarked)
+            {
+                CopyNoContentDisposition(source, sourceStep, targetStep);
+                targetStep.ReusedFromBaseVersion = true;
+                matchedAny = true;
+                continue;
+            }
+            if (sourceStep.Current.Status != "Succeeded" ||
+                sourceStep.AwaitingExplicitRetranscription || sourceStep.PendingTranscript is not null ||
+                sourceStep.SegmentRetryTaskId is not null ||
+                sourceStep.ProjectedSegmentRetryTaskId is not null ||
+                sourceStep.AdoptedSegmentRetryTaskId is not null ||
+                sourceStep.DisplayedTranscript is null)
+                continue;
+            var sourceEvidenceId = sourceStep.DisplayedEvidenceId ?? sourceStep.Current.EvidenceId;
+            var sourceLogId = sourceStep.DisplayedLogId ?? sourceStep.Current.LogId;
+            if (sourceEvidenceId is null && sourceLogId is null) continue;
+
+            var stepIdentity = NoteAsrPlan.ReuseStepIdentity(sourceStep);
+            var sourceMachineTranscript = sourceStep.MachineTranscript ?? sourceStep.DisplayedTranscript;
+            targetStep.ReusedFrom = new NoteAsrSegmentReuse(
+                source.Request.TaskId, source.Request.VersionId, source.Revision, sourceStep.Index,
+                stepIdentity, NoteMaterialManifestValidator.Hash(sourceStep.DisplayedTranscript),
+                sourceStep.Current.RequestId, sourceEvidenceId, sourceLogId,
+                sourceStep.DisplayedReceiptKind, sourceStep.DisplayedProviderHandle,
+                sourceStep.TranscriptManuallyModified,
+                NoteMaterialManifestValidator.Hash(sourceMachineTranscript),
+                sourceStep.Index,
+                NoteMaterialManifestValidator.Hash(sourceStep.DisplayedTranscript));
+            targetStep.ReusedFromBaseVersion = true;
+            targetStep.DisplayedTranscript = sourceStep.DisplayedTranscript;
+            targetStep.MachineTranscript = sourceMachineTranscript;
+            targetStep.TranscriptManuallyModified = sourceStep.TranscriptManuallyModified;
+            targetStep.DisplayedEvidenceId = sourceEvidenceId;
+            targetStep.DisplayedLogId = sourceLogId;
+            targetStep.DisplayedReceiptKind = sourceStep.DisplayedReceiptKind;
+            targetStep.DisplayedProviderHandle = sourceStep.DisplayedProviderHandle;
+            targetStep.DisplayedCoverageJson = sourceStep.DisplayedCoverageJson;
+            targetStep.Current.Status = "Succeeded";
+            targetStep.Current.ErrorMessage = null;
+            targetStep.Current.LogId = null;
+            targetStep.Current.EvidenceId = null;
+            matchedAny = true;
+        }
+
+        if (!matchedAny) return;
+        target.ReuseSourceTaskId = source.Request.TaskId;
+        target.ReuseSourceTaskRevision = source.Revision;
+        target.CompletionAcknowledged = target.Steps.All(step =>
+            step.Current.Status is "Succeeded" or "NoContent");
+    }
+
+    private static void CopyNoContentDisposition(NoteAsrState source, NoteAsrStep sourceStep,
+        NoteAsrStep targetStep)
+    {
+        if (!targetStep.NoContentMarked)
+            targetStep.Attempts.Add(new NoteAsrAttempt { Status = "NoContent" });
+        targetStep.NoContentMarked = true;
+        targetStep.NoContentOperationId = sourceStep.NoContentOperationId;
+        targetStep.NoContentOriginTaskId = sourceStep.NoContentOriginTaskId ?? source.Request.TaskId;
+        targetStep.NoContentOriginOperationId = sourceStep.NoContentOriginOperationId ??
+            sourceStep.NoContentOperationId;
+        targetStep.LastDispositionOperationId = sourceStep.LastDispositionOperationId;
+        targetStep.NoContentPreviousTranscript = sourceStep.NoContentPreviousTranscript;
+        targetStep.NoContentPreviousEvidenceId = sourceStep.NoContentPreviousEvidenceId;
+        targetStep.NoContentPreviousLogId = sourceStep.NoContentPreviousLogId;
+        targetStep.NoContentPreviousStatus = sourceStep.NoContentPreviousStatus;
+        targetStep.NoContentPreviousError = sourceStep.NoContentPreviousError;
+        targetStep.NoContentPreviousTranscriptManuallyModified =
+            sourceStep.NoContentPreviousTranscriptManuallyModified;
+        targetStep.DisplayedTranscript = sourceStep.NoContentPreviousTranscript;
+        targetStep.DisplayedEvidenceId = sourceStep.NoContentPreviousEvidenceId;
+        targetStep.DisplayedLogId = sourceStep.NoContentPreviousLogId;
+        targetStep.DisplayedReceiptKind = sourceStep.DisplayedReceiptKind;
+        targetStep.DisplayedProviderHandle = sourceStep.DisplayedProviderHandle;
+        targetStep.DisplayedCoverageJson = sourceStep.DisplayedCoverageJson;
+        targetStep.AwaitingExplicitRetranscription = false;
+        targetStep.ExecutionEpoch = sourceStep.ExecutionEpoch;
+        targetStep.Current.Status = "NoContent";
+        targetStep.Current.ErrorMessage = null;
     }
 
     private static void InheritNoContentDispositions(NoteAsrState parent, NoteAsrState child)

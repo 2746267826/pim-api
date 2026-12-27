@@ -228,6 +228,37 @@ public sealed class NoteDerivedSnapshotBuilder(
                 foreach (var step in actualSteps)
                 {
                     var attempt = step.Current;
+                    if (step.ReusedFrom is { } reuse)
+                    {
+                        var transcriptText = step.DisplayedTranscript;
+                        if (string.IsNullOrWhiteSpace(transcriptText) ||
+                            reuse.SourceTaskId == Guid.Empty ||
+                            reuse.SourceVersionId != asr.DirectBaseVersionId ||
+                            reuse.SourceSegmentIndex < 0 ||
+                            reuse.DirectBaseSegmentIndex < 0 ||
+                            reuse.SourceTranscriptSha256 is null ||
+                            reuse.DirectBaseTranscriptSha256 is null ||
+                            asr.ReuseSourceTaskId is null ||
+                            asr.ReuseSourceTaskRevision is null ||
+                            !string.Equals(reuse.SourcePlanIdentity,
+                                NoteAsrPlan.ReuseStepIdentity(step), StringComparison.Ordinal) ||
+                            NoteMaterialManifestValidator.Hash(transcriptText) !=
+                                reuse.TranscriptSha256 ||
+                            reuse.SourceEvidenceId is null && reuse.SourceLogId is null)
+                        {
+                            issues.Add(new("asr_reuse_provenance_invalid",
+                                "复用转写缺少可核对的直接基线任务、片段或来源证据",
+                                step.Path, StepKey: $"asr:{step.Index:D5}"));
+                            continue;
+                        }
+                        transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId,
+                            step.RecordingSegment, step.ChunkIndex, step.FileIndex, step.Path,
+                            step.Sha256, step.SourceOffset, step.Samples, transcriptText,
+                            reuse.SourceLogId, reuse.SourceEvidenceId, reuse.SourceReceiptKind,
+                            reuse.SourceProviderHandle, step.RecordingOffset, step.TimelineOffset,
+                            NoteAsrPlan.ToSourceSpans(step)));
+                        continue;
+                    }
                     if (evidenceBySegment.TryGetValue(step.Index, out var proof))
                     {
                         if (proof.RecordingId != step.RecordingId ||

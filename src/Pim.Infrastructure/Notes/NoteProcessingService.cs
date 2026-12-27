@@ -63,12 +63,17 @@ public sealed class NoteProcessingService(
     }
 
     internal async Task<NoteProcessingStatusDto> StartWithStandingAuthorizationAsync(
-        Guid noteId, Guid versionId, CancellationToken ct)
+        Guid noteId, Guid versionId, CancellationToken ct,
+        string asrRecordingScope = "all_recordings",
+        bool asrRequested = true, bool organizationRequested = true)
     {
+        if (!asrRequested && !organizationRequested)
+            throw new DomainException(40001, "至少选择一个处理领域");
         var owner = await RequireActiveOwnerAsync(ct);
         return await StartForOwnerAsync(owner, new(noteId, versionId, null!),
             automatic: false, ct, useStandingAuthorization: true,
-            allowIncompleteAsr: true)
+            allowIncompleteAsr: true, asrRecordingScope: asrRecordingScope,
+            asrRequested: asrRequested, organizationRequested: organizationRequested)
             ?? throw new DomainException(40901, "该材料版本当前不能发起处理");
     }
 
@@ -124,12 +129,17 @@ public sealed class NoteProcessingService(
             ?? await TryReadDerivedAsync(owner, derivedTaskId, ct);
         if (asrState is not null) asrTaskId = asrState.Request.TaskId;
         if (derivedState is not null) derivedTaskId = derivedState.Request.TaskId;
-        var asrChain = await DescribeAsrAsync(owner, asrState, hasAudio, version, state, ct);
-        var derivedChain = await DescribeDerivedAsync(owner, derivedState, hasAudio, asrState,
+        var asrRequested = IsAsrRequested(state);
+        var organizationRequested = IsOrganizationRequested(state);
+        var asrChain = await DescribeAsrAsync(asrTaskId, asrState, hasAudio && asrRequested,
             version, state, ct);
-        var allRequiredCreated = (!hasAudio || asrState is not null) && derivedState is not null;
+        var derivedChain = await DescribeDerivedAsync(derivedTaskId, derivedState,
+            organizationRequested, version, state, ct);
+        var allRequiredCreated = (!hasAudio || !asrRequested || asrState is not null) &&
+            (!organizationRequested || derivedState is not null);
         return new(version.Upload.Phase, version.Upload.CreatedAt,
-            OverallState(version, hasAudio, asrChain, derivedChain, allRequiredCreated),
+            OverallState(version, hasAudio && asrRequested, asrChain, derivedChain,
+                allRequiredCreated),
             asrChain.State, derivedChain.State, asrState?.UpdatedAt, derivedState?.UpdatedAt);
     }
 
@@ -287,10 +297,16 @@ public sealed class NoteProcessingService(
 
     private async Task<NoteProcessingStatusDto?> StartForOwnerAsync(Guid owner,
         StartNoteProcessingRequest request, bool automatic, CancellationToken ct,
-        bool useStandingAuthorization = false, bool allowIncompleteAsr = false)
+        bool useStandingAuthorization = false, bool allowIncompleteAsr = false,
+        string asrRecordingScope = "all_recordings", bool asrRequested = true,
+        bool organizationRequested = true)
     {
         if (request.NoteId == Guid.Empty || request.VersionId == Guid.Empty)
             throw new DomainException(40001, "笔记或材料版本标识无效");
+        if (asrRecordingScope is not ("all_recordings" or "new_recordings"))
+            throw new DomainException(40001, "录音处理范围无效");
+        if (!asrRequested && !organizationRequested)
+            throw new DomainException(40001, "至少选择一个处理领域");
         var noteStatus = await materials.GetMcpNoteStatusAsync(owner, request.NoteId, ct);
         if (noteStatus == "Recycled" && !automatic)
             throw new DomainException(40901, "笔记在回收站，请先恢复后再发起处理");
@@ -324,6 +340,40 @@ public sealed class NoteProcessingService(
                 };
             if (state.NoteId != request.NoteId || state.VersionId != request.VersionId)
                 throw new DomainException(40901, "处理编排身份与材料版本不一致");
+            var hadAsrRequest = state.AsrRequested ??
+                (state.AutoRequested || state.ManualStarted || state.StartedAt is not null ||
+                 state.AsrTaskId is not null || state.AsrRequest is not null);
+            var hadOrganizationRequest = state.OrganizationRequested ??
+                (state.AutoRequested || state.ManualStarted || state.StartedAt is not null ||
+                 state.DerivedTaskId is not null || state.DerivedRequest is not null);
+            // Automatic reconciliation resumes the durable orchestration decision. It must not
+            // broaden a one-domain MCP start into a second paid chain just because its internal
+            // caller uses the normal all-domains defaults. Explicit user starts may add a domain
+            // later, and the persisted selection remains the union of those explicit requests.
+            var preservePersistedDomains = automatic &&
+                (state.AsrRequested.HasValue || state.OrganizationRequested.HasValue);
+            var includeAsr = preservePersistedDomains
+                ? hadAsrRequest
+                : hadAsrRequest || asrRequested;
+            var includeOrganization = preservePersistedDomains
+                ? hadOrganizationRequest
+                : hadOrganizationRequest || organizationRequested;
+            var persistedRecordingScope = state.AsrRecordingScope ??
+                (hadAsrRequest
+                    ? "all_recordings"
+                    : asrRecordingScope);
+            if (asrRequested && hadAsrRequest && persistedRecordingScope != asrRecordingScope)
+            {
+                if (automatic)
+                    return await BuildStatusAsync(owner, version: supplied, state, autoEnabled, lockedCt);
+                throw new DomainException(40901,
+                    "该材料版本已按另一种录音范围创建处理任务；请使用原范围或选择新材料版本");
+            }
+            state.AsrRequested = includeAsr;
+            state.OrganizationRequested = includeOrganization;
+            state.AsrRecordingScope = includeAsr
+                ? hadAsrRequest ? persistedRecordingScope : asrRecordingScope
+                : null;
             noteStatus = await materials.GetMcpNoteStatusAsync(owner, request.NoteId, lockedCt);
             if (state.RecycleStopped && automatic)
                 return await SavePendingAsync(state, "recycle_stopped",
@@ -373,7 +423,17 @@ public sealed class NoteProcessingService(
             var derivedState = await ResolveDerivedStateAsync(owner, version, state, lockedCt);
             var asrCreated = asrState is not null;
             var derivedCreated = derivedState is not null;
-            var allRequiredCreated = (!hasAudio || asrCreated) && derivedCreated;
+            var asrRequired = asrRequested && hasAudio;
+            var allRequiredCreated = (!asrRequired || asrCreated) &&
+                (!organizationRequested || derivedCreated);
+            if (asrRequired && asrState is not null &&
+                !string.Equals(asrState.RecordingScope, state.AsrRecordingScope, StringComparison.Ordinal))
+            {
+                if (automatic)
+                    return await BuildStatusAsync(owner, version, state, autoEnabled, lockedCt);
+                throw new DomainException(40901,
+                    "该材料版本已有不同录音范围的 ASR 任务；请使用原范围或选择新材料版本");
+            }
             // A deferred automatic evaluation may only repair or complete a child chain that was
             // already persisted. It must never turn a later settings change into a retroactive
             // paid start for a material that had no child chain at evaluation time.
@@ -418,7 +478,8 @@ public sealed class NoteProcessingService(
             try
             {
                 if (BeforePlanResolutionForTests is { } barrier) await barrier(lockedCt);
-                plan = await ResolvePlanAsync(owner, version, preferences, lockedCt);
+                plan = await ResolvePlanAsync(owner, version, preferences, lockedCt,
+                    asrRequested, organizationRequested);
             }
             catch (DomainException error)
             {
@@ -427,7 +488,7 @@ public sealed class NoteProcessingService(
                 state.Issues =
                 [
                     new("processing_target_unavailable", error.Message,
-                        hasAudio ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived)
+                        asrRequired ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived)
                 ];
                 _ = await processing.SaveLockedAsync(state, lockedCt);
                 if (!automatic) throw;
@@ -449,14 +510,14 @@ public sealed class NoteProcessingService(
                 state.Issues =
                 [
                     new("processing_target_changed", message,
-                        hasAudio ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived)
+                        asrRequired ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived)
                 ];
                 _ = await processing.SaveLockedAsync(state, lockedCt);
                 return await BuildStatusAsync(owner, version, state, autoEnabled, lockedCt);
             }
 
             var targetMismatch = TargetMismatch(plan, asrState, derivedState, hasAudio,
-                owner, request.VersionId);
+                owner, request.VersionId, asrRequested, organizationRequested);
             if (targetMismatch is not null)
             {
                 if (!automatic)
@@ -466,7 +527,7 @@ public sealed class NoteProcessingService(
                 state.Issues =
                 [
                     new("processing_target_changed", targetMismatch,
-                        hasAudio ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived)
+                        asrRequired ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived)
                 ];
                 _ = await processing.SaveLockedAsync(state, lockedCt);
                 return await BuildStatusAsync(owner, version, state, autoEnabled, lockedCt);
@@ -491,9 +552,13 @@ public sealed class NoteProcessingService(
                     request.Consent?.StandingAuthorizationRevision,
                     NoteProcessingAuthorizationSource.Manual);
             }
+            var canExtendAuthorization = CanUseAuthorization(state.Authorization, authorization);
+            if (canExtendAuthorization && state.Authorization is not null)
+                authorization = MergeAuthorization(owner, request.VersionId,
+                    state.Authorization, authorization);
             if (state.Authorization is not null && (asrCreated || derivedCreated) &&
-                state.Authorization.AuthorizationRevision !=
-                authorization.AuthorizationRevision)
+                state.Authorization.AuthorizationRevision != authorization.AuthorizationRevision &&
+                !canExtendAuthorization)
             {
                 if (!automatic)
                     throw new DomainException(40901,
@@ -503,7 +568,8 @@ public sealed class NoteProcessingService(
                     lockedCt);
             }
             if (state.StartedAt is not null && state.Authorization is not null &&
-                state.Authorization.AuthorizationRevision != authorization.AuthorizationRevision)
+                state.Authorization.AuthorizationRevision != authorization.AuthorizationRevision &&
+                !canExtendAuthorization)
                 throw new DomainException(40901,
                     "该材料版本已按另一份授权创建处理任务，请使用原任务状态或显式重跑");
             if (!automatic && state.ResumePending)
@@ -519,7 +585,7 @@ public sealed class NoteProcessingService(
             state.Authorization = authorization;
             _ = await processing.SaveLockedAsync(state, lockedCt);
 
-            if (asrState is not null)
+            if (asrRequired && asrState is not null)
             {
                 try
                 {
@@ -557,21 +623,22 @@ public sealed class NoteProcessingService(
             {
                 var asrRequestBefore = JsonSerializer.Serialize(state.AsrRequest);
                 var derivedRequestBefore = JsonSerializer.Serialize(state.DerivedRequest);
-                if (!hasAudio)
+                if (!includeAsr)
                     state.AsrRequest = null;
-                else if (!asrCreated)
+                else if (asrRequired && !asrCreated)
                     state.AsrRequest = Confirm(plan.AsrRequest
                         ?? throw new DomainException(40901, "ASR 处理计划缺少固定任务"));
-                if (!derivedCreated)
+                if (organizationRequested && !derivedCreated)
                 {
-                    var actualAsrTaskId = asrState?.Request.TaskId
-                        ?? NoteProcessingIdentity.Task(owner, request.VersionId,
-                            NoteProcessingTaskKind.Asr);
+                    var actualAsrTaskId = asrState?.Request.TaskId ??
+                        (asrRequired ? NoteProcessingIdentity.Task(owner, request.VersionId,
+                            NoteProcessingTaskKind.Asr) : null);
                     state.DerivedRequest = new StartNoteDerivedTaskRequest(
                         NoteProcessingIdentity.Task(owner, request.VersionId,
                             NoteProcessingTaskKind.Derived),
-                        owner, request.VersionId, hasAudio ? actualAsrTaskId : null,
-                        plan.DerivedConsent with { Confirmed = true });
+                        owner, request.VersionId, actualAsrTaskId,
+                        (plan.DerivedConsent ?? throw new DomainException(40901,
+                            "整理处理计划缺少固定模型")) with { Confirmed = true });
                 }
                 state.PendingReason = "处理任务正在持久化入队";
                 state.Issues = [];
@@ -581,11 +648,11 @@ public sealed class NoteProcessingService(
                     derivedRequestBefore != JsonSerializer.Serialize(state.DerivedRequest))
                     _ = await processing.SaveLockedAsync(state, lockedCt);
 
-                if (hasAudio && !asrCreated)
+                if (asrRequired && !asrCreated)
                 {
                     startingTask = NoteProcessingTaskKind.Asr;
                     var startedAsr = await asr.StartForOwnerAsync(owner, state.AsrRequest!,
-                        lockedCt);
+                        lockedCt, state.AsrRecordingScope ?? "all_recordings");
                     state.AsrTaskId = startedAsr.TaskId;
                     state.AsrRequest = state.AsrRequest! with { TaskId = startedAsr.TaskId };
                     if (!derivedCreated && state.DerivedRequest is { } derivedRequest &&
@@ -596,13 +663,13 @@ public sealed class NoteProcessingService(
                         };
                     _ = await processing.SaveLockedAsync(state, lockedCt);
                 }
-                if (!derivedCreated)
+                if (organizationRequested && !derivedCreated)
                 {
                     startingTask = NoteProcessingTaskKind.Derived;
                     var derivedRequest = state.DerivedRequest!;
                     var startedDerived = await derived.StartForOwnerAsync(owner,
                         derivedRequest,
-                        waitForAsr: hasAudio && !allowIncompleteAsr,
+                        waitForAsr: state.DerivedRequest.AsrTaskId is not null && !allowIncompleteAsr,
                         allowIncompleteAsr, lockedCt);
                     state.DerivedTaskId = startedDerived.TaskId;
                     state.DerivedRequest = derivedRequest with
@@ -619,7 +686,7 @@ public sealed class NoteProcessingService(
                 state.Issues =
                 [
                     new("processing_not_started", safeMessage,
-                        startingTask ?? (hasAudio ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived))
+                        startingTask ?? (asrRequired ? NoteProcessingTaskKind.Asr : NoteProcessingTaskKind.Derived))
                 ];
                 _ = await processing.SaveLockedAsync(state, lockedCt);
                 if (!automatic) throw;
@@ -726,17 +793,19 @@ public sealed class NoteProcessingService(
 
     private async Task<ResolvedProcessingPlan> ResolvePlanAsync(Guid owner,
         NoteMaterialVersionDto version, NoteProcessingPreferencesDto preferences,
-        CancellationToken ct)
+        CancellationToken ct, bool includeAsr = true, bool includeOrganization = true)
     {
         var hasAudio = HasAudio(version);
-        var asrRequest = hasAudio
+        var asrRequest = includeAsr && hasAudio
             ? await asr.BuildDefaultRequestForProcessingAsync(owner, version,
                 confirmed: false, ct)
             : null;
-        var derivedConsent = await derived.ResolveDefaultConsentForProcessingAsync(
-            owner, version, confirmed: false, ct);
+        var derivedConsent = includeOrganization
+            ? await derived.ResolveDefaultConsentForProcessingAsync(
+                owner, version, confirmed: false, ct)
+            : null;
 
-        var modelIds = new[] { asrRequest?.Consent?.ModelId, derivedConsent.ModelId }
+        var modelIds = new[] { asrRequest?.Consent?.ModelId, derivedConsent?.ModelId }
             .Where(id => id.HasValue).Select(id => id!.Value).Distinct().ToArray();
         var profiles = await db.AiModelProfiles.AsNoTracking()
             .Where(x => modelIds.Contains(x.Id))
@@ -763,11 +832,14 @@ public sealed class NoteProcessingService(
                 consent?.PresetId, consent?.PresetVersion,
                 asrRequest.Route?.ConfigRevision, asrRequest.Route?.ConsentVersion));
         }
-        profiles.TryGetValue(derivedConsent.ModelId, out var derivedProfile);
-        targets.Add(new(NoteProcessingTaskKind.Derived, true, true,
-            derivedConsent.ModelId, derivedConsent.ModelRevision,
-            derivedProfile?.Name, derivedProfile?.Model, derivedConsent.Endpoint,
-            "cloud", NoteAsrExecutionMode.Realtime, null, null, null, null));
+        if (derivedConsent is not null)
+        {
+            profiles.TryGetValue(derivedConsent.ModelId, out var derivedProfile);
+            targets.Add(new(NoteProcessingTaskKind.Derived, true, true,
+                derivedConsent.ModelId, derivedConsent.ModelRevision,
+                derivedProfile?.Name, derivedProfile?.Model, derivedConsent.Endpoint,
+                "cloud", NoteAsrExecutionMode.Realtime, null, null, null, null));
+        }
 
         var possibleCharge = targets.Any(target => target.Paid);
         var materialScopeText = hasAudio
@@ -823,16 +895,20 @@ public sealed class NoteProcessingService(
             plan.Plan.Targets);
 
     private static string? TargetMismatch(ResolvedProcessingPlan plan, NoteAsrState? asrState,
-        NoteDerivedTaskState? derivedState, bool hasAudio, Guid owner, Guid versionId)
+        NoteDerivedTaskState? derivedState, bool hasAudio, Guid owner, Guid versionId,
+        bool checkAsrTarget, bool checkOrganizationTarget)
     {
-        if (asrState is not null && plan.AsrRequest is not null &&
+        if (checkAsrTarget && asrState is not null && plan.AsrRequest is not null &&
             !SameAsrTarget(plan.AsrRequest, asrState.Request))
             return "已有转写任务使用了不同的处理目标；原任务保留，本次不会追加新任务";
-        if (derivedState is null) return null;
-        Guid? plannedAsrTaskId = hasAudio
-            ? asrState?.Request.TaskId ?? NoteProcessingIdentity.Task(owner, versionId,
-                NoteProcessingTaskKind.Asr)
-            : null;
+        if (!checkOrganizationTarget || derivedState is null || plan.DerivedConsent is null)
+            return null;
+        Guid? plannedAsrTaskId = !hasAudio
+            ? null
+            : plan.AsrRequest is null
+                ? asrState?.Request.TaskId
+                : asrState?.Request.TaskId ?? NoteProcessingIdentity.Task(owner, versionId,
+                    NoteProcessingTaskKind.Asr);
         return derivedState.Request.VersionId == versionId &&
                derivedState.Request.AsrTaskId == plannedAsrTaskId &&
                Unconfirmed(derivedState.Request.Consent) == Unconfirmed(plan.DerivedConsent)
@@ -857,6 +933,62 @@ public sealed class NoteProcessingService(
     private static NoteDerivedGenerationConsent Unconfirmed(
         NoteDerivedGenerationConsent consent) =>
         consent with { Confirmed = false };
+
+    private static bool CanUseAuthorization(NoteProcessingAuthorizationDto? existing,
+        NoteProcessingAuthorizationDto current)
+    {
+        if (existing is null || existing.Source != current.Source ||
+            existing.StandingAuthorizationRevision != current.StandingAuthorizationRevision ||
+            existing.Purpose != current.Purpose || existing.MaterialScope != current.MaterialScope ||
+            existing.MaterialScopeText != current.MaterialScopeText ||
+            existing.CostNotice != current.CostNotice)
+            return false;
+
+        return existing.Targets.All(previous =>
+            current.Targets.Where(target => target.Kind == previous.Kind)
+                .All(target => target == previous));
+    }
+
+    private static NoteProcessingAuthorizationDto MergeAuthorization(Guid owner, Guid versionId,
+        NoteProcessingAuthorizationDto existing, NoteProcessingAuthorizationDto current)
+    {
+        var targets = existing.Targets
+            .Concat(current.Targets)
+            .GroupBy(target => target.Kind)
+            .Select(group => group.Last())
+            .OrderBy(target => target.Kind)
+            .ToArray();
+        var possibleCharge = targets.Any(target => target.Paid);
+        return current with
+        {
+            PossibleCharge = possibleCharge,
+            AuthorizationRevision = AuthorizationRevision(owner, versionId, targets,
+                possibleCharge, current.MaterialScopeText),
+            Targets = targets
+        };
+    }
+
+    private static bool IsAsrRequested(NoteProcessingRecord? state)
+    {
+        if (state is null) return true;
+        return state.AsrRequested ??
+            (state.AutoRequested || state.ManualStarted || state.StartedAt is not null ||
+             state.AsrTaskId is not null || state.AsrRequest is not null);
+    }
+
+    private static bool IsOrganizationRequested(NoteProcessingRecord? state)
+    {
+        if (state is null) return true;
+        return state.OrganizationRequested ??
+            (state.AutoRequested || state.ManualStarted || state.StartedAt is not null ||
+             state.DerivedTaskId is not null || state.DerivedRequest is not null);
+    }
+
+    private static bool CanExtendAuthorization(NoteProcessingAuthorizationDto? existing,
+        NoteProcessingAuthorizationDto current) => existing is not null &&
+        existing.Source == current.Source &&
+        existing.StandingAuthorizationRevision == current.StandingAuthorizationRevision &&
+        existing.Targets.All(target => current.Targets.Contains(target));
 
     private static StartNoteAsrRequest Confirm(StartNoteAsrRequest request) =>
         request with
@@ -899,7 +1031,7 @@ public sealed class NoteProcessingService(
 
     private sealed record ResolvedProcessingPlan(
         StartNoteAsrRequest? AsrRequest,
-        NoteDerivedGenerationConsent DerivedConsent,
+        NoteDerivedGenerationConsent? DerivedConsent,
         NoteProcessingPlanDto Plan);
 
     private async Task<NoteProcessingStatusDto> GetForOwnerAsync(Guid owner, Guid noteId,
@@ -973,14 +1105,18 @@ public sealed class NoteProcessingService(
                 derivedTaskId = canonicalDerived.Request.TaskId;
             }
         }
-        var asrChain = await DescribeAsrAsync(asrTaskId, asrState, hasAudio, version, state, ct);
-        var derivedChain = await DescribeDerivedAsync(derivedTaskId, derivedState, hasAudio,
-            asrState, version, state, ct);
+        var asrRequested = IsAsrRequested(state);
+        var organizationRequested = IsOrganizationRequested(state);
+        var asrChain = await DescribeAsrAsync(asrTaskId, asrState,
+            hasAudio && asrRequested, version, state, ct);
+        var derivedChain = await DescribeDerivedAsync(derivedTaskId, derivedState,
+            organizationRequested, version, state, ct);
         var artifacts = await ArtifactsAsync(owner, derivedState, ct);
-        var allRequiredCreated = (!hasAudio || asrState is not null) && derivedState is not null;
+        var allRequiredCreated = (!hasAudio || !asrRequested || asrState is not null) &&
+            (!organizationRequested || derivedState is not null);
         var pendingReason = PendingReason(version, state, autoEnabled, allRequiredCreated);
-        var overall = OverallState(version, hasAudio, asrChain, derivedChain,
-            allRequiredCreated);
+        var overall = OverallState(version, hasAudio && asrRequested, asrChain,
+            derivedChain, allRequiredCreated);
         var created = state?.CreatedAt ?? version.Upload.CreatedAt;
         var updated = state?.UpdatedAt ?? version.Upload.CreatedAt;
         var issues = (state?.Issues ?? []).ToList();
@@ -1049,11 +1185,14 @@ public sealed class NoteProcessingService(
     }
 
     private async Task<NoteProcessingChainDto> DescribeDerivedAsync(Guid taskId,
-        NoteDerivedTaskState? task, bool hasAudio, NoteAsrState? asrTask,
+        NoteDerivedTaskState? task, bool required,
         NoteMaterialVersionDto version, NoteProcessingRecord? processing,
         CancellationToken ct)
     {
         await Task.CompletedTask;
+        if (!required)
+            return new(NoteProcessingTaskKind.Derived, NoteProcessingChainState.NotApplicable,
+                null, false, null, null, 0, 0, 0, false, [], null, []);
         if (task is null)
         {
             var state = NoteProcessingChainState.PendingStart;
@@ -1106,23 +1245,27 @@ public sealed class NoteProcessingService(
     }
 
     private static NoteProcessingState OverallState(NoteMaterialVersionDto version,
-        bool hasAudio, NoteProcessingChainDto asr, NoteProcessingChainDto derived,
+        bool asrRequired, NoteProcessingChainDto asr, NoteProcessingChainDto derived,
         bool allRequiredCreated)
     {
         if (version.Upload.Phase == "Uploading")
             return NoteProcessingState.WaitingForMaterial;
-        if (asr.State is NoteProcessingChainState.NeedsAttention or NoteProcessingChainState.Stopped ||
+        if (asrRequired &&
+                asr.State is NoteProcessingChainState.NeedsAttention or NoteProcessingChainState.Stopped ||
             derived.State is NoteProcessingChainState.NeedsAttention or NoteProcessingChainState.Stopped)
             return NoteProcessingState.NeedsAttention;
-        var asrDone = !hasAudio || asr.State == NoteProcessingChainState.Succeeded;
-        var derivedDone = derived.State == NoteProcessingChainState.Succeeded;
+        var asrDone = !asrRequired || asr.State is NoteProcessingChainState.Succeeded or
+            NoteProcessingChainState.NotApplicable;
+        var derivedDone = derived.State is NoteProcessingChainState.Succeeded or
+            NoteProcessingChainState.NotApplicable;
         if (asrDone && derivedDone) return NoteProcessingState.Completed;
-        if (!allRequiredCreated && asr.State == NoteProcessingChainState.PendingStart &&
-            derived.State == NoteProcessingChainState.PendingStart)
+        if (!allRequiredCreated &&
+            (!asrRequired || asr.State == NoteProcessingChainState.PendingStart) &&
+            (derived.State is NoteProcessingChainState.PendingStart or NoteProcessingChainState.NotApplicable))
             return NoteProcessingState.PendingProcessing;
-        if (hasAudio && asr.State == NoteProcessingChainState.Succeeded && !derivedDone)
+        if (asrRequired && asr.State == NoteProcessingChainState.Succeeded && !derivedDone)
             return NoteProcessingState.PartiallyCompleted;
-        if (!hasAudio && derived.State == NoteProcessingChainState.PendingStart)
+        if (!asrRequired && derived.State == NoteProcessingChainState.PendingStart)
             return NoteProcessingState.PendingProcessing;
         return NoteProcessingState.Processing;
     }

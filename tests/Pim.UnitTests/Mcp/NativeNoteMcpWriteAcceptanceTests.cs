@@ -219,16 +219,15 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
             finalSnapshot.GetProperty("total").GetInt32())),
             "A replay-as-new-version oracle must fail when only two versions are persisted.");
 
-        var unsupportedIncremental = await host.CallAsync(host.McpAWrite,
+        var defaultIncremental = await host.CallAsync(host.McpAWrite,
             "process_note", new
             {
                 noteId,
                 requestId = Guid.NewGuid(),
-                recordingScope = "new_recordings",
             });
-        Assert.True(unsupportedIncremental.IsError, unsupportedIncremental.Payload.GetRawText());
-        Assert.Equal(409, unsupportedIncremental.Payload.GetProperty("code").GetInt32());
-        Assert.Contains("all_recordings", unsupportedIncremental.Payload
+        Assert.True(defaultIncremental.IsError, defaultIncremental.Payload.GetRawText());
+        Assert.Equal(409, defaultIncremental.Payload.GetProperty("code").GetInt32());
+        Assert.Contains("持续授权", defaultIncremental.Payload
             .GetProperty("details").GetProperty("message").GetString(), StringComparison.Ordinal);
         var processingAfterRejectedStart = await host.CallAsync(host.McpARead,
             "get_note_processing", new { noteId });

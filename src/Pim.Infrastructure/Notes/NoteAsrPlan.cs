@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
@@ -170,6 +172,69 @@ internal static class NoteAsrPlan
     internal static bool SameSources(NoteAsrStep left, NoteAsrStep right) =>
         SourcesOrLegacy(left).SequenceEqual(SourcesOrLegacy(right));
 
+    internal static bool SameReuseAudioPlan(NoteAsrStep left, NoteAsrStep right)
+    {
+        if (left.RecordingId != right.RecordingId || left.RecordingOffset != right.RecordingOffset ||
+            left.Samples != right.Samples)
+            return false;
+        var leftSources = SourcesOrLegacy(left);
+        var rightSources = SourcesOrLegacy(right);
+        return leftSources.Count == rightSources.Count &&
+            leftSources.Zip(rightSources).All(pair =>
+                pair.First.RecordingSegment == pair.Second.RecordingSegment &&
+                pair.First.ChunkIndex == pair.Second.ChunkIndex &&
+                string.Equals(pair.First.Sha256, pair.Second.Sha256, StringComparison.Ordinal) &&
+                pair.First.Format == pair.Second.Format &&
+                pair.First.SourceOffset == pair.Second.SourceOffset &&
+                pair.First.StepOffset == pair.Second.StepOffset &&
+                pair.First.RecordingOffset == pair.Second.RecordingOffset &&
+                pair.First.Samples == pair.Second.Samples &&
+                Equals(pair.First.AudioMetadata, pair.Second.AudioMetadata) &&
+                pair.First.RequiresSourceAudit == pair.Second.RequiresSourceAudit);
+    }
+
+    internal static string ReuseStepIdentity(NoteAsrStep step)
+    {
+        var identity = new
+        {
+            step.RecordingId,
+            step.RecordingOffset,
+            step.Samples,
+            Sources = SourcesOrLegacy(step).Select(source => new
+            {
+                source.RecordingSegment,
+                source.ChunkIndex,
+                source.Sha256,
+                Format = source.Format.ToString(),
+                source.SourceOffset,
+                source.StepOffset,
+                source.RecordingOffset,
+                source.Samples,
+                source.AudioMetadata,
+                source.RequiresSourceAudit
+            })
+        };
+        var json = JsonSerializer.Serialize(identity, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json))).ToLowerInvariant();
+    }
+
+    internal static string TaskPlanIdentity(NoteAsrState state)
+    {
+        var identity = new
+        {
+            state.Request.Language,
+            state.Request.Consent,
+            state.Request.Route,
+            state.SamplesPerCall,
+            state.Route,
+            state.RouteConfigRevision,
+            state.RouteConsentVersion,
+            state.ExecutionMode
+        };
+        var json = JsonSerializer.Serialize(identity, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json))).ToLowerInvariant();
+    }
+
     internal static IReadOnlyList<NoteAsrSourceSlice> SourceSlicesFor(
         IReadOnlyList<NoteAsrSourceSpanDto> sourceSpans) => sourceSpans.Select(span =>
     {
@@ -291,6 +356,11 @@ internal sealed class NoteAsrState
     public Guid RouteConfigRevision { get; set; }
     public string RouteConsentVersion { get; set; } = "";
     public string? ExecutionMode { get; set; }
+    public string RecordingScope { get; set; } = "all_recordings";
+    public Guid? DirectBaseVersionId { get; set; }
+    public Guid? ReuseSourceTaskId { get; set; }
+    public Guid? ReuseSourceTaskRevision { get; set; }
+    public string PlanIdentity { get; set; } = "";
     public Guid? ParentTaskId { get; set; }
     public string? ReprocessReason { get; set; }
     public bool CompletionAcknowledged { get; set; }
@@ -376,6 +446,8 @@ internal sealed class NoteAsrStep
     public Guid? ProjectedSegmentRetryTaskId { get; set; }
     public Guid? AdoptedSegmentRetryTaskId { get; set; }
     public bool AwaitingExplicitRetranscription { get; set; }
+    public NoteAsrSegmentReuse? ReusedFrom { get; set; }
+    public bool ReusedFromBaseVersion { get; set; }
 
     internal static NoteAsrStep ForSegmentRetry(NoteAsrStep source) => new()
     {
@@ -402,9 +474,13 @@ internal sealed class NoteAsrStep
 
     internal void AdoptTranscript(string text, string? coverageJson = null,
         Guid? resultIdentity = null, Guid? sourceRequestId = null, Guid? evidenceId = null,
-        Guid? logId = null, string? receiptKind = null, string? providerHandle = null) =>
+        Guid? logId = null, string? receiptKind = null, string? providerHandle = null)
+    {
         NoteAsrTranscriptProjection.Adopt(this, text, coverageJson, resultIdentity, sourceRequestId,
             evidenceId, logId, receiptKind, providerHandle);
+        ReusedFrom = null;
+        ReusedFromBaseVersion = false;
+    }
     public bool NoContentMarked { get; set; }
     public Guid? NoContentOperationId { get; set; }
     // Keeps the originating task and operation when a disposition is inherited or later restored.
@@ -426,6 +502,24 @@ internal sealed class NoteAsrStep
     [System.Text.Json.Serialization.JsonIgnore]
     public NoteAsrAttempt Current => Attempts[^1];
 }
+
+internal sealed record NoteAsrSegmentReuse(
+    Guid SourceTaskId,
+    Guid SourceVersionId,
+    Guid SourceTaskRevision,
+    int SourceSegmentIndex,
+    string SourcePlanIdentity,
+    string TranscriptSha256,
+    Guid SourceRequestId,
+    Guid? SourceEvidenceId,
+    Guid? SourceLogId,
+    string? SourceReceiptKind,
+    string? SourceProviderHandle,
+    bool TranscriptManuallyModified,
+    string? SourceTranscriptSha256 = null,
+    int DirectBaseSegmentIndex = -1,
+    string? DirectBaseTranscriptSha256 = null,
+    bool TargetTranscriptManuallyModified = false);
 
 internal sealed class NoteAsrAttempt
 {

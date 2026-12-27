@@ -51,6 +51,9 @@ internal sealed class NoteProcessingRecord
     public bool ResumePending { get; set; }
     public DateTimeOffset? StartedAt { get; set; }
     public Guid? AsrTaskId { get; set; }
+    public string? AsrRecordingScope { get; set; }
+    public bool? AsrRequested { get; set; }
+    public bool? OrganizationRequested { get; set; }
     public Guid? DerivedTaskId { get; set; }
     public NoteProcessingAuthorizationDto? Authorization { get; set; }
     public string? PendingReason { get; set; }

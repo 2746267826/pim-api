@@ -609,7 +609,9 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
         // Re-leasing the same attempt must not redo segments that already have durable success
         // evidence from an earlier fence; that history stays authoritative for coverage.
         var proven = (await AcceptedEvidenceAsync(owner, attempt, state, ct)).Keys.ToList();
-        var segments = state.Steps.Where(x => !x.NoContentMarked && !x.AwaitingExplicitRetranscription && !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
+        var segments = state.Steps.Where(x => !x.NoContentMarked &&
+            !x.AwaitingExplicitRetranscription && !x.ReusedFromBaseVersion &&
+            !proven.Contains(x.Index)).Select(x => new NoteAsrSegmentInputDto(x.Index, x.RecordingId,
             x.RecordingSegment, x.ChunkIndex, x.FileIndex, x.Sha256, x.SourceOffset, x.Samples,
             $"/api/v1/native-notes/asr-routing/leases/{lease.Id:D}/segments/{x.Index}/content",
             NoteAsrPlan.ToSourceSpans(x), x.ProviderAudioSha256, x.DecoderVersion,

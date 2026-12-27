@@ -20,6 +20,7 @@ public sealed partial class NativeNoteMcpService(
     NoteProcessingService processing,
     NoteDerivedService derived,
     NoteAsrService asr,
+    NoteAsrTaskStore asrTasks,
     NoteMcpOperationStore operations,
     NativeNoteRecycleService recycle,
     ICurrentUserService user,
@@ -235,7 +236,9 @@ public sealed partial class NativeNoteMcpService(
             noteId,
             snapshot.Revision,
             snapshot.CurrentVersionId is { } currentVersion
-                ? MapToolProcessing(await processing.GetForMcpAsync(noteId, currentVersion, ct))
+                ? await MapToolProcessingAsync(
+                    await processing.GetForMcpAsync(noteId, currentVersion, ct),
+                    noteId, currentVersion, ct)
                 : null,
             artifacts.Select(MapArtifact).ToArray(),
             ReadReceipt("get_note_result", noteId, snapshot.Revision,
@@ -275,7 +278,7 @@ public sealed partial class NativeNoteMcpService(
         return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
             ReadReceipt("get_note_processing", noteId, snapshot.Revision,
                 "已读取处理任务、结果链条与回执状态"),
-            MapToolProcessing(status));
+            await MapToolProcessingAsync(status, noteId, targetVersionId, ct));
     }
 
     public async Task<(Guid NoteId, Guid VersionId)> ResolvePackageAsync(Guid noteId,
@@ -663,6 +666,11 @@ public sealed partial class NativeNoteMcpService(
             CancellationToken ct)
     {
         var owner = Owner;
+        var recordingScope = request.RecordingScope ?? "new_recordings";
+        var domains = (request.Domains ?? ["asr", "organization"])
+            .Select(domain => (domain ?? string.Empty).Trim().ToLowerInvariant())
+            .OrderBy(domain => domain, StringComparer.Ordinal)
+            .ToArray();
         return operations.RunAsync(
             owner,
             request.RequestId,
@@ -673,15 +681,20 @@ public sealed partial class NativeNoteMcpService(
                 noteId,
                 request.VersionId,
                 ExpectedRevision = request.ExpectedRevision,
-                request.RecordingScope,
+                recordingScope,
+                domains,
             },
             async lockedCt =>
             {
                 var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, 1, lockedCt);
                 EnsureActive(snapshot, "发起笔记处理");
                 CheckRevision(snapshot, request.ExpectedRevision);
-                if (request.RecordingScope != "all_recordings")
-                    throw new DomainException(40001, "当前只支持 all_recordings；new_recordings 需要增量 ASR 能力");
+                if (recordingScope is not ("all_recordings" or "new_recordings"))
+                    throw new DomainException(40001, "录音处理范围无效，请选择 new_recordings 或 all_recordings");
+                if (domains.Length is < 1 or > 2 ||
+                    domains.Any(domain => domain is not ("asr" or "organization")) ||
+                    domains.Distinct(StringComparer.Ordinal).Count() != domains.Length)
+                    throw new DomainException(40001, "处理领域无效，请选择 asr、organization 或两者");
                 var versionId = request.VersionId ?? snapshot.CurrentVersionId
                     ?? throw new DomainException(40401, "当前完整笔记不存在，无法发起处理");
                 var version = await materials.GetAsync(owner, versionId, lockedCt);
@@ -690,7 +703,9 @@ public sealed partial class NativeNoteMcpService(
                 if (version.Upload.Phase == "Uploading")
                     throw new DomainException(40901, "请先完成整包材料上传，再发起处理");
                 var status = await processing.StartWithStandingAuthorizationAsync(
-                    noteId, versionId, lockedCt);
+                    noteId, versionId, lockedCt, recordingScope,
+                    domains.Contains("asr", StringComparer.Ordinal),
+                    domains.Contains("organization", StringComparer.Ordinal));
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
@@ -701,8 +716,8 @@ public sealed partial class NativeNoteMcpService(
                         "applied",
                         false,
                         _clock.GetUtcNow(),
-                        "处理任务已按全部固定材料范围入队；重复请求会返回同一处理编排"),
-                    MapToolProcessing(status));
+                        $"已按 {string.Join("、", domains)} 领域发起处理；ASR 范围为 {recordingScope}，重复请求会返回同一处理编排"),
+                    await MapToolProcessingAsync(status, noteId, versionId, lockedCt));
             },
             ct);
     }
@@ -876,26 +891,74 @@ public sealed partial class NativeNoteMcpService(
                                 "ASR 处理状态已变化，请重新读取后重试");
                         var segments = await ReadAllAsrSegmentsAsync(asrTask.TaskId, lockedCt);
                         var selectedIndexes = request.SegmentIndexes?.ToArray() ?? segments
-                            .Where(segment => segment.Status != "Succeeded")
+                            .Where(segment => !segment.NoContentMarked &&
+                                !segment.AwaitingExplicitRetranscription &&
+                                segment.Status is "Failed" or "Blocked" or "Incomplete" or
+                                    "Cancelled" or "TimedOut")
                             .Select(segment => segment.Index)
                             .ToArray();
                         if (selectedIndexes.Length == 0)
                             throw new DomainException(40901, "没有失败或待处理的录音片段需要恢复");
-                        if (selectedIndexes.Any(index => index >= segments.Count ||
-                            segments[index].Index != index || segments[index].Status == "Succeeded"))
+                        if (selectedIndexes.Distinct().Count() != selectedIndexes.Length)
+                            throw new DomainException(40001, "录音片段索引不能重复");
+                        if (selectedIndexes.Any(index => index < 0 || index >= segments.Count ||
+                            segments[index].Index != index))
+                            throw new DomainException(40901, "所选录音片段已变化，请重新读取处理状态");
+                        var selectedSegments = selectedIndexes.Select(index => segments[index]).ToArray();
+                        var qualitySegments = selectedSegments.Where(segment =>
+                            segment.Status == "Succeeded" || segment.AwaitingExplicitRetranscription)
+                            .ToArray();
+                        var ordinaryEligibleStatuses = new HashSet<string>(StringComparer.Ordinal)
+                        { "Failed", "Blocked", "Incomplete", "Cancelled", "TimedOut" };
+                        if (selectedSegments.Any(segment => !segment.NoContentMarked &&
+                            segment.Status != "Succeeded" && !segment.AwaitingExplicitRetranscription &&
+                            !ordinaryEligibleStatuses.Contains(segment.Status)))
                             throw new DomainException(40901,
-                                "只能恢复当前失败或待处理的录音片段；成功片段的质量重转需使用单片质量重转流程");
+                                "所选片段仍在处理或需要先核对未知回执；请读取最新状态后再重试");
+                        if (selectedSegments.Any(segment => segment.NoContentMarked))
+                            throw new DomainException(40901,
+                                "无内容片段必须先撤销无内容处置，再单独重试");
+                        if (qualitySegments.Length > 1)
+                            throw new DomainException(40001,
+                                "每次只能质量重转一个已成功录音片段；请为每片使用独立 requestId");
+                        if (qualitySegments.Any(segment => segment.NoContentMarked ||
+                            segment.PendingTranscript is not null))
+                            throw new DomainException(40901,
+                                "所选成功片段有待确认转写或无内容处置，请先完成当前核对");
                         if (asrTask.Route != NoteAsrRoute.Local &&
                             (request.AsrConsent?.Confirmed != true ||
                              !request.AcknowledgePossibleDuplicateCharge))
                             throw new DomainException(40001, "云端 ASR 恢复需要重新确认目标和可能重复计费");
                         if (asrTask.Route == NoteAsrRoute.Local && request.AsrConsent is not null)
                             throw new DomainException(40001, "本机 ASR 恢复不接受云端目标确认");
-                        _ = await asr.RetryAsync(asrTask.TaskId, new RetryNoteAsrRequest(
-                            StableRetryId(owner, noteId, versionId, request.RequestId),
-                            owner, expectedAsrRevision, selectedIndexes, request.AsrConsent,
-                            request.AcknowledgePossibleDuplicateCharge), lockedCt);
-                        completedDomains++;
+                        if (qualitySegments.Length == 1)
+                        {
+                            var segmentIndex = qualitySegments[0].Index;
+                            _ = await asr.RetranscribeSegmentAsync(asrTask.TaskId, segmentIndex,
+                                new RetryNoteAsrRequest(
+                                    StableSegmentRetryId(owner, noteId, versionId,
+                                        request.RequestId, segmentIndex),
+                                    owner, expectedAsrRevision, [segmentIndex], request.AsrConsent,
+                                    request.AcknowledgePossibleDuplicateCharge), lockedCt);
+                            completedDomains++;
+                        }
+
+                        var ordinaryIndexes = selectedSegments
+                            .Where(segment => segment.Status != "Succeeded" &&
+                                !segment.AwaitingExplicitRetranscription)
+                            .Select(segment => segment.Index)
+                            .ToArray();
+                        if (ordinaryIndexes.Length > 0)
+                        {
+                            var currentAsrTask = qualitySegments.Length == 0
+                                ? asrTask
+                                : await asr.GetAsync(asrTask.TaskId, lockedCt);
+                            _ = await asr.RetryAsync(currentAsrTask.TaskId, new RetryNoteAsrRequest(
+                                StableRetryId(owner, noteId, versionId, request.RequestId),
+                                owner, currentAsrTask.Revision, ordinaryIndexes, request.AsrConsent,
+                                request.AcknowledgePossibleDuplicateCharge), lockedCt);
+                            completedDomains++;
+                        }
                     }
                     catch (DomainException error)
                     {
@@ -973,7 +1036,8 @@ public sealed partial class NativeNoteMcpService(
                         false,
                         _clock.GetUtcNow(),
                         message),
-                    new NativeNoteMcpToolRetryDto(MapToolProcessing(status), failures));
+                    new NativeNoteMcpToolRetryDto(
+                        await MapToolProcessingAsync(status, noteId, versionId, lockedCt), failures));
             },
             ct);
     }
@@ -1095,7 +1159,7 @@ public sealed partial class NativeNoteMcpService(
             status.RecycleStopped,
             status.ResumePending,
             status.Scope,
-            status.IncrementalScopeSupported,
+            true,
             SanitizePendingReason(status.PendingReason),
             MapChain("asr", status.Asr),
             MapChain("organization", status.Derived),
@@ -1112,8 +1176,29 @@ public sealed partial class NativeNoteMcpService(
             status.UpdatedAt);
 
     internal static NativeNoteMcpToolProcessingDto MapToolProcessing(
-        NoteProcessingStatusDto status)
-        => ExpandProcessing(MapProcessing(status));
+        NoteProcessingStatusDto status, NoteAsrState? asrState = null)
+    {
+        var processing = ExpandProcessing(MapProcessing(status));
+        if (asrState is null) return processing;
+        var reused = asrState.Steps.Count(step => step.ReusedFromBaseVersion);
+        return processing with
+        {
+            Asr = processing.Asr with
+            {
+                ReusedItems = reused,
+                NewItems = asrState.Steps.Count - reused
+            }
+        };
+    }
+
+    private async Task<NativeNoteMcpToolProcessingDto> MapToolProcessingAsync(
+        NoteProcessingStatusDto status, Guid noteId, Guid versionId, CancellationToken ct)
+    {
+        var task = (await asr.ListAsync(ct)).FirstOrDefault(item =>
+            item.NoteId == noteId && item.VersionId == versionId && item.IsCanonicalInitial);
+        var state = task is null ? null : await asrTasks.ReadAsync(Owner, task.TaskId, ct);
+        return MapToolProcessing(status, state);
+    }
 
     private static NativeNoteMcpToolProcessingDto ExpandProcessing(
         NativeNoteMcpProcessingDto processing,
@@ -1187,7 +1272,9 @@ public sealed partial class NativeNoteMcpService(
             SanitizePendingReason(chain.WaitingReason),
             chain.Items.Select(item => new NativeNoteMcpProcessingItemDto(
                 MapProcessingItemKey(chain.Domain, item.Key), item.State,
-                SanitizePendingReason(item.Error))).ToArray());
+                SanitizePendingReason(item.Error))).ToArray(),
+            chain.ReusedItems,
+            chain.NewItems);
 
     internal static NativeNoteMcpProcessingChainDto MapChain(string domain,
         NoteProcessingChainDto chain) => new(
@@ -1516,6 +1603,19 @@ public sealed partial class NativeNoteMcpService(
             throw new DomainException(40001, "requestId 不能为空");
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(
             $"{owner:D}:{noteId:D}:{versionId:D}:{requestId:D}:native-note-retry"));
+        var identity = bytes.AsSpan(0, 16).ToArray();
+        identity[6] = (byte)((identity[6] & 0x0f) | 0x50);
+        identity[8] = (byte)((identity[8] & 0x3f) | 0x80);
+        return new Guid(identity);
+    }
+
+    private static Guid StableSegmentRetryId(Guid owner, Guid noteId, Guid versionId,
+        Guid requestId, int segmentIndex)
+    {
+        if (requestId == Guid.Empty || segmentIndex < 0)
+            throw new DomainException(40001, "requestId 或片段索引无效");
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{owner:D}:{noteId:D}:{versionId:D}:{requestId:D}:native-note-quality-retry:{segmentIndex}"));
         var identity = bytes.AsSpan(0, 16).ToArray();
         identity[6] = (byte)((identity[6] & 0x0f) | 0x50);
         identity[8] = (byte)((identity[8] & 0x3f) | 0x80);

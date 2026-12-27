@@ -40,8 +40,10 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         StartCoreAsync(Owner, request, allowChain: false, ct);
 
     internal Task<NoteAsrTaskDto> StartForOwnerAsync(Guid owner,
-        StartNoteAsrRequest request, CancellationToken ct) =>
-        StartCoreAsync(owner, request, allowChain: false, ct);
+        StartNoteAsrRequest request, CancellationToken ct,
+        string recordingScope = "all_recordings") =>
+        StartCoreAsync(owner, request, allowChain: false, ct,
+            recordingScope: recordingScope);
 
     /// <summary>
     /// Starts a task that is already bound to a trusted server-side parent. Only the reprocess and
@@ -52,11 +54,14 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         StartCoreAsync(owner, request, allowChain: true, ct);
 
     private async Task<NoteAsrTaskDto> StartCoreAsync(Guid owner, StartNoteAsrRequest request,
-        bool allowChain, CancellationToken ct, NoteAsrSegmentRetry? segmentRetry = null)
+        bool allowChain, CancellationToken ct, NoteAsrSegmentRetry? segmentRetry = null,
+        string recordingScope = "all_recordings")
     {
         await RequireActiveOwnerAsync(owner, ct);
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "账号已改变，请重新核对材料和目标");
         if (request.TaskId == Guid.Empty || request.VersionId == Guid.Empty) throw new DomainException(40001, "任务或版本标识无效");
+        if (recordingScope is not ("all_recordings" or "new_recordings"))
+            throw new DomainException(40001, "录音处理范围无效");
         if (!allowChain && (request.ParentTaskId is not null ||
                             !string.IsNullOrWhiteSpace(request.ReprocessReason)))
             throw new DomainException(40001, "任务链来源只能由服务端重处理或批量流程提交");
@@ -70,7 +75,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         try
         {
             var old = await tasks.ReadAsync(owner, request.TaskId, ct);
-            var hash = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            var hash = NoteAsrTaskStore.Fingerprint(request, recordingScope);
             if (old.Fingerprint != hash) throw new DomainException(40901, "任务标识已绑定另一份输入，原任务保留");
             if (old.Request.ParentTaskId is null)
             {
@@ -95,7 +100,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         if (resolved is null) await ValidateDestinationAsync(request.Consent, request.Language, ct);
         List<NoteAsrStep> steps = segmentRetry is null ? NoteAsrPlan.Build(version, samplesPerCall) : [];
         var state = await tasks.CreateAsync(owner, request, version, steps,
-            resolved?.Consent, resolved?.ExecutionMode, samplesPerCall, ct, segmentRetry);
+            resolved?.Consent, resolved?.ExecutionMode, samplesPerCall, ct, segmentRetry,
+            recordingScope);
         await EnsureAttemptAsync(owner, state, ct);
         return await DescribeAsync(owner, await tasks.ReadAsync(owner, state.Request.TaskId, ct), ct);
     }
@@ -746,6 +752,18 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var before = NoteAsrTranscriptProjection.CaptureEditValue(step);
             step.MachineTranscript ??= "";
             NoteAsrTranscriptProjection.TrySetWholeText(step, request.Transcript);
+            if (step.ReusedFrom is { } reusedFrom)
+            {
+                var currentTranscriptSha256 = NoteMaterialManifestValidator.Hash(request.Transcript);
+                var directBaseSha256 = reusedFrom.DirectBaseTranscriptSha256 ??
+                    reusedFrom.TranscriptSha256;
+                step.ReusedFrom = reusedFrom with
+                {
+                    TranscriptSha256 = currentTranscriptSha256,
+                    TargetTranscriptManuallyModified = !string.Equals(directBaseSha256,
+                        currentTranscriptSha256, StringComparison.Ordinal)
+                };
+            }
             RefreshTranscriptEditLease(step, request.EditSessionId);
             step.LastDispositionOperationId = request.OperationId;
             current.SegmentOperations[request.OperationId] = fingerprint;
@@ -2553,6 +2571,12 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     private static bool HasOnlyQueuedOrExplicitNoContentSteps(NoteAsrState state) =>
         state.Steps.Count > 0 && state.Steps.All(step =>
             step.Current.Status == "Queued" ||
+            step.ReusedFrom is { } reuse &&
+                reuse.SourceTaskId == state.ReuseSourceTaskId &&
+                reuse.SourceTaskRevision == state.ReuseSourceTaskRevision &&
+                reuse.SourceVersionId == state.DirectBaseVersionId &&
+                step.Current.Status == "Succeeded" &&
+                !string.IsNullOrWhiteSpace(step.DisplayedTranscript) ||
             step.NoContentMarked && step.Current.Status == "NoContent");
 
     private static bool SameTaskIdentity(NoteAsrState left, NoteAsrState right) =>
@@ -2561,6 +2585,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         left.Request.TaskId == right.Request.TaskId &&
         left.Request.VersionId == right.Request.VersionId &&
         left.Request.ExpectedUserId == right.Request.ExpectedUserId &&
+        left.Fingerprint == right.Fingerprint &&
         left.Request.Language == right.Request.Language &&
         Equals(left.Request.Consent, right.Request.Consent) &&
         Equals(left.Request.Route, right.Request.Route) &&
@@ -2570,10 +2595,35 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         left.RouteConfigRevision == right.RouteConfigRevision &&
         left.RouteConsentVersion == right.RouteConsentVersion &&
         left.ExecutionMode == right.ExecutionMode &&
+        left.RecordingScope == right.RecordingScope &&
+        left.DirectBaseVersionId == right.DirectBaseVersionId &&
+        left.ReuseSourceTaskId == right.ReuseSourceTaskId &&
+        left.ReuseSourceTaskRevision == right.ReuseSourceTaskRevision &&
+        left.PlanIdentity == right.PlanIdentity &&
         left.SegmentRetry == right.SegmentRetry && left.Steps.Count == right.Steps.Count;
 
     private static bool MatchesFixedPlan(NoteAsrState state, NoteMaterialVersionDto version)
     {
+        if (state.RecordingScope is not ("all_recordings" or "new_recordings"))
+            return false;
+        if (state.RecordingScope == "new_recordings" &&
+            string.IsNullOrWhiteSpace(state.PlanIdentity))
+            return false;
+        if (!string.IsNullOrEmpty(state.PlanIdentity) &&
+            !string.Equals(state.PlanIdentity, NoteAsrPlan.TaskPlanIdentity(state),
+                StringComparison.Ordinal))
+            return false;
+        if (state.RecordingScope == "new_recordings" &&
+            version.Upload.BaseVersionId != state.DirectBaseVersionId)
+            return false;
+        var hasReusedSteps = state.Steps.Any(step => step.ReusedFromBaseVersion);
+        if (hasReusedSteps &&
+            (state.DirectBaseVersionId is null || state.ReuseSourceTaskId is null ||
+             state.ReuseSourceTaskRevision is null || state.Steps.Any(step =>
+                 step.ReusedFromBaseVersion && !step.NoContentMarked && step.ReusedFrom is null ||
+                 !step.ReusedFromBaseVersion && step.ReusedFrom is not null)))
+            return false;
+
         List<NoteAsrStep> expected;
         try
         {

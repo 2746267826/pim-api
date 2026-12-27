@@ -1712,6 +1712,38 @@ public sealed class NoteDerivedJob(
         var acceptedEvidence = proofAttempt is null
             ? []
             : await NoteAsrAcceptedEvidence.LoadAsync(db, state.Owner, proofAttempt, asr, ct);
+        var reusedSegmentIndexes = asr.Steps.Where(step => step.ReusedFrom is not null)
+            .Select(step => step.Index).ToHashSet();
+        NoteAsrState? reuseSource = null;
+        var reuseSourceCanonical = false;
+        if (reusedSegmentIndexes.Count > 0 && asr.ReuseSourceTaskId is { } reuseSourceTaskId)
+        {
+            try
+            {
+                reuseSource = await asrTasks.ReadAsync(state.Owner, reuseSourceTaskId, ct);
+                var canonical = await asrTasks.TryReadInitialForVersionAsync(state.Owner,
+                    asr.DirectBaseVersionId ?? Guid.Empty, ct);
+                reuseSourceCanonical = canonical?.Request.TaskId == reuseSourceTaskId &&
+                    reuseSource.NoteId == state.NoteId &&
+                    reuseSource.Request.VersionId == asr.DirectBaseVersionId &&
+                    reuseSource.Request.ParentTaskId is null &&
+                    reuseSource.Revision == asr.ReuseSourceTaskRevision &&
+                    string.Equals(NoteAsrPlan.TaskPlanIdentity(reuseSource), asr.PlanIdentity,
+                        StringComparison.Ordinal);
+            }
+            catch (DomainException)
+            {
+                reuseSource = null;
+            }
+        }
+        var reusedEvidenceIds = asr.Steps.Select(step => step.ReusedFrom?.SourceEvidenceId)
+            .OfType<Guid>().Distinct().ToArray();
+        var reusedEvidence = reusedEvidenceIds.Length == 0
+            ? new Dictionary<Guid, NoteAsrSegmentEvidenceEntity>()
+            : await db.NoteAsrSegmentEvidence.AsNoTracking()
+                .Where(evidence => evidence.OwnerId == state.Owner &&
+                    reusedEvidenceIds.Contains(evidence.Id))
+                .ToDictionaryAsync(evidence => evidence.Id, ct);
         foreach (var transcript in state.Plan.Input.Transcripts.OrderBy(x => x.Ordinal))
         {
             if (!bySegment.TryGetValue(transcript.AsrSegmentIndex, out var slice) ||
@@ -1726,6 +1758,85 @@ public sealed class NoteDerivedJob(
                 issues.Add(Issue("asr_receipt_mismatch",
                     "ASR 片段 owner、版本、来源、摘要或覆盖范围不一致",
                     stepKey: $"asr:{transcript.Ordinal + 1:D5}"));
+                continue;
+            }
+            if (slice.ReusedFrom is { } reuse)
+            {
+                var sourceStep = reuseSource is not null &&
+                    reuse.DirectBaseSegmentIndex >= 0 &&
+                    reuse.DirectBaseSegmentIndex < reuseSource.Steps.Count
+                    ? reuseSource.Steps[reuse.DirectBaseSegmentIndex]
+                    : null;
+                var machineTranscript = sourceStep?.MachineTranscript ??
+                    sourceStep?.DisplayedTranscript;
+                var directBaseTranscript = sourceStep?.DisplayedTranscript;
+                var validIdentity = reuseSourceCanonical && sourceStep is not null &&
+                    reuse.SourceTaskId == asr.ReuseSourceTaskId &&
+                    reuse.SourceVersionId == asr.DirectBaseVersionId &&
+                    reuse.SourceTaskRevision == asr.ReuseSourceTaskRevision &&
+                    reuse.SourceSegmentIndex == sourceStep.Index &&
+                    reuse.DirectBaseSegmentIndex == sourceStep.Index &&
+                    NoteAsrPlan.SameReuseAudioPlan(sourceStep, slice) &&
+                    string.Equals(reuse.SourcePlanIdentity,
+                        NoteAsrPlan.ReuseStepIdentity(sourceStep), StringComparison.Ordinal) &&
+                    string.Equals(reuse.SourceTranscriptSha256,
+                        NoteMaterialManifestValidator.Hash(machineTranscript ?? string.Empty),
+                        StringComparison.Ordinal) &&
+                    string.Equals(reuse.DirectBaseTranscriptSha256,
+                        NoteMaterialManifestValidator.Hash(directBaseTranscript ?? string.Empty),
+                        StringComparison.Ordinal) &&
+                    reuse.TranscriptManuallyModified == sourceStep.TranscriptManuallyModified &&
+                    NoteMaterialManifestValidator.Hash(transcript.Text) == reuse.TranscriptSha256;
+                var validSourceDisplay = reuse.TranscriptManuallyModified
+                    ? sourceStep?.TranscriptManuallyModified == true && machineTranscript is not null
+                    : sourceStep?.TranscriptManuallyModified == false &&
+                      string.Equals(directBaseTranscript, machineTranscript, StringComparison.Ordinal);
+                var validTargetDisplay = reuse.TargetTranscriptManuallyModified ||
+                    string.Equals(directBaseTranscript, transcript.Text, StringComparison.Ordinal);
+                var validSourceEvidence = reuse.SourceEvidenceId is { } sourceEvidenceId &&
+                    reusedEvidence.TryGetValue(sourceEvidenceId, out var sourceEvidence) &&
+                    sourceStep is not null &&
+                    sourceEvidence.TaskId == reuse.SourceTaskId &&
+                    sourceEvidence.VersionId == reuse.SourceVersionId &&
+                    sourceEvidence.SegmentIndex == reuse.SourceSegmentIndex &&
+                    sourceEvidence.RecordingId == sourceStep.RecordingId &&
+                    sourceEvidence.RecordingSegment == sourceStep.RecordingSegment &&
+                    sourceEvidence.ChunkIndex == sourceStep.ChunkIndex &&
+                    sourceEvidence.SourceFileIndex == sourceStep.FileIndex &&
+                    sourceEvidence.SourceSha256 == sourceStep.Sha256 &&
+                    sourceEvidence.SourceOffsetSamples == sourceStep.SourceOffset &&
+                    sourceEvidence.Samples == sourceStep.Samples &&
+                    NoteMaterialManifestValidator.Hash(sourceEvidence.ResultText) ==
+                        sourceEvidence.ResultSha256 &&
+                    string.Equals(sourceEvidence.ResultText, machineTranscript, StringComparison.Ordinal) &&
+                    (reuse.SourceReceiptKind is null || string.Equals(
+                        sourceEvidence.ReceiptKind, reuse.SourceReceiptKind, StringComparison.Ordinal)) &&
+                    (reuse.SourceProviderHandle is null || string.Equals(
+                        sourceEvidence.ProviderHandle, reuse.SourceProviderHandle, StringComparison.Ordinal));
+                var validSourceLog = reuse.SourceLogId is { } sourceLogId &&
+                    receipts.TryGetValue(sourceLogId, out var sourceReceipt) &&
+                    sourceReceipt.ClientRequestId == reuse.SourceRequestId &&
+                    sourceReceipt.Purpose == "ai.asr-call" &&
+                    sourceReceipt.SourceObjectType == "native-note-asr-task" &&
+                    sourceReceipt.SourceObjectId == reuse.SourceTaskId.ToString("D") &&
+                    sourceReceipt.Status == "succeeded" &&
+                    string.Equals(sourceReceipt.ResponseText, machineTranscript, StringComparison.Ordinal);
+                var validReuse = validIdentity &&
+                    validSourceDisplay && validTargetDisplay &&
+                    (reuse.SourceEvidenceId is null || validSourceEvidence) &&
+                    (reuse.SourceLogId is null || validSourceLog) &&
+                    (validSourceEvidence || validSourceLog);
+                if (!validReuse)
+                {
+                    issues.Add(Issue("asr_reuse_provenance_mismatch",
+                        "增量复用转写的直接基线、音频计划或来源证据不一致",
+                        stepKey: $"asr:{transcript.Ordinal + 1:D5}"));
+                    continue;
+                }
+                if (reuse.SourceEvidenceId is { } completedEvidenceId)
+                    completed.Add(completedEvidenceId);
+                if (reuse.SourceLogId is { } completedLogId)
+                    completed.Add(completedLogId);
                 continue;
             }
             if (transcript.EvidenceId is { } evidenceId)
@@ -1772,7 +1883,7 @@ public sealed class NoteDerivedJob(
         var successful = asr.Steps.Where(x => x.Current.Status == "Succeeded").ToArray();
         if (successful.Length != state.Plan.Input.Transcripts.Count ||
             successful.Any(step => state.Plan.Input.Transcripts.All(x =>
-                x.LogId != step.Current.LogId && x.EvidenceId != step.Current.EvidenceId)))
+                x.AsrSegmentIndex != step.Index)))
             issues.Add(Issue("asr_success_omitted", "ASR 中存在未纳入固定快照的成功片段"));
         return new(completed, issues);
     }

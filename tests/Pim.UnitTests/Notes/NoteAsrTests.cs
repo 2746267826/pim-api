@@ -165,6 +165,107 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task IncrementalStartReusesSuccessfulDirectBaseAudioWithoutCallingAsrAgain()
+    {
+        var sourceFixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create());
+        await Upload(sourceFixture);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var service = _factory.Services.GetRequiredService<NoteAsrService>();
+        var sourceVersion = await materials.GetAsync(_owner, sourceFixture.Request.VersionId,
+            CancellationToken.None);
+        var sourceRequest = await service.BuildDefaultRequestForProcessingAsync(_owner,
+            sourceVersion, confirmed: true, CancellationToken.None);
+        var sourceTask = await service.StartForOwnerAsync(_owner, sourceRequest,
+            CancellationToken.None);
+        await Run(sourceTask.TaskId);
+
+        var sourceState = await _factory.Services.GetRequiredService<NoteAsrTaskStore>()
+            .ReadAsync(_owner, sourceTask.TaskId, CancellationToken.None);
+        var sourceTranscript = Assert.Single(sourceState.Steps).DisplayedTranscript;
+        Assert.False(string.IsNullOrWhiteSpace(sourceTranscript));
+        var callsAfterSource = _calls;
+
+        var nextFixture = NextVersion(sourceFixture);
+        await Upload(nextFixture);
+        var targetVersion = await materials.GetAsync(_owner, nextFixture.Request.VersionId,
+            CancellationToken.None);
+        var targetRequest = await service.BuildDefaultRequestForProcessingAsync(_owner,
+            targetVersion, confirmed: true, CancellationToken.None);
+        var targetTask = await service.StartForOwnerAsync(_owner, targetRequest,
+            CancellationToken.None, recordingScope: "new_recordings");
+
+        var targetState = await _factory.Services.GetRequiredService<NoteAsrTaskStore>()
+            .ReadAsync(_owner, targetTask.TaskId, CancellationToken.None);
+        var reusedStep = Assert.Single(targetState.Steps);
+        Assert.Equal(callsAfterSource, _calls);
+        Assert.Equal("new_recordings", targetState.RecordingScope);
+        Assert.Equal(sourceState.Request.TaskId, targetState.ReuseSourceTaskId);
+        Assert.Equal(sourceState.Revision, targetState.ReuseSourceTaskRevision);
+        Assert.True(reusedStep.ReusedFromBaseVersion);
+        Assert.Equal(sourceTranscript, reusedStep.DisplayedTranscript);
+        Assert.Equal("Succeeded", reusedStep.Current.Status);
+
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{targetTask.TaskId}/segments/0/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner,
+                targetTask.Revision, "人工补充的转写修订")));
+        var editedState = await _factory.Services.GetRequiredService<NoteAsrTaskStore>()
+            .ReadAsync(_owner, targetTask.TaskId, CancellationToken.None);
+        var editedStep = Assert.Single(editedState.Steps);
+        Assert.True(editedStep.ReusedFromBaseVersion);
+        Assert.True(editedStep.ReusedFrom!.TargetTranscriptManuallyModified);
+        Assert.Equal(NoteMaterialManifestValidator.Hash("人工补充的转写修订"),
+            editedStep.ReusedFrom.TranscriptSha256);
+    }
+
+    [Fact]
+    public async Task IncrementalStartReusesMatchingSegmentsAndProcessesOnlyNewAudio()
+    {
+        var sourceFixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create([160, 160]));
+        await Upload(sourceFixture);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        var service = _factory.Services.GetRequiredService<NoteAsrService>();
+        var sourceVersion = await materials.GetAsync(_owner, sourceFixture.Request.VersionId,
+            CancellationToken.None);
+        var sourceRequest = await service.BuildDefaultRequestForProcessingAsync(_owner,
+            sourceVersion, confirmed: true, CancellationToken.None);
+        var sourceTask = await service.StartForOwnerAsync(_owner, sourceRequest,
+            CancellationToken.None);
+        await Run(sourceTask.TaskId);
+        var sourceState = await _factory.Services.GetRequiredService<NoteAsrTaskStore>()
+            .ReadAsync(_owner, sourceTask.TaskId, CancellationToken.None);
+        Assert.Equal(2, sourceState.Steps.Count);
+        Assert.All(sourceState.Steps, step => Assert.Equal("Succeeded", step.Current.Status));
+        var callsAfterSource = _calls;
+
+        var targetFixture = ChangeLastAudio(NextVersion(sourceFixture));
+        await Upload(targetFixture);
+        var targetVersion = await materials.GetAsync(_owner, targetFixture.Request.VersionId,
+            CancellationToken.None);
+        var targetRequest = await service.BuildDefaultRequestForProcessingAsync(_owner,
+            targetVersion, confirmed: true, CancellationToken.None);
+        var targetTask = await service.StartForOwnerAsync(_owner, targetRequest,
+            CancellationToken.None, recordingScope: "new_recordings");
+
+        var taskStore = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var started = await taskStore.ReadAsync(_owner, targetTask.TaskId, CancellationToken.None);
+        Assert.True(started.Steps[0].ReusedFromBaseVersion);
+        Assert.Equal("Succeeded", started.Steps[0].Current.Status);
+        Assert.False(started.Steps[1].ReusedFromBaseVersion);
+        Assert.Equal("Queued", started.Steps[1].Current.Status);
+        Assert.Equal(callsAfterSource, _calls);
+
+        await Run(targetTask.TaskId);
+
+        var completed = await taskStore.ReadAsync(_owner, targetTask.TaskId, CancellationToken.None);
+        Assert.Equal("Succeeded", completed.Steps[0].Current.Status);
+        Assert.Equal(sourceState.Steps[0].DisplayedTranscript, completed.Steps[0].DisplayedTranscript);
+        Assert.Equal("Succeeded", completed.Steps[1].Current.Status);
+        Assert.False(string.IsNullOrWhiteSpace(completed.Steps[1].DisplayedTranscript));
+        Assert.Equal(callsAfterSource + 1, _calls);
+    }
+
+    [Fact]
     public async Task EmptySegmentRetranscriptionClosesChildWithoutPendingTextAndAllowsAnotherRetry()
     {
         var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 121));
@@ -2224,6 +2325,46 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!;
         manifest["files"]!.AsArray()[^1]!["sha256"] = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
         return fixture with { Request = fixture.Request with { ManifestJson = manifest.ToJsonString(Json) } };
+    }
+    private static NoteMaterialUploadStoreTests.Fixture NextVersion(
+        NoteMaterialUploadStoreTests.Fixture source)
+    {
+        var versionId = Guid.NewGuid();
+        var input = JsonNode.Parse(source.Request.InputJson)!.AsObject();
+        input["id"] = versionId.ToString("D");
+        var inputJson = input.ToJsonString(Json);
+        var manifest = JsonNode.Parse(source.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = versionId.ToString("D");
+        manifest["inputSha256"] = Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes(inputJson))).ToLowerInvariant();
+        return source with
+        {
+            Request = source.Request with
+            {
+                VersionId = versionId,
+                BaseVersionId = source.Request.VersionId,
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = source.Content.Select(bytes => bytes.ToArray()).ToList(),
+        };
+    }
+    private static NoteMaterialUploadStoreTests.Fixture ChangeLastAudio(
+        NoteMaterialUploadStoreTests.Fixture fixture)
+    {
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        var audio = content[^1];
+        var sample = BinaryPrimitives.ReadInt16LittleEndian(audio.AsSpan(44, 2));
+        BinaryPrimitives.WriteInt16LittleEndian(audio.AsSpan(44, 2),
+            sample == short.MaxValue ? (short)(sample - 1) : (short)(sample + 1));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        manifest["files"]!.AsArray()[^1]!["sha256"] = Convert.ToHexString(
+            SHA256.HashData(audio)).ToLowerInvariant();
+        return fixture with
+        {
+            Request = fixture.Request with { ManifestJson = manifest.ToJsonString(Json) },
+            Content = content,
+        };
     }
     private static NoteMaterialUploadStoreTests.Fixture LongFixture(int minutes)
     {

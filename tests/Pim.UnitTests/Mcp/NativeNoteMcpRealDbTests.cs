@@ -2511,6 +2511,169 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(updated.Revision, duplicateAfterRetry.Revision);
     }
 
+    [SkippableFact]
+    public async Task AutomaticProcessingPreservesSingleDomainMcpSelection()
+    {
+        await using var host = await McpHost.CreateAsync();
+        await host.ConfigureProcessingModelsAsync();
+        await host.AuthorizeProcessingAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA);
+
+        var start = await host.CallAsync(host.McpAWrite, "process_note", new
+        {
+            noteId = fixture.Request.NoteId,
+            versionId = fixture.Request.VersionId.ToString("D"),
+            requestId = Guid.NewGuid().ToString("D"),
+            domains = new[] { "organization" },
+        });
+        Assert.False(start.IsError, start.Payload.GetRawText());
+        var result = start.Payload.GetProperty("data").GetProperty("result");
+        Assert.Equal("idle", result.GetProperty("asr").GetProperty("state").GetString());
+        Assert.NotEqual("idle", result.GetProperty("organization")
+            .GetProperty("state").GetString());
+
+        var processing = host.Factory.Services.GetRequiredService<NoteProcessingService>();
+        _ = await processing.TryAutoStartAfterCompletionAsync(host.UserA,
+            fixture.Request.VersionId, CancellationToken.None);
+
+        var store = host.Factory.Services.GetRequiredService<NoteProcessingStore>();
+        var record = await store.ReadAsync(host.UserA,
+            NoteProcessingIdentity.Processing(host.UserA, fixture.Request.VersionId),
+            CancellationToken.None);
+        Assert.Equal(false, record.AsrRequested);
+        Assert.Equal(true, record.OrganizationRequested);
+        Assert.Null(record.AsrTaskId);
+        Assert.NotNull(record.DerivedTaskId);
+    }
+
+    [SkippableFact]
+    public async Task McpQualityRetryUsesSingleSegmentG07ChildAndReplaysSafely()
+    {
+        await using var host = await McpHost.CreateAsync();
+        await host.ConfigureProcessingModelsAsync();
+        await host.AuthorizeProcessingAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA,
+            NoteMaterialUploadStoreTests.Fixture.Create());
+
+        var started = await host.CallAsync(host.McpAWrite, "process_note", new
+        {
+            noteId = fixture.Request.NoteId,
+            versionId = fixture.Request.VersionId,
+            requestId = Guid.NewGuid(),
+            recordingScope = "all_recordings",
+            domains = new[] { "asr" },
+        });
+        Assert.False(started.IsError, started.Payload.GetRawText());
+        var asrTasks = host.Factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var parent = await asrTasks.TryReadInitialForVersionAsync(host.UserA,
+            fixture.Request.VersionId, CancellationToken.None)
+            ?? throw new InvalidOperationException("process_note did not create an ASR task");
+        var parentUpdated = await asrTasks.UpdateAsync(host.UserA, parent.Request.TaskId, state =>
+        {
+            var step = Assert.Single(state.Steps);
+            step.Current.Status = "Succeeded";
+            step.MachineTranscript = "原成功转写";
+            step.DisplayedTranscript = "原成功转写";
+        }, CancellationToken.None);
+        var requestId = Guid.NewGuid();
+        var consent = parent.Request.Consent!;
+        var arguments = new
+        {
+            noteId = fixture.Request.NoteId,
+            versionId = fixture.Request.VersionId,
+            requestId,
+            expectedRevision = parentUpdated.Revision,
+            domains = new[] { "asr" },
+            segmentIndexes = new[] { 0 },
+            asrConsent = new
+            {
+                modelId = consent.ModelId,
+                modelRevision = consent.ModelRevision,
+                endpoint = consent.Endpoint,
+                presetId = consent.PresetId,
+                presetVersion = consent.PresetVersion,
+                confirmed = true,
+            },
+            acknowledgePossibleDuplicateCharge = true,
+        };
+
+        var retried = await host.CallAsync(host.McpAWrite, "retry_note_processing", arguments);
+        Assert.False(retried.IsError, retried.Payload.GetRawText());
+        var parentAfterRetry = await asrTasks.ReadAsync(host.UserA, parent.Request.TaskId,
+            CancellationToken.None);
+        var segment = Assert.Single(parentAfterRetry.Steps);
+        var childId = Assert.IsType<Guid>(segment.SegmentRetryTaskId);
+        var child = await asrTasks.ReadAsync(host.UserA, childId, CancellationToken.None);
+        Assert.Equal(parent.Request.TaskId, child.Request.ParentTaskId);
+        Assert.Equal(0, child.SegmentRetry!.SourceIndex);
+        Assert.Equal("原成功转写", segment.DisplayedTranscript);
+
+        var replay = await host.CallAsync(host.McpAWrite, "retry_note_processing", arguments);
+        Assert.False(replay.IsError, replay.Payload.GetRawText());
+        Assert.True(replay.Payload.GetProperty("data").GetProperty("receipt")
+            .GetProperty("replayed").GetBoolean());
+        var parentAfterReplay = await asrTasks.ReadAsync(host.UserA, parent.Request.TaskId,
+            CancellationToken.None);
+        Assert.Equal(childId, Assert.Single(parentAfterReplay.Steps).SegmentRetryTaskId);
+    }
+
+    [SkippableFact]
+    public async Task DefaultMcpRetrySkipsNoContentSegmentsAndRetriesFailedWork()
+    {
+        await using var host = await McpHost.CreateAsync();
+        await host.ConfigureProcessingModelsAsync();
+        await host.AuthorizeProcessingAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA,
+            NoteMaterialUploadStoreTests.Fixture.Create([160, 160]));
+        var started = await host.CallAsync(host.McpAWrite, "process_note", new
+        {
+            noteId = fixture.Request.NoteId,
+            versionId = fixture.Request.VersionId,
+            requestId = Guid.NewGuid(),
+            recordingScope = "all_recordings",
+            domains = new[] { "asr" },
+        });
+        Assert.False(started.IsError, started.Payload.GetRawText());
+        var asrTasks = host.Factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var task = await asrTasks.TryReadInitialForVersionAsync(host.UserA,
+            fixture.Request.VersionId, CancellationToken.None)
+            ?? throw new InvalidOperationException("process_note did not create an ASR task");
+        task = await asrTasks.UpdateAsync(host.UserA, task.Request.TaskId, state =>
+        {
+            state.Steps[0].NoContentMarked = true;
+            state.Steps[0].NoContentOperationId = Guid.NewGuid();
+            state.Steps[0].Current.Status = "NoContent";
+            state.Steps[1].Current.Status = "Failed";
+            state.Steps[1].Current.ErrorMessage = "synthetic failed segment";
+        }, CancellationToken.None);
+        var consent = task.Request.Consent!;
+        var retried = await host.CallAsync(host.McpAWrite, "retry_note_processing", new
+        {
+            noteId = fixture.Request.NoteId,
+            versionId = fixture.Request.VersionId,
+            requestId = Guid.NewGuid(),
+            expectedRevision = task.Revision,
+            asrConsent = new
+            {
+                modelId = consent.ModelId,
+                modelRevision = consent.ModelRevision,
+                endpoint = consent.Endpoint,
+                presetId = consent.PresetId,
+                presetVersion = consent.PresetVersion,
+                confirmed = true,
+            },
+            acknowledgePossibleDuplicateCharge = true,
+        });
+
+        Assert.False(retried.IsError, retried.Payload.GetRawText());
+        var after = await asrTasks.ReadAsync(host.UserA, task.Request.TaskId,
+            CancellationToken.None);
+        Assert.True(after.Steps[0].NoContentMarked);
+        Assert.Equal("NoContent", after.Steps[0].Current.Status);
+        Assert.Single(after.Steps[1].Attempts);
+        Assert.Equal("Queued", after.Steps[1].Current.Status);
+    }
+
     private static object Consent() => new
     {
         modelId = Guid.NewGuid().ToString("D"),
@@ -3097,6 +3260,21 @@ public sealed class NativeNoteMcpRealDbTests
                 new SaveAiModelSettingsRequest(settings.GetProperty("revision").GetGuid(), true,
                     modelId, null, null)));
             return modelId;
+        }
+
+        public async Task ConfigureProcessingModelsAsync()
+        {
+            var textModelId = await ConfigureTextModelAsync();
+            var asrModel = await SuccessAsync(await RestA.PostAsJsonAsync("/api/v1/ai/models",
+                new SaveAiModelRequest(
+                    "native-note-mcp-asr-" + Guid.NewGuid().ToString("N"),
+                    "https://synthetic-asr.invalid/v1", "mimo-v2.5-asr", true,
+                    [AiModelCapability.Transcription], 30, 1024, "synthetic-native-note-asr-key",
+                    AsrPresetId: "mimo-asr")));
+            var settings = await SuccessAsync(await RestA.GetAsync("/api/v1/ai/model-settings"));
+            await SuccessAsync(await RestA.PutAsJsonAsync("/api/v1/ai/model-settings",
+                new SaveAiModelSettingsRequest(settings.GetProperty("revision").GetGuid(), true,
+                    textModelId, textModelId, asrModel.GetProperty("id").GetGuid())));
         }
 
         public async Task AuthorizeProcessingAsync()

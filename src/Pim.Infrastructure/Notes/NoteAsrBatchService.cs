@@ -229,7 +229,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var succeeded = await NoteAsrAcceptedEvidence.LoadAsync(db, owner, sourceAttempt, sourceTask, ct);
         var retryIndexes = Enumerable.Range(0, sourceAttempt.ExpectedSegments)
             .Where(x => !succeeded.ContainsKey(x) && !sourceTask.Steps[x].NoContentMarked &&
-                        !sourceTask.Steps[x].AwaitingExplicitRetranscription).ToArray();
+                        !sourceTask.Steps[x].AwaitingExplicitRetranscription &&
+                        !sourceTask.Steps[x].ReusedFromBaseVersion).ToArray();
         if (retryIndexes.Length == 0)
             throw new DomainException(40901, "原 Batch 没有失败或缺失的分片，禁止重复付费提交");
         var child = await EnsureChildTaskAsync(owner, sourceTask, request.ClientTaskId, request.Route,
@@ -679,7 +680,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     }
 
     private static int[] BatchSubmissionIndexes(NoteAsrState state) => state.Steps
-        .Where(step => !step.NoContentMarked && !step.AwaitingExplicitRetranscription)
+        .Where(step => !step.NoContentMarked && !step.AwaitingExplicitRetranscription &&
+            !step.ReusedFromBaseVersion)
         .Select(step => step.Index).ToArray();
 
     private static string[] ExpectedCustomIds(int count) =>

@@ -295,11 +295,19 @@ public sealed class McpToolContractTests
             tool => tool.Name == "process_note");
         var properties = start.InputSchema.GetProperty("properties");
         var scope = properties.GetProperty("recordingScope");
-        Assert.Equal(new[] { "all_recordings" },
+        Assert.Equal(new[] { "new_recordings", "all_recordings" },
             scope.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
-        Assert.Contains("only all_recordings is supported", start.Description, StringComparison.Ordinal);
-        Assert.False(scope.TryGetProperty("default", out _));
-        Assert.Equal(new[] { "noteId", "recordingScope", "requestId" },
+        Assert.Contains("default to new_recordings", start.Description, StringComparison.Ordinal);
+        Assert.Contains("domains defaults to both asr and organization", start.Description,
+            StringComparison.Ordinal);
+        Assert.Equal("new_recordings", scope.GetProperty("default").GetString());
+        var domains = properties.GetProperty("domains");
+        Assert.Equal(new[] { "asr", "organization" },
+            domains.GetProperty("items").GetProperty("enum").EnumerateArray()
+                .Select(value => value.GetString()));
+        Assert.True(domains.GetProperty("uniqueItems").GetBoolean());
+        Assert.Equal(1, domains.GetProperty("minItems").GetInt32());
+        Assert.Equal(new[] { "noteId", "requestId" },
             start.InputSchema.GetProperty("required").EnumerateArray()
                 .Select(value => value.GetString()).OrderBy(value => value, StringComparer.Ordinal));
         Assert.Equal("null", properties.GetProperty("versionId")

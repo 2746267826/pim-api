@@ -369,7 +369,8 @@ public sealed record NativeNoteMcpToolProcessingStartRequest(
     Guid RequestId,
     Guid? VersionId,
     Guid? ExpectedRevision,
-    [property: Required] string RecordingScope);
+    string? RecordingScope = null,
+    IReadOnlyList<string>? Domains = null);
 
 public sealed record NativeNoteMcpProcessingRetryRequest(
     Guid RequestId,
@@ -450,7 +451,9 @@ public sealed record NativeNoteMcpProcessingChainDto(
     bool HasResult,
     IReadOnlyList<string> Errors,
     string? WaitingReason,
-    IReadOnlyList<NativeNoteMcpProcessingItemDto> Items);
+    IReadOnlyList<NativeNoteMcpProcessingItemDto> Items,
+    int ReusedItems = 0,
+    int NewItems = 0);
 
 public sealed record NativeNoteMcpProcessingItemDto(string Key, string State, string? Error);
 

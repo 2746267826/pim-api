@@ -5531,7 +5531,7 @@
   },
   {
     "name": "process_note",
-    "description": "Start native-note organization and ASR for one complete version. Currently only all_recordings is supported. Incremental new_recordings requires additional ASR task planning and reuse support.",
+    "description": "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default ASR to new_recordings, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5569,23 +5569,38 @@
         "recordingScope": {
           "title": "Recording Scope",
           "type": "string",
+          "default": "new_recordings",
           "enum": [
+            "new_recordings",
             "all_recordings"
           ]
+        },
+        "domains": {
+          "description": "Select asr, organization, or both. Omitted domains start both independent processing chains.",
+          "items": {
+            "enum": [
+              "asr",
+              "organization"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Domains",
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "title": "process_noteArguments",
       "type": "object",
       "required": [
         "noteId",
-        "requestId",
-        "recordingScope"
+        "requestId"
       ]
     }
   },
   {
     "name": "retry_note_processing",
-    "description": "Retry failed native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent. Organization stepKeys accepts the logical selectors complete_record, independent_analysis, photo_material, and recording_material. Material selectors use photo_material_<batch> or recording_material_<batch>, matching the keys returned by the processing read tool.",
+    "description": "Retry native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent. Failed or pending segments use normal retry, while one selected successful segment can use G07 quality retranscription per request. Organization stepKeys accepts the logical selectors complete_record, independent_analysis, photo_material, and recording_material. Material selectors use photo_material_<batch> or recording_material_<batch>, matching the keys returned by the processing read tool.",
     "inputSchema": {
       "properties": {
         "noteId": {
