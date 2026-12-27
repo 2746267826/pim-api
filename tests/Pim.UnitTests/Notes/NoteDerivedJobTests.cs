@@ -191,8 +191,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         _client = AuthRegistrationTestHost.Authed(_factory, session.AccessToken);
 
         _generationModel = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("Derived text and vision", _provider.Urls.Single() + "/v1/",
-                "derived-model", true, [AiModelCapability.Text, AiModelCapability.Vision],
+            new SaveAiModelRequest("Derived text, vision and audio", _provider.Urls.Single() + "/v1/",
+                "derived-model", true,
+                [AiModelCapability.Text, AiModelCapability.Vision, AiModelCapability.AudioUnderstanding],
                 30, 1024, "synthetic-derived-key")));
         _asrModel = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("Derived ASR", _provider.Urls.Single() + "/v1/",
