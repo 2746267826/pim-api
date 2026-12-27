@@ -400,7 +400,7 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       }
       const preservedPreview = input.preservedFiles?.find((file) =>
         file.kind === 'InkPreview' && file.path === path && file.blockId === block.id)
-      const previewUnavailable = !preservedPreview
+      const previewUnavailable = block.source?.previewUnavailable === true || !preservedPreview
       const preservePreviewStatus = previewUnavailable || block.source?.previewUnavailable === true
       noteBlocks.push({
         ...(block.source ?? {}),
@@ -990,6 +990,7 @@ export async function hydrateInkMaterialBlock(
       sha256: actualInkHash,
       bytes: new Uint8Array(),
       rawInkJson,
+      source: { ...(block.source ?? {}), previewUnavailable: true },
       recoveryError: `原稿阶段：已恢复；预览阶段：${rebuildError}`,
       recoveryStage: 'preview',
       recoveryReadOnly: false,
