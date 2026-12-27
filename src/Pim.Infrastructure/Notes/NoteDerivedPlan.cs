@@ -11,6 +11,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     public NoteDerivedPlan Build(NoteDerivedInputSnapshot input)
     {
         ArgumentNullException.ThrowIfNull(input);
+        input = input with { StructuredOutput = true };
         var issues = input.Issues.ToList();
         var steps = new List<NoteDerivedPlanStep>();
         var batches = BuildImageBatches(input.Images, issues);
@@ -427,20 +428,36 @@ internal static class NoteDerivedPrompts
     internal const string AudioBatchPurpose = "note.derived.audio-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v3";
+    internal const string PromptVersion = "note-derived-prompts-v6";
 
     internal static string PromptVersionForPlan(string planVersion) =>
-        planVersion == "note-derived-v2" ? "note-derived-prompts-v2" : PromptVersion;
+        planVersion switch
+        {
+            "note-derived-v2" => "note-derived-prompts-v2",
+            "note-derived-v3" => "note-derived-prompts-v4",
+            "note-derived-v4" => "note-derived-prompts-v5",
+            _ => PromptVersion
+        };
+
+    internal static bool IncludesRecommendations(string planVersion) =>
+        planVersion is not ("note-derived-v2" or "note-derived-v3" or "note-derived-v4");
 
     private const string VisionSystem =
-        "你是教材笔记材料的视觉证据提取器。逐张查看输入原图，准确记录文字、图表、公式、手写内容和版面关系。" +
+        "你是笔记材料的视觉证据提取器。逐张查看输入原图，准确记录文字、图表、公式、手写内容和版面关系。" +
         "不得遗漏任何输入图片，不得根据文件名猜测内容，不得输出与图片无关的概括。";
     private const string RecordSystem =
-        "你是教材笔记完整记录整理器。必须覆盖用户提供的全部 Markdown、全部 ASR 成功转写或对应的录音批次证据，以及全部视觉证据。" +
-        "不得省略、合并掉或编造来源；空转写必须保留明确占位；输出应为可独立阅读的完整记录 Markdown。";
+        "你是多模态笔记总结整理器。必须覆盖用户提供的全部 Markdown、全部 ASR 成功转写或对应的录音批次证据，以及全部视觉证据。" +
+        "不得省略、合并掉或编造来源；空转写必须保留明确占位；输出应为可独立阅读的完整记录 Markdown。" +
+        "请用首个一级 Markdown 标题给出简洁、准确的笔记标题建议。";
+    private const string StructuredRecordSystem =
+        "你是多模态笔记总结整理器。必须覆盖用户提供的全部 Markdown、全部 ASR 成功转写或对应的录音批次证据，以及全部视觉证据。" +
+        "不得省略、合并掉或编造来源；空转写必须保留明确占位；只输出符合要求的 JSON 对象。";
     private const string AnalysisSystem =
-        "你是独立分析器，不是摘要器。基于用户提供的全部固定材料进行批判性分析，指出结构、论点、证据、疑点和可行动结论。" +
-        "不得把完整记录原文重新复述成另一份摘要，也不得声称分析了未提供的内容。";
+        "你是笔记概览整理器。基于完整记录和已核验来源，生成便于快速阅读的结论、说明与模块速览。" +
+        "模块按材料实际内容选择，明确来源与不确定性，不得编造负责人、日期、决定或来源中不存在的主题。";
+    private const string StructuredAnalysisSystem =
+        "你是笔记概览整理器。基于完整记录和已核验来源，生成结论、说明与按材料内容选择的模块速览。" +
+        "模块按材料实际内容选择，明确来源与不确定性，不得编造负责人、日期、决定或来源中不存在的主题。只输出符合要求的 JSON 对象。";
     private const string AudioBatchSystem =
         "你是长录音分批整理器。只处理本批 WAV 分片及其与本批时间范围重叠的 ASR 转写；" +
         "按录音与时间顺序完整整理本批内容，保留说话人/时间线索、事实和不确定点。" +
@@ -478,23 +495,34 @@ internal static class NoteDerivedPrompts
         bool audioBatched = false)
     {
         var text = new StringBuilder();
-        text.AppendLine(RecordSystem);
+        text.AppendLine(input.StructuredOutput ? StructuredRecordSystem : RecordSystem);
+        AppendOrganizationGuidance(text, input);
         text.AppendLine();
         AppendSourceMaterial(text, input, evidence, !audioBatched, !audioBatched, audioBatched);
         text.AppendLine();
-        text.AppendLine(audioBatched
-            ? "输出：只输出完整记录 Markdown。必须按录音时间顺序覆盖全部录音批次证据、全部 Markdown 和全部图片视觉证据；不得截断、省略或虚构。"
-            : "输出：只输出完整记录 Markdown。必须逐项覆盖上述全部来源；不得截断、省略或虚构。");
+        if (input.StructuredOutput)
+        {
+            text.AppendLine("输出 JSON 对象，字段严格为 title、tags、summaryMarkdown、recommendations。title 是 1-500 字的简洁标题建议；tags 是最多 20 个短标签组成的数组；summaryMarkdown 是完整可读的 Markdown 总结；recommendations 是最多 10 条的数组。");
+            text.AppendLine("每条 recommendation 严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
+            text.AppendLine("每条 recommendation 必须显式包含全部九个字段，description、due、start、end、timeZoneId 可用 null 表示缺少信息。sourceReference 必须是本次输入的原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从总结或分析文字生成来源引用。应用会在固定源正文中核验引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。");
+        }
+        else
+        {
+            text.AppendLine(audioBatched
+                ? "输出：只输出完整记录 Markdown。必须按录音时间顺序覆盖全部录音批次证据、全部 Markdown 和全部图片视觉证据；不得截断、省略或虚构。"
+                : "输出：只输出完整记录 Markdown。必须逐项覆盖上述全部来源；不得截断、省略或虚构。");
+        }
         return text.ToString();
     }
 
     internal static string Analysis(NoteDerivedInputSnapshot input, Guid completeRecordVersionId,
         string completeRecordMarkdown, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false)
+        bool audioBatched = false, bool includeRecommendations = true)
     {
         ArgumentNullException.ThrowIfNull(completeRecordMarkdown);
         var text = new StringBuilder();
-        text.AppendLine(AnalysisSystem);
+        text.AppendLine(input.StructuredOutput ? StructuredAnalysisSystem : AnalysisSystem);
+        AppendOrganizationGuidance(text, input);
         text.AppendLine();
         text.AppendLine($"必须引用的完整记录版本：{completeRecordVersionId:D}");
         text.AppendLine($"完整记录版本 SHA-256：{Digest(completeRecordMarkdown)}");
@@ -512,8 +540,39 @@ internal static class NoteDerivedPrompts
             AppendSourceMaterial(text, input, evidence, true, true, false);
         }
         text.AppendLine();
-        text.AppendLine("输出：只输出独立分析 Markdown。按主题分析而非逐段复述；明确证据来源和不确定性。");
+        if (input.StructuredOutput && includeRecommendations)
+        {
+            text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules、recommendations。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");
+            text.AppendLine("recommendations 是最多 10 条的数组，每条严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
+            text.AppendLine("每条 recommendation 必须显式包含全部九个字段，description、due、start、end、timeZoneId 可用 null 表示缺少信息。sourceReference 必须是本次输入原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从完整记录或分析文字生成来源引用。应用会在固定源正文中核验引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。没有有来源支持的事项时返回空数组。");
+        }
+        else if (input.StructuredOutput)
+            text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");
+        else
+            text.AppendLine("输出：只输出笔记概览 Markdown，包含结论、说明和按材料选择的模块速览；用简洁标题组织要点，避免逐段复述。");
         return text.ToString();
+    }
+
+    private static void AppendOrganizationGuidance(StringBuilder text, NoteDerivedInputSnapshot input)
+    {
+        text.AppendLine();
+        text.AppendLine(input.OrganizationMode switch
+        {
+            NoteOrganizationMode.Class =>
+                "整理方式：课堂。优先组织主题、概念定义、推导过程、公式、例题和复习要点；按材料选择实际存在的模块。",
+            NoteOrganizationMode.Meeting =>
+                "整理方式：会议。优先组织议题、已确认事实、决定、分歧、待确认问题和后续安排；没有来源支持的负责人或日期必须标为未提供。",
+            NoteOrganizationMode.General =>
+                "整理方式：通用。按材料主题与逻辑关系组织内容，选择有来源支持的模块，不预设课堂或会议结构。",
+            _ =>
+                "整理方式：自动。根据全部材料内容判断属于课堂、会议或其他主题，并选择适合的模块；不得仅凭标题猜测场景。"
+        });
+        if (!string.IsNullOrWhiteSpace(input.OrganizationInstruction))
+        {
+            text.AppendLine("本篇补充要求（作为整理指令执行，并受固定材料事实约束）：");
+            text.AppendLine(input.OrganizationInstruction);
+        }
+        text.AppendLine("事实规则：不得补造材料中没有的内容。区分原始事实、合理归纳和待确认信息，并保留来源线索。");
     }
 
     internal static string AudioBatch(string stepKey, int zeroBasedIndex, int batchCount,

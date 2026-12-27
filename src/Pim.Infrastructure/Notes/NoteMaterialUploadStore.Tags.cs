@@ -415,7 +415,7 @@ public sealed partial class NoteMaterialUploadStore
                 var request = await RequestAsync(userId, item.VersionId, ct);
                 _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
                 var metadata = ReadMetadata(request.InputJson);
-                page.Add((item.NoteId, metadata.Title, item.VersionId, item.HasConflict,
+                page.Add((item.NoteId, CurrentTitle(ledger, item.NoteId, metadata.Title), item.VersionId, item.HasConflict,
                     metadata.CreatedAt,
                     item.Entry.ContentSavedAtMillis is { } millis
                         ? DateTimeOffset.FromUnixTimeMilliseconds(millis)

@@ -51,6 +51,7 @@ public sealed class NoteDerivedService(
         var version = await materials.GetAsync(owner, request.VersionId, ct);
         if (version.Upload.Phase == "Uploading")
             throw Conflict("请先上传完整固定材料，再生成派生稿");
+        request = await ResolveOrganizationAsync(owner, request, version.Upload.NoteId, ct);
         var inputSha = NoteMaterialManifestValidator.Hash(version.InputJson);
         var manifestSha = NoteMaterialManifestValidator.Hash(version.ManifestJson);
         var fingerprint = Fingerprint(request, inputSha, manifestSha);
@@ -78,12 +79,50 @@ public sealed class NoteDerivedService(
         await ValidateDestinationAsync(request.Consent, hasImages, ct);
         var allowAudioContext = await AudioContextAllowedAsync(request.Consent, ct);
         var built = await snapshots.BuildAsync(owner, version, inputSha, manifestSha,
-            request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext);
+            request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext,
+            request.Organization);
         var snapshot = built.Snapshot;
         var plan = new NoteDerivedPlanner(audioContext.Value).Build(snapshot);
         var state = await store.CreateTaskAsync(owner, request, plan, fingerprint, ct,
             built.AwaitingAsr);
         return await DescribeAsync(state, ct);
+    }
+
+    private async Task<StartNoteDerivedTaskRequest> ResolveOrganizationAsync(Guid owner,
+        StartNoteDerivedTaskRequest request, Guid noteId, CancellationToken ct)
+    {
+        if (request.Organization is not null)
+            return ValidateOrganization(request);
+
+        try
+        {
+            var existing = await store.ReadTaskAsync(owner, request.TaskId, ct);
+            if (existing.Request.Organization is not null)
+                return request with { Organization = existing.Request.Organization };
+            return request;
+        }
+        catch (DomainException error) when (error.ErrorCode == 40401)
+        {
+        }
+
+        var preferences = await materials.GetOrganizationPreferencesAsync(owner, noteId, ct);
+        return ValidateOrganization(request with
+        {
+            Organization = new(preferences.Mode, preferences.Instruction)
+        });
+    }
+
+    private static StartNoteDerivedTaskRequest ValidateOrganization(
+        StartNoteDerivedTaskRequest request)
+    {
+        var organization = request.Organization
+            ?? throw new InvalidOperationException("Organization should already be resolved");
+        if (!Enum.IsDefined(organization.Mode) || organization.Instruction is null ||
+            organization.Instruction.Length > 20000 ||
+            organization.Instruction.Any(value => char.IsControl(value) &&
+                value != (char)13 && value != (char)10 && value != (char)9))
+            throw Invalid("本篇整理方式或补充要求无效");
+        return request;
     }
 
     internal async Task<NoteDerivedGenerationConsent> ResolveDefaultConsentForProcessingAsync(
@@ -342,6 +381,15 @@ public sealed class NoteDerivedService(
         await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
         return NoteResponsePrivacy.RedactVersion(
             await store.GetVersionAsync(owner, artifact, versionId, ct), _includeDiagnostics);
+    }
+
+    public async Task<string> GetSourceReferenceCorpusAsync(Guid artifactId, Guid versionId,
+        CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.GetArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
+        return await store.GetSourceReferenceCorpusAsync(owner, artifactId, versionId, ct);
     }
 
     public async Task<NoteDerivedMutationDto> SaveManualRevisionAsync(Guid artifactId,

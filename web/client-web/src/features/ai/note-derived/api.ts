@@ -1,4 +1,4 @@
-import { apiGet, apiPost } from '@/api/client'
+import { apiGet, apiPost, apiPut } from '@/api/client'
 import type { components } from '@/api/generated/native-notes'
 
 export type NoteDerivedTask = components['schemas']['NoteDerivedTaskDto']
@@ -17,7 +17,23 @@ export type SaveNoteDerivedManual = components['schemas']['SaveNoteDerivedManual
 export type SelectNoteDerivedVersion = components['schemas']['SelectNoteDerivedVersionRequest']
 export type NoteDerivedPurpose = components['schemas']['AiPurpose']
 
+export type NoteOrganizationMode = 'Auto' | 'Class' | 'Meeting' | 'General'
+export type NoteOrganizationPreferences = {
+  revision: string
+  mode: NoteOrganizationMode
+  instruction: string
+}
+export type SaveNoteOrganizationPreferences = {
+  expectedRevision: string
+  mode: NoteOrganizationMode
+  instruction: string
+}
+
 export const noteDerivedApi = {
+  organizationPreferences: (noteId: string, signal?: AbortSignal) =>
+    apiGet<NoteOrganizationPreferences>(`/api/v1/native-notes/${encodeURIComponent(noteId)}/organization-preferences`, { signal }),
+  saveOrganizationPreferences: (noteId: string, body: SaveNoteOrganizationPreferences) =>
+    apiPut<NoteOrganizationPreferences>(`/api/v1/native-notes/${encodeURIComponent(noteId)}/organization-preferences`, body),
   limits: (signal?: AbortSignal) => apiGet<NoteDerivedLimits>('/api/v1/native-notes/derived-tasks/limits', { signal }),
   destinations: (purpose: NoteDerivedPurpose, signal?: AbortSignal) =>
     apiGet<NoteDerivedDestinations>(`/api/v1/native-notes/derived-tasks/destinations?purpose=${encodeURIComponent(purpose)}`, { signal }),

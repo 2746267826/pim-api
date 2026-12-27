@@ -128,6 +128,10 @@ public sealed record StartNoteProcessingRequest(
     Guid VersionId,
     NoteProcessingConsent Consent);
 
+public sealed record StartCurrentNoteProcessingRequest(
+    Guid NoteId,
+    NoteProcessingConsent Consent);
+
 public sealed record NoteProcessingPreferencesDto(
     Guid Revision,
     bool AutoProcessingEnabled,

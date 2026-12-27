@@ -34,8 +34,8 @@ const chainLabels: Record<string, string> = {
 }
 
 const kindLabels: Record<string, string> = {
-  CompleteRecord: '完整记录',
-  IndependentAnalysis: '独立分析',
+  CompleteRecord: '总结',
+  IndependentAnalysis: '概览',
 }
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请刷新核对'
@@ -179,11 +179,12 @@ function ProcessingAuthorization({ authorization, showVersionDetails }: {
   </section>
 }
 
-export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId, showVersionDetails, onChanged }: {
+export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId, useCurrentMaterial = false, showVersionDetails, onChanged }: {
   ownerId: string
   serverBinding: string
   noteId: string
   versionId: string
+  useCurrentMaterial?: boolean
   showVersionDetails: boolean
   onChanged?: () => void
 }) {
@@ -202,7 +203,9 @@ export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId,
   })
   const planQuery = useQuery({
     queryKey: [...queryKey, 'plan'],
-    queryFn: ({ signal }) => noteProcessingApi.plan(noteId, versionId, signal),
+    queryFn: ({ signal }) => useCurrentMaterial
+      ? noteProcessingApi.currentPlan(noteId, signal)
+      : noteProcessingApi.plan(noteId, versionId, signal),
     enabled: status.data?.manualStartAvailable === true,
   })
   const consentConfirmed = Boolean(planQuery.data &&
@@ -218,20 +221,22 @@ export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId,
     setBusy(true)
     setActionError('')
     try {
-      const next = await noteProcessingApi.start({
-        noteId,
-        versionId,
-        consent: {
-          purpose: plan.purpose,
-          materialScope: plan.materialScope,
-          costNotice: plan.costNotice,
-          possibleChargeAcknowledged: true,
-          confirmed: true,
-          authorizationRevision: plan.authorizationRevision,
-          standingAuthorizationRevision: plan.standingAuthorizationRevision ?? null,
-        },
-      })
+      const consent = {
+        purpose: plan.purpose,
+        materialScope: plan.materialScope,
+        costNotice: plan.costNotice,
+        possibleChargeAcknowledged: true,
+        confirmed: true,
+        authorizationRevision: plan.authorizationRevision,
+        standingAuthorizationRevision: plan.standingAuthorizationRevision ?? null,
+      }
+      const next = useCurrentMaterial
+        ? await noteProcessingApi.startCurrent({ noteId, consent })
+        : await noteProcessingApi.start({ noteId, versionId, consent })
       qc.setQueryData(queryKey, next)
+      if (next.versionId !== versionId) {
+        qc.setQueryData(['note-processing', ownerId, serverBinding, noteId, next.versionId], next)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: ['ai', ownerId, serverBinding] }),
         qc.invalidateQueries({ queryKey: ['note-derived', ownerId, serverBinding] }),
@@ -277,7 +282,7 @@ export function NoteProcessingPanel({ ownerId, serverBinding, noteId, versionId,
       <div className="flex flex-wrap gap-2">
         {value.manualStartAvailable && <Button size="sm" variant="primary" loading={busy}
           disabled={!planQuery.data || !consentConfirmed} onClick={() => void start()}>
-          <Play className="size-4" aria-hidden />{actionError ? '重试发起' : '使用账号默认模型发起'}
+          <Play className="size-4" aria-hidden />{actionError ? '重试发起' : useCurrentMaterial ? '更新最新整理' : '使用账号默认模型发起'}
         </Button>}
         <Button size="sm" variant="secondary" disabled={busy} onClick={retryStatus}>
           <RefreshCw className="size-4" aria-hidden />刷新状态
