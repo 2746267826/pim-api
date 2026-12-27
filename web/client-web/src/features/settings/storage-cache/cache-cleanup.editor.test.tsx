@@ -75,6 +75,11 @@ describe('临时缓存清理与真实笔记编辑器', () => {
   it('保留 active 编辑器查询、未保存正文与焦点，只移除未观察查询', async () => {
     const api = {
       version: vi.fn(async () => material),
+      editHistory: vi.fn(async () => ({
+        canUndo: false,
+        canRedo: false,
+        revision: '44444444-4444-4444-8444-444444444444',
+      })),
       fileBytes: vi.fn(),
     } as unknown as NativeNotesClient
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -105,8 +110,13 @@ describe('临时缓存清理与真实笔记编辑器', () => {
     expect(textarea.value).toBe('尚未保存的正文')
     expect(snapshotTemporaryCache(client, ownerId)).toMatchObject({
       queryEntries: 1,
-      inUseQueryEntries: 2,
+      inUseQueryEntries: 3,
     })
+    const editHistoryQuery = client.getQueryCache().find({
+      exact: true,
+      queryKey: ['native-note-edit-history', ownerId, serverBinding, noteId],
+    })
+    expect(editHistoryQuery?.getObserversCount()).toBe(1)
 
     await act(async () => {
       const cleared = await clearTemporaryWebCache(client, ownerId)
@@ -118,6 +128,7 @@ describe('临时缓存清理与真实笔记编辑器', () => {
     expect(document.activeElement).toBe(textarea)
     expect(textarea.value).toBe('尚未保存的正文')
     expect(api.version).toHaveBeenCalledTimes(1)
+    expect(api.editHistory).toHaveBeenCalledTimes(1)
     expect(client.getQueryCache().find({ exact: true, queryKey: ['inactive-query'] })).toBeUndefined()
     expect(client.getQueryCache().find({
       exact: true,
@@ -127,5 +138,9 @@ describe('临时缓存清理与真实笔记编辑器', () => {
       exact: true,
       queryKey: ['native-note-material-hydrated', ownerId, serverBinding, versionId],
     })).toBeDefined()
+    expect(client.getQueryCache().find({
+      exact: true,
+      queryKey: ['native-note-edit-history', ownerId, serverBinding, noteId],
+    })?.getObserversCount()).toBe(1)
   }, 30_000)
 })

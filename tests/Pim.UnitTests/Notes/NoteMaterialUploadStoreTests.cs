@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
@@ -426,6 +427,51 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(2, versions.Count);
         Assert.Single(versions.Where(value => value.IsCurrent));
         Assert.Equal(head.VersionId, (await Store().GetAsync(_user, head.VersionId)).Upload.VersionId);
+    }
+
+    [Fact]
+    public async Task MaterialPromotionOperationCanBeReplayedAfterTheHeadMoves()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.True(conflict.HasConflict);
+
+        var operationId = Guid.NewGuid();
+        var promoted = await store.PromoteAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId);
+        Assert.True(promoted.IsCurrent);
+        Assert.Equal(candidate.Request.VersionId, promoted.CurrentVersionId);
+
+        var replay = await store.PromoteAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId);
+        Assert.True(replay.IsCurrent);
+        Assert.Equal(candidate.Request.VersionId, replay.CurrentVersionId);
+        await Error(40901, () => store.PromoteAsync(_user, current.Request.VersionId,
+            candidate.Request.VersionId, operationId: operationId));
+
+        var next = NextVersion(candidate, 3, 2, "下一次正文");
+        await store.BeginAsync(_user, next.Request);
+        await UploadAll(store, next);
+        var completionId = Guid.NewGuid();
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId,
+            makeCurrent: true, operationId: completionId);
+        var completionReplay = await store.CompleteAsync(_user, next.Request.VersionId,
+            makeCurrent: true, operationId: completionId);
+        Assert.True(completed.IsCurrent);
+        Assert.Equal(completed.CurrentVersionId, completionReplay.CurrentVersionId);
+        Assert.Equal(next.Request.VersionId, completionReplay.CurrentVersionId);
     }
 
     [Fact]
@@ -1590,6 +1636,30 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CompleteBundleAddsCurrentTranscriptResultsToTheFixedMaterials()
+    {
+        var fixture = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+
+        var transcript = new NoteAsrTranscriptExportResult(
+            new NoteAsrTranscriptExportDto(1, fixture.Request.NoteId, fixture.Request.VersionId,
+                null, NoteAsrPlan.SampleRate, "recording-relative PCM samples", [], []),
+            "# 转写\n");
+        using var output = new MemoryStream();
+        await store.WriteCompleteBundleAsync(_user, fixture.Request.VersionId, transcript, output);
+        using var archive = new ZipArchive(new MemoryStream(output.ToArray()), ZipArchiveMode.Read);
+
+        Assert.NotNull(archive.GetEntry("materials.json"));
+        Assert.NotNull(archive.GetEntry("results/transcript.json"));
+        Assert.Equal("# 转写\n", await ReadEntryAsync(archive.GetEntry("results/transcript.md")!));
+        var json = await ReadEntryAsync(archive.GetEntry("results/transcript.json")!);
+        Assert.Contains(fixture.Request.VersionId.ToString("D"), json, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task DurableDeletionIntentIsFinishedWhenTheStoreReopens()
     {
         var fixture = Fixture.Create(); await Store().BeginAsync(_user, fixture.Request); await UploadPart(Store(), fixture, 0, 0);
@@ -2655,6 +2725,12 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         using var output = new MemoryStream();
         await store.WriteBundleAsync(_user, versionId, output, CancellationToken.None);
         return output.ToArray();
+    }
+    private static async Task<string> ReadEntryAsync(ZipArchiveEntry entry)
+    {
+        await using var stream = entry.Open();
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return await reader.ReadToEndAsync();
     }
     private async Task UploadAll(NoteMaterialUploadStore store, Fixture fixture)
     {

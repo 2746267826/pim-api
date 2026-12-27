@@ -11,6 +11,7 @@ using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 
@@ -322,8 +323,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         if (isCurrentExecution && result.Status == AiRequestStatus.Succeeded)
                         {
                             var transcript = result.ResponseText ?? "";
-                            currentStep.ReceiveTranscript(transcript);
-                            currentStep.DisplayedLogId = result.LogId;
+                            var coverage = MimoTranscriptParser.CreateCoverageJson(transcript,
+                                currentStep.Samples / (double)NoteAsrPlan.SampleRate);
+                            currentStep.ReceiveTranscript(transcript, coverage, result.LogId, requestId,
+                                logId: result.LogId);
                         }
                         if (isCurrentExecution)
                             current.StopRequested |= result.Status == AiRequestStatus.Blocked;
@@ -831,11 +834,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 target.LogId = rootLogId;
                 target.EvidenceId = evidenceId;
                 var targetStep = current.Steps[step.Index];
-                targetStep.ReceiveTranscript(transcript);
-                targetStep.DisplayedEvidenceId = evidenceId;
-                targetStep.DisplayedReceiptKind = "adaptive";
-                targetStep.DisplayedProviderHandle = providerHandle;
-                targetStep.DisplayedCoverageJson = coverage;
+                targetStep.ReceiveTranscript(transcript, coverage, evidenceId, targetStep.Current.RequestId,
+                    evidenceId, rootLogId, "adaptive", providerHandle);
                 current.CompletionAcknowledged = current.Steps.All(x => x.Current.Status is "Succeeded" or "NoContent");
                 await tasks.SaveCheckpointLockedAsync(current, lockedCt);
             }
@@ -1017,7 +1017,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 CultureInfo.InvariantCulture, out var end))
             return line;
         return string.Create(CultureInfo.InvariantCulture,
-            $"{start + offsetSeconds:0.###}-{end + offsetSeconds:0.###}{match.Groups["rest"].Value}");
+            $"{start + offsetSeconds:0.#########}-{end + offsetSeconds:0.#########}{match.Groups["rest"].Value}");
     }
 
     private static string Sha256(string value) =>

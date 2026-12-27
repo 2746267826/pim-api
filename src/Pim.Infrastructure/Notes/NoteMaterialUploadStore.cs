@@ -1026,6 +1026,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output, CancellationToken ct = default)
+        => await WriteBundleCoreAsync(userId, versionId, output, transcript: null, ct);
+
+    public async Task WriteCompleteBundleAsync(Guid userId, Guid versionId,
+        NoteAsrTranscriptExportResult? transcript, Stream output, CancellationToken ct = default)
+        => await WriteBundleCoreAsync(userId, versionId, output, transcript, ct);
+
+    private async Task WriteBundleCoreAsync(Guid userId, Guid versionId, Stream output,
+        NoteAsrTranscriptExportResult? transcript, CancellationToken ct)
     {
         // Keep the lifecycle lock for the whole export. A per-file check would allow a purge to
         // begin after the manifest was written and leave a partial archive containing old data.
@@ -1055,6 +1063,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             entry.LastWriteTime = timestamp;
             await using var entryStream = entry.Open();
             await CopyVerifiedFileAsync(userId, versionId, index, file, entryStream, ct);
+        }
+        if (transcript is not null)
+        {
+            await WriteMetadataAsync(archive, "results/transcript.json",
+                JsonSerializer.Serialize(transcript.Transcript, Json), timestamp, ct);
+            await WriteMetadataAsync(archive, "results/transcript.md", transcript.Markdown,
+                timestamp, ct);
         }
     }
 
@@ -1184,12 +1199,27 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// A real concurrent head change is still recorded as a conflict candidate.
     /// </summary>
     public async Task<NoteMaterialUploadDto> CompleteAsync(Guid userId, Guid versionId,
-        bool makeCurrent, CancellationToken ct = default)
+        bool makeCurrent, CancellationToken ct = default, Guid? operationId = null)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
+        var operationFingerprint = operationId is null
+            ? null : MaterialPromotionFingerprint(versionId, entry.BaseVersionId);
+        if (operationId is { } replayId)
+        {
+            if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
+            if (ledger.EditOperationReceipts.TryGetValue(Key(replayId), out var receipt))
+            {
+                if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
+                    throw Conflict("材料版本操作标识已绑定另一项修改");
+                var replayEntry = Find(ledger, receipt.VersionId);
+                var replayFiles = NoteMaterialManifestValidator.Validate(
+                    await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
+                return await DescribeAsync(userId, receipt.VersionId, replayEntry, ledger, replayFiles, ct);
+            }
+        }
         RequireActive(ledger, entry.NoteId, "完成材料上传");
         if (entry.Phase == "Failed")
             throw Conflict("失败版本必须重新开始上传后才能完成");
@@ -1220,14 +1250,36 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
             await SaveLedgerAsync(userId, ledger, ct);
         }
+        if (operationId is { } operation && operationFingerprint is not null &&
+            entry.BaseVersionId is not null && entry.Phase == "Uploaded" &&
+            Current(ledger, entry.NoteId) == versionId)
+        {
+            ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
+                operationFingerprint, versionId, _clock.GetUtcNow(), versionId);
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
     }
 
     public async Task<NoteMaterialUploadDto> PromoteAsync(Guid userId, Guid versionId,
-        Guid? expectedCurrentVersionId, CancellationToken ct = default)
+        Guid? expectedCurrentVersionId, CancellationToken ct = default, Guid? operationId = null)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
+        var operationFingerprint = MaterialPromotionFingerprint(versionId, expectedCurrentVersionId);
+        if (operationId is { } replayId)
+        {
+            if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
+            if (ledger.EditOperationReceipts.TryGetValue(Key(replayId), out var receipt))
+            {
+                if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
+                    throw Conflict("材料版本操作标识已绑定另一项修改");
+                var replayEntry = Find(ledger, receipt.VersionId);
+                var replayFiles = NoteMaterialManifestValidator.Validate(
+                    await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
+                return await DescribeAsync(userId, receipt.VersionId, replayEntry, ledger, replayFiles, ct);
+            }
+        }
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "选择当前材料版本");
         if (entry.Phase == "Uploading") throw Conflict("材料尚未齐备，不能选为当前版本");
@@ -1246,8 +1298,25 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
         if (!entry.ContentClockResolved)
             entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
+        if (operationId is { } operation)
+        {
+            ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
+                operationFingerprint, versionId, _clock.GetUtcNow(), versionId);
+        }
         await SaveLedgerAsync(userId, ledger, ct);
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
+    }
+
+    public async Task<Guid?> GetMaterialEditOperationResultVersionIdAsync(Guid userId, Guid operationId,
+        string expectedFingerprint, CancellationToken ct = default)
+    {
+        if (operationId == Guid.Empty || string.IsNullOrWhiteSpace(expectedFingerprint)) return null;
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct, readOnly: true);
+        if (!ledger.EditOperationReceipts.TryGetValue(Key(operationId), out var receipt)) return null;
+        if (!string.Equals(receipt.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
+            throw Conflict("材料版本操作标识已绑定另一项修改");
+        return receipt.ResultVersionId ?? receipt.VersionId;
     }
 
     /// <summary>
@@ -1256,12 +1325,27 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// changes keep the current text. Other pending candidates stay untouched.
     /// </summary>
     public async Task<NoteMaterialUploadDto> ResolveConflictAsync(Guid userId, Guid versionId,
-        Guid expectedCurrentVersionId, CancellationToken ct = default)
+        Guid expectedCurrentVersionId, CancellationToken ct = default, Guid? operationId = null)
     {
         if (expectedCurrentVersionId == Guid.Empty)
             throw Invalid("必须指定当前云端版本");
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
+        var operationFingerprint = operationId is null
+            ? null : MaterialResolutionFingerprint(versionId, expectedCurrentVersionId);
+        if (operationId is { } replayId)
+        {
+            if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
+            if (ledger.EditOperationReceipts.TryGetValue(Key(replayId), out var receipt))
+            {
+                if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
+                    throw Conflict("材料版本操作标识已绑定另一项修改");
+                var replayEntry = Find(ledger, receipt.VersionId);
+                var replayFiles = NoteMaterialManifestValidator.Validate(
+                    await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
+                return await DescribeAsync(userId, receipt.VersionId, replayEntry, ledger, replayFiles, ct);
+            }
+        }
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "确认冲突候选");
         if (entry.Phase != "Conflict" || !entry.HasConflict)
@@ -1288,6 +1372,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
             entry = entry with { Phase = "Uploaded", HasConflict = false };
             ledger.Versions[Key(versionId)] = entry;
+            if (operationId is { } operation && operationFingerprint is not null)
+                ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
+                    operationFingerprint, versionId, _clock.GetUtcNow(),
+                    Current(ledger, entry.NoteId) ?? expectedCurrentVersionId);
             await SaveLedgerAsync(userId, ledger, ct);
         }
         catch
@@ -2672,6 +2760,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return File.Exists(path) ? path : LegacyPartFile(userId, versionId, file, part);
     }
     private static string Key(Guid id) { if (id == Guid.Empty) throw Invalid("标识无效"); return id.ToString("D"); }
+    internal static string MaterialPromotionFingerprint(Guid versionId, Guid? expectedCurrentVersionId) =>
+        $"material-promotion:{versionId:D}:{expectedCurrentVersionId?.ToString("D") ?? "none"}";
+    internal static string MaterialResolutionFingerprint(Guid versionId, Guid expectedCurrentVersionId) =>
+        $"material-resolution:{versionId:D}:{expectedCurrentVersionId:D}";
     private Task<BeginNoteMaterialUploadRequest> RequestAsync(Guid userId, Guid versionId, CancellationToken ct) =>
         ReadAsync<BeginNoteMaterialUploadRequest>(Path.Combine(VersionFolder(userId, versionId), "request.json"), ct);
     private async Task<Ledger> LoadLedgerAsync(Guid userId, CancellationToken ct, bool readOnly = false)
@@ -2926,6 +3018,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, string> ManualTagAssignmentFingerprints { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredTagAlias> TagAliases { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredMaterialEditOperationReceipt> EditOperationReceipts { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteDeletion> DeletedNotes { get; init; } = new(StringComparer.Ordinal);
         public HashSet<Guid> PurgedNoteIds { get; init; } = [];
         public int SchemaVersion { get; init; } = 2;
@@ -2941,6 +3034,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         long? NoteCreatedAtMillis = null,
         string? FailureReason = null,
         DateTimeOffset? FailedAt = null);
+
+    private sealed record StoredMaterialEditOperationReceipt(
+        string Fingerprint, Guid VersionId, DateTimeOffset CreatedAt, Guid? ResultVersionId = null);
 
     private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
