@@ -130,7 +130,7 @@ describe('native note material model', () => {
       expect(diagnosticQueue.getLocalEvents()[2]!.attributes).toMatchObject({
         outcome: 'retry-succeeded',
         correlationId: restoreFailure.correlationId,
-        attempt: saveFailure.attempt + 1,
+        attempt: String(saveFailure.attempt + 1),
       })
     } finally {
       diagnosticQueue.detach()
