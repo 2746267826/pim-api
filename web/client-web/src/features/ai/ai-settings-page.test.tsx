@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, useLocation } from 'react-router'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { AiSettingsPage } from './ai-settings-page'
+import { AdminAiRequestDetailPage } from './my-ai-calls-page'
 import type { AiProviderConnection, AsrPreset, CallDetail, Model, ModelSettings } from './api'
 
 const fixture = vi.hoisted(() => ({
@@ -38,7 +39,10 @@ function LocationProbe() {
 
 function open(path = '/settings/ai') {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } })
-  return render(<MemoryRouter initialEntries={[path]}><QueryClientProvider client={client}><AiSettingsPage /><LocationProbe /></QueryClientProvider></MemoryRouter>)
+  return render(<MemoryRouter initialEntries={[path]}><QueryClientProvider client={client}><Routes>
+    <Route path="/settings/ai" element={<AiSettingsPage />} />
+    <Route path="/settings/ai/requests/:requestId" element={<AdminAiRequestDetailPage />} />
+  </Routes><LocationProbe /></QueryClientProvider></MemoryRouter>)
 }
 
 beforeEach(() => {
@@ -235,11 +239,11 @@ describe('AI文字调用完整页面', () => {
     open(); await screen.findByRole('button', { name: '编辑 文字主模型' })
     await userEvent.click(screen.getByText('调用记录', { exact: true }))
     await userEvent.click(await screen.findByRole('button', { name: /文字主模型/ }))
-    await screen.findByRole('dialog')
+    await screen.findByRole('heading', { name: 'AI 调用详情' })
     expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe(detail.responseText)
     expect((screen.getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toContain('<script>正文</script>')
     expect([...document.scripts].some((s) => s.textContent?.includes('正文'))).toBe(false)
-    await userEvent.click(within(screen.getByRole('dialog')).getAllByRole('button', { name: '关闭' })[0]!)
+    await userEvent.click(screen.getByRole('button', { name: '返回调用记录' }))
     await userEvent.click(screen.getByText('统计', { exact: true }))
     await screen.findByText('50.0%')
     expect(screen.getByText(/2 条未完整上报/)).toBeTruthy()
@@ -256,12 +260,12 @@ describe('AI文字调用完整页面', () => {
     fixture.api.history.mockResolvedValue({ items: [detail], totalCount: 1, totalPages: 1 })
     open('/settings/ai?tab=history')
     await userEvent.click(await screen.findByRole('button', { name: /J03 模型/ }))
-    const dialog = await screen.findByRole('dialog')
-    expect(await within(dialog).findByText('仅显示排障信息')).toBeTruthy()
-    expect(dialog.textContent).toContain('240ms')
-    expect(dialog.textContent).toContain(logId)
-    expect(dialog.textContent).not.toContain(secret)
-    expect(dialog.querySelector('textarea, img, audio')).toBeNull()
+    await screen.findByRole('heading', { name: 'AI 调用详情' })
+    expect(await screen.findByText('仅显示排障信息')).toBeTruthy()
+    expect(document.body.textContent).toContain('240ms')
+    expect(document.body.textContent).toContain(logId)
+    expect(document.body.textContent).not.toContain(secret)
+    expect(document.querySelector('textarea, img, audio')).toBeNull()
   })
 
   it('普通账号不读取任何管理员AI数据', () => {
@@ -320,9 +324,12 @@ describe('AI文字调用完整页面', () => {
 
     await screen.findByRole('switch', { name: '启用 SDK 直连' })
 
-    expect(screen.getByRole('combobox', { name: '默认文本模型' }).textContent).toContain('音频理解模型')
+    await userEvent.click(screen.getByRole('combobox', { name: '默认文本模型' }))
+    expect(await screen.findByRole('option', { name: '音频理解模型' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('option', { name: '音频理解模型' }))
     expect(screen.queryByRole('combobox', { name: '默认音频理解模型' })).toBeNull()
-    expect(screen.queryByRole('combobox', { name: '默认语音转写模型' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('combobox', { name: '默认语音转写模型' }))
+    expect(screen.queryByRole('option', { name: '音频理解模型' })).toBeNull()
   })
 
   it('saves manual-only AI call content retention without changing the selected model defaults', async () => {
@@ -358,6 +365,7 @@ describe('AI文字调用完整页面', () => {
       modelId: id,
       modelRevision: revision,
       capability: 'Text',
+      executionMode: 'Normal',
       status: 'Succeeded',
       probe: 'text-minimal',
       responsePreview: 'OK',
@@ -384,6 +392,7 @@ describe('AI文字调用完整页面', () => {
       clientRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       expectedRevision: revision,
       capability: 'Text',
+      executionMode: 'Normal',
     })
     expect(within(dialog).getByText('服务商请求已实际发出。')).toBeTruthy()
     expect(within(dialog).getByText('42 ms')).toBeTruthy()
@@ -398,6 +407,7 @@ describe('AI文字调用完整页面', () => {
       modelId: id,
       modelRevision: revision,
       capability: 'Text',
+      executionMode: 'Normal',
       status: 'Succeeded',
       probe: 'text-minimal',
       responsePreview: 'OK',
@@ -417,7 +427,7 @@ describe('AI文字调用完整页面', () => {
     expect(await within(dialog).findByText('连接成功')).toBeTruthy()
     expect(within(dialog).getByText('· 已有记录')).toBeTruthy()
     expect(fixture.api.testConnection).not.toHaveBeenCalled()
-    expect(fixture.api.connectionTestLatest).toHaveBeenCalledWith(id, revision, 'Text')
+    expect(fixture.api.connectionTestLatest).toHaveBeenCalledWith(id, revision, 'Text', undefined, 'Normal')
 
     await userEvent.click(within(dialog).getByRole('button', { name: '重新测试（新请求）' }))
     expect(within(dialog).queryByText('连接成功')).toBeNull()
@@ -428,6 +438,7 @@ describe('AI文字调用完整页面', () => {
       modelId: id,
       modelRevision: revision,
       capability: 'Text',
+      executionMode: 'Normal',
       status: 'Blocked',
       probe: 'text-minimal',
       responsePreview: null,
@@ -453,6 +464,7 @@ describe('AI文字调用完整页面', () => {
       modelId: id,
       modelRevision: revision,
       capability: 'Text' as const,
+      executionMode: 'Normal' as const,
       status: 'Succeeded' as const,
       probe: 'text-minimal',
       responsePreview: 'OK',
@@ -483,7 +495,7 @@ describe('AI文字调用完整页面', () => {
     await userEvent.click(within(dialog).getByRole('button', { name: '用同一标识核对' }))
     expect(await within(dialog).findByText(/核对结果与本次请求标识不一致/)).toBeTruthy()
     expect(within(dialog).queryByText('连接成功')).toBeNull()
-    expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(id, revision, 'Text', currentRequestId)
+    expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(id, revision, 'Text', currentRequestId, 'Normal')
 
     fixture.api.connectionTestLatest.mockResolvedValueOnce({
       ...oldResult,
@@ -494,7 +506,7 @@ describe('AI文字调用完整页面', () => {
     })
     await userEvent.click(within(dialog).getByRole('button', { name: '用同一标识核对' }))
     expect(await within(dialog).findByText('测试进行中')).toBeTruthy()
-    expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(id, revision, 'Text', currentRequestId)
+    expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(id, revision, 'Text', currentRequestId, 'Normal')
   })
 
   it('marks a pass from an older revision as requiring retest in the model list', async () => {

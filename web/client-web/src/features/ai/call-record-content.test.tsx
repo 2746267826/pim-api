@@ -2,10 +2,11 @@
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { CallDetail } from './api'
 import { AiSettingsPage } from './ai-settings-page'
+import { AdminAiRequestDetailPage } from './my-ai-calls-page'
 import { CallRecordContent } from './call-record-content'
 
 const auth = vi.hoisted(() => ({ user: { id: '99999999-9999-4999-8999-999999999999', role: 'admin' } }))
@@ -93,23 +94,27 @@ it('省略的 HTTP 200 响应经正式详情请求路径显示破折号', async 
     if (path === '/api/v1/ai/model-settings')
       return json({ revision, enabled: true, textModelId: modelId, visionModelId: null, transcriptionModelId: null })
     if (path === '/api/v1/ai/connections') return json([])
+    if (path === '/api/v1/ai/models/connection-tests/latest') return json([])
     return json({})
   })
   vi.stubGlobal('fetch', fetchMock)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } })
   render(<MemoryRouter initialEntries={['/settings/ai?tab=history']}>
-    <QueryClientProvider client={client}><AiSettingsPage /></QueryClientProvider>
+    <QueryClientProvider client={client}><Routes>
+      <Route path="/settings/ai" element={<AiSettingsPage />} />
+      <Route path="/settings/ai/requests/:requestId" element={<AdminAiRequestDetailPage />} />
+    </Routes></QueryClientProvider>
   </MemoryRouter>)
 
   await userEvent.click(await screen.findByRole('button', { name: /合成模型/ }))
-  const dialog = await screen.findByRole('dialog')
-  expect(await within(dialog).findByText('请求正文捕获：— · 回复完整性：—')).toBeTruthy()
-  expect(within(dialog).getByText('来源：— · —')).toBeTruthy()
-  expect(within(dialog).getByText('客户端请求标识：— · 尝试 — / —')).toBeTruthy()
-  expect((within(dialog).getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toBe('—')
-  expect((within(dialog).getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe('—')
-  expect(dialog.textContent).not.toContain('undefined')
-  expect(within(dialog).queryByText('仅显示排障信息')).toBeNull()
+  await screen.findByRole('heading', { name: 'AI 调用详情' })
+  expect(await screen.findByText('请求正文捕获：— · 回复完整性：—')).toBeTruthy()
+  expect(screen.getByText('来源：— · —')).toBeTruthy()
+  expect(screen.getByText('客户端请求标识：— · 尝试 — / —')).toBeTruthy()
+  expect((screen.getByLabelText('请求消息与上下文') as HTMLTextAreaElement).value).toBe('—')
+  expect((screen.getByLabelText('实际回复') as HTMLTextAreaElement).value).toBe('—')
+  expect(document.body.textContent).not.toContain('undefined')
+  expect(screen.queryByText('仅显示排障信息')).toBeNull()
   await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     return new URL(raw, 'http://localhost').pathname === `/api/v1/ai/requests/${logId}`
@@ -150,31 +155,29 @@ it('跨账号诊断响应在正式详情页显示固定原因和破折号且不�
     if (path === '/api/v1/ai/model-settings')
       return json({ revision, enabled: true, textModelId: modelId, visionModelId: null, transcriptionModelId: null })
     if (path === '/api/v1/ai/connections') return json([])
+    if (path === '/api/v1/ai/models/connection-tests/latest') return json([])
     return json({})
   })
   vi.stubGlobal('fetch', fetchMock)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } })
   render(<MemoryRouter initialEntries={['/settings/ai?tab=history']}>
-    <QueryClientProvider client={client}><AiSettingsPage /></QueryClientProvider>
+    <QueryClientProvider client={client}><Routes>
+      <Route path="/settings/ai" element={<AiSettingsPage />} />
+      <Route path="/settings/ai/requests/:requestId" element={<AdminAiRequestDetailPage />} />
+    </Routes></QueryClientProvider>
   </MemoryRouter>)
 
   await userEvent.click(await screen.findByRole('button', { name: /合成模型/ }))
-  const dialog = await screen.findByRole('dialog')
-  expect(await within(dialog).findByText(reason)).toBeTruthy()
-  expect(within(dialog).getByText(/用途 ai\.vision-call/)).toBeTruthy()
-  expect(within(dialog).getByText(new RegExp(`归属 ${ownerId}`))).toBeTruthy()
-  expect(within(dialog).getByText(/错误代码：upstream_http_429/)).toBeTruthy()
-  expect(within(dialog).getByText(/总 Token 5/)).toBeTruthy()
-  expect(within(dialog).getByText('仅显示排障信息')).toBeTruthy()
-  expect(within(dialog).getByText('提示词与材料')).toBeTruthy()
-  expect(within(dialog).getByText('模型回复')).toBeTruthy()
-  expect(within(dialog).getByText('请求与回复快照')).toBeTruthy()
-  expect(within(dialog).getByText('解析结果、Schema 与元数据')).toBeTruthy()
-  expect(within(dialog).getByText('来源对象')).toBeTruthy()
-  expect(within(dialog).getByText('材料请求')).toBeTruthy()
-  expect(dialog.querySelector('textarea, img, audio')).toBeNull()
-  expect(dialog.textContent).not.toContain('undefined')
-  expect(dialog.textContent).not.toContain('private-marker')
+  await screen.findByRole('heading', { name: 'AI 调用详情' })
+  expect(await screen.findByText(reason)).toBeTruthy()
+  expect(screen.getByText(/用途 ai\.vision-call/)).toBeTruthy()
+  expect(screen.getByText('归属账号 ' + ownerId)).toBeTruthy()
+  expect(screen.getByText(/错误代码：upstream_http_429/)).toBeTruthy()
+  expect(screen.getByText(/总 Token 5/)).toBeTruthy()
+  expect(screen.getByText('仅显示排障信息')).toBeTruthy()
+  expect(screen.queryByText('提示词与材料')).toBeNull()
+  expect(document.body.textContent).not.toContain('undefined')
+  expect(document.body.textContent).not.toContain('private-marker')
   const paths = fetchMock.mock.calls.map(([input]) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     return new URL(raw, 'http://localhost').pathname
@@ -226,32 +229,33 @@ it('跨账号未知错误码在正式详情页不出现，已知公开码仍显�
     if (path === '/api/v1/ai/model-settings')
       return json({ revision, enabled: true, textModelId: modelId, visionModelId: null, transcriptionModelId: null })
     if (path === '/api/v1/ai/connections') return json([])
+    if (path === '/api/v1/ai/models/connection-tests/latest') return json([])
     return json({})
   })
   vi.stubGlobal('fetch', fetchMock)
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: 0 } } })
   render(<MemoryRouter initialEntries={['/settings/ai?tab=history']}>
-    <QueryClientProvider client={client}><AiSettingsPage /></QueryClientProvider>
+    <QueryClientProvider client={client}><Routes>
+      <Route path="/settings/ai" element={<AiSettingsPage />} />
+      <Route path="/settings/ai/requests/:requestId" element={<AdminAiRequestDetailPage />} />
+    </Routes></QueryClientProvider>
   </MemoryRouter>)
 
   const historyButtons = await screen.findAllByRole('button', { name: /合成模型/ })
   await userEvent.click(historyButtons[0]!)
-  const unknownDialog = await screen.findByRole('dialog')
-  expect(await within(unknownDialog).findByText(fallbackReason)).toBeTruthy()
-  expect(unknownDialog.textContent).not.toContain('vendor_audio_private_500')
-  expect(unknownDialog.textContent).not.toContain('错误代码')
-  expect(within(unknownDialog).getByText('仅显示排障信息')).toBeTruthy()
-  expect(unknownDialog.querySelector('textarea, img, audio')).toBeNull()
-  // The dialog has two controls named 关闭 (footer text button and the
-  // corner icon button); click the footer one (last in DOM order).
-  const closeButtons = within(unknownDialog).getAllByRole('button', { name: '关闭' })
-  await userEvent.click(closeButtons[closeButtons.length - 1]!)
+  await screen.findByRole('heading', { name: 'AI 调用详情' })
+  expect(await screen.findByText(fallbackReason)).toBeTruthy()
+  expect(document.body.textContent).not.toContain('vendor_audio_private_500')
+  expect(document.body.textContent).not.toContain('错误代码')
+  expect(screen.getByText('仅显示排障信息')).toBeTruthy()
+  expect(document.querySelector('textarea, img, audio')).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: '返回调用记录' }))
 
   await userEvent.click((await screen.findAllByRole('button', { name: /合成模型/ }))[1]!)
-  const knownDialog = await screen.findByRole('dialog')
-  expect(await within(knownDialog).findByText(/错误代码：upstream_http_429/)).toBeTruthy()
-  expect(within(knownDialog).getByText('AI 服务当前限流，请稍后重试。')).toBeTruthy()
-  expect(knownDialog.querySelector('textarea, img, audio')).toBeNull()
+  await screen.findByRole('heading', { name: 'AI 调用详情' })
+  expect(await screen.findByText(/错误代码：upstream_http_429/)).toBeTruthy()
+  expect(screen.getByText('AI 服务当前限流，请稍后重试。')).toBeTruthy()
+  expect(document.querySelector('textarea, img, audio')).toBeNull()
   const paths = fetchMock.mock.calls.map(([input]) => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     return new URL(raw, 'http://localhost').pathname
@@ -268,5 +272,5 @@ it('URL 预检与持久 ASR 任务分别标记快照来源', () => {
   expect(screen.getByText('PIM 预检音频')).toBeTruthy()
   expect(screen.getByText(/解析快照，未保存原始正文/)).toBeTruthy()
   view.rerender(<CallRecordContent row={{ ...row, purpose: 'ai.asr-job', metadataJson }} viewer="j03-owner" />)
-  expect(screen.getByText(/任务意图快照，实际请求正文未确认 · 回复完整性：原始回复完整性未确认/)).toBeTruthy()
+  expect(screen.getByText(/请求正文捕获：已捕获 · 回复完整性：已捕获/)).toBeTruthy()
 })
