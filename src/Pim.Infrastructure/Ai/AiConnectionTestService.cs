@@ -1012,6 +1012,26 @@ public sealed class AiConnectionTestService(
             }
         }, Json);
 
+    private static JsonElement? ReadProbeAudioSnapshot(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(value);
+            var root = document.RootElement;
+            return root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("recordFormat", out var recordFormat) &&
+                recordFormat.ValueKind == JsonValueKind.String &&
+                recordFormat.GetString() == "connection-test-audio-v1"
+                    ? root.Clone()
+                    : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     private static string BatchMetadata(AiRequestLogEntity row, AiModelProfileEntity? profile,
         string submissionState, bool providerAttempted, string? batchId, string? inputFileId,
         string? outputFileId, string? errorFileId, bool outcomeKnown, int malformedLines,
@@ -1087,6 +1107,7 @@ public sealed class AiConnectionTestService(
         bool providerAttempted, string? secret = null,
         AiConnectionTestExecutionMode executionMode = AiConnectionTestExecutionMode.Normal)
     {
+        var probeAudioSnapshot = ReadProbeAudioSnapshot(row.RequestMessagesJson);
         row.Status = status switch
         {
             AiConnectionTestStatus.Succeeded => "succeeded",
@@ -1160,6 +1181,7 @@ public sealed class AiConnectionTestService(
             responseStorageFailureKind = wire?.ResponseStorageFailureKind,
             responseContent = AiResponseContentAudit.Reference(wire, row.Id),
             responseContentRedacted = wire?.ResponseContentRedacted == true,
+            connectionTestAudio = probeAudioSnapshot,
             method = "saved-model-connection-test",
             responsePreviewChars = preview?.Length ?? 0
         }, Json);

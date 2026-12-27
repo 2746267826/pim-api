@@ -75,7 +75,15 @@ public sealed class AiRequestContentPurgerTests
             ResponseText = "sensitive response text",
             ParsedOutputJson = "{\"summary\":\"private\"}",
             OutputHash = "response-hash",
-            MetadataJson = "{\"providerAttempted\":true,\"outcomeKnown\":false,\"recordFormat\":\"sdk-text-v1\",\"apiKeyFingerprint\":\"private\"}",
+            MetadataJson = """
+                {
+                  "providerAttempted": true,
+                  "outcomeKnown": false,
+                  "recordFormat": "sdk-text-v1",
+                  "connectionTestAudio": { "source": { "name": "private-audio.ogg" } },
+                  "apiKeyFingerprint": "private"
+                }
+                """,
             BillingJson = "{\"receiptRecorded\":true}"
         };
         var purgedAt = DateTimeOffset.Parse("2026-12-26T12:00:00Z");
@@ -103,6 +111,7 @@ public sealed class AiRequestContentPurgerTests
         Assert.True(root.GetProperty("providerAttempted").GetBoolean());
         Assert.False(root.GetProperty("outcomeKnown").GetBoolean());
         Assert.Equal("sdk-text-v1", root.GetProperty("recordFormat").GetString());
+        Assert.False(root.TryGetProperty("connectionTestAudio", out _));
         Assert.False(root.TryGetProperty("apiKeyFingerprint", out _));
     }
 

@@ -234,7 +234,8 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
         var mismatchLog = await ReadDataAsync<AiRequestLogDetailDto>(
             await admin.GetAsync($"/api/v1/ai/requests/{mismatchResult.Result!.LogId}"));
-        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"), mismatchLog.RequestMessagesJson);
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"), mismatchLog.RequestMessagesJson,
+            mismatchLog.MetadataJson);
 
         var matching = await CreateModelAsync(admin, host.Provider, "asr-match",
             "j08-asr-match-secret-" + Guid.NewGuid().ToString("N"),
@@ -261,7 +262,8 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(1, host.Provider.Calls("asr-empty"));
         var emptyLog = await ReadDataAsync<AiRequestLogDetailDto>(
             await admin.GetAsync($"/api/v1/ai/requests/{emptyResult.Result!.LogId}"));
-        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"), emptyLog.RequestMessagesJson);
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"), emptyLog.RequestMessagesJson,
+            emptyLog.MetadataJson);
     }
 
     [SkippableFact]
@@ -472,7 +474,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         return AuthRegistrationTestHost.Authed(host.Factory, session.AccessToken);
     }
 
-    private static void AssertBuiltInAudioWireBody(string body, string requestMessagesJson)
+    private static void AssertBuiltInAudioWireBody(string body, string requestMessagesJson, string metadataJson)
     {
         using var document = JsonDocument.Parse(body);
         var data = document.RootElement.GetProperty("messages").EnumerateArray()
@@ -491,7 +493,18 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal("WAVE", Encoding.ASCII.GetString(bytes, 8, 4));
 
         using var request = JsonDocument.Parse(requestMessagesJson);
-        var root = request.RootElement;
+        var message = Assert.Single(request.RootElement.EnumerateArray().ToArray());
+        var content = message.GetProperty("content").EnumerateArray().ToArray();
+        var requestAudio = content
+            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
+            .GetProperty("input_audio");
+        Assert.Equal("wav", requestAudio.GetProperty("format").GetString());
+        Assert.Contains("请逐字转写这段音频", content
+            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "text")
+            .GetProperty("text").GetString(), StringComparison.Ordinal);
+
+        using var metadata = JsonDocument.Parse(metadataJson);
+        var root = metadata.RootElement.GetProperty("connectionTestAudio");
         var source = root.GetProperty("source");
         Assert.Equal("j08-connection-test-speech.ogg", source.GetProperty("name").GetString());
         Assert.Equal("ogg", source.GetProperty("format").GetString());
@@ -507,6 +520,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
             provider.GetProperty("sha256").GetString());
         var audioId = provider.GetProperty("audioId").GetGuid();
         Assert.Equal($"pim-ai-audio:{audioId:D}", provider.GetProperty("data").GetString());
+        Assert.Equal(provider.GetProperty("data").GetString(), requestAudio.GetProperty("data").GetString());
     }
 
     private static async Task AssertProviderDispatchAsync(HttpClient admin, J08LoopbackProvider provider,
