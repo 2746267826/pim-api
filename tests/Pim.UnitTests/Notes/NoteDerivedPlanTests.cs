@@ -82,7 +82,10 @@ public sealed class NoteDerivedPlanTests
                 $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
                 NoteDerivedFixture.Digest([1, 2, 3]), 0, 160, "Full transcript text", Guid.NewGuid())
         };
-        var snapshot = NoteDerivedFixture.Snapshot(material, transcripts: transcripts);
+        var snapshot = NoteDerivedFixture.Snapshot(material, transcripts: transcripts) with
+        {
+            StructuredOutput = true
+        };
         var record = NoteDerivedPrompts.Record(snapshot, []);
         var analysis = NoteDerivedPrompts.Analysis(snapshot, Guid.NewGuid(), "Validated complete record", []);
 
@@ -90,9 +93,24 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains("Full transcript text", record, StringComparison.Ordinal);
         Assert.Contains(transcripts[0].LogId!.Value.ToString("D"), record, StringComparison.Ordinal);
         Assert.Contains(transcripts[0].SourceSha256, record, StringComparison.Ordinal);
-        Assert.Contains("完整记录整理器", record, StringComparison.Ordinal);
-        Assert.Contains("独立分析器", analysis, StringComparison.Ordinal);
+        Assert.Contains("你是多模态笔记总结整理器", record, StringComparison.Ordinal);
+        Assert.Contains("你是笔记概览整理器", analysis, StringComparison.Ordinal);
         Assert.Contains("Validated complete record", analysis, StringComparison.Ordinal);
+        Assert.Contains("headline、introduction、modules、recommendations", analysis,
+            StringComparison.Ordinal);
+        Assert.Contains("kind、title、description、priority、due、start、end、timeZoneId、sourceReference",
+            analysis, StringComparison.Ordinal);
+        Assert.Contains("不要输出 stableItemKey", analysis, StringComparison.Ordinal);
+
+        var previousAnalysis = NoteDerivedPrompts.Analysis(snapshot, Guid.NewGuid(),
+            "Validated complete record", [], includeRecommendations: false);
+        Assert.Contains("字段严格为 headline、introduction、modules。", previousAnalysis,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("recommendations", previousAnalysis, StringComparison.Ordinal);
+        Assert.Equal("note-derived-prompts-v5",
+            NoteDerivedPrompts.PromptVersionForPlan("note-derived-v4"));
+        Assert.Equal(NoteDerivedPrompts.PromptVersion,
+            NoteDerivedPrompts.PromptVersionForPlan(NoteDerivedLimits.PlanVersion));
     }
 
     [Fact]

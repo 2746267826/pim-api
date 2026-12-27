@@ -85,9 +85,10 @@ public sealed class NotificationNoteScanTests
         var storage = NewStorage();
         try
         {
-            await WriteDerivedAsync(
-                storage,
-                NotificationCategoryTests.DerivedState(user, "Succeeded", clock.UtcNow));
+            var completed = NotificationCategoryTests.DerivedState(
+                user, "Succeeded", clock.UtcNow);
+            completed.Coverage = completed.Coverage with { Complete = true };
+            await WriteDerivedAsync(storage, completed);
             await WriteDerivedAsync(
                 storage,
                 NotificationCategoryTests.DerivedState(user, "Failed", clock.UtcNow));

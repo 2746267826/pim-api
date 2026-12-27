@@ -9,6 +9,7 @@ public partial class ModuleRegistry
         endpoints.MapNoteMaterialEndpoints();
         endpoints.MapNoteMaterialFailEndpoints();
         endpoints.MapNoteFolderEndpoints();
+        endpoints.MapNoteLibraryEndpoints();
         endpoints.MapNoteAsrEndpoints();
         endpoints.MapNoteAsrBatchSubmissionEndpoints();
         endpoints.MapNoteAsrReprocessEndpoints();
@@ -16,6 +17,7 @@ public partial class ModuleRegistry
         endpoints.MapNoteDerivedEndpoints();
         endpoints.MapNoteExportEndpoints();
         endpoints.MapNoteProcessingEndpoints();
+        endpoints.MapNoteOrganizationEndpoints();
         endpoints.MapNoteMcpEndpoints();
         endpoints.MapRecycleBinEndpoints();
     }

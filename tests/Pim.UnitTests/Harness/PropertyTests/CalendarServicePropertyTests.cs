@@ -390,10 +390,10 @@ public sealed class CalendarServicePropertyTests
         var masterEntity = await db.Set<EventEntity>().FirstAsync(e => e.Id == master.Id);
         Assert.Equal("Weekly", masterEntity.Title);
 
-        var second = await svc.UpdateEventAsync(master.Id, new UpdateEventRequest(
+        var second = await svc.UpdateEventAsync(updated.Id, new UpdateEventRequest(
             cal.Id, "Rescheduled Again", null, null,
             D(2026, 1, 12, 16), D(2026, 1, 12, 17), null,
-            RecurrenceId: recId), "this", CancellationToken.None);
+            RecurrenceId: recId), "this", master.Id, updated.UpdatedAt, CancellationToken.None);
         Assert.Equal(updated.Id, second.Id);
         Assert.Equal("Rescheduled Again", second.Title);
     }

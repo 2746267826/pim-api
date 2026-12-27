@@ -5,7 +5,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v3";
+    internal const string PlanVersion = "note-derived-v5";
     internal const int MaxImages = 32;
     internal const int MaxImagesPerVisionCall = 4;
     internal const int MaxImageBytes = 4 * 1024 * 1024;
@@ -94,6 +94,9 @@ internal sealed record NoteDerivedInputSnapshot(
     IReadOnlyList<NoteDerivedIssueDto> Issues)
 {
     public IReadOnlyList<NoteDerivedAudioInput> Audio { get; init; } = [];
+    public NoteOrganizationMode OrganizationMode { get; init; } = NoteOrganizationMode.Auto;
+    public string OrganizationInstruction { get; init; } = string.Empty;
+    public bool StructuredOutput { get; init; }
 }
 
 internal sealed record NoteDerivedPlanStep(
@@ -178,6 +181,7 @@ internal sealed class NoteDerivedArtifactState
     public NoteDerivedArtifactKind Kind { get; set; }
     public Guid HeadRevision { get; set; } = Guid.NewGuid();
     public Guid? HeadVersionId { get; set; }
+    public Guid? ModelBaselineVersionId { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -198,6 +202,10 @@ internal sealed class NoteDerivedVersionState
     public Guid SourceVersionId { get; set; }
     public Guid? GenerationTaskId { get; set; }
     public required string ContentMarkdown { get; set; }
+    public string? TitleSuggestion { get; set; }
+    public List<string> Tags { get; set; } = [];
+    public List<NoteDerivedOverviewModuleDto> OverviewModules { get; set; } = [];
+    public List<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; }
     public required string ContentSha256 { get; set; }
     public required string InputSha256 { get; set; }
     public required string ManifestSha256 { get; set; }
@@ -228,7 +236,13 @@ internal sealed record NoteDerivedVersionDraft(
     Guid? ModelProfileId,
     Guid? ModelRevision,
     string? ModelEndpoint,
-    NoteDerivedCoverageDto? Coverage);
+    NoteDerivedCoverageDto? Coverage)
+{
+    public string? TitleSuggestion { get; init; }
+    public IReadOnlyList<string> Tags { get; init; } = [];
+    public IReadOnlyList<NoteDerivedOverviewModuleDto> OverviewModules { get; init; } = [];
+    public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
+}
 
 internal sealed record NoteDerivedManualRevisionDraft(
     Guid VersionId,
