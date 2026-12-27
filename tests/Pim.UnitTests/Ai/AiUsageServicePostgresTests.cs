@@ -46,7 +46,7 @@ public sealed class AiUsageServicePostgresTests
                 connectionA, profileA, null, null, null,
                 "{\"providerAttempted\":true,\"submissionState\":\"accepted\",\"outcomeKnown\":false}",
                 "{\"batch\":true}"),
-            MakeLog("queued", now.AddMinutes(-2), null, null,
+            MakeLog("queued", now.AddMinutes(-4).AddSeconds(-30), null, null,
                 connectionB, profileB, 100, 100, 200,
                 "{\"providerAttempted\":false,\"submissionState\":\"not_submitted\"}",
                 null),
@@ -115,6 +115,62 @@ public sealed class AiUsageServicePostgresTests
         Assert.Equal(1, timeFiltered.RequestCount);
         Assert.Equal(1, timeFiltered.ResultUnknownCount);
         Assert.Equal("outcome_unknown", Assert.Single(timeFiltered.ByStatus).GroupKey);
+    }
+
+    [SkippableFact]
+    public async Task GetUsageSummaryAsync_UsesInitiatedTimeAndPreservesKnownZeroAndBatchWait()
+    {
+        RealDbTestConnection.SkipIfUnavailable();
+        await using var database = await TempMigrationDatabase.CreateAsync("test_j04_usage_time_and_batch");
+        await database.MigrateAsync();
+        var db = database.Db;
+        var now = DateTimeOffset.UtcNow;
+        var connectionId = Guid.NewGuid();
+        var profileId = Guid.NewGuid();
+        db.AiProviderConnections.Add(new AiProviderConnectionEntity
+        {
+            Id = connectionId,
+            Name = "J04 batch and time filter",
+            NormalizedName = "J04 batch and time filter"
+        });
+
+        var knownZero = MakeLog("succeeded", now.AddMinutes(-3), now.AddMinutes(-3), now.AddMinutes(-2),
+            connectionId, profileId, 0, 0, 0,
+            "{\"providerAttempted\":true,\"outcomeKnown\":true}", null);
+        knownZero.PromptTokens = 0;
+        knownZero.CompletionTokens = 0;
+        knownZero.TotalTokens = 0;
+
+        var batch = MakeLog("succeeded", now.AddMinutes(-2), now.AddMinutes(-2), now.AddMinutes(-1),
+            connectionId, profileId, 7, 8, 15,
+            "{\"providerAttempted\":true,\"submissionState\":\"accepted\",\"outcomeKnown\":true}",
+            "{\"batch\":true,\"providerActual\":{\"amount\":3,\"currency\":\"CNY\"}}");
+        batch.Purpose = "ai.asr-batch";
+
+        var legacyWithoutInitiatedAt = MakeLog("succeeded", now.AddMinutes(-1), null, null,
+            connectionId, profileId, 4, 1, 5,
+            "{\"providerAttempted\":true,\"outcomeKnown\":true}", null);
+        db.AiRequestLogs.AddRange(knownZero, batch, legacyWithoutInitiatedAt);
+        await db.SaveChangesAsync();
+
+        var service = new AiUsageService(db);
+        var summary = await service.GetUsageSummaryAsync(now.AddMinutes(-4), now);
+        Assert.Equal(2, summary.RequestCount);
+        Assert.Equal(2, summary.SuccessCount);
+        Assert.Equal(15, summary.TotalTokens);
+        Assert.Equal(0, summary.UnknownTokenUsageCount);
+        Assert.Equal(60_000d, summary.AverageProviderDurationMs);
+        Assert.Equal(60_000d, summary.AverageBatchWaitMs);
+        Assert.Contains(summary.CostTotals!, item => item is
+            { Basis: AiUsageCostBases.ProviderActual, Currency: "CNY", Amount: 3m });
+
+        var filtered = await service.GetUsageSummaryAsync(
+            now.AddMinutes(-4), now, providerConnectionId: connectionId, modelProfileId: profileId,
+            purpose: "ai.asr-batch");
+        Assert.Equal(1, filtered.RequestCount);
+        Assert.Equal(15, filtered.TotalTokens);
+        Assert.Null(filtered.AverageProviderDurationMs);
+        Assert.Equal(60_000d, filtered.AverageBatchWaitMs);
     }
 
     private static AiRequestLogEntity MakeLog(

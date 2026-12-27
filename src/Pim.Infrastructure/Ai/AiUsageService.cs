@@ -1,3 +1,4 @@
+using System.Data;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -348,14 +349,15 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         if (providerConnectionId is not null) query = query.Where(l => l.ProviderConnectionId == providerConnectionId);
         if (modelProfileId is not null) query = query.Where(l => l.ModelProfileId == modelProfileId);
         if (!string.IsNullOrWhiteSpace(purpose)) query = query.Where(l => l.Purpose == purpose);
-        var connectionNames = await db.AiProviderConnections.AsNoTracking()
-            .Select(connection => new { connection.Id, connection.Name })
-            .ToDictionaryAsync(connection => connection.Id, connection => connection.Name, ct);
         if (db.Database.IsNpgsql())
         {
             return await GetPostgresUsageSummaryAsync(
-                query, from, to, providerConnectionId, modelProfileId, purpose, connectionNames, ct);
+                query, from, to, providerConnectionId, modelProfileId, purpose, ct);
         }
+
+        var connectionNames = await db.AiProviderConnections.AsNoTracking()
+            .Select(connection => new { connection.Id, connection.Name })
+            .ToDictionaryAsync(connection => connection.Id, connection => connection.Name, ct);
 
         var summary = new UsageAccumulator();
         var byModule = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
@@ -414,16 +416,44 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
             connectionGroups, profileGroups);
     }
 
-    private async Task<AiUsageSummaryDto> GetPostgresUsageSummaryAsync(
+    private Task<AiUsageSummaryDto> GetPostgresUsageSummaryAsync(
         IQueryable<AiRequestLogEntity> query,
         DateTimeOffset? from,
         DateTimeOffset? to,
         Guid? providerConnectionId,
         Guid? modelProfileId,
         string? purpose,
-        IReadOnlyDictionary<Guid, string> connectionNames,
         CancellationToken ct)
     {
+        if (db.Database.CurrentTransaction is not null)
+        {
+            return BuildPostgresUsageSummaryAsync(
+                query, from, to, providerConnectionId, modelProfileId, purpose, ct);
+        }
+
+        return db.Database.CreateExecutionStrategy().ExecuteAsync(async token =>
+        {
+            await using var snapshot = await db.Database.BeginTransactionAsync(
+                IsolationLevel.RepeatableRead, token);
+            var result = await BuildPostgresUsageSummaryAsync(
+                query, from, to, providerConnectionId, modelProfileId, purpose, token);
+            await snapshot.CommitAsync(token);
+            return result;
+        }, ct);
+    }
+
+    private async Task<AiUsageSummaryDto> BuildPostgresUsageSummaryAsync(
+        IQueryable<AiRequestLogEntity> query,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        Guid? providerConnectionId,
+        Guid? modelProfileId,
+        string? purpose,
+        CancellationToken ct)
+    {
+        var connectionNames = await db.AiProviderConnections.AsNoTracking()
+            .Select(connection => new { connection.Id, connection.Name })
+            .ToDictionaryAsync(connection => connection.Id, connection => connection.Name, ct);
         var aggregateRows = await db.Database.SqlQueryRaw<AiUsageAggregateDbRow>(
             PostgresUsageSummarySql,
             new NpgsqlParameter("from", NpgsqlDbType.TimestampTz) { Value = (object?)from ?? DBNull.Value },
@@ -638,8 +668,8 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
                     ELSE FALSE
                 END AS is_batch
             FROM ai_request_logs AS l
-            WHERE (@from IS NULL OR COALESCE(l.initiated_at, l.started_at) >= @from)
-              AND (@to IS NULL OR COALESCE(l.initiated_at, l.started_at) < @to)
+            WHERE (@from IS NULL OR (l.initiated_at IS NOT NULL AND l.initiated_at >= @from))
+              AND (@to IS NULL OR (l.initiated_at IS NOT NULL AND l.initiated_at < @to))
               AND (@connection_id IS NULL OR l.provider_connection_id = @connection_id)
               AND (@profile_id IS NULL OR l.model_profile_id = @profile_id)
               AND (@purpose IS NULL OR l.purpose = @purpose)
