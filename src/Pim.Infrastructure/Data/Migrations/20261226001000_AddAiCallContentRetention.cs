@@ -9,7 +9,7 @@ namespace Pim.Infrastructure.Data.Migrations;
 
 [DbContext(typeof(PimDbContext))]
 [Migration("20261226001000_AddAiCallContentRetention")]
-public sealed class AddAiCallContentRetention : Migration
+public partial class AddAiCallContentRetention : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder)
     {

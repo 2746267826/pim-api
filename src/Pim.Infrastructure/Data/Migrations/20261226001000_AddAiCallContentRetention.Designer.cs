@@ -11,8 +11,6 @@ using Pim.Infrastructure.Data;
 
 namespace Pim.Infrastructure.Data.Migrations
 {
-    [DbContext(typeof(PimDbContext))]
-    [Migration("20261226001000_AddAiCallContentRetention")]
     partial class AddAiCallContentRetention
     {
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
