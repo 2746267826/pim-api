@@ -32,6 +32,7 @@ public sealed class NativeNoteRecycleService(
 {
     private const string AsrSourceType = "native-note-asr-task";
     private const string DerivedSourceType = "native-note-derived-task";
+    private const string BatchSourceType = "note-asr-batch";
     private const string NoteDomain = "note";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan PurgeLease = TimeSpan.FromMinutes(5);
@@ -525,10 +526,12 @@ public sealed class NativeNoteRecycleService(
             // handles: an interrupted purge from an older build may have mixed the two sets.
             var asrSourceIds = asrTaskIds.Select(id => id.ToString("D")).ToArray();
             var derivedSourceIds = derivedTaskIds.Select(id => id.ToString("D")).ToArray();
+            var batchSourceIds = batchJobs.Select(batch => batch.Id.ToString("D")).ToArray();
             var inventory = await db.AiRequestLogs
                 .Where(log => log.UserId == owner && (
                     (log.SourceObjectType == AsrSourceType && asrSourceIds.Contains(log.SourceObjectId)) ||
                     (log.SourceObjectType == DerivedSourceType && derivedSourceIds.Contains(log.SourceObjectId)) ||
+                    (log.SourceObjectType == BatchSourceType && batchSourceIds.Contains(log.SourceObjectId)) ||
                     (log.SourceObjectType != AsrSourceType && log.SourceObjectType != DerivedSourceType &&
                         savedLogIds.Contains(log.Id))))
                 .Select(log => new { log.Id, log.Status, log.ExecutionExpiresAt })

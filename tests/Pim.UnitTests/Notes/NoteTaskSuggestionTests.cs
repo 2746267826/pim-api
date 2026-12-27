@@ -414,9 +414,18 @@ public sealed class NoteTaskSuggestionTests
 
             await recycle.PurgeAsync(harness.Owner, noteId);
             Assert.Empty(await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>().ToListAsync());
-            Assert.Empty(await harness.AdminDb.AiRequestLogs.ToListAsync());
+            var purgedLog = await harness.AdminDb.AiRequestLogs.AsNoTracking()
+                .SingleAsync(row => row.ClientRequestId == extraction.Id);
+            Assert.Equal("succeeded", purgedLog.Status);
+            Assert.Equal("[]", purgedLog.RequestMessagesJson);
+            Assert.Equal("{}", purgedLog.RequestPayloadJson);
+            Assert.Equal("{}", purgedLog.ResponseRawJson);
+            Assert.Null(purgedLog.ResponseText);
+            Assert.Null(purgedLog.ParsedOutputJson);
+            Assert.True(AiRequestContentPurger.IsPurged(purgedLog.MetadataJson));
         }
         Assert.Equal(2, harness.Wire.Calls);
+        Assert.Equal(2, await harness.AdminDb.AiRequestLogs.CountAsync());
     }
 
     [SkippableFact]
