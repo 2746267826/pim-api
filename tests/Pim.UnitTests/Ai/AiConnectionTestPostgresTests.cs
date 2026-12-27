@@ -98,7 +98,7 @@ public sealed class AiConnectionTestPostgresTests
         db.Users.Add(new UserEntity
         {
             Id = owner.UserId!.Value,
-            Username = "j08-queued-revision-" + Guid.NewGuid().ToString("N"),
+            Username = "j08-qr-" + Guid.NewGuid().ToString("N"),
             Email = "j08-queued-revision@example.invalid",
             Role = "admin"
         });
