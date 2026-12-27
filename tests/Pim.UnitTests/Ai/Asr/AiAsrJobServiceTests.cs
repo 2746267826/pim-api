@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -1211,7 +1212,7 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
                         new
                         {
                             role = "user",
-                            content = new[]
+                            content = new object[]
                             {
                                 new { type = "input_audio", audio = $"pim-ai-audio:{audio.Sha256}" },
                                 new { type = "text", text = prompt?.Text ?? "" }
