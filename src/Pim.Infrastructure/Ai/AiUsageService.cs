@@ -344,8 +344,10 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         string? purpose = null)
     {
         var query = db.AiRequestLogs.AsNoTracking();
-        if (from is not null) query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) >= from);
-        if (to is not null) query = query.Where(l => (l.InitiatedAt ?? l.StartedAt) < to);
+        if (from is { } fromAt)
+            query = query.Where(l => l.InitiatedAt.HasValue && l.InitiatedAt.Value >= fromAt);
+        if (to is { } toAt)
+            query = query.Where(l => l.InitiatedAt.HasValue && l.InitiatedAt.Value < toAt);
         if (providerConnectionId is not null) query = query.Where(l => l.ProviderConnectionId == providerConnectionId);
         if (modelProfileId is not null) query = query.Where(l => l.ModelProfileId == modelProfileId);
         if (!string.IsNullOrWhiteSpace(purpose)) query = query.Where(l => l.Purpose == purpose);

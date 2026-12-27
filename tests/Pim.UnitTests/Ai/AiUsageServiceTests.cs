@@ -92,7 +92,8 @@ public class AiUsageServiceTests
         db.AiRequestLogs.AddRange(
             MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(4), initiatedAt: boundary.AddMinutes(-1)),
             MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(-4), initiatedAt: boundary),
-            MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(8), initiatedAt: boundary.AddHours(1)));
+            MakeLog("ai", "succeeded", 10, startedAt: boundary.AddHours(8), initiatedAt: boundary.AddHours(1)),
+            MakeLog("ai", "succeeded", 10, startedAt: boundary.AddMinutes(30), initiatedAt: null));
         await db.SaveChangesAsync();
 
         var summary = await CreateService(db).GetUsageSummaryAsync(boundary, boundary.AddHours(1));
