@@ -6,6 +6,8 @@ using Pim.Core.Common;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Auth;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace Pim.Infrastructure.Ai;
 
@@ -349,6 +351,12 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         var connectionNames = await db.AiProviderConnections.AsNoTracking()
             .Select(connection => new { connection.Id, connection.Name })
             .ToDictionaryAsync(connection => connection.Id, connection => connection.Name, ct);
+        if (db.Database.IsNpgsql())
+        {
+            return await GetPostgresUsageSummaryAsync(
+                query, from, to, providerConnectionId, modelProfileId, purpose, connectionNames, ct);
+        }
+
         var summary = new UsageAccumulator();
         var byModule = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
         var byPurpose = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
@@ -404,6 +412,120 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
 
         return summary.ToSummary(moduleGroups, purposeGroups, modelGroups, statusGroups,
             connectionGroups, profileGroups);
+    }
+
+    private async Task<AiUsageSummaryDto> GetPostgresUsageSummaryAsync(
+        IQueryable<AiRequestLogEntity> query,
+        DateTimeOffset? from,
+        DateTimeOffset? to,
+        Guid? providerConnectionId,
+        Guid? modelProfileId,
+        string? purpose,
+        IReadOnlyDictionary<Guid, string> connectionNames,
+        CancellationToken ct)
+    {
+        var aggregateRows = await db.Database.SqlQueryRaw<AiUsageAggregateDbRow>(
+            PostgresUsageSummarySql,
+            new NpgsqlParameter("from", NpgsqlDbType.TimestampTz) { Value = (object?)from ?? DBNull.Value },
+            new NpgsqlParameter("to", NpgsqlDbType.TimestampTz) { Value = (object?)to ?? DBNull.Value },
+            new NpgsqlParameter("connection_id", NpgsqlDbType.Uuid)
+                { Value = (object?)providerConnectionId ?? DBNull.Value },
+            new NpgsqlParameter("profile_id", NpgsqlDbType.Uuid)
+                { Value = (object?)modelProfileId ?? DBNull.Value },
+            new NpgsqlParameter("purpose", NpgsqlDbType.Text)
+                { Value = string.IsNullOrWhiteSpace(purpose) ? DBNull.Value : purpose })
+            .ToListAsync(ct);
+
+        var summary = new UsageAccumulator();
+        var byModule = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
+        var byPurpose = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
+        var byStatus = new Dictionary<string, UsageAccumulator>(StringComparer.Ordinal);
+        var byModel = new Dictionary<(string Model, Guid? ConnectionId, Guid? ProfileId), UsageAccumulator>();
+        var byConnection = new Dictionary<Guid, UsageAccumulator>();
+        var byProfile = new Dictionary<Guid, UsageAccumulator>();
+
+        foreach (var row in aggregateRows)
+        {
+            switch (row.Dimension)
+            {
+                case "summary":
+                    summary.AddAggregate(row);
+                    break;
+                case "module":
+                    AddAggregate(byModule, row.GroupKey!, row);
+                    break;
+                case "purpose":
+                    AddAggregate(byPurpose, row.GroupKey!, row);
+                    break;
+                case "status":
+                    AddAggregate(byStatus, row.GroupKey!, row);
+                    break;
+                case "model":
+                    AddAggregate(byModel, (row.Model!, row.ProviderConnectionId, row.ModelProfileId), row);
+                    break;
+                case "connection":
+                    AddAggregate(byConnection, row.ProviderConnectionId ?? Guid.Empty, row);
+                    break;
+                case "profile":
+                    AddAggregate(byProfile, row.ModelProfileId ?? Guid.Empty, row);
+                    break;
+            }
+        }
+
+        // Billing snapshots can contain frozen provider-specific rates and overlapping
+        // cached/audio token subsets. Reuse the shared calculator, while the database
+        // aggregates request counts, status, token totals, durations and every group.
+        var costRows = query.Select(l => new AiUsageSummaryRow(
+            l.Id, l.Module, l.Purpose, l.Model, l.Status, l.ModelProfileId, l.ModelProfileName,
+            l.ProviderConnectionId, l.PromptTokens, l.CompletionTokens, l.TotalTokens,
+            l.EstimatedCost, l.Currency, l.StartedAt, l.InitiatedAt, l.FinishedAt,
+            l.BillingJson, l.MetadataJson));
+        await foreach (var log in costRows.AsAsyncEnumerable().WithCancellation(ct))
+        {
+            summary.AddCosts(log);
+            AddCosts(byModule, log.Module, log);
+            AddCosts(byPurpose, log.Purpose, log);
+            AddCosts(byStatus, StatusGroup(log), log);
+            AddCosts(byModel, (log.Model, log.ProviderConnectionId, log.ModelProfileId), log);
+            AddCosts(byConnection, log.ProviderConnectionId ?? Guid.Empty, log);
+            AddCosts(byProfile, log.ModelProfileId ?? Guid.Empty, log);
+        }
+
+        var moduleGroups = BuildGroups(byModule);
+        var purposeGroups = BuildGroups(byPurpose);
+        var statusGroups = BuildGroups(byStatus);
+        var modelGroups = byModel.Select(pair => pair.Value.ToGroup(pair.Key.Model,
+                pair.Key.ConnectionId, pair.Key.ProfileId))
+            .OrderByDescending(group => group.RequestCount).ThenBy(group => group.GroupKey, StringComparer.Ordinal).ToArray();
+        var connectionGroups = byConnection.Select(pair => pair.Value.ToGroup(
+                pair.Key != Guid.Empty && connectionNames.TryGetValue(pair.Key, out var name) && !string.IsNullOrWhiteSpace(name)
+                    ? name : pair.Key != Guid.Empty ? $"连接 {pair.Key.ToString("N")[..8]}" : "未关联服务连接",
+                providerConnectionId: pair.Key == Guid.Empty ? null : pair.Key))
+            .OrderByDescending(group => group.RequestCount).ThenBy(group => group.GroupKey, StringComparer.Ordinal).ToArray();
+        var profileGroups = byProfile.Select(pair => pair.Value.ToGroup(
+                pair.Key != Guid.Empty
+                    ? pair.Value.ModelProfileName ?? $"模型配置 {pair.Key.ToString("N")[..8]}"
+                    : "未关联模型配置", modelProfileId: pair.Key == Guid.Empty ? null : pair.Key))
+            .OrderByDescending(group => group.RequestCount).ThenBy(group => group.GroupKey, StringComparer.Ordinal).ToArray();
+
+        return summary.ToSummary(moduleGroups, purposeGroups, modelGroups, statusGroups,
+            connectionGroups, profileGroups);
+    }
+
+    private static void AddAggregate<TKey>(
+        Dictionary<TKey, UsageAccumulator> groups, TKey key, AiUsageAggregateDbRow row)
+        where TKey : notnull
+    {
+        if (!groups.TryGetValue(key, out var accumulator))
+            groups.Add(key, accumulator = new UsageAccumulator());
+        accumulator.AddAggregate(row);
+    }
+
+    private static void AddCosts<TKey>(
+        Dictionary<TKey, UsageAccumulator> groups, TKey key, AiUsageSummaryRow log)
+        where TKey : notnull
+    {
+        if (groups.TryGetValue(key, out var accumulator)) accumulator.AddCosts(log);
     }
 
     private static void Add<TKey>(Dictionary<TKey, UsageAccumulator> groups, TKey key, AiUsageSummaryRow log)
@@ -481,6 +603,167 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
 
         return query;
     }
+
+    private const string PostgresUsageSummarySql = """
+        WITH filtered AS (
+            SELECT
+                l.id,
+                l.module,
+                l.purpose,
+                l.model,
+                l.model_profile_id,
+                l.model_profile_name,
+                l.provider_connection_id,
+                l.status,
+                l.prompt_tokens,
+                l.completion_tokens,
+                l.total_tokens,
+                l.initiated_at,
+                l.finished_at,
+                CASE
+                    WHEN jsonb_typeof(l.metadata_json -> 'providerAttempted') = 'boolean'
+                    THEN (l.metadata_json ->> 'providerAttempted')::boolean
+                END AS provider_attempted,
+                CASE
+                    WHEN jsonb_typeof(l.metadata_json -> 'outcomeKnown') = 'boolean'
+                    THEN (l.metadata_json ->> 'outcomeKnown')::boolean
+                END AS outcome_known,
+                CASE
+                    WHEN jsonb_typeof(l.metadata_json -> 'submissionState') = 'string'
+                    THEN l.metadata_json ->> 'submissionState'
+                END AS submission_state,
+                CASE
+                    WHEN jsonb_typeof(l.billing_json -> 'batch') = 'boolean'
+                    THEN (l.billing_json ->> 'batch')::boolean
+                    ELSE FALSE
+                END AS is_batch
+            FROM ai_request_logs AS l
+            WHERE (@from IS NULL OR COALESCE(l.initiated_at, l.started_at) >= @from)
+              AND (@to IS NULL OR COALESCE(l.initiated_at, l.started_at) < @to)
+              AND (@connection_id IS NULL OR l.provider_connection_id = @connection_id)
+              AND (@profile_id IS NULL OR l.model_profile_id = @profile_id)
+              AND (@purpose IS NULL OR l.purpose = @purpose)
+        ), submitted AS (
+            SELECT filtered.*,
+                CASE
+                    WHEN submission_state IS NOT NULL
+                    THEN submission_state = 'accepted' OR status = 'succeeded'
+                    ELSE initiated_at IS NOT NULL OR provider_attempted IS TRUE OR status = 'succeeded'
+                END AS is_submitted
+            FROM filtered
+        ), classified AS (
+            SELECT submitted.*,
+                CASE
+                    WHEN submission_state IS NOT NULL
+                    THEN submission_state IN ('not_submitted', 'rejected')
+                    ELSE NOT is_submitted AND
+                        (provider_attempted IS FALSE OR status IN ('preparing', 'queued', 'blocked', 'cancelled'))
+                END AS is_not_submitted,
+                status IN ('preparing', 'queued', 'running', 'cancelling') AS is_pending,
+                status = 'cancelled' AS is_cancelled,
+                is_submitted AND status <> 'succeeded' AND status <> 'cancelled' AND
+                    (outcome_known IS FALSE OR
+                        status IN ('incomplete', 'timed_out') AND outcome_known IS DISTINCT FROM TRUE)
+                    AS is_outcome_unknown
+            FROM submitted
+        ), classified_with_unknown AS (
+            SELECT classified.*,
+                CASE
+                    WHEN submission_state IS NOT NULL
+                    THEN submission_state = 'unknown' AND provider_attempted IS TRUE
+                    ELSE NOT is_submitted AND NOT is_not_submitted AND provider_attempted IS NULL AND
+                        status IN ('running', 'cancelling', 'incomplete', 'timed_out', 'failed', 'failed_validation')
+                END AS is_submission_unknown
+            FROM classified
+        ), grouped_rows AS (
+            SELECT classified_with_unknown.*,
+                CASE
+                    WHEN is_pending THEN 'pending'
+                    WHEN is_cancelled THEN 'cancelled'
+                    WHEN is_outcome_unknown THEN 'outcome_unknown'
+                    WHEN is_submission_unknown THEN 'submission_unknown'
+                    WHEN is_not_submitted THEN 'not_submitted'
+                    ELSE status
+                END AS status_group,
+                is_submitted AND status <> 'succeeded' AND NOT is_pending AND NOT is_cancelled AND
+                    NOT is_outcome_unknown AND
+                    status IN ('failed', 'blocked', 'timed_out', 'failed_validation', 'incomplete')
+                    AS is_confirmed_failure
+            FROM classified_with_unknown
+        )
+        SELECT
+            CASE
+                WHEN GROUPING(module) = 0 THEN 'module'
+                WHEN GROUPING(purpose) = 0 THEN 'purpose'
+                WHEN GROUPING(status_group) = 0 THEN 'status'
+                WHEN GROUPING(model) = 0 THEN 'model'
+                WHEN GROUPING(provider_connection_id) = 0 THEN 'connection'
+                WHEN GROUPING(model_profile_id) = 0 THEN 'profile'
+                ELSE 'summary'
+            END AS "Dimension",
+            CASE
+                WHEN GROUPING(module) = 0 THEN module
+                WHEN GROUPING(purpose) = 0 THEN purpose
+                WHEN GROUPING(status_group) = 0 THEN status_group
+                WHEN GROUPING(model) = 0 THEN model
+                WHEN GROUPING(provider_connection_id) = 0 THEN COALESCE(provider_connection_id::text, 'unlinked')
+                WHEN GROUPING(model_profile_id) = 0 THEN COALESCE(
+                    (ARRAY_AGG(model_profile_name ORDER BY id)
+                        FILTER (WHERE model_profile_name IS NOT NULL))[1],
+                    'unlinked')
+            END AS "GroupKey",
+            CASE WHEN GROUPING(model) = 0 THEN model END AS "Model",
+            CASE WHEN GROUPING(provider_connection_id) = 0 THEN provider_connection_id END AS "ProviderConnectionId",
+            CASE WHEN GROUPING(model_profile_id) = 0 THEN model_profile_id END AS "ModelProfileId",
+            (ARRAY_AGG(model_profile_name ORDER BY id)
+                FILTER (WHERE model_profile_name IS NOT NULL))[1] AS "ModelProfileName",
+            (COUNT(*) FILTER (WHERE is_submitted))::integer AS "RequestCount",
+            (COUNT(*) FILTER (WHERE status = 'succeeded'))::integer AS "SuccessCount",
+            (COUNT(*) FILTER (WHERE is_confirmed_failure))::integer AS "FailureCount",
+            (COUNT(*) FILTER (WHERE is_pending))::integer AS "PendingCount",
+            (COUNT(*) FILTER (WHERE is_outcome_unknown))::integer AS "ResultUnknownCount",
+            (COUNT(*) FILTER (WHERE is_cancelled))::integer AS "CancelledCount",
+            (COUNT(*) FILTER (WHERE is_not_submitted))::integer AS "NotSubmittedCount",
+            (COUNT(*) FILTER (WHERE is_submission_unknown))::integer AS "SubmissionUnknownCount",
+            (COUNT(*) FILTER (WHERE status = 'running'))::integer AS "RunningCount",
+            (COUNT(*) FILTER (WHERE NOT is_not_submitted AND
+                (prompt_tokens IS NULL OR completion_tokens IS NULL OR total_tokens IS NULL)))::integer
+                AS "UnknownTokenUsageCount",
+            (COUNT(*) FILTER (WHERE NOT is_not_submitted AND prompt_tokens IS NULL))::integer
+                AS "UnknownPromptTokenUsageCount",
+            (COUNT(*) FILTER (WHERE NOT is_not_submitted AND completion_tokens IS NULL))::integer
+                AS "UnknownCompletionTokenUsageCount",
+            (COUNT(*) FILTER (WHERE NOT is_not_submitted AND total_tokens IS NULL))::integer
+                AS "UnknownTotalTokenUsageCount",
+            COALESCE(SUM(CASE WHEN NOT is_not_submitted THEN COALESCE(prompt_tokens, 0) ELSE 0 END), 0)::bigint
+                AS "PromptTokens",
+            COALESCE(SUM(CASE WHEN NOT is_not_submitted THEN COALESCE(completion_tokens, 0) ELSE 0 END), 0)::bigint
+                AS "CompletionTokens",
+            COALESCE(SUM(CASE WHEN NOT is_not_submitted THEN COALESCE(total_tokens, 0) ELSE 0 END), 0)::bigint
+                AS "TotalTokens",
+            COALESCE(SUM(CASE WHEN status = 'succeeded' AND is_submitted AND NOT is_batch AND
+                initiated_at IS NOT NULL AND finished_at >= initiated_at
+                THEN (EXTRACT(EPOCH FROM (finished_at - initiated_at)) * 1000.0)::double precision
+                ELSE 0.0 END), 0.0)::double precision AS "ProviderDurationTotalMs",
+            (COUNT(*) FILTER (WHERE status = 'succeeded' AND is_submitted AND NOT is_batch AND
+                initiated_at IS NOT NULL AND finished_at >= initiated_at))::integer AS "ProviderDurationCount",
+            COALESCE(SUM(CASE WHEN status = 'succeeded' AND is_submitted AND is_batch AND
+                initiated_at IS NOT NULL AND finished_at >= initiated_at
+                THEN (EXTRACT(EPOCH FROM (finished_at - initiated_at)) * 1000.0)::double precision
+                ELSE 0.0 END), 0.0)::double precision AS "BatchWaitTotalMs",
+            (COUNT(*) FILTER (WHERE status = 'succeeded' AND is_submitted AND is_batch AND
+                initiated_at IS NOT NULL AND finished_at >= initiated_at))::integer AS "BatchWaitCount"
+        FROM grouped_rows
+        GROUP BY GROUPING SETS (
+            (),
+            (module),
+            (purpose),
+            (status_group),
+            (model, provider_connection_id, model_profile_id),
+            (provider_connection_id),
+            (model_profile_id)
+        )
+        """;
 
     private sealed record AiUsageSummaryRow(
         Guid Id,
@@ -653,17 +936,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
                     _unknownTokenUsageCount++;
             }
 
-            var amounts = CostAmounts(log).ToArray();
-            if (amounts.Length > 0) KnownCostRequestCount++;
-            foreach (var (basis, amount, partial) in amounts)
-            {
-                var key = (basis, amount.Currency);
-                if (!_costs.TryGetValue(key, out var total))
-                    _costs.Add(key, total = new CostAccumulator());
-                total.Amount += amount.Amount;
-                if (partial) total.PartialRequestCount++;
-                else total.CompleteRequestCount++;
-            }
+            AddCosts(log);
 
             if (succeeded && submitted && MeasuredDuration(log) is { } milliseconds)
             {
@@ -681,6 +954,47 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
 
             if (!string.IsNullOrWhiteSpace(log.ModelProfileName))
                 ModelProfileName ??= log.ModelProfileName;
+        }
+
+        public void AddAggregate(AiUsageAggregateDbRow row)
+        {
+            RequestCount += row.RequestCount;
+            SuccessCount += row.SuccessCount;
+            FailureCount += row.FailureCount;
+            PendingCount += row.PendingCount;
+            ResultUnknownCount += row.ResultUnknownCount;
+            CancelledCount += row.CancelledCount;
+            NotSubmittedCount += row.NotSubmittedCount;
+            SubmissionUnknownCount += row.SubmissionUnknownCount;
+            RunningCount += row.RunningCount;
+            UnknownTokenUsageCount += row.UnknownTokenUsageCount;
+            UnknownPromptTokenUsageCount += row.UnknownPromptTokenUsageCount;
+            UnknownCompletionTokenUsageCount += row.UnknownCompletionTokenUsageCount;
+            UnknownTotalTokenUsageCount += row.UnknownTotalTokenUsageCount;
+            PromptTokens += row.PromptTokens;
+            CompletionTokens += row.CompletionTokens;
+            TotalTokens += row.TotalTokens;
+            _providerDurationTotal += row.ProviderDurationTotalMs;
+            _providerDurationCount += row.ProviderDurationCount;
+            _batchWaitTotal += row.BatchWaitTotalMs;
+            _batchWaitCount += row.BatchWaitCount;
+            if (!string.IsNullOrWhiteSpace(row.ModelProfileName))
+                ModelProfileName ??= row.ModelProfileName;
+        }
+
+        public void AddCosts(AiUsageSummaryRow log)
+        {
+            var amounts = CostAmounts(log).ToArray();
+            if (amounts.Length > 0) KnownCostRequestCount++;
+            foreach (var (basis, amount, partial) in amounts)
+            {
+                var key = (basis, amount.Currency);
+                if (!_costs.TryGetValue(key, out var total))
+                    _costs.Add(key, total = new CostAccumulator());
+                total.Amount += amount.Amount;
+                if (partial) total.PartialRequestCount++;
+                else total.CompleteRequestCount++;
+            }
         }
 
         public AiUsageGroupDto ToGroup(string key, Guid? providerConnectionId = null, Guid? modelProfileId = null)
@@ -774,4 +1088,36 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         "cancelling" => AiRequestStatus.Cancelling,
         _ => AiRequestStatus.Failed
     };
+}
+
+internal sealed class AiUsageAggregateDbRow
+{
+    public AiUsageAggregateDbRow() { }
+
+    public string Dimension { get; set; } = string.Empty;
+    public string? GroupKey { get; set; }
+    public string? Model { get; set; }
+    public Guid? ProviderConnectionId { get; set; }
+    public Guid? ModelProfileId { get; set; }
+    public string? ModelProfileName { get; set; }
+    public int RequestCount { get; set; }
+    public int SuccessCount { get; set; }
+    public int FailureCount { get; set; }
+    public int PendingCount { get; set; }
+    public int ResultUnknownCount { get; set; }
+    public int CancelledCount { get; set; }
+    public int NotSubmittedCount { get; set; }
+    public int SubmissionUnknownCount { get; set; }
+    public int RunningCount { get; set; }
+    public int UnknownTokenUsageCount { get; set; }
+    public int UnknownPromptTokenUsageCount { get; set; }
+    public int UnknownCompletionTokenUsageCount { get; set; }
+    public int UnknownTotalTokenUsageCount { get; set; }
+    public long PromptTokens { get; set; }
+    public long CompletionTokens { get; set; }
+    public long TotalTokens { get; set; }
+    public double ProviderDurationTotalMs { get; set; }
+    public int ProviderDurationCount { get; set; }
+    public double BatchWaitTotalMs { get; set; }
+    public int BatchWaitCount { get; set; }
 }
