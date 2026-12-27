@@ -174,8 +174,8 @@ it('loads ordinary sources without version controls and never calls admin model 
   expect(screen.getByText('选择笔记内容后，按需转写录音或直接整理。')).toBeTruthy()
   expect(screen.getByText('隐私与处理说明').closest('details')?.open).toBe(false)
   await chooseSource()
-  expect(screen.getByText('这份内容没有录音，可直接整理成完整记录和分析。')).toBeTruthy()
-  expect(screen.queryByText('先完成录音转写，再整理成完整记录和分析。')).toBeNull()
+  expect(screen.getByText('这份内容没有录音，可直接生成总结和概览。')).toBeTruthy()
+  expect(screen.queryByText('先完成录音转写，再生成总结和概览。')).toBeNull()
   expect(screen.getByRole('heading', { name: '选择笔记内容' }).previousElementSibling).toBeNull()
   expect(screen.queryByRole('combobox', { name: '材料版本' })).toBeNull()
   expect(screen.queryByText('零录音版本')).toBeNull()
@@ -241,7 +241,7 @@ it('shows the ordinary-user ASR start entry on native notes without admin model 
   page()
   await chooseSource()
   expect(await screen.findByText('启动录音转写')).toBeTruthy()
-  expect(screen.getByText('先完成录音转写，再整理成完整记录和分析。')).toBeTruthy()
+  expect(screen.getByText('先完成录音转写，再生成总结和概览。')).toBeTruthy()
   expect(screen.getByRole('heading', { name: '选择笔记内容' }).previousElementSibling).toBeNull()
   expect(screen.queryByText(/固定材料版本/)).toBeNull()
   expect(screen.queryByText(/当前固定版本/)).toBeNull()
@@ -272,7 +272,7 @@ it('uses the task-list selection as the sole completed ASR choice for generation
   await chooseSource()
 
   expect(await screen.findByText('已选用完整成功结果，可直接继续整理；如需其他结果可在任务列表中切换。')).toBeTruthy()
-  expect(screen.queryByText('先完成录音转写，再整理成完整记录和分析。')).toBeNull()
+  expect(screen.queryByText('先完成录音转写，再生成总结和概览。')).toBeNull()
   expect(screen.queryByRole('combobox', { name: '同版本已完成 ASR' })).toBeNull()
   expect(screen.getByText('重新转写（可选）').closest('details')?.open).toBe(false)
   const consent = screen.getByRole('checkbox', { name: /确认将上述材料发送至上方所选生成目标/ }) as HTMLInputElement
@@ -281,7 +281,7 @@ it('uses the task-list selection as the sole completed ASR choice for generation
   await chooseDestination()
   expect(consent.disabled).toBe(false)
   await userEvent.click(consent)
-  await userEvent.click(screen.getByRole('button', { name: /生成完整记录与分析/ }))
+  await userEvent.click(screen.getByRole('button', { name: /生成总结与概览/ }))
   await waitFor(() => expect(derived.start).toHaveBeenCalledOnce())
   expect(derived.start.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ asrTaskId: succeededAsrTask.taskId }))
 })
@@ -300,7 +300,7 @@ it('requires fresh consent after switching ASR tasks away and back', async () =>
   await chooseDestination()
 
   const consent = screen.getByRole('checkbox', { name: /确认将上述材料发送至上方所选生成目标/ }) as HTMLInputElement
-  const generate = screen.getByRole('button', { name: /生成完整记录与分析/ }) as HTMLButtonElement
+  const generate = screen.getByRole('button', { name: /生成总结与概览/ }) as HTMLButtonElement
   expect(screen.getByRole('combobox', { name: '本次生成目标' }).textContent).toContain('合成共享目标')
   expect(consent.disabled).toBe(false)
   await userEvent.click(consent)
@@ -375,7 +375,7 @@ it('does not authorize generation from a succeeded ASR task with failed segments
 
   expect(await screen.findByText(/请在转写任务列表中选择当前内容完整成功的结果/)).toBeTruthy()
   expect((screen.getByRole('checkbox', { name: /确认将上述材料发送至上方所选生成目标/ }) as HTMLInputElement).disabled).toBe(true)
-  expect((screen.getByRole('button', { name: /生成完整记录与分析/ }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: /生成总结与概览/ }) as HTMLButtonElement).disabled).toBe(true)
   expect(derived.start).not.toHaveBeenCalled()
 })
 
@@ -559,13 +559,13 @@ it('does not include synthesis until every failed audio prerequisite is selected
   await userEvent.click(audioSteps[0]!)
   expect(await screen.findByText(/本次将重发 1 个步骤/)).toBeTruthy()
   expect(screen.getByText(/要恢复下游步骤，还需选择未成功的前序：录音批次整理/)).toBeTruthy()
-  expect(screen.getByRole('checkbox', { name: /完整记录整理/ }).hasAttribute('disabled')).toBe(true)
+  expect(screen.getByRole('checkbox', { name: /总结生成/ }).hasAttribute('disabled')).toBe(true)
   expect(derived.retry).not.toHaveBeenCalled()
 
   await userEvent.click(audioSteps[1]!)
   expect(await screen.findByText(/本次将重发 4 个步骤/)).toBeTruthy()
   expect(screen.getByText(/其中 2 个下游缺口会一并恢复/)).toBeTruthy()
-  expect(screen.getByRole('checkbox', { name: /完整记录整理/ }).hasAttribute('disabled')).toBe(false)
+  expect(screen.getByRole('checkbox', { name: /总结生成/ }).hasAttribute('disabled')).toBe(false)
   await userEvent.click(screen.getByRole('checkbox', { name: /确认恢复以上 4 个步骤/ }))
   await userEvent.click(screen.getByRole('button', { name: '恢复已确认步骤' }))
 
@@ -771,7 +771,7 @@ it('requires exact destination consent and creates with a persisted UUID intent'
   expect((checkbox as HTMLInputElement).disabled).toBe(false)
   const taskListReadsBeforeStart = derived.tasks.mock.calls.length
   await userEvent.click(checkbox)
-  await userEvent.click(screen.getByRole('button', { name: /生成完整记录与分析/ }))
+  await userEvent.click(screen.getByRole('button', { name: /生成总结与概览/ }))
   await waitFor(() => expect(derived.start).toHaveBeenCalledOnce())
   const body = derived.start.mock.calls[0]?.[0]
   expect(body).toEqual(expect.objectContaining({
@@ -791,7 +791,7 @@ it('requires exact destination consent and creates with a persisted UUID intent'
 it('shows generated candidates and requires an explicit head selection before manual editing', async () => {
   derived.artifacts.mockResolvedValue([artifact])
   page(); await chooseSource()
-  expect(await screen.findByText('完整记录')).toBeTruthy()
+  expect(await screen.findByText('总结')).toBeTruthy()
   expect(await screen.findByText('等待明确选择')).toBeTruthy()
   await waitFor(() => expect(derived.version).toHaveBeenCalled())
   expect(screen.queryByRole('button', { name: '采用这份整理结果' })).toBeNull()
@@ -1050,7 +1050,7 @@ it('ignores a historical version in an ordinary-user processing link', async () 
 
   page()
 
-  expect(await screen.findByText('这份内容没有录音，可直接整理成完整记录和分析。')).toBeTruthy()
+  expect(await screen.findByText('这份内容没有录音，可直接生成总结和概览。')).toBeTruthy()
   expect(screen.queryByText('历史材料不应出现')).toBeNull()
   expect(screen.queryByText(new RegExp(historySource.versionId))).toBeNull()
 })
@@ -1194,7 +1194,7 @@ it('shows the selected new result instead of an existing local draft and restore
 
   page(); await chooseSource()
 
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor)
   await userEvent.type(editor, '当前内容的本机旧草稿')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
@@ -1234,9 +1234,9 @@ it('keeps a dirty local draft across selecting a new server version and reload',
   derived.select.mockResolvedValue({ ...headArtifact, revision: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', headVersionId: nextVersionId })
 
   const first = page(); await chooseSource()
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor); await userEvent.type(editor, '不能因选择新版本而丢失的本机全文')
-  await userEvent.click(screen.getByRole('combobox', { name: '完整记录版本历史' }))
+  await userEvent.click(screen.getByRole('combobox', { name: '总结版本历史' }))
   const versionOptions = await screen.findAllByRole('option')
   await userEvent.click(versionOptions[1]!)
   await userEvent.click(await screen.findByRole('button', { name: '明确设为当前版本' }))
@@ -1244,14 +1244,14 @@ it('keeps a dirty local draft across selecting a new server version and reload',
   first.unmount()
 
   page(); await chooseSource()
-  expect((await screen.findByLabelText('完整记录正文') as HTMLTextAreaElement).value).toBe('不能因选择新版本而丢失的本机全文')
+  expect((await screen.findByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('不能因选择新版本而丢失的本机全文')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
 })
 
 it('keeps multiple consecutive edits after reload using the returned local CAS metadata', async () => {
   derived.artifacts.mockResolvedValue([artifact])
   const first = page(); await chooseSource()
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor)
   await userEvent.type(editor, '第一次输入')
   await userEvent.type(editor, '，第二次输入')
@@ -1259,7 +1259,7 @@ it('keeps multiple consecutive edits after reload using the returned local CAS m
   first.unmount()
 
   page(); await chooseSource()
-  expect((await screen.findByLabelText('完整记录正文') as HTMLTextAreaElement).value).toBe('第一次输入，第二次输入，第三次输入')
+  expect((await screen.findByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('第一次输入，第二次输入，第三次输入')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
 })
 
@@ -1271,7 +1271,7 @@ it('preserves input typed while a manual save is awaiting its receipt', async ()
   derived.saveManual.mockReturnValue(new Promise((resolve) => { resolveSave = resolve }))
 
   page(); await chooseSource()
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor); await userEvent.type(editor, '保存前文本')
   await userEvent.click(await screen.findByRole('button', { name: '保存为人工修订' }))
   await waitFor(() => expect(derived.saveManual).toHaveBeenCalledOnce())
@@ -1280,6 +1280,6 @@ it('preserves input typed while a manual save is awaiting its receipt', async ()
   resolveSave?.({ artifact: { ...headArtifact, headVersionId: body.revisionId }, versionId: body.revisionId, hasConflict: false, isHead: true })
 
   await screen.findByText(/保存期间的新输入仍保留/)
-  expect((screen.getByLabelText('完整记录正文') as HTMLTextAreaElement).value).toBe('保存前文本，保存期间的新输入')
+  expect((screen.getByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('保存前文本，保存期间的新输入')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
 })

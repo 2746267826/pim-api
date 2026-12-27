@@ -31,10 +31,23 @@ public static class NoteProcessingEndpoints
                 await service.PlanAsync(noteId, versionId, ct))))
             .Produces<ApiResponse<NoteProcessingPlanDto>>().Produces(400).Produces(401)
             .Produces(403).Produces(404).Produces(409);
+        group.MapGet("/current/plan", async ([FromQuery] Guid noteId,
+            [FromServices] NoteProcessingService service, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteProcessingPlanDto>.Ok(
+                await service.CurrentPlanAsync(noteId, ct))))
+            .Produces<ApiResponse<NoteProcessingPlanDto>>().Produces(400).Produces(401)
+            .Produces(403).Produces(404).Produces(409);
         group.MapPost("/start", async (StartNoteProcessingRequest request,
             [FromServices] NoteProcessingService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteProcessingStatusDto>.Ok(
                 await service.StartAsync(request, ct))))
+            .WithMetadata(new RequestSizeLimitAttribute(64 * 1024))
+            .Produces<ApiResponse<NoteProcessingStatusDto>>().Produces(400).Produces(401)
+            .Produces(403).Produces(404).Produces(409).Produces(413).Produces(503);
+        group.MapPost("/current/start", async (StartCurrentNoteProcessingRequest request,
+            [FromServices] NoteProcessingService service, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteProcessingStatusDto>.Ok(
+                await service.StartCurrentAsync(request, ct))))
             .WithMetadata(new RequestSizeLimitAttribute(64 * 1024))
             .Produces<ApiResponse<NoteProcessingStatusDto>>().Produces(400).Produces(401)
             .Produces(403).Produces(404).Produces(409).Produces(413).Produces(503);

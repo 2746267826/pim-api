@@ -27,7 +27,8 @@ public sealed class NoteDerivedSnapshotBuilder(
     internal async Task<NoteDerivedSnapshotBuild> BuildAsync(Guid owner,
         NoteMaterialVersionDto version, string inputSha, string manifestSha,
         Guid? asrTaskId, bool waitForAsr, bool allowIncompleteAsr, CancellationToken ct,
-        bool allowAudioContext = false)
+        bool allowAudioContext = false,
+        NoteDerivedOrganizationConfiguration? organization = null)
     {
         using var document = JsonDocument.Parse(version.InputJson);
         var input = document.RootElement;
@@ -324,7 +325,13 @@ public sealed class NoteDerivedSnapshotBuilder(
         var snapshot = new NoteDerivedInputSnapshot(owner, version.Upload.NoteId,
             version.Upload.VersionId, asrTaskId,
             asrRevision, inputSha, manifestSha, noteTitle, noteMarkdown, textBlocks, transcripts,
-            images, issues) { Audio = audio };
+            images, issues)
+        {
+            Audio = audio,
+            OrganizationMode = organization?.Mode ?? NoteOrganizationMode.Auto,
+            OrganizationInstruction = organization?.Instruction ?? string.Empty,
+            StructuredOutput = organization is not null
+        };
         return new(snapshot, awaitingAsr);
     }
 

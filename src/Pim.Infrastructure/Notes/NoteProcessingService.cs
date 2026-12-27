@@ -40,6 +40,28 @@ public sealed class NoteProcessingService(
             ?? throw new DomainException(40901, "该材料版本当前不能发起处理");
     }
 
+    public async Task<NoteProcessingPlanDto> CurrentPlanAsync(Guid noteId,
+        CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
+        var current = await materials.GetCurrentAsync(owner, noteId, ct);
+        return await PlanAsync(noteId, current.Upload.VersionId, ct);
+    }
+
+    public async Task<NoteProcessingStatusDto> StartCurrentAsync(
+        StartCurrentNoteProcessingRequest request, CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        if (request.NoteId == Guid.Empty)
+            throw new DomainException(40001, "笔记标识无效");
+        var current = await materials.GetCurrentAsync(owner, request.NoteId, ct);
+        return await StartForOwnerAsync(owner,
+            new StartNoteProcessingRequest(request.NoteId, current.Upload.VersionId,
+                request.Consent), automatic: false, ct)
+            ?? throw new DomainException(40901, "当前材料版本不能发起处理");
+    }
+
     internal async Task<NoteProcessingStatusDto> StartWithStandingAuthorizationAsync(
         Guid noteId, Guid versionId, CancellationToken ct)
     {

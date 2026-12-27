@@ -8,6 +8,10 @@ export type NoteProcessingPlan = components['schemas']['NoteProcessingPlanDto']
 export type NoteProcessingConsent = components['schemas']['NoteProcessingConsent']
 export type NoteProcessingPreferences = components['schemas']['NoteProcessingPreferencesDto']
 export type SaveNoteProcessingPreferences = components['schemas']['SaveNoteProcessingPreferencesRequest']
+export type StartCurrentNoteProcessing = {
+  noteId: string
+  consent: NoteProcessingConsent
+}
 
 const identityMismatch = '处理状态与所选笔记版本不一致，请刷新核对'
 const sameId = (left: string, right: string) =>
@@ -40,4 +44,16 @@ export const noteProcessingApi = {
       `/api/v1/native-notes/processing/plan?noteId=${encodeURIComponent(noteId)}&versionId=${encodeURIComponent(versionId)}`,
       { signal },
     ),
+  currentPlan: (noteId: string, signal?: AbortSignal) =>
+    apiGet<NoteProcessingPlan>(
+      `/api/v1/native-notes/processing/current/plan?noteId=${encodeURIComponent(noteId)}`,
+      { signal },
+    ),
+  startCurrent: async (body: StartCurrentNoteProcessing) => {
+    const status = await apiPost<NoteProcessingStatus>(
+      '/api/v1/native-notes/processing/current/start', body,
+    )
+    if (!sameId(status.noteId, body.noteId)) throw new Error(identityMismatch)
+    return status
+  },
 }

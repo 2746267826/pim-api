@@ -1967,6 +1967,8 @@ public sealed class NativeNoteMcpRealDbTests
                 null,
                 null),
             default);
+        var publishedArtifact = await host.DerivedStore.GetArtifactAsync(host.UserA,
+            artifact.ArtifactId, default);
 
         var adoptRequestId = Guid.NewGuid();
         var adoptArgs = new
@@ -1975,7 +1977,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = adoptRequestId.ToString("D"),
             artifactId = artifact.ArtifactId.ToString("D"),
             versionId = derivedVersionId.ToString("D"),
-            expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+            expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
         };
         var adopted = await host.CallAsync(host.McpAWrite, "adopt_native_note_result", adoptArgs);
         Assert.False(adopted.IsError, adopted.Payload.GetRawText());
@@ -2004,7 +2006,7 @@ public sealed class NativeNoteMcpRealDbTests
                 requestId = adoptRequestId.ToString("D"),
                 artifactId = artifact.ArtifactId.ToString("D"),
                 versionId = Guid.NewGuid().ToString("D"),
-                expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+                expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
             });
         Assert.True(adoptConflict.IsError);
         Assert.Equal(409, adoptConflict.Payload.GetProperty("code").GetInt32());
