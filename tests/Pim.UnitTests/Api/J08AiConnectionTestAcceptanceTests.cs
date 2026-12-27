@@ -229,11 +229,13 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.NotNull(mismatchResult.Result);
         Assert.Equal(AiConnectionTestStatus.Failed, mismatchResult.Result!.Status);
         Assert.Equal("asr_probe_mismatch", mismatchResult.Result.ErrorCode);
-        Assert.Equal("asr-speech-mp3", mismatchResult.Result.Probe);
+        Assert.Equal("asr-speech-adaptive", mismatchResult.Result.Probe);
         Assert.True(mismatchResult.Result.ProviderAttempted);
         Assert.Equal(1, host.Provider.Calls("asr-mismatch"));
         Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
-        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"));
+        var mismatchLog = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{mismatchResult.Result!.LogId}"));
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"), mismatchLog.RequestMessagesJson);
 
         var matching = await CreateModelAsync(admin, host.Provider, "asr-match",
             "j08-asr-match-secret-" + Guid.NewGuid().ToString("N"),
@@ -258,7 +260,9 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal("asr_probe_mismatch", emptyResult.Result.ErrorCode);
         Assert.True(emptyResult.Result.ProviderAttempted);
         Assert.Equal(1, host.Provider.Calls("asr-empty"));
-        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"));
+        var emptyLog = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{emptyResult.Result!.LogId}"));
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"), emptyLog.RequestMessagesJson);
     }
 
     [SkippableFact]
@@ -400,7 +404,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         return AuthRegistrationTestHost.Authed(host.Factory, session.AccessToken);
     }
 
-    private static void AssertBuiltInAudioWireBody(string body)
+    private static void AssertBuiltInAudioWireBody(string body, string requestMessagesJson)
     {
         using var document = JsonDocument.Parse(body);
         var data = document.RootElement.GetProperty("messages").EnumerateArray()
@@ -408,16 +412,33 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
             .Where(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
             .Select(part => part.GetProperty("input_audio"))
             .Single();
-        Assert.Equal("mp3", data.GetProperty("format").GetString());
+        Assert.Equal("wav", data.GetProperty("format").GetString());
         var encoded = data.GetProperty("data").GetString();
         Assert.NotNull(encoded);
         var payload = encoded!.Contains(',')
             ? encoded[(encoded.IndexOf(',') + 1)..]
             : encoded;
         var bytes = Convert.FromBase64String(payload);
-        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.Audio, bytes);
-        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioSha256,
-            Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(bytes, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(bytes, 8, 4));
+
+        using var request = JsonDocument.Parse(requestMessagesJson);
+        var root = request.RootElement;
+        var source = root.GetProperty("source");
+        Assert.Equal("j08-connection-test-speech.ogg", source.GetProperty("name").GetString());
+        Assert.Equal("ogg", source.GetProperty("format").GetString());
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.SpeechSampleSha256,
+            source.GetProperty("sha256").GetString());
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.SpeechSample.Length,
+            source.GetProperty("bytes").GetInt32());
+
+        var provider = root.GetProperty("provider");
+        Assert.Equal("wav", provider.GetProperty("format").GetString());
+        Assert.Equal(bytes.LongLength, provider.GetProperty("bytes").GetInt64());
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
+            provider.GetProperty("sha256").GetString());
+        var audioId = provider.GetProperty("audioId").GetGuid();
+        Assert.Equal($"pim-ai-audio:{audioId:D}", provider.GetProperty("data").GetString());
     }
 
     private static double ReadWaveSeconds(byte[] bytes)

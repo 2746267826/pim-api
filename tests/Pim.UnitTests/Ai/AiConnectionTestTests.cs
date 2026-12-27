@@ -617,10 +617,10 @@ public sealed class AiConnectionTestTests : IDisposable
 
         Assert.Equal(AiConnectionTestStatus.Succeeded, result.Status);
         Assert.True(result.ProviderAttempted);
-        Assert.Equal("asr-speech-mp3", result.Probe);
-        Assert.Equal("mp3", _asr.Received?.Format);
-        Assert.True(_asr.Received!.Bytes.Length > 3000);
-        Assert.NotEmpty(_asr.Received.Sha256);
+        Assert.Equal("asr-speech-adaptive", result.Probe);
+        Assert.Equal("ogg", _asr.Received?.Format);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.SpeechSample, _asr.Received!.Bytes);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.SpeechSampleSha256, _asr.Received.Sha256);
         Assert.Equal(0, _wire.Calls);
     }
 
@@ -956,7 +956,7 @@ public sealed class AiConnectionTestTests : IDisposable
     {
         public AiAsrPresetDto Descriptor { get; } = new("test-asr", "1", "测试ASR",
             "https://fixture.invalid/v1/", "chat/completions", "test-asr-model",
-            ["test-asr-model"], ["mp3"], ["en"], 4 * 1024 * 1024, false);
+            ["test-asr-model"], ["ogg"], ["en"], 4 * 1024 * 1024, false);
         public AiAsrInput? Received { get; private set; }
         public string Text { get; set; } = "Connection test.";
 
