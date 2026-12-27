@@ -968,12 +968,13 @@ public sealed class AiConnectionTestTests : IDisposable
         public string AuditRequest(byte[] sdkBody, AiModelConnection connection, AiAsrInput audio,
             Guid audioId, string language, AiAsrPromptSnapshot? prompt = null) => "{}";
 
-        public Task<AiAsrProviderResult> TranscribeAsync(AiModelConnection connection, AiAsrInput audio,
+        public async Task<AiAsrProviderResult> TranscribeAsync(AiModelConnection connection, AiAsrInput audio,
             string language, CancellationToken ct, AiAsrPromptSnapshot? prompt = null)
         {
+            if (AiTextWireCapture.Current is { } wire) await wire.AttemptAsync();
             Received = audio;
-            return Task.FromResult(new AiAsrProviderResult(Text, "stop", 10, 2, 12, "{}",
-                !string.IsNullOrWhiteSpace(Text), 1.3));
+            return new AiAsrProviderResult(Text, "stop", 10, 2, 12, "{}",
+                !string.IsNullOrWhiteSpace(Text), 1.3);
         }
     }
 

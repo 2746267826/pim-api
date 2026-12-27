@@ -228,10 +228,10 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, mismatchResult.StatusCode);
         Assert.NotNull(mismatchResult.Result);
         Assert.Equal(AiConnectionTestStatus.Failed, mismatchResult.Result!.Status);
-        Assert.Equal("asr_probe_mismatch", mismatchResult.Result.ErrorCode);
-        Assert.Equal("asr-speech-adaptive", mismatchResult.Result.Probe);
         Assert.True(mismatchResult.Result.ProviderAttempted);
         Assert.Equal(1, host.Provider.Calls("asr-mismatch"));
+        Assert.Equal("asr_probe_mismatch", mismatchResult.Result.ErrorCode);
+        Assert.Equal("asr-speech-adaptive", mismatchResult.Result.Probe);
         Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
         var mismatchLog = await ReadDataAsync<AiRequestLogDetailDto>(
             await admin.GetAsync($"/api/v1/ai/requests/{mismatchResult.Result!.LogId}"));
@@ -358,6 +358,8 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         var transcriptionResult = await PostTestAsync(admin, transcription.Id, Guid.NewGuid(),
             transcription.Revision, AiModelCapability.Transcription);
         Assert.Equal(AiConnectionTestStatus.Failed, transcriptionResult.Result!.Status);
+        Assert.True(transcriptionResult.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("asr-truncated"));
         Assert.Equal("incomplete_response", transcriptionResult.Result.ErrorCode);
 
         var audioUnderstanding = await CreateModelAsync(admin, host.Provider,

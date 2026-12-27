@@ -46,20 +46,35 @@ internal static class AiResponseContentAudit
 
         void AddUrlForms(string value, string replacement)
         {
-            var escapedSlashes = replacement.Replace("/", "\\/", StringComparison.Ordinal);
             Add(value, replacement);
             Add(JsonEncodedText.Encode(value).ToString(), replacement);
-            Add(value.Replace("/", "\\/", StringComparison.Ordinal), escapedSlashes);
-            Add(value.Replace("&", "\\u0026", StringComparison.Ordinal), replacement);
-            Add(value.Replace("=", "\\u003d", StringComparison.Ordinal), replacement);
-            Add(value.Replace("/", "\\/", StringComparison.Ordinal)
-                .Replace("&", "\\u0026", StringComparison.Ordinal)
-                .Replace("=", "\\u003d", StringComparison.Ordinal), escapedSlashes);
+            for (var slashEscapes = 0; slashEscapes <= 2; slashEscapes++)
+            {
+                var slashEscapedValue = EscapeJsonDelimiter(value, '/', "/", slashEscapes);
+                var slashEscapedReplacement = EscapeJsonDelimiter(replacement, '/', "/", slashEscapes);
+                for (var ampersandEscapes = 0; ampersandEscapes <= 2; ampersandEscapes++)
+                {
+                    var ampersandEscapedValue = EscapeJsonDelimiter(
+                        slashEscapedValue, '&', "u0026", ampersandEscapes);
+                    for (var equalsEscapes = 0; equalsEscapes <= 2; equalsEscapes++)
+                    {
+                        var fullyEscapedValue = EscapeJsonDelimiter(
+                            ampersandEscapedValue, '=', "u003d", equalsEscapes);
+                        Add(fullyEscapedValue, slashEscapedReplacement);
+                    }
+                }
+            }
             var encodedValue = Uri.EscapeDataString(value);
             var encodedReplacement = Uri.EscapeDataString(replacement);
             Add(encodedValue, encodedReplacement);
             Add(encodedValue.ToLowerInvariant(), encodedReplacement.ToLowerInvariant());
         }
+
+        static string EscapeJsonDelimiter(string value, char delimiter, string escapedValue, int backslashCount) =>
+            backslashCount == 0
+                ? value
+                : value.Replace(delimiter.ToString(), new string('\\', backslashCount) + escapedValue,
+                    StringComparison.Ordinal);
 
         AddUrlForms(remoteAudioUrl, safeUrl);
         Uri? decodedUri = null;

@@ -411,7 +411,7 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             }
         }
         catch (Exception error) when (error is OperationCanceledException or IOException or UnauthorizedAccessException ||
-                                      capture?.ResponseStorageFailed == true)
+                                      error is InvalidDataException || capture?.ResponseStorageFailed == true)
         {
             if (error is InvalidDataException) capture?.TooLarge();
             if (file is null || capture?.ResponseStorageFailed == true)

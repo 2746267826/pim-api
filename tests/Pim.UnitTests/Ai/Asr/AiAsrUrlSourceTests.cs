@@ -371,7 +371,7 @@ public sealed class AiAsrUrlSourceTests
         {
             choices = new[]
             {
-                new { message = new { content = "safe transcript" }, finish_reason = sourceUrl }
+                new { message = new { content = "safe transcript" }, finish_reason = "stop" }
             },
             usage = new { prompt_tokens_details = new { audio_tokens = 3 } },
             padding = new string('x', AiTextResponseLimitHandler.MaxBytes)
