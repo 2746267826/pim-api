@@ -484,8 +484,17 @@ public sealed class NoteTaskSuggestionTests
             .AsNoTracking().SingleAsync()).Id);
         Assert.Equal(unrelated.ExtractionId, (await harness.AdminDb.Set<NoteTaskSuggestionExtractionEntity>()
             .AsNoTracking().SingleAsync()).Id);
-        Assert.Equal(unrelated.ExtractionId, (await harness.AdminDb.AiRequestLogs.AsNoTracking()
-            .SingleAsync()).ClientRequestId);
+        var retainedLogs = await harness.AdminDb.AiRequestLogs.AsNoTracking().ToListAsync();
+        Assert.Equal(2, retainedLogs.Count);
+        var unrelatedLog = retainedLogs.Single(log => log.ClientRequestId == unrelated.ExtractionId);
+        var purgedLog = retainedLogs.Single(log => log.ClientRequestId == extraction.Id);
+        Assert.False(AiRequestContentPurger.IsPurged(unrelatedLog.MetadataJson));
+        Assert.True(AiRequestContentPurger.IsPurged(purgedLog.MetadataJson));
+        Assert.Equal("[]", purgedLog.RequestMessagesJson);
+        Assert.Equal("{}", purgedLog.RequestPayloadJson);
+        Assert.Equal("{}", purgedLog.ResponseRawJson);
+        Assert.Null(purgedLog.ResponseText);
+        Assert.Null(purgedLog.ParsedOutputJson);
     }
 
     [SkippableFact]
