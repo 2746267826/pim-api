@@ -386,21 +386,33 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
       }
       const preservedPreview = input.preservedFiles?.find((file) =>
         file.kind === 'InkPreview' && file.path === path && file.blockId === block.id)
-      if (!preservedPreview) throw new Error('异常手写卡片缺少可保全的原始预览材料')
-      noteBlocks.push({ ...(block.source ?? {}), id: block.id, kind: 'ink', ink: block.ink })
+      const previewUnavailable = !preservedPreview
+      const preservePreviewStatus = previewUnavailable || block.source?.previewUnavailable === true
+      noteBlocks.push({
+        ...(block.source ?? {}),
+        id: block.id,
+        kind: 'ink',
+        ink: block.ink,
+        ...(preservePreviewStatus ? { previewUnavailable } : {}),
+      })
       rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJson ?? JSON.stringify(block.source ?? {}), {
         id: JSON.stringify(block.id), kind: '"ink"', ink: block.rawInkJson,
+        ...(preservePreviewStatus ? { previewUnavailable: JSON.stringify(previewUnavailable) } : {}),
       }))
-      rendered.push(`![手写卡片](${path})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`)
-      files.push({
-        path,
-        kind: 'InkPreview',
-        bytes: block.bytes,
-        sha256: preservedPreview.sha256,
-        sizeBytes: preservedPreview.sizeBytes,
-        blockId: block.id,
-        preserved: true,
-      })
+      rendered.push(previewUnavailable
+        ? '手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）'
+        : '![手写卡片](' + path + ')\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->')
+      if (preservedPreview) {
+        files.push({
+          path,
+          kind: 'InkPreview',
+          bytes: block.bytes,
+          sha256: preservedPreview.sha256,
+          sizeBytes: preservedPreview.sizeBytes,
+          blockId: block.id,
+          preserved: true,
+        })
+      }
       continue
     }
     const normalizedInk = parseInkDocument(block.ink, (index) => deriveStrokeId(block.id, index))
@@ -433,8 +445,19 @@ export async function buildMaterialBundle(input: BuildMaterialInput): Promise<Ma
     if (previousPreviewHash && previousPreviewHash !== hash) {
       supersededPaths.add(`assets/${block.id}-${previousPreviewHash}.png`)
     }
-    noteBlocks.push({ ...(block.source ?? {}), id: block.id, kind: 'ink', ink: normalizedInk })
-    rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJson ?? JSON.stringify(block.source ?? {}), { id: JSON.stringify(block.id), kind: '"ink"', ink: inkJson }))
+    noteBlocks.push({
+      ...(block.source ?? {}),
+      id: block.id,
+      kind: 'ink',
+      ink: normalizedInk,
+      ...(block.source?.previewUnavailable === true ? { previewUnavailable: false } : {}),
+    })
+    rawNoteBlocks.push(replaceJsonObjectProperties(sourceBlockJson ?? JSON.stringify(block.source ?? {}), {
+      id: JSON.stringify(block.id),
+      kind: '"ink"',
+      ink: inkJson,
+      ...(block.source?.previewUnavailable === true ? { previewUnavailable: 'false' } : {}),
+    }))
     rendered.push(`![手写卡片](${path})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`)
     files.push({
       path,

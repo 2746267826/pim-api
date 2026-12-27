@@ -66,6 +66,38 @@ public sealed class NoteMaterialManifestValidatorTests
     }
 
     [Fact]
+    public void AcceptsValidInkWhenItsPreviewIsExplicitlyUnavailable()
+    {
+        var request = BuildRequest(new
+        {
+            width = 320.0,
+            height = 240.0,
+            strokes = new[] { new { points = new[] { new { x = 12.0, y = 18.0 } } } },
+        }, previewUnavailable: true, includePreview: false);
+
+        var files = NoteMaterialManifestValidator.Validate(request, Options);
+
+        Assert.Equal(2, files.Count);
+        Assert.DoesNotContain(files, file => file.Kind == "InkPreview");
+    }
+
+    [Fact]
+    public void RejectsInkWithoutItsPreviewUnlessRecoveryIsExplicitlyPending()
+    {
+        var request = BuildRequest(new
+        {
+            width = 320.0,
+            height = 240.0,
+            strokes = new[] { new { points = new[] { new { x = 12.0, y = 18.0 } } } },
+        }, includePreview: false);
+
+        var error = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+    }
+
+    [Fact]
     public void AcceptsAudioBlockAndKeepsTheRecordingFilesInTheFixedMaterial()
     {
         var recordingId = Guid.NewGuid();
@@ -539,12 +571,22 @@ public sealed class NoteMaterialManifestValidatorTests
     private static long SegmentSamples(IReadOnlyList<NoteUploadedMaterial> files) =>
         files.Where(file => file.Kind == "AudioChunk").Sum(file => file.Samples!.Value);
 
-    private static BeginNoteMaterialUploadRequest BuildRequest(object ink)
+    private static BeginNoteMaterialUploadRequest BuildRequest(
+        object ink,
+        bool previewUnavailable = false,
+        bool includePreview = true)
     {
         var versionId = Guid.NewGuid();
         var noteId = Guid.NewGuid();
         var blockId = Guid.NewGuid();
         var inkJson = JsonSerializer.Serialize(ink, Json);
+        var inkBlock = new System.Collections.Generic.Dictionary<string, object>
+        {
+            ["id"] = blockId.ToString("D"),
+            ["kind"] = "ink",
+            ["ink"] = ink,
+        };
+        if (previewUnavailable) inkBlock["previewUnavailable"] = true;
         var noteJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
@@ -552,16 +594,15 @@ public sealed class NoteMaterialManifestValidatorTests
             title = "validator",
             revision = 1,
             createdAtMillis = 1,
-            blocks = new object[]
-            {
-                new { id = blockId.ToString("D"), kind = "ink", ink },
-            },
+            blocks = new[] { inkBlock },
         }, Json);
         var inputJson = $"{{\"schemaVersion\":1,\"id\":\"{versionId:D}\",\"createdAtMillis\":1,\"note\":{noteJson},\"recordings\":[]}}";
         var inkPath = $"assets/{blockId:D}-{NoteMaterialManifestValidator.Hash(inkJson)}.png";
-        var markdown = $"![手写卡片]({inkPath})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->";
+        var markdown = previewUnavailable
+            ? "手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）"
+            : string.Join('\n', $"![手写卡片]({inkPath})", "<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
         var previewBytes = new byte[] { 0x89, 0x50, 0x4e, 0x47 };
-        var files = new object[]
+        var files = new System.Collections.Generic.List<object>
         {
             new
             {
@@ -577,15 +618,18 @@ public sealed class NoteMaterialManifestValidatorTests
                 sha256 = NoteMaterialManifestValidator.Hash(markdown),
                 sizeBytes = Encoding.UTF8.GetByteCount(markdown),
             },
-            new
+        };
+        if (includePreview)
+        {
+            files.Add(new
             {
                 path = inkPath,
                 kind = "InkPreview",
                 sha256 = new string('a', 64),
                 sizeBytes = previewBytes.Length,
                 blockId = blockId.ToString("D"),
-            },
-        };
+            });
+        }
         var manifestJson = JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
