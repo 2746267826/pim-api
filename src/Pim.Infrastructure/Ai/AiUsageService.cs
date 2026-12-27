@@ -898,6 +898,7 @@ public sealed class AiUsageService(PimDbContext db) : IAiUsageService
         public int NotSubmittedCount { get; private set; }
         public int SubmissionUnknownCount { get; private set; }
         public int RunningCount { get; private set; }
+        public int UnknownTokenUsageCount { get; private set; }
         public int UnknownPromptTokenUsageCount { get; private set; }
         public int UnknownCompletionTokenUsageCount { get; private set; }
         public int UnknownTotalTokenUsageCount { get; private set; }
