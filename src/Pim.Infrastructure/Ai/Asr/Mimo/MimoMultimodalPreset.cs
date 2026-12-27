@@ -121,7 +121,7 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
             var requestOptions = new RequestOptions { CancellationToken = timeout.Token };
             var response = await client.CompleteChatAsync(content, requestOptions);
             var rawBytes = response.GetRawResponse().Content.ToMemory();
-            wire?.Response(rawBytes.Span, complete: true);
+            wire?.Response(rawBytes.ToArray(), complete: true);
             var raw = Encoding.UTF8.GetString(rawBytes.Span);
             return MimoMultimodalResponseParser.Parse(raw, audio, connection.Model);
         }
