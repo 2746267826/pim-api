@@ -740,7 +740,9 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             var sentLog = await requestCheck.AiRequestLogs.AsNoTracking().SingleAsync();
             Assert.Contains("messages", sentLog.RequestPayloadJson, StringComparison.Ordinal);
             Assert.DoesNotContain("recordFormat", sentLog.RequestPayloadJson, StringComparison.Ordinal);
-            Assert.Contains(preset.LastPromptText!, sentLog.RequestMessagesJson, StringComparison.Ordinal);
+            using var messages = JsonDocument.Parse(sentLog.RequestMessagesJson);
+            Assert.Equal(preset.LastPromptText, messages.RootElement[0].GetProperty("content")[1]
+                .GetProperty("text").GetString());
             using var metadata = JsonDocument.Parse(sentLog.MetadataJson);
             Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
             Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());

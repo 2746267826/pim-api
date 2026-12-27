@@ -870,7 +870,7 @@ public sealed class AiConnectionTestTests : IDisposable
                     : status == HttpStatusCode.OK && isPoll
                         ? """{"id":"batch-synthetic","status":"validating"}"""
                     : status == HttpStatusCode.OK && isDownload && owner.CompleteOnPoll
-                        ? """{"custom_id":"connection-test","response":{"status_code":200,"body":{"choices":[{"message":{"content":"Connection test."},"finish_reason":"stop"}]}}}"""
+                        ? """{"custom_id":"connection-test","response":{"status_code":200,"body":{"choices":[{"message":{"content":"Connection test."},"finish_reason":"stop"}],"usage":{"prompt_tokens_details":{"audio_tokens":1}}}}}"""
                         : """{"error":{"message":"synthetic failure"}}""";
                 return Task.FromResult(new HttpResponseMessage(status)
                 {

@@ -549,7 +549,8 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
         Assert.Equal(0, log.InputChars);
         Assert.Equal(0, log.OutputChars);
         Assert.Equal(string.Empty, log.OutputHash);
-        Assert.Contains("\"contentPurged\":true", log.MetadataJson);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.True(metadata.RootElement.GetProperty("contentPurged").GetBoolean());
         Assert.DoesNotContain("private prompt", log.MetadataJson, StringComparison.Ordinal);
         Assert.DoesNotContain("private reply", log.MetadataJson, StringComparison.Ordinal);
     }
