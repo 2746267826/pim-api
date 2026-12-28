@@ -2078,13 +2078,9 @@ public sealed class NoteTaskSuggestionTests
     }
 
     [Theory]
-    [InlineData("""{"suggestions":[{"kind":"Event","title":"缺排他结束日期","priority":5,
-        "allDay":true,"allDayStartDate":"2026-12-28"}]}""")]
-    [InlineData("""{"suggestions":[{"kind":"Event","title":"提醒关闭却有分钟","priority":5,
-        "isReminderOn":false,"reminderMinutesBeforeStart":30}]}""")]
-    [InlineData("""{"suggestions":[{"kind":"Task","title":"任务带全天","priority":5,
-        "allDay":true,"allDayStartDate":"2026-12-28",
-        "allDayEndDateExclusive":"2026-12-29"}]}""")]
+    [InlineData("""{"suggestions":[{"kind":"Event","title":"缺排他结束日期","priority":5,"allDay":true,"allDayStartDate":"2026-12-28"}]}""")]
+    [InlineData("""{"suggestions":[{"kind":"Event","title":"提醒关闭却有分钟","priority":5,"isReminderOn":false,"reminderMinutesBeforeStart":30}]}""")]
+    [InlineData("""{"suggestions":[{"kind":"Task","title":"任务带全天","priority":5,"allDay":true,"allDayStartDate":"2026-12-28","allDayEndDateExclusive":"2026-12-29"}]}""")]
     public void PromptParserRejectsInvalidAllDayAndReminderFields(string json)
     {
         Assert.Throws<InvalidDataException>(() => NoteTaskSuggestionPrompt.Parse(json));
