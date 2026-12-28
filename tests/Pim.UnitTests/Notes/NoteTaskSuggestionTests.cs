@@ -1589,6 +1589,46 @@ public sealed class NoteTaskSuggestionTests
     }
 
     [SkippableFact]
+    public async Task DeletedLinkedTargetsAreNotInheritedAsConfirmedAcrossVersions()
+    {
+        await using var harness = await Harness.CreateAsync(
+            "test_note_task_suggestion_deleted_target_not_inherited");
+
+        var firstTask = await harness.ExtractSuggestionAsync(
+            "先写测试", "明天先补测试。");
+        var confirmedTask = await harness.Service.ConfirmAsync(
+            firstTask.Id, new(Guid.NewGuid(), firstTask.Revision), default);
+        await harness.DeleteTaskAsync(confirmedTask.TaskId!.Value);
+
+        harness.AdvanceSourceVersion();
+        var taskAfterDeletion = await harness.ExtractSuggestionAsync(
+            "先写测试", "明天先补测试。");
+        Assert.Equal(NoteTaskSuggestionStatusDto.Draft, taskAfterDeletion.Status);
+        Assert.Contains(taskAfterDeletion.PossibleDuplicates!, duplicate =>
+            duplicate.TargetId == confirmedTask.TaskId &&
+            duplicate.LinkedObject.State == NoteTaskSuggestionObjectStateDto.Deleted);
+
+        harness.Source.SourceReferenceCorpus = "周五下午召开评审会。";
+        var start = DateTimeOffset.Parse("2026-11-06T07:00:00Z");
+        var end = DateTimeOffset.Parse("2026-11-06T08:00:00Z");
+        var firstEvent = await harness.ExtractSuggestionAsync(
+            "召开评审会", "周五下午召开评审会。", kind: NoteTaskSuggestionKindDto.Event,
+            start: start, end: end, timeZoneId: "UTC");
+        var confirmedEvent = await harness.Service.ConfirmAsync(
+            firstEvent.Id, new(Guid.NewGuid(), firstEvent.Revision), default);
+        await harness.DeleteEventAsync(confirmedEvent.EventId!.Value);
+
+        harness.AdvanceSourceVersion();
+        var eventAfterDeletion = await harness.ExtractSuggestionAsync(
+            "召开评审会", "周五下午召开评审会。", kind: NoteTaskSuggestionKindDto.Event,
+            start: start, end: end, timeZoneId: "UTC");
+        Assert.Equal(NoteTaskSuggestionStatusDto.Draft, eventAfterDeletion.Status);
+        Assert.Contains(eventAfterDeletion.PossibleDuplicates!, duplicate =>
+            duplicate.TargetId == confirmedEvent.EventId &&
+            duplicate.LinkedObject.State == NoteTaskSuggestionObjectStateDto.Deleted);
+    }
+
+    [SkippableFact]
     public async Task ConfirmCreatesExistingTaskAndReplaysSameRequestIdempotently()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm");

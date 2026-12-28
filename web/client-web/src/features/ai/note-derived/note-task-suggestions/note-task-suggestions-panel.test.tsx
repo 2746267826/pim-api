@@ -317,6 +317,7 @@ describe('NoteTaskSuggestionsPanel', () => {
   it('reuses the persisted structured-import UUID after a lost response', async () => {
     api.importDerivedRecommendations.mockRejectedValueOnce(new Error('response lost'))
     page()
+    expect(await screen.findByText('本版本已保存 1 条结构化推荐。')).toBeTruthy()
     await userEvent.click(await screen.findByRole('button', { name: '导入此版本的结构化建议' }))
 
     expect(await screen.findByText(/已冻结请求标识/)).toBeTruthy()
@@ -682,16 +683,16 @@ describe('NoteTaskSuggestionsPanel', () => {
       requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     }))
     expect(await screen.findByText(/已在目标日历加入日程/)).toBeTruthy()
-    expect(screen.queryByText(/创建任务/)).toBeNull()
+    expect(screen.queryByRole('button', { name: '确认加入任务' })).toBeNull()
   })
 
   it('disables structured import when the fixed version has no saved recommendations', async () => {
     derived.version.mockResolvedValue({ ...version, recommendations: null })
     page()
 
+    expect(await screen.findByText(/当前版本没有保存结构化推荐/)).toBeTruthy()
     const importButton = await screen.findByRole('button', { name: '导入此版本的结构化建议' })
     expect((importButton as HTMLButtonElement).disabled).toBe(true)
-    expect(screen.getByText(/当前版本没有保存结构化推荐/)).toBeTruthy()
     expect(api.startExtraction).not.toHaveBeenCalled()
   })
 
@@ -742,7 +743,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     })
     page()
 
-    expect(await screen.findByText('来源短句：明天给客户发送报价单。')).toBeTruthy()
+    expect(screen.getAllByText('来源短句：明天给客户发送报价单。')).toHaveLength(2)
     expect(screen.getByText('行动引用：发送报价单')).toBeTruthy()
     expect(screen.getByText('来源与行动引用唯一核验，可跨版本关联')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '核对可能重复' }))
@@ -932,6 +933,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     expect(api.recreate).toHaveBeenCalledWith(suggestionId, {
       requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
       expectedRevision: suggestionRevision,
+      expectedPreviousTargetId: deletedTargetId,
     })
     expect(await screen.findByText(/已重新添加任务/)).toBeTruthy()
   })

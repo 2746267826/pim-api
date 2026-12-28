@@ -413,8 +413,8 @@ internal sealed class NoteTaskSuggestionService(
 
         return items.Select(item =>
         {
-            var currentLink = CurrentLinkFor(item);
-            var linkedObject = LinkedObjectFor(item, currentLink, tasksById, eventsById);
+            var itemCurrentLink = CurrentLinkFor(item);
+            var linkedObject = LinkedObjectFor(item, itemCurrentLink, tasksById, eventsById);
 
             var historySuggestionIdsForItem = item.StableItemKey is { } stableKey &&
                 stableSuggestionIdsByKey.TryGetValue((item.NoteId, stableKey), out var relatedIds)
@@ -426,7 +426,7 @@ internal sealed class NoteTaskSuggestionService(
                 .OrderBy(link => link.LinkedAt)
                 .ThenBy(link => link.TargetId)
                 .ToArray();
-            var currentLink = historyLinks.Where(link => link.IsCurrent)
+            var currentHistoryLink = historyLinks.Where(link => link.IsCurrent)
                 .OrderByDescending(link => link.LinkedAt)
                 .ThenByDescending(link => link.Id)
                 .FirstOrDefault();
@@ -434,13 +434,13 @@ internal sealed class NoteTaskSuggestionService(
                 link.TargetId,
                 Enum.Parse<NoteTaskSuggestionKindDto>(link.Kind),
                 link.Resolution,
-                currentLink?.Id == link.Id,
+                currentHistoryLink?.Id == link.Id,
                 link.LinkedAt,
                 link.ReplacedAt))
                 .ToArray();
             var possibleDuplicates = PossibleDuplicatesFor(
                 item, potentialDuplicateRows, CurrentLinkFor, tasksById, eventsById);
-            return Map(item, linkedObject, history, possibleDuplicates, currentLink);
+            return Map(item, linkedObject, history, possibleDuplicates, currentHistoryLink);
         }).ToArray();
     }
 

@@ -448,7 +448,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             return [];
 
         return (await db.Set<TaskEntity>().IgnoreQueryFilters().AsNoTracking()
-            .Where(x => x.UserId == owner && ids.Contains(x.Id))
+            .Where(x => x.UserId == owner && x.DeletedAt == null && ids.Contains(x.Id))
             .Select(x => x.Id)
             .ToListAsync(ct)).ToHashSet();
     }
@@ -543,7 +543,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             return [];
 
         return (await db.Set<EventEntity>().IgnoreQueryFilters().AsNoTracking()
-            .Where(x => ids.Contains(x.Id) && x.Calendar.UserId == owner)
+            .Where(x => x.DeletedAt == null && ids.Contains(x.Id) && x.Calendar.UserId == owner)
             .Select(x => x.Id)
             .ToListAsync(ct)).ToHashSet();
     }
