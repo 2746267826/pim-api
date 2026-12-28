@@ -1,6 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
 import { apiGet } from './client'
-import type { ApiVersionInfo, SystemStatusSummary } from './types'
+import type { components as SystemComponents } from './generated/system'
+import type { SystemStatusSummary } from './types'
+
+type ApiVersionInfo = SystemComponents['schemas']['ApiVersionResponse']
 
 /**
  * 应用显示版本（页脚 / 关于里的 "v1.0.0"）。

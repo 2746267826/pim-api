@@ -91,8 +91,6 @@ const VERSION_IDENTITY_FIELDS = [
   'latestVersion',
   'windowsVersion',
   'androidVersion',
-  'shellWindowsVersion',
-  'shellAndroidVersion',
   'webVersion',
   'webSha',
   'webBuiltAt',
@@ -823,6 +821,13 @@ function versionIdentity(payload) {
     payload && typeof payload === 'object' && !Array.isArray(payload),
     '版本响应必须是 JSON 对象',
   )
+  for (const field of ['shellWindowsVersion', 'shellAndroidVersion']) {
+    assert.equal(
+      Object.hasOwn(payload, field),
+      false,
+      `版本响应不得包含已退役字段 ${field}`,
+    )
+  }
   return normalizedIdentity(payload)
 }
 
@@ -2313,8 +2318,6 @@ function fakeVersionIdentity(overrides = {}) {
     latestVersion: '26.12.13.1',
     windowsVersion: null,
     androidVersion: null,
-    shellWindowsVersion: null,
-    shellAndroidVersion: null,
     webVersion: '26.12.13',
     webSha: 'abcdef1234567890',
     webBuiltAt: '2026-12-13T00:00:00Z',
@@ -2808,6 +2811,17 @@ async function runSyntheticPreflightSelfTest() {
   }
   const healthyModel = async () => fakeModelUpstream()
   const healthyProbe = async (_fetchImpl, url) => fakeHealth(url)
+
+  await test('retired-version-fields-rejected', () => {
+    const identity = fakeVersionIdentity()
+    assert.deepEqual(versionIdentity(identity), identity)
+    for (const field of ['shellWindowsVersion', 'shellAndroidVersion']) {
+      assert.throws(
+        () => versionIdentity({ ...identity, [field]: null }),
+        /版本响应不得包含已退役字段/,
+      )
+    }
+  })
 
   await test('seed-only-required', async () => {
     const credentials = createCredentialSpy()
