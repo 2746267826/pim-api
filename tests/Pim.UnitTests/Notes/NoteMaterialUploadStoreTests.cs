@@ -1581,7 +1581,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Contains($"<!-- audio-block:{audio.GetProperty("id").GetString()}:{recordingId:D} -->",
             Encoding.UTF8.GetString(markdown.ToArray()));
 
-        foreach (var source in current.Upload.Files.Where(file =>
+        var currentVersion = await store.GetAsync(_user, current.Request.VersionId);
+        foreach (var source in currentVersion.Upload.Files.Where(file =>
                      file.Kind is "RecordingManifest" or "AudioChunk"))
         {
             var target = merged.Upload.Files.Single(file => file.Path == source.Path);
@@ -1678,7 +1679,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Contains($"<!-- audio-block:{audio.GetProperty("id").GetString()}:{recordingId:D} -->",
             Encoding.UTF8.GetString(markdown.ToArray()));
 
-        foreach (var source in candidate.Upload.Files.Where(file =>
+        var candidateVersion = await store.GetAsync(_user, candidate.Request.VersionId);
+        foreach (var source in candidateVersion.Upload.Files.Where(file =>
                      file.Kind is "RecordingManifest" or "AudioChunk"))
         {
             var target = merged.Upload.Files.Single(file => file.Path == source.Path);

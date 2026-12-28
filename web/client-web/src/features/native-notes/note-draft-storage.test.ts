@@ -9,6 +9,7 @@ import {
   listNoteDrafts,
   loadNoteDraft,
   noteDraftStorageKey,
+  preserveAndClearNoteDraft,
   restoreStoredBlocks,
   saveNoteDraft,
   type StoredNoteDraft,
@@ -430,16 +431,29 @@ describe('原生笔记本机草稿存储', () => {
     expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now)).toEqual([])
   })
 
-  it('不读取浏览器持久存储中遗留的草稿内容', () => {
+  it('损坏草稿在显式保全清理前不会被新内容覆盖', () => {
     const key = noteDraftStorageKey(scope)!
-    localStorage.setItem(key, '{not-json')
+    const corrupt = '{not-json'
+    localStorage.setItem(key, corrupt)
     const loaded = loadNoteDraft(scope, now)
-    expect(loaded.status).toBe('none')
+    expect(loaded).toMatchObject({ status: 'corrupt', raw: corrupt, error: { code: 'corrupt' } })
 
     const save = saveNoteDraft(scope, snapshot('新内容'), undefined, now)
-    expect(save.ok).toBe(true)
+    expect(save.ok).toBe(false)
+    if (save.ok) return
+    expect(save.error.code).toBe('corrupt')
+    expect(save.error.recoveryKey).toBeDefined()
+    const recoveryKey = save.error.recoveryKey!
+    expect(localStorage.getItem(key)).toBe(corrupt)
+    expect(localStorage.getItem(recoveryKey)).toBe(corrupt)
+
+    expect(preserveAndClearNoteDraft(scope, now)).toMatchObject({ ok: true })
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(localStorage.getItem(recoveryKey)).toBe(corrupt)
+
+    const replacement = saveNoteDraft(scope, snapshot('新内容'), undefined, now)
+    expect(replacement).toMatchObject({ ok: true, draft: { title: '新内容' } })
     expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '新内容' } })
-    expect(localStorage.getItem(key)).toBe('{not-json')
   })
 
   it('超出存储预算时省略新附件但保留正文，并记录未持久附件数', () => {

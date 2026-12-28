@@ -3462,7 +3462,7 @@ describe('NativeNotesPage', () => {
     nativeApi.version.mockRejectedValueOnce(new ApiError('合成材料刷新失败', 50302, 503))
     await userEvent.click(screen.getByRole('button', { name: '刷新版本历史' }))
 
-    expect(await screen.findByText('笔记刷新失败，当前页面内容已保留')).toBeTruthy()
+    expect(await screen.findByText('当前版本读取失败')).toBeTruthy()
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('刷新失败仍在编辑器')
     expect(loadNoteDraft({
       ownerId: authState.userId,
@@ -3625,13 +3625,14 @@ describe('NativeNotesPage', () => {
 
     await waitFor(() => expect((screen.getByLabelText('笔记标题') as HTMLInputElement).disabled).toBe(false))
     const refreshedTitle = screen.getByLabelText('笔记标题') as HTMLInputElement
+    await userEvent.clear(refreshedTitle)
     await userEvent.type(refreshedTitle, '再次编辑')
     const nextUnload = new Event('beforeunload', { cancelable: true })
     window.dispatchEvent(nextUnload)
     expect(nextUnload.defaultPrevented).toBe(true)
     expect(loadNoteDraft(scope)).toMatchObject({
       status: 'ok',
-      draft: { title: '保存成功后清理本机草稿再次编辑' },
+      draft: { title: '再次编辑' },
     })
   })
 
