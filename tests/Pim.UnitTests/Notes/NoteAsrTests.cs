@@ -2141,7 +2141,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
             $"{Route}/{task.TaskId}/segments/0/transcript",
             new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, task.Revision, "second edit", sessionId)));
 
-        var historyPath = $"{Route}/{task.TaskId}/transcript-history";
+        var historyPath = $"/api/v1/native-notes/{fixture.Request.NoteId}/edit-history";
         var history = await Data<NoteAsrTranscriptHistoryDto>(await _client.GetAsync(historyPath));
         Assert.True(history.CanUndo);
         Assert.False(history.CanRedo);
