@@ -947,8 +947,9 @@ describe('native note material model', () => {
     expect(saved.files.find((file) => file.kind === 'InkPreview')?.bytes).toEqual(rebuiltPreview)
   })
 
-  it('keeps valid ink editable and preserves the remote preview when rebuilding fails', async () => {
+  it('keeps valid ink editable and marks a failed preview rebuild unavailable', async () => {
     const preview = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1])
+    const inkDocument = { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 10 }] }] }
     const bundle = await buildMaterialBundle({
       versionId,
       noteId,
@@ -960,7 +961,7 @@ describe('native note material model', () => {
       blocks: [{
         id: assetId,
         kind: 'ink',
-        ink: { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 10 }] }] },
+        ink: inkDocument,
         bytes: preview,
       }],
     })
@@ -993,11 +994,21 @@ describe('native note material model', () => {
       preserveSourceFiles: false,
       sourceInputJson: material.inputJson,
     })
-    expect(saved.files.find((file) => file.kind === 'InkPreview')).toMatchObject({
-      sha256: parsed.manifestFiles.find((file) => file.kind === 'InkPreview')?.sha256,
-      sizeBytes: preview.length,
-      preserved: true,
+    const savedInput = JSON.parse(saved.inputJson) as { note: { blocks: Array<Record<string, unknown>> } }
+    expect(savedInput.note.blocks[0]).toMatchObject({
+      kind: 'ink',
+      ink: expect.objectContaining({
+        width: 320,
+        height: 240,
+        strokes: [expect.objectContaining({
+          points: [expect.objectContaining({ x: 10, y: 10 })],
+        })],
+      }),
+      previewUnavailable: true,
     })
+    expect(saved.files.filter((file) => file.kind === 'InkPreview')).toHaveLength(0)
+    expect(new TextDecoder().decode(saved.files.find((file) => file.kind === 'Markdown')!.bytes))
+      .toContain('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）')
   })
 
   it('saves other edits while marking a missing ink preview unavailable', async () => {

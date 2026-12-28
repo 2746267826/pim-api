@@ -19,7 +19,7 @@ import type {
 import { searchKeys } from './queries'
 import { GlobalSearchPage } from './pages/global-search-page'
 import { cacheNoteContent } from './local-note-search'
-import { clearPageNoteDrafts, saveNoteDraft } from '@/features/native-notes/note-draft-storage'
+import { saveNoteDraft } from '@/features/native-notes/note-draft-storage'
 
 const searchApiMock = vi.hoisted(() => ({
   query: vi.fn(),
@@ -124,7 +124,6 @@ function deferred<T>(): {
 
 beforeEach(() => {
   vi.resetAllMocks()
-  clearPageNoteDrafts()
   localStorage.clear()
   setApiBase('https://192.0.2.10:5858')
 })

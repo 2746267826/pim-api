@@ -1,4 +1,4 @@
-import { STORAGE_KEYS } from '@/lib/storage'
+import { STORAGE_KEYS, getString, remove, setString, storageKeys } from '@/lib/storage'
 import type { MaterialDraftBlock, PhotoPlacement, SupportedPhotoMime } from './material-model'
 
 export interface NoteDraftScope {
@@ -156,7 +156,6 @@ export const NOTE_DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1_000
 export const NOTE_DRAFT_MAX_CHARACTERS = 4_000_000
 const RECOVERY_SEGMENT = 'recovery'
 const discardedDraftEpochs = new Map<string, number>()
-const pageDrafts = new Map<string, string>()
 
 function nonEmpty(value: string): boolean {
   return value.trim().length > 0
@@ -206,27 +205,29 @@ function nowIso(now: Date): string {
 }
 
 function safeSet(key: string, value: string): boolean {
-  pageDrafts.set(key, value)
-  return true
+  try {
+    setString(key, value)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function safeGet(key: string): string | null {
-  return pageDrafts.get(key) ?? null
+  try {
+    return getString(key)
+  } catch {
+    return null
+  }
 }
 
 function safeRemove(key: string): boolean {
-  pageDrafts.delete(key)
-  return true
-}
-
-/** Clear volatile editor drafts when the page session ends or its owner signs out. */
-export function clearPageNoteDrafts(): void {
-  pageDrafts.clear()
-}
-
-export function clearPageNoteDraft(scope: NoteDraftScope): void {
-  const key = noteDraftStorageKey(scope)
-  if (key) pageDrafts.delete(key)
+  try {
+    remove(key)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -357,7 +358,7 @@ function corruptResult(raw: string, key: string): Exclude<NoteDraftLoadResult, {
     raw,
     error: {
       code: 'corrupt',
-      message: '页面暂存数据损坏，原始内容已保留且不会被自动覆盖。',
+      message: '本机草稿数据损坏，原始内容已保留且不会被自动覆盖。',
       recoveryKey: key,
     },
   }
@@ -382,7 +383,7 @@ function readDraft(
       raw,
       error: {
         code: 'scope-mismatch',
-        message: '页面暂存与当前账号、服务器或笔记不一致，未载入。',
+        message: '本机草稿与当前账号、服务器或笔记不一致，未载入。',
         recoveryKey: key,
       },
     }
@@ -397,7 +398,7 @@ export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraf
     return {
       status: 'corrupt',
       raw: '',
-      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能读取页面暂存。' },
+      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能读取本机草稿。' },
     }
   }
   const raw = safeGet(key)
@@ -429,7 +430,7 @@ export function listNoteDrafts(
   const prefix = scopedDraftPrefix(ownerId, serverBinding)
   if (!prefix) return []
   const summaries: NoteDraftSummary[] = []
-  for (const key of pageDrafts.keys()) {
+  for (const key of storageKeys(prefix)) {
     if (!key.startsWith(prefix)) continue
     if (key.includes(`/${RECOVERY_SEGMENT}/`)) continue
     const noteSegment = key.slice(prefix.length)
@@ -642,7 +643,7 @@ function recordFor(
 function tooLargeError(): NoteDraftStorageError {
   return {
     code: 'too-large',
-    message: '页面暂存超过可保留范围；当前编辑内容仍在页面内，请尽快保存到服务器。',
+    message: '本机草稿超过可保留范围；当前编辑内容仍在页面内，请尽快保存到服务器。',
   }
 }
 
@@ -656,7 +657,7 @@ export function saveNoteDraft(
   if (!key) {
     return {
       ok: false,
-      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未写入页面暂存。' },
+      error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未写入本机草稿。' },
     }
   }
   const raw = safeGet(key)
@@ -715,7 +716,7 @@ export function saveNoteDraft(
   if (!safeSet(key, serialized)) {
     return {
       ok: false,
-      error: { code: 'write-failed', message: '页面暂存写入失败；当前编辑内容仍在，可稍后重试。' },
+      error: { code: 'write-failed', message: '本机草稿写入失败；当前编辑内容仍在，可稍后重试。' },
     }
   }
   return { ok: true, draft: next }
@@ -727,7 +728,7 @@ export function clearNoteDraft(
 ): NoteDraftClearResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
-    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理页面暂存。' } }
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理本机草稿。' } }
   }
   const raw = safeGet(key)
   if (raw == null) return { ok: true }
@@ -747,7 +748,7 @@ export function clearNoteDraft(
   if (!safeRemove(key)) {
     return {
       ok: false,
-      error: { code: 'write-failed', message: '页面暂存清理失败；当前编辑内容仍在。' },
+      error: { code: 'write-failed', message: '本机草稿清理失败；当前编辑内容仍在。' },
     }
   }
   return { ok: true }
@@ -765,7 +766,7 @@ export function clearNoteDraftForSnapshot(
 ): NoteDraftClearResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
-    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理页面暂存。' } }
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理本机草稿。' } }
   }
   const raw = safeGet(key)
   if (raw == null) return { ok: true }
@@ -776,7 +777,7 @@ export function clearNoteDraftForSnapshot(
       ok: false,
       error: {
         code: 'cross-tab-conflict',
-        message: '页面暂存内容已与本次保存不同，未自动清理，请核对后再决定。',
+        message: '本机草稿内容已与本次保存不同，未自动清理，请核对后再决定。',
       },
     }
   }
@@ -793,7 +794,7 @@ export function preserveAndClearNoteDraft(
 ): NoteDraftClearResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
-    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能清理页面暂存。' } }
+    return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能清理本机草稿。' } }
   }
   const raw = safeGet(key)
   if (raw == null) return { ok: true }
@@ -917,10 +918,10 @@ export function draftRestoreWarning(draft: StoredNoteDraft, missingBlockCount: n
   // time describes attachments that were truly left out of local storage.
   const omitted = draft.omittedAttachmentCount ?? 0
   if (omitted > 0 && missingBlockCount > 0) {
-    return `已恢复标题和正文；${omitted} 个新附件与 ${missingBlockCount} 个原版本附件未写入页面暂存，请尽快保存到服务器。`
+    return `已恢复标题和正文；${omitted} 个新附件与 ${missingBlockCount} 个原版本附件未写入本机草稿，请尽快保存到服务器。`
   }
   if (omitted > 0) {
-    return `已恢复标题和正文；${omitted} 个新附件超过页面暂存范围，未写入页面暂存，请尽快保存到服务器。`
+    return `已恢复标题和正文；${omitted} 个新附件超过本机草稿范围，未写入本机草稿，请尽快保存到服务器。`
   }
   if (missingBlockCount > 0) {
     return `已恢复标题和正文；${missingBlockCount} 个原版本附件无法从固定版本还原，请核对后再保存。`

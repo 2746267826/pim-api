@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
-  clearPageNoteDrafts,
   clearNoteDraft,
   clearNoteDraftForSnapshot,
   draftRestoreWarning,
@@ -93,11 +92,10 @@ function oversizedPhoto(id: string, assetId: string): MaterialDraftBlock {
 
 beforeEach(() => {
   localStorage.clear()
-  clearPageNoteDrafts()
   vi.restoreAllMocks()
 })
 
-describe('原生笔记页面内暂存', () => {
+describe('原生笔记本机草稿存储', () => {
   it('按 owner/server/note 生成隔离键并恢复标题、正文、新照片和新手写', () => {
     const encodedScope = { ...scope, ownerId: 'owner/a', serverBinding: 'https://pim/a' }
     const key = noteDraftStorageKey(encodedScope)
@@ -105,7 +103,7 @@ describe('原生笔记页面内暂存', () => {
 
     const saved = saveNoteDraft(scope, snapshot('可恢复草稿', [markdown, newPhoto, newInk]), undefined, now)
     expect(saved.ok).toBe(true)
-    expect(localStorage.getItem(noteDraftStorageKey(scope)!)).toBeNull()
+    expect(localStorage.getItem(noteDraftStorageKey(scope)!)).not.toBeNull()
 
     const loaded = loadNoteDraft(scope, now)
     expect(loaded.status).toBe('ok')
@@ -131,7 +129,7 @@ describe('原生笔记页面内暂存', () => {
     })
   })
 
-  it('页面暂存保留编辑后照片的派生图、显示宽度和 PhotoOriginal 原图', () => {
+  it('本机草稿保留编辑后照片的派生图、显示宽度和 PhotoOriginal 原图', () => {
     const saved = saveNoteDraft(
       scope,
       snapshot('照片编辑草稿', [editedPhotoWithOriginal]),
@@ -263,14 +261,12 @@ describe('原生笔记页面内暂存', () => {
     })
   })
 
-  it('页面重载后无法恢复之前的页面内暂存', () => {
+  it('页面重载后仍可恢复之前保存的本机草稿', () => {
     expect(saveNoteDraft(scope, snapshot('仅页面内'), undefined, now).ok).toBe(true)
-    clearPageNoteDrafts()
-
-    expect(loadNoteDraft(scope, now)).toEqual({ status: 'none' })
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '仅页面内' } })
   })
 
-  it('已保存附件从固定版本回填，缺失附件计数但新附件仍在页面暂存内', () => {
+  it('已保存附件从固定版本回填，缺失附件计数但新附件仍在本机草稿内', () => {
     const saved = saveNoteDraft(scope, snapshot('附件草稿', [markdown, newPhoto, savedPhoto]), undefined, now)
     expect(saved.ok).toBe(true)
     const loaded = loadNoteDraft(scope, now)
@@ -333,7 +329,7 @@ describe('原生笔记页面内暂存', () => {
     })
   })
 
-  it('可恢复的新照片和新手写不产生“未写入页面暂存”恢复警告', () => {
+  it('可恢复的新照片和新手写不产生“未写入本机草稿”恢复警告', () => {
     const saved = saveNoteDraft(scope, snapshot('可恢复附件草稿', [markdown, newPhoto, newInk]), undefined, now)
     expect(saved.ok).toBe(true)
     const loaded = loadNoteDraft(scope, now)
@@ -471,7 +467,7 @@ describe('原生笔记页面内暂存', () => {
     if (!result.ok) return
 
     expect(draftRestoreWarning(result.draft, 0))
-      .toBe('已恢复标题和正文；1 个新附件超过页面暂存范围，未写入页面暂存，请尽快保存到服务器。')
+      .toBe('已恢复标题和正文；1 个新附件超过本机草稿范围，未写入本机草稿，请尽快保存到服务器。')
   })
 
   it('超预算省略附件后，完整快照的成功回执仍能清理本机草稿', () => {
@@ -539,11 +535,14 @@ describe('原生笔记页面内暂存', () => {
     })
   })
 
-  it('页面内暂存不写入含令牌的浏览器存储', () => {
+  it('本机草稿内容不包含认证令牌', () => {
     window.localStorage.setItem('pim.accessToken', 'synthetic-access-token')
     window.localStorage.setItem('pim.refreshToken', 'synthetic-refresh-token')
     expect(saveNoteDraft(scope, snapshot('普通正文'), undefined, now).ok).toBe(true)
-    expect(localStorage.getItem(noteDraftStorageKey(scope)!)).toBeNull()
+    const storedDraft = localStorage.getItem(noteDraftStorageKey(scope)!)
+    expect(storedDraft).not.toBeNull()
+    expect(storedDraft).not.toContain('synthetic-access-token')
+    expect(storedDraft).not.toContain('synthetic-refresh-token')
     expect(localStorage.getItem('pim.accessToken')).toBe('synthetic-access-token')
     expect(localStorage.getItem('pim.refreshToken')).toBe('synthetic-refresh-token')
   })

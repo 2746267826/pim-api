@@ -48,7 +48,6 @@ import {
 import {
   clearNoteDraft,
   clearNoteDraftForSnapshot,
-  clearPageNoteDraft,
   downloadRawDraft,
   draftRestoreWarning,
   isUsableNoteDraftScope,
@@ -393,7 +392,7 @@ export function NoteEditorPane({
   }
 
   return <>
-    {refreshFailures.length > 0 && <InlineAlert className="mb-3" tone="crit" title="笔记刷新失败，当前页面内容已保留">
+    {refreshFailures.length > 0 && <InlineAlert className="mb-3" tone="crit" title="笔记刷新失败，本机草稿已保留">
       <p>{refreshFailures.join('；')}。当前正文、材料节点和未确认提交仍保留在本页，没有被替换。</p>
       <Button
         className="mt-2"
@@ -457,10 +456,10 @@ function EmptyEditor({
     <div className="mx-auto flex max-w-sm flex-col items-center justify-center py-20 text-center">
       <span className="grid size-14 place-items-center rounded-full bg-surface-2 text-primary"><ImagePlus className="size-6" aria-hidden /></span>
       <h2 className="mt-4 text-lg font-semibold text-text-1">选一篇笔记或新建笔记</h2>
-      <p className="mt-2 text-sm leading-6 text-text-3">写好标题和内容后保存。未保存内容仅保留在当前页面；保存遇到问题时可重试。</p>
+      <p className="mt-2 text-sm leading-6 text-text-3">写好标题和内容后保存。未保存内容会作为本机草稿保留；保存遇到问题时可重试。</p>
       {drafts.length > 0 && onRecoverDraft && <section className="mt-6 w-full space-y-2 border-t border-divider pt-5 text-left" aria-labelledby="local-draft-heading">
-        <h3 id="local-draft-heading" className="text-sm font-semibold text-text-1">页面暂存的未提交内容</h3>
-        <p className="text-xs leading-5 text-text-3">这些内容只保存在当前页面，尚未保存到服务器。</p>
+        <h3 id="local-draft-heading" className="text-sm font-semibold text-text-1">本机未提交草稿</h3>
+        <p className="text-xs leading-5 text-text-3">这些内容保存在当前浏览器，尚未保存到服务器。</p>
         {drafts.map(({ draft }) => <button
           key={draft.binding.noteId}
           type="button"
@@ -469,7 +468,7 @@ function EmptyEditor({
         >
           <span className="min-w-0 flex-1">
             <span className="block truncate text-sm font-medium text-text-1">{draft.title.trim() || '未命名笔记'}</span>
-            <span className="mt-0.5 block text-[11px] text-text-4">页面暂存 · {formatTime(draft.updatedAt)}</span>
+            <span className="mt-0.5 block text-[11px] text-text-4">本机草稿 · {formatTime(draft.updatedAt)}</span>
           </span>
           <span className="text-xs text-primary">继续编辑</span>
         </button>)}
@@ -1246,9 +1245,8 @@ function LoadedEditor({
     persistDraftRef.current = persistDraft
   }, [persistDraft])
   const persistOnUnmount = useCallback(() => {
-    if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
-    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
-    clearPageNoteDraft(draftScope)
+    if (!draftScope) return
+    persistDraftRef.current(undefined, false, false)
     onLocalDraftChangeRef.current?.()
   }, [draftScope])
 
@@ -1260,20 +1258,14 @@ function LoadedEditor({
 
   useEffect(() => {
     const flush = () => persistDraftRef.current()
-    const discardOnPageHide = () => {
-      if (!draftScope || !isUsableNoteDraftScope(draftScope)) return
-      if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
-      clearPageNoteDraft(draftScope)
-      onLocalDraftChangeRef.current?.()
-    }
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') flush()
     }
-    window.addEventListener('pagehide', discardOnPageHide)
+    window.addEventListener('pagehide', flush)
     window.addEventListener('beforeunload', flush)
     document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
-      window.removeEventListener('pagehide', discardOnPageHide)
+      window.removeEventListener('pagehide', flush)
       window.removeEventListener('beforeunload', flush)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       persistOnUnmount()
@@ -1353,7 +1345,7 @@ function LoadedEditor({
   }
 
   function discardGateDraft(gate: Extract<DraftGate, { kind: 'restored' | 'stale' }>) {
-    if (!draftScope || !window.confirm('确认放弃这份当前页面暂存的未提交内容？放弃后不能恢复。')) return
+    if (!draftScope || !window.confirm('确认删除这份仅保存在本机的未提交草稿？删除后不能从本机恢复。')) return
     const result = clearNoteDraft(draftScope, gate.draft.localRevision)
     if (!result.ok) {
       setDraftStorageError(result.error)
@@ -1375,9 +1367,9 @@ function LoadedEditor({
       setTextDirty(false)
       setFrozen(null)
       setProgress(null)
-      setMessage('已放弃当前页面暂存内容，编辑器已回到服务器当前内容。')
+      setMessage('已删除本机未提交草稿，编辑器已回到服务器当前内容。')
     } else {
-      setMessage('已放弃基于旧版本的页面暂存内容。当前编辑器仍显示服务器当前内容，后续修改只保留在当前页面。')
+      setMessage('已删除基于旧版本的本机草稿。当前编辑器仍显示服务器当前内容，后续修改会重新写入本机草稿。')
     }
     onLocalDraftChange?.()
   }
@@ -1868,28 +1860,28 @@ function LoadedEditor({
       style={editorPaddingBottom ? { paddingBottom: editorPaddingBottom } : undefined}
     >
       {legacyNotice && <InlineAlert tone="warn" title="旧闪念兼容副本">{legacyNotice}</InlineAlert>}
-      {draftGate.kind === 'restored' && <InlineAlert tone="warn" title="已载入当前页面暂存内容">
+      {draftGate.kind === 'restored' && <InlineAlert tone="warn" title="已恢复本机未提交草稿">
         <p>
-          这是 {formatTime(draftGate.draft.updatedAt)} 在当前页面暂存的内容，尚未保存到服务器；页面显示的内容不是服务器已保存版本。
+          这是 {formatTime(draftGate.draft.updatedAt)} 保存在当前浏览器的草稿，尚未保存到服务器；页面显示的内容不是服务器已保存版本。
         </p>
         {draftGate.warning && <p className="mt-1">{draftGate.warning}</p>}
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载原始草稿</Button>
-          <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃页面暂存</Button>
+          <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃本机草稿</Button>
         </div>
       </InlineAlert>}
-      {draftGate.kind === 'stale' && <InlineAlert tone="warn" title="页面暂存基于旧版本，未自动载入">
+      {draftGate.kind === 'stale' && <InlineAlert tone="warn" title="本机草稿基于旧版本，未自动载入">
         <p>
-          服务器上的当前内容已经变化。为避免把旧版本附件混入新版本，编辑器没有自动载入页面暂存；内容仍保留在当前页面。
+          服务器上的当前内容已经变化。为避免把旧版本附件混入新版本，编辑器没有自动载入本机草稿；草稿仍完整保留在本机。
           在下载或放弃它之前，本页对服务器内容的新修改不会覆盖这份草稿槽。
         </p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载原始草稿</Button>
-          <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃页面暂存</Button>
+          <Button size="sm" variant="ghost" onClick={() => discardGateDraft(draftGate)}>放弃本机草稿</Button>
         </div>
       </InlineAlert>}
-      {draftGate.kind === 'corrupt' && <InlineAlert tone="crit" title="页面暂存无法读取">
-        <p>{draftGate.error.message} 原始内容仍在当前页面，可先下载备份。</p>
+      {draftGate.kind === 'corrupt' && <InlineAlert tone="crit" title="本机草稿损坏，未自动覆盖">
+        <p>{draftGate.error.message} 损坏原文仍保留在本机，可先下载或另存恢复副本。</p>
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => downloadGateDraft(draftGate)}>下载损坏草稿</Button>
           <Button size="sm" variant="ghost" onClick={() => clearCorruptDraft(draftGate)}>备份并释放草稿键</Button>
@@ -2068,7 +2060,7 @@ function LoadedEditor({
         <div>
           <h2 id="note-save-heading" className="text-sm font-semibold text-text-1">保存与同步</h2>
           <p className="mt-1 text-xs leading-5 text-text-3">
-            未保存内容仅在当前页面保留，联网后使用“保存笔记”提交到服务器。离开或刷新前会提示未保存内容；选择离开后，页面暂存随之放弃。
+            未保存内容会自动写入当前浏览器的本机草稿，离开或刷新后可在同一账号和服务器下恢复；本机草稿不等于服务器已保存。
           </p>
         </div>
         <label className="flex items-start gap-2 rounded-ctl border border-border bg-bg p-3 text-xs leading-5 text-text-2">
@@ -2103,24 +2095,24 @@ function LoadedEditor({
           </p>
         </div>}
         {dirty && draftWritesEnabled && <p className="text-xs leading-5 text-text-3">
-          页面暂存：{draftStorageError
+          本机草稿：{draftStorageError
             ? '写入失败，当前页面内容仍在'
             : draftLocalSavedAt
-              ? `已于 ${formatTime(draftLocalSavedAt)} 暂存在当前页面，尚未保存到服务器`
-              : '等待页面暂存'}
+              ? `已于 ${formatTime(draftLocalSavedAt)} 写入浏览器，尚未保存到服务器`
+              : '等待写入浏览器'}
         </p>}
-        {draftOmittedCount > 0 && <InlineAlert tone="warn" title="部分新附件未写入页面暂存">
-          {draftOmittedCount} 个新附件超过页面暂存范围。它们仍保留在当前页面，请尽快保存到服务器。
+        {draftOmittedCount > 0 && <InlineAlert tone="warn" title="部分新附件未写入本机草稿">
+          {draftOmittedCount} 个新附件超过浏览器本机存储范围。它们仍保留在当前页面，请尽快保存到服务器。
         </InlineAlert>}
-        {draftStorageError && <InlineAlert tone="warn" title="页面暂存遇到问题">
+        {draftStorageError && <InlineAlert tone="warn" title="本机草稿写入遇到问题">
           <p>{draftStorageError.message}</p>
           {draftStorageError.recoveryKey && <p className="mt-1 break-all text-[11px]">恢复副本键：<span className="mono">{draftStorageError.recoveryKey}</span></p>}
           <div className="mt-2 flex flex-wrap items-center gap-2">
-            {draftStorageError.code !== 'cross-tab-conflict' && <Button size="sm" variant="secondary" onClick={retryDraftWrite}>重试页面暂存</Button>}
+            {draftStorageError.code !== 'cross-tab-conflict' && <Button size="sm" variant="secondary" onClick={retryDraftWrite}>重试写入本机草稿</Button>}
             <Button size="sm" variant="ghost" onClick={downloadCurrentDraft}>下载本页草稿</Button>
           </div>
           {draftStorageError.code === 'cross-tab-conflict' && <p className="mt-1 text-xs">
-            为免覆盖页面中较新的暂存内容，本页已停止自动更新暂存。当前页面内容仍在，可直接保存到服务器。
+            为免覆盖另一标签页更新，本页已停止自动写入本机草稿。当前页面内容仍在，可直接保存到服务器。
           </p>}
         </InlineAlert>}
         {error && <InlineAlert tone="crit" title="未完成">{error}</InlineAlert>}
