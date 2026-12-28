@@ -2384,7 +2384,7 @@
   },
   {
     "name": "get_note",
-    "description": "Read a bounded native-note aggregate for the current account. Markdown, blocks, recordings, recording material references, transcripts, suggestions, extractions and tags expose total/offset/continuation fields. Follow each next offset to read remaining items. Binary media are returned only by the package read tool.",
+    "description": "Read a bounded native-note aggregate for the current account. Markdown, blocks, recordings, recording material references, transcripts, suggestions, extractions, tags, versions and conflict candidates expose total/offset/continuation fields. Material file metadata is bounded for Current, Versions and ConflictCandidates by materialFileOffset/materialFileLimit. If tags are truncated, repeat get_note with the same noteId and the returned tagOffset/tagLimit page. Follow each next offset to read remaining items. Binary media are returned only by the package read tool.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -2399,7 +2399,36 @@
         "versionLimit": {
           "title": "Version Limit",
           "type": "integer",
-          "default": 20
+          "default": 20,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "versionOffset": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "conflictOffset": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "conflictLimit": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "materialFileOffset": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "materialFileLimit": {
+          "type": "integer",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 500
         },
         "markdownOffset": {
           "title": "Markdown Offset",
@@ -2554,7 +2583,7 @@
   },
   {
     "name": "get_native_note_versions",
-    "description": "Get the current version and every conflict candidate for one native note, plus the revision required for CAS writes.",
+    "description": "Get a bounded page of material versions and conflict candidates for one native note, plus totals, continuation offsets and the revision required for CAS writes. Current is returned separately so version paging never hides the CAS target. Material file metadata has its own bounded continuation.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -2564,7 +2593,36 @@
         "limit": {
           "title": "Limit",
           "type": "integer",
-          "default": 50
+          "default": 50,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "offset": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "conflictOffset": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "conflictLimit": {
+          "type": "integer",
+          "default": 100,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "materialFileOffset": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0
+        },
+        "materialFileLimit": {
+          "type": "integer",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 500
         }
       },
       "title": "get_native_note_versionsArguments",

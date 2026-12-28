@@ -3574,10 +3574,23 @@ async def get_note(
     extractionLimit: int = 10,
     tagOffset: int = 0,
     tagLimit: int = 50,
+    versionOffset: int = 0,
+    conflictOffset: int = 0,
+    conflictLimit: int = 20,
+    materialFileOffset: int = 0,
+    materialFileLimit: int = 50,
 ) -> Any:
-    """Read a bounded aggregate of one owner-scoped native note."""
+    """Read a bounded aggregate of one owner-scoped native note.
+
+    If the response reports a continuation, repeat this note-scoped tool with the
+    returned offset and limit. Tag continuation stays on get_note so it cannot
+    lose the note association.
+    """
     params = _clean_params(
         includeResults=includeResults, versionLimit=versionLimit,
+        versionOffset=versionOffset, conflictOffset=conflictOffset,
+        conflictLimit=conflictLimit, materialFileOffset=materialFileOffset,
+        materialFileLimit=materialFileLimit,
         markdownOffset=markdownOffset, markdownLimit=markdownLimit,
         blocksOffset=blocksOffset, blocksLimit=blocksLimit,
         blockTextOffset=blockTextOffset, blockTextLimit=blockTextLimit,
@@ -3596,10 +3609,24 @@ async def get_note(
 
 
 @mcp.tool()
-async def get_native_note_versions(noteId: str, limit: int = 50) -> Any:
-    """Read the current version, conflict candidates and the note revision used for CAS writes."""
+async def get_native_note_versions(
+    noteId: str,
+    limit: int = 50,
+    offset: int = 0,
+    conflictOffset: int = 0,
+    conflictLimit: int = 100,
+    materialFileOffset: int = 0,
+    materialFileLimit: int = 50,
+) -> Any:
+    """Read paged versions and conflict candidates with bounded file metadata."""
     return await _call_api("GET", f"/api/v1/native-notes/mcp/notes/{noteId}/versions",
-                           params={"limit": limit})
+                           params=_clean_params(
+                               offset=offset, limit=limit,
+                               conflictOffset=conflictOffset,
+                               conflictLimit=conflictLimit,
+                               materialFileOffset=materialFileOffset,
+                               materialFileLimit=materialFileLimit,
+                           ))
 
 
 @mcp.tool()

@@ -1703,7 +1703,42 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     public async Task<NativeNoteMcpSnapshotDto> GetMcpSnapshotAsync(Guid userId, Guid noteId,
         int versionLimit, CancellationToken ct = default)
     {
-        if (versionLimit is < 1 or > 100) throw Invalid("版本分页范围无效，单页最多100个版本");
+        var snapshot = await GetMcpSnapshotAsync(userId, noteId, 0, versionLimit, 0, 100, ct);
+        if (snapshot.Current is not { } current ||
+            snapshot.Versions.Any(item => item.VersionId == current.VersionId))
+            return snapshot;
+
+        // Preserve the pre-pagination overload's contract for internal callers that still
+        // inspect Versions directly. The new offset overload keeps Current separate so a
+        // non-zero page can never hide the CAS target.
+        var versions = snapshot.Versions.ToList();
+        if (versions.Count == versionLimit)
+            versions.RemoveAt(versions.Count - 1);
+        versions.Add(current);
+        versions.Sort((left, right) =>
+        {
+            var created = right.CreatedAt.CompareTo(left.CreatedAt);
+            return created != 0
+                ? created
+                : string.CompareOrdinal(left.VersionId.ToString("D"),
+                    right.VersionId.ToString("D"));
+        });
+        return snapshot with { Versions = versions };
+    }
+
+    /// <summary>
+    /// Owner-scoped aggregate material snapshot with independent version and conflict pages.
+    /// The current version is returned separately so a page never loses the CAS target when
+    /// callers continue from a non-zero version offset.
+    /// </summary>
+    public async Task<NativeNoteMcpSnapshotDto> GetMcpSnapshotAsync(Guid userId, Guid noteId,
+        int versionOffset, int versionLimit, int conflictOffset, int conflictLimit,
+        CancellationToken ct = default)
+    {
+        if (versionOffset < 0 || versionLimit is < 1 or > 100)
+            throw Invalid("版本分页范围无效，offset 必须不小于0，单页最多100个版本");
+        if (conflictOffset < 0 || conflictLimit is < 1 or > 100)
+            throw Invalid("冲突候选分页范围无效，offset 必须不小于0，单页最多100个候选");
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
@@ -1734,28 +1769,28 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var titleVersionId = Guid.ParseExact(titleEntry.Key, "D");
         var titleRequest = await RequestAsync(userId, titleVersionId, ct);
         var title = CurrentTitle(ledger, noteId, ReadTitle(titleRequest.InputJson));
-        var versionEntries = entries.Take(versionLimit).ToList();
-        if (currentVersionId is { } currentVersion)
-        {
-            var selectedCurrentEntry = entries.First(item => item.Key == Key(currentVersion));
-            if (versionEntries.All(item => item.Key != selectedCurrentEntry.Key))
-            {
-                if (versionEntries.Count == versionLimit)
-                    versionEntries.RemoveAt(versionEntries.Count - 1);
-                versionEntries.Add(selectedCurrentEntry);
-                versionEntries.Sort((left, right) =>
-                {
-                    var created = right.Value.CreatedAt.CompareTo(left.Value.CreatedAt);
-                    return created != 0 ? created : string.CompareOrdinal(left.Key, right.Key);
-                });
-            }
-        }
         var allConflictEntries = entries
             .Where(item => item.Value.HasConflict || item.Value.Phase == "Conflict")
             .ToArray();
-        var conflictEntries = allConflictEntries.Take(100).ToArray();
+        if (versionOffset > entries.Length)
+            throw Invalid("版本分页偏移超过总数");
+        if (conflictOffset > allConflictEntries.Length)
+            throw Invalid("冲突候选分页偏移超过总数");
+        var versionEntries = entries.Skip(versionOffset).Take(versionLimit).ToArray();
+        var conflictEntries = allConflictEntries.Skip(conflictOffset).Take(conflictLimit).ToArray();
         var versions = await DescribeMcpVersionsAsync(userId, versionEntries, ledger, ct);
         var conflicts = await DescribeMcpVersionsAsync(userId, conflictEntries, ledger, ct);
+        NoteMaterialUploadDto? current = null;
+        if (currentVersionId is { } currentVersion)
+        {
+            var currentEntry = entries.First(item => item.Key == Key(currentVersion));
+            current = (await DescribeMcpVersionsAsync(userId, [currentEntry], ledger, ct))
+                .Single();
+        }
+        var versionNextOffset = versionOffset + versions.Count < entries.Length
+            ? versionOffset + versions.Count : null;
+        var conflictNextOffset = conflictOffset + conflicts.Count < allConflictEntries.Length
+            ? conflictOffset + conflicts.Count : null;
         return new NativeNoteMcpSnapshotDto(
             noteId,
             title,
@@ -1767,7 +1802,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             allConflictEntries.Length,
             UpdatedAtOf(ledger, noteId),
             versions,
-            conflicts);
+            conflicts,
+            current,
+            versionOffset,
+            versionLimit,
+            versionNextOffset.HasValue,
+            versionNextOffset,
+            conflictOffset,
+            conflictLimit,
+            conflictNextOffset.HasValue,
+            conflictNextOffset);
     }
 
     /// <summary>

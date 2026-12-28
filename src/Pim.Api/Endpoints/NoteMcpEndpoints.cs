@@ -38,17 +38,30 @@ public static partial class NoteMcpEndpoints
             .ExcludeFromDescription();
 
         group.MapGet("/notes/{noteId:guid}", async (Guid noteId, bool? includeResults,
-            int? versionLimit, NativeNoteMcpService service, CancellationToken ct) =>
+            int? versionLimit, int? versionOffset, int? conflictOffset, int? conflictLimit,
+            int? materialFileOffset, int? materialFileLimit,
+            NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpDetailDto>.Ok(
                 await service.GetAsync(noteId, includeResults ?? true,
-                    versionLimit ?? 20, ct))))
+                    versionLimit ?? 20,
+                    new NativeNoteMcpDetailPageRequest(
+                        VersionOffset: versionOffset ?? 0,
+                        ConflictOffset: conflictOffset ?? 0,
+                        ConflictLimit: conflictLimit ?? 20,
+                        MaterialFileOffset: materialFileOffset ?? 0,
+                        MaterialFileLimit: materialFileLimit ?? 50),
+                    ct))))
             .Produces<ApiResponse<NativeNoteMcpDetailDto>>().Produces(400).Produces(401)
             .Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 
-        group.MapGet("/notes/{noteId:guid}/versions", async (Guid noteId, int? limit,
+        group.MapGet("/notes/{noteId:guid}/versions", async (Guid noteId, int? offset,
+            int? limit, int? conflictOffset, int? conflictLimit,
+            int? materialFileOffset, int? materialFileLimit,
             NativeNoteMcpService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<NativeNoteMcpVersionsDto>.Ok(
-                await service.GetVersionsAsync(noteId, limit ?? 50, ct))))
+                await service.GetVersionsAsync(noteId, offset ?? 0, limit ?? 50,
+                    conflictOffset ?? 0, conflictLimit ?? 100,
+                    materialFileOffset ?? 0, materialFileLimit ?? 50, ct))))
             .Produces<ApiResponse<NativeNoteMcpVersionsDto>>().Produces(400).Produces(401)
             .Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 

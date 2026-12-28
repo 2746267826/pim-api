@@ -274,6 +274,12 @@ public sealed partial class NativeNoteMcpService
         while (JsonSerializer.SerializeToUtf8Bytes(detail, DetailJson).Length >
                MaxToolDetailResponseBytes)
         {
+            if (TryShrinkMaterialFiles(detail, out var withSmallerMaterials))
+            {
+                detail = withSmallerMaterials;
+                continue;
+            }
+
             if (TryShrinkResultContents(detail, out var withSmallerResults))
             {
                 detail = withSmallerResults;
@@ -349,8 +355,10 @@ public sealed partial class NativeNoteMcpService
                 detail = detail with
                 {
                     Tags = kept,
+                    TagLimit = kept.Count,
                     TagHasMore = true,
                     TagNextOffset = detail.TagOffset + kept.Count,
+                    TagReadTool = "get_note",
                     ResponseTruncated = true,
                 };
                 continue;
@@ -409,9 +417,38 @@ public sealed partial class NativeNoteMcpService
                 detail = detail with
                 {
                     Tags = [],
+                    TagLimit = Math.Max(1, detail.TagLimit),
                     TagHasMore = true,
-                    TagNextOffset = null,
-                    TagReadTool = "get_native_note_tags",
+                    TagNextOffset = detail.TagOffset,
+                    TagReadTool = "get_note",
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.Versions is { Count: > 1 } versions)
+            {
+                var kept = KeepHalf(versions);
+                detail = detail with
+                {
+                    Versions = kept,
+                    VersionLimit = kept.Count,
+                    VersionHasMore = true,
+                    VersionNextOffset = detail.VersionOffset + kept.Count,
+                    ResponseTruncated = true,
+                };
+                continue;
+            }
+
+            if (detail.ConflictCandidates is { Count: > 1 } conflicts)
+            {
+                var kept = KeepHalf(conflicts);
+                detail = detail with
+                {
+                    ConflictCandidates = kept,
+                    ConflictCandidateLimit = kept.Count,
+                    ConflictCandidateHasMore = true,
+                    ConflictCandidateNextOffset = detail.ConflictCandidateOffset + kept.Count,
                     ResponseTruncated = true,
                 };
                 continue;
@@ -489,6 +526,54 @@ public sealed partial class NativeNoteMcpService
         }
 
         return detail;
+    }
+
+    private static bool TryShrinkMaterialFiles(NativeNoteMcpToolDetailDto detail,
+        out NativeNoteMcpToolDetailDto updated)
+    {
+        var current = ShrinkMaterialFiles(detail.Current, out var currentChanged);
+        var versions = detail.Versions.Select(version =>
+            ShrinkMaterialFiles(version, out _)).ToArray();
+        var conflicts = detail.ConflictCandidates.Select(version =>
+            ShrinkMaterialFiles(version, out _)).ToArray();
+        var changed = currentChanged || versions.Zip(detail.Versions).Any(pair =>
+                pair.First.Files.Count != pair.Second.Files.Count) ||
+            conflicts.Zip(detail.ConflictCandidates).Any(pair =>
+                pair.First.Files.Count != pair.Second.Files.Count);
+        updated = changed
+            ? detail with
+            {
+                Current = current,
+                Versions = versions,
+                ConflictCandidates = conflicts,
+                ResponseTruncated = true,
+            }
+            : detail;
+        return changed;
+    }
+
+    private static NativeNoteMcpMaterialVersionDto? ShrinkMaterialFiles(
+        NativeNoteMcpMaterialVersionDto? version, out bool changed)
+    {
+        if (version is null || version.Files.Count <= 1)
+        {
+            changed = false;
+            return version;
+        }
+
+        var totalFiles = Math.Max(version.TotalFiles,
+            version.FilesOffset + version.Files.Count);
+        var kept = KeepHalf(version.Files);
+        var nextOffset = version.FilesOffset + kept.Count;
+        changed = true;
+        return version with
+        {
+            Files = kept,
+            FilesLimit = kept.Count,
+            TotalFiles = totalFiles,
+            FilesHaveMore = nextOffset < totalFiles,
+            NextFilesOffset = nextOffset < totalFiles ? nextOffset : null,
+        };
     }
 
     private static bool TryShrinkResultContents(NativeNoteMcpToolDetailDto detail,

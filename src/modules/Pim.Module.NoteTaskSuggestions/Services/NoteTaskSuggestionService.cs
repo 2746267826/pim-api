@@ -737,10 +737,6 @@ internal sealed class NoteTaskSuggestionService(
             if (request.Start.HasValue || request.End.HasValue ||
                 request.StartRaw is not null || request.EndRaw is not null)
                 throw new DomainException(40001, "任务建议不能携带 start/end；需要日程时间时请改用事件建议");
-            if (request.AllDay || request.AllDayStartDate is not null ||
-                request.AllDayEndDateExclusive is not null || request.IsReminderOn ||
-                request.ReminderMinutesBeforeStart is not null)
-                throw new DomainException(40001, "任务建议不能携带日程全天或提醒字段");
             return (null, null);
         }
 
@@ -749,37 +745,13 @@ internal sealed class NoteTaskSuggestionService(
             throw new DomainException(40001, "日程时区必须是有效的 IANA 时区");
         if (request.Due.HasValue)
             throw new DomainException(40001, "日程建议必须用 start/end 表示时间，不能使用 due");
-        if (request.ReminderMinutesBeforeStart is < 0)
-            throw new DomainException(40001, "提醒时间不能为负数");
-        if (request.AllDay)
-        {
-            if (request.AllDayStartDate is not { } allDayStart ||
-                request.AllDayEndDateExclusive is not { } allDayEnd ||
-                allDayEnd <= allDayStart)
-                throw new DomainException(40001, "全天日程必须提供有效的开始日期和排他结束日期");
-        }
-        else if (request.AllDayStartDate is not null || request.AllDayEndDateExclusive is not null)
-        {
-            throw new DomainException(40001, "非全天日程不能提供全天日期");
-        }
         var hasStart = request.Start.HasValue || request.StartRaw is not null;
         var hasEnd = request.End.HasValue || request.EndRaw is not null;
-        if (!request.AllDay && hasStart != hasEnd)
+        if (hasStart != hasEnd)
             throw new DomainException(40001, "日程建议 start 和 end 必须同时提供或同时为空");
 
         var start = ResolveEventTime(request.StartRaw, request.Start, timeZoneId, "开始时间");
         var end = ResolveEventTime(request.EndRaw, request.End, timeZoneId, "结束时间");
-        if (request.AllDay && start is null && end is null)
-        {
-            start = new DateTimeOffset(request.AllDayStartDate!.Value.ToDateTime(TimeOnly.MinValue),
-                TimeSpan.Zero);
-            end = new DateTimeOffset(request.AllDayEndDateExclusive!.Value.ToDateTime(TimeOnly.MinValue),
-                TimeSpan.Zero);
-        }
-        else if (request.AllDay && (start is null || end is null))
-        {
-            throw new DomainException(40001, "全天日程的 start 和 end 必须同时提供或同时省略");
-        }
         if (start is { } startValue && end is { } endValue && endValue <= startValue)
             throw new DomainException(40001, "日程结束时间必须晚于开始时间");
         return (start, end);

@@ -1801,6 +1801,51 @@ public sealed class NativeNoteMcpRealDbTests
     }
 
     [SkippableFact]
+    public async Task VersionAndConflictReadsExposeIndependentContinuationPages()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var noteId = Guid.NewGuid();
+        await host.SeedNoteAsync(host.UserA,
+            NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId));
+        await host.SeedNoteAsync(host.UserA,
+            NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId));
+        await host.SeedNoteAsync(host.UserA,
+            NoteMaterialUploadStoreTests.Fixture.Create(noteId: noteId));
+
+        var page = await host.CallAsync(host.McpARead, "get_native_note_versions", new
+        {
+            noteId,
+            offset = 1,
+            limit = 1,
+            conflictOffset = 1,
+            conflictLimit = 1,
+            materialFileLimit = 1,
+        });
+
+        Assert.False(page.IsError, page.Payload.GetRawText());
+        var data = page.Payload.GetProperty("data");
+        Assert.Equal(3, data.GetProperty("total").GetInt32());
+        Assert.Single(data.GetProperty("versions").EnumerateArray());
+        Assert.Equal(1, data.GetProperty("versionOffset").GetInt32());
+        Assert.Equal(1, data.GetProperty("versionLimit").GetInt32());
+        Assert.True(data.GetProperty("versionHasMore").GetBoolean());
+        Assert.Equal(2, data.GetProperty("versionNextOffset").GetInt32());
+        var current = data.GetProperty("current");
+        Assert.Single(current.GetProperty("files").EnumerateArray());
+        Assert.Equal(1, current.GetProperty("filesLimit").GetInt32());
+        Assert.True(current.GetProperty("filesHaveMore").GetBoolean());
+        Assert.Equal(1, current.GetProperty("nextFilesOffset").GetInt32());
+        Assert.Single(data.GetProperty("versions")[0].GetProperty("files").EnumerateArray());
+        Assert.Equal(2, data.GetProperty("conflictTotal").GetInt32());
+        Assert.Single(data.GetProperty("conflictCandidates").EnumerateArray());
+        Assert.Equal(1, data.GetProperty("conflictOffset").GetInt32());
+        Assert.Equal(1, data.GetProperty("conflictLimit").GetInt32());
+        Assert.False(data.GetProperty("conflictHasMore").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, data.GetProperty("conflictNextOffset").ValueKind);
+        Assert.Equal(JsonValueKind.Object, data.GetProperty("current").ValueKind);
+    }
+
+    [SkippableFact]
     public async Task ProcessingResultsAndSuggestionFailures_ExposeReceiptsWithoutFakingSuccess()
     {
         await using var host = await McpHost.CreateAsync();

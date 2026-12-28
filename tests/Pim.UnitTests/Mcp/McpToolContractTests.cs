@@ -266,6 +266,62 @@ public sealed class McpToolContractTests
     }
 
     [Fact]
+    public void Contract_NativeNoteAggregateAndVersionReadsExposeIndependentPaging()
+    {
+        var aggregate = McpToolExecutor.ToolContract.Single(tool => tool.Name == "get_note");
+        var aggregateProperties = aggregate.InputSchema.GetProperty("properties");
+        foreach (var name in new[]
+                 {
+                     "versionOffset", "conflictOffset", "conflictLimit",
+                     "materialFileOffset", "materialFileLimit"
+                 })
+            Assert.True(aggregateProperties.TryGetProperty(name, out _), name);
+        Assert.Equal(
+            new[]
+            {
+                "includeResults", "versionLimit", "versionOffset", "conflictOffset",
+                "conflictLimit", "materialFileOffset", "materialFileLimit", "markdownOffset",
+                "markdownLimit", "blocksOffset", "blocksLimit", "blockTextOffset",
+                "blockTextLimit", "recordingsOffset", "recordingsLimit", "recordingMaterialOffset",
+                "recordingMaterialLimit", "transcriptOffset", "transcriptLimit", "transcriptTextOffset",
+                "transcriptTextLimit", "suggestionOffset", "suggestionLimit",
+                "suggestionDescriptionOffset", "suggestionDescriptionLimit", "extractionOffset",
+                "extractionLimit", "tagOffset", "tagLimit"
+            },
+            McpToolTable.TryGet("get_note")!.QueryParams);
+        Assert.Equal(1, aggregateProperties.GetProperty("versionLimit")
+            .GetProperty("minimum").GetInt32());
+        Assert.Equal(100, aggregateProperties.GetProperty("versionLimit")
+            .GetProperty("maximum").GetInt32());
+        Assert.Equal(500, aggregateProperties.GetProperty("materialFileLimit")
+            .GetProperty("maximum").GetInt32());
+
+        var versions = McpToolExecutor.ToolContract.Single(
+            tool => tool.Name == "get_native_note_versions");
+        var versionProperties = versions.InputSchema.GetProperty("properties");
+        foreach (var name in new[]
+                 {
+                     "offset", "limit", "conflictOffset", "conflictLimit",
+                     "materialFileOffset", "materialFileLimit"
+                 })
+            Assert.True(versionProperties.TryGetProperty(name, out _), name);
+        Assert.Equal(
+            new[]
+            {
+                "offset", "limit", "conflictOffset", "conflictLimit",
+                "materialFileOffset", "materialFileLimit"
+            },
+            McpToolTable.TryGet("get_native_note_versions")!.QueryParams);
+        Assert.Equal(1, versionProperties.GetProperty("limit")
+            .GetProperty("minimum").GetInt32());
+        Assert.Equal(100, versionProperties.GetProperty("limit")
+            .GetProperty("maximum").GetInt32());
+        Assert.Contains("continuation", aggregate.Description, StringComparison.Ordinal);
+        Assert.Contains("continuation", versions.Description, StringComparison.Ordinal);
+        Assert.Contains("tagOffset/tagLimit", aggregate.Description, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Contract_NativeNoteRetryRequiresExpectedRevisionCas()
     {
         var retry = McpToolExecutor.ToolContract.Single(

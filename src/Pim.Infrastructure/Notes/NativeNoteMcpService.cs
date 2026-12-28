@@ -40,12 +40,17 @@ public sealed partial class NativeNoteMcpService(
         CancellationToken ct) =>
         materials.ListMcpNotesAsync(Owner, status, offset, limit, ct);
 
+    public Task<NativeNoteMcpDetailDto> GetAsync(Guid noteId, bool includeResults,
+        int versionLimit, CancellationToken ct) =>
+        GetAsync(noteId, includeResults, versionLimit, new NativeNoteMcpDetailPageRequest(), ct);
+
     public async Task<NativeNoteMcpDetailDto> GetAsync(Guid noteId, bool includeResults,
-        int versionLimit, CancellationToken ct)
+        int versionLimit, NativeNoteMcpDetailPageRequest page, CancellationToken ct)
     {
+        ValidateDetailPage(page);
         var owner = Owner;
-        var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId, versionLimit, ct);
-        var current = snapshot.Versions.FirstOrDefault(item => item.VersionId == snapshot.CurrentVersionId);
+        var snapshot = await materials.GetMcpSnapshotAsync(owner, noteId,
+            page.VersionOffset, versionLimit, page.ConflictOffset, page.ConflictLimit, ct);
         NoteProcessingStatusDto? processingStatus = null;
         IReadOnlyList<NoteDerivedArtifactDto> artifacts = [];
         if (includeResults)
@@ -63,12 +68,24 @@ public sealed partial class NativeNoteMcpService(
             snapshot.HasConflict,
             snapshot.TotalVersions,
             snapshot.UpdatedAt,
-            current is null ? null : MapMaterialVersion(current),
-            snapshot.Versions.Select(MapMaterialVersion).ToArray(),
-            snapshot.ConflictCandidates.Select(MapMaterialVersion).ToArray(),
+            snapshot.Current is null ? null : MapMaterialVersion(snapshot.Current,
+                page.MaterialFileOffset, page.MaterialFileLimit),
+            snapshot.Versions.Select(version => MapMaterialVersion(version,
+                page.MaterialFileOffset, page.MaterialFileLimit)).ToArray(),
+            snapshot.ConflictCandidates.Select(version => MapMaterialVersion(version,
+                page.MaterialFileOffset, page.MaterialFileLimit)).ToArray(),
             processingStatus is null ? null : MapProcessing(processingStatus),
             artifacts.Select(MapArtifact).ToArray(),
-            ReadReceipt("get_note", noteId, snapshot.Revision, "已读取笔记版本摘要"));
+            ReadReceipt("get_note", noteId, snapshot.Revision, "已读取笔记版本摘要"),
+            ConflictCount: snapshot.ConflictCount,
+            VersionOffset: snapshot.VersionOffset,
+            VersionLimit: snapshot.VersionLimit,
+            VersionHasMore: snapshot.VersionHasMore,
+            VersionNextOffset: snapshot.VersionNextOffset,
+            ConflictOffset: snapshot.ConflictOffset,
+            ConflictLimit: snapshot.ConflictLimit,
+            ConflictHasMore: snapshot.ConflictHasMore,
+            ConflictNextOffset: snapshot.ConflictNextOffset);
     }
 
     public async Task<NativeNoteMcpToolDetailDto> GetToolDetailAsync(Guid noteId,
@@ -76,7 +93,7 @@ public sealed partial class NativeNoteMcpService(
         CancellationToken ct)
     {
         ValidateDetailPage(page);
-        var detail = await GetAsync(noteId, includeResults, versionLimit, ct);
+        var detail = await GetAsync(noteId, includeResults, versionLimit, page, ct);
         IReadOnlyList<NativeNoteMcpTranscriptDto> transcripts = [];
         var transcriptTotal = 0;
         IReadOnlyList<NativeNoteMcpResultContentDto> resultContents = [];
@@ -170,9 +187,21 @@ public sealed partial class NativeNoteMcpService(
             ExtractionOffset: page.ExtractionOffset,
             TagTotal: tagTotal,
             TagOffset: page.TagOffset,
+            TagLimit: page.TagLimit,
             TagHasMore: page.TagOffset + tags.Count < tagTotal,
             TagNextOffset: page.TagOffset + tags.Count < tagTotal
                 ? page.TagOffset + tags.Count : null,
+            TagReadTool: page.TagOffset + tags.Count < tagTotal ? "get_note" : null,
+            VersionTotal: detail.TotalVersions,
+            VersionOffset: detail.VersionOffset,
+            VersionLimit: detail.VersionLimit,
+            VersionHasMore: detail.VersionHasMore,
+            VersionNextOffset: detail.VersionNextOffset,
+            ConflictCandidateTotal: detail.ConflictCount,
+            ConflictCandidateOffset: detail.ConflictOffset,
+            ConflictCandidateLimit: detail.ConflictLimit,
+            ConflictCandidateHasMore: detail.ConflictHasMore,
+            ConflictCandidateNextOffset: detail.ConflictNextOffset,
             ResponseTruncated: resultContentsTruncated);
     }
 
@@ -189,24 +218,55 @@ public sealed partial class NativeNoteMcpService(
             page.SuggestionDescriptionOffset < 0 ||
             page.SuggestionDescriptionLimit is < 1 or > 10_000 ||
             page.ExtractionOffset < 0 || page.ExtractionLimit is < 1 or > 100 ||
-            page.TagOffset < 0 || page.TagLimit is < 1 or > 200)
+            page.TagOffset < 0 || page.TagLimit is < 1 or > 200 ||
+            page.VersionOffset < 0 || page.ConflictOffset < 0 ||
+            page.ConflictLimit is < 1 or > 100 ||
+            page.MaterialFileOffset < 0 || page.MaterialFileLimit is < 1 or > 500)
             throw new DomainException(40001, "笔记聚合分页范围无效");
     }
 
     public async Task<NativeNoteMcpVersionsDto> GetVersionsAsync(Guid noteId, int limit,
         CancellationToken ct)
     {
-        var snapshot = await materials.GetMcpSnapshotAsync(Owner, noteId, limit, ct);
+        return await GetVersionsAsync(noteId, 0, limit, 0, 100, 0, 50, ct);
+    }
+
+    public async Task<NativeNoteMcpVersionsDto> GetVersionsAsync(Guid noteId, int versionOffset,
+        int limit, int conflictOffset, int conflictLimit, int materialFileOffset,
+        int materialFileLimit, CancellationToken ct)
+    {
+        var page = new NativeNoteMcpDetailPageRequest(
+            VersionOffset: versionOffset,
+            ConflictOffset: conflictOffset,
+            ConflictLimit: conflictLimit,
+            MaterialFileOffset: materialFileOffset,
+            MaterialFileLimit: materialFileLimit);
+        ValidateDetailPage(page);
+        var snapshot = await materials.GetMcpSnapshotAsync(Owner, noteId,
+            versionOffset, limit, conflictOffset, conflictLimit, ct);
         return new NativeNoteMcpVersionsDto(
             snapshot.NoteId,
             snapshot.Revision,
             snapshot.CurrentVersionId,
             snapshot.TotalVersions,
             snapshot.HasConflict,
-            snapshot.Versions.Select(MapMaterialVersion).ToArray(),
-            snapshot.ConflictCandidates.Select(MapMaterialVersion).ToArray(),
+            snapshot.Versions.Select(version => MapMaterialVersion(version,
+                materialFileOffset, materialFileLimit)).ToArray(),
+            snapshot.ConflictCandidates.Select(version => MapMaterialVersion(version,
+                materialFileOffset, materialFileLimit)).ToArray(),
             ReadReceipt("get_native_note_versions", noteId, snapshot.Revision,
-                "已读取当前版本与冲突候选"));
+                "已读取当前版本与冲突候选"),
+            snapshot.Current is null ? null : MapMaterialVersion(snapshot.Current,
+                materialFileOffset, materialFileLimit),
+            snapshot.VersionOffset,
+            snapshot.VersionLimit,
+            snapshot.VersionHasMore,
+            snapshot.VersionNextOffset,
+            snapshot.ConflictCount,
+            snapshot.ConflictOffset,
+            snapshot.ConflictLimit,
+            snapshot.ConflictHasMore,
+            snapshot.ConflictNextOffset);
     }
 
     public async Task<NativeNoteMcpResultsDto> GetResultsAsync(Guid noteId,
@@ -1363,8 +1423,15 @@ public sealed partial class NativeNoteMcpService(
     }
 
     private static NativeNoteMcpMaterialVersionDto MapMaterialVersion(
-        NoteMaterialUploadDto upload)
-        => new(
+        NoteMaterialUploadDto upload, int fileOffset = 0, int fileLimit = int.MaxValue)
+    {
+        var totalFiles = upload.Files.Count;
+        if (fileOffset < 0 || fileLimit < 1)
+            throw new DomainException(40001, "材料文件分页范围无效");
+        var files = upload.Files.Skip(fileOffset).Take(fileLimit).ToArray();
+        var nextFilesOffset = fileOffset + files.Length < totalFiles
+            ? fileOffset + files.Length : null;
+        return new(
             upload.VersionId,
             upload.NoteId,
             upload.BaseVersionId,
@@ -1376,7 +1443,7 @@ public sealed partial class NativeNoteMcpService(
             upload.LastModifiedAt,
             upload.FailureReason,
             upload.FailedAt,
-            upload.Files.Select(file => new NativeNoteMcpMaterialDto(
+            files.Select(file => new NativeNoteMcpMaterialDto(
                 upload.VersionId,
                 file.Index,
                 file.Path,
@@ -1384,7 +1451,13 @@ public sealed partial class NativeNoteMcpService(
                 file.Sha256,
                 file.SizeBytes,
                 NoteMaterialUploadStore.ContentType(file.Path),
-                MaterialReadTool)).ToArray());
+                MaterialReadTool)).ToArray(),
+            fileOffset,
+            totalFiles,
+            nextFilesOffset.HasValue,
+            nextFilesOffset,
+            fileLimit);
+    }
 
     internal static NativeNoteMcpResultArtifactDto MapArtifact(NoteDerivedArtifactDto artifact)
         => new(

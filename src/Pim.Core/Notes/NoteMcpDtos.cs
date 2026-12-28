@@ -70,7 +70,16 @@ public sealed record NativeNoteMcpSnapshotDto(
     int ConflictCount,
     DateTimeOffset UpdatedAt,
     IReadOnlyList<NoteMaterialUploadDto> Versions,
-    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates);
+    IReadOnlyList<NoteMaterialUploadDto> ConflictCandidates,
+    NoteMaterialUploadDto? Current = null,
+    int VersionOffset = 0,
+    int VersionLimit = 0,
+    bool VersionHasMore = false,
+    int? VersionNextOffset = null,
+    int ConflictOffset = 0,
+    int ConflictLimit = 0,
+    bool ConflictHasMore = false,
+    int? ConflictNextOffset = null);
 
 /// <summary>Material-version view that omits upload-session limits and chunk state.</summary>
 public sealed record NativeNoteMcpMaterialVersionDto(
@@ -85,7 +94,12 @@ public sealed record NativeNoteMcpMaterialVersionDto(
     DateTimeOffset? LastModifiedAt,
     string? FailureReason,
     DateTimeOffset? FailedAt,
-    IReadOnlyList<NativeNoteMcpMaterialDto> Files);
+    IReadOnlyList<NativeNoteMcpMaterialDto> Files,
+    int FilesOffset = 0,
+    int TotalFiles = 0,
+    bool FilesHaveMore = false,
+    int? NextFilesOffset = null,
+    int FilesLimit = 0);
 
 public sealed record NativeNoteMcpDetailDto(
     Guid NoteId,
@@ -101,7 +115,16 @@ public sealed record NativeNoteMcpDetailDto(
     IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates,
     NativeNoteMcpProcessingDto? Processing,
     IReadOnlyList<NativeNoteMcpResultArtifactDto> DerivedArtifacts,
-    NativeNoteMcpReceiptDto Receipt);
+    NativeNoteMcpReceiptDto Receipt,
+    int ConflictCount = 0,
+    int VersionOffset = 0,
+    int VersionLimit = 0,
+    bool VersionHasMore = false,
+    int? VersionNextOffset = null,
+    int ConflictOffset = 0,
+    int ConflictLimit = 0,
+    bool ConflictHasMore = false,
+    int? ConflictNextOffset = null);
 
 /// <summary>Expanded aggregate returned only by the MCP tool's hidden internal route.</summary>
 public sealed record NativeNoteMcpToolDetailDto(
@@ -146,9 +169,20 @@ public sealed record NativeNoteMcpToolDetailDto(
     string? ExtractionReadTool = null,
     int TagTotal = 0,
     int TagOffset = 0,
+    int TagLimit = 0,
     bool TagHasMore = false,
     int? TagNextOffset = null,
     string? TagReadTool = null,
+    int VersionTotal = 0,
+    int VersionOffset = 0,
+    int VersionLimit = 0,
+    bool VersionHasMore = false,
+    int? VersionNextOffset = null,
+    int ConflictCandidateTotal = 0,
+    int ConflictCandidateOffset = 0,
+    int ConflictCandidateLimit = 0,
+    bool ConflictCandidateHasMore = false,
+    int? ConflictCandidateNextOffset = null,
     bool ResponseTruncated = false);
 
 public sealed record NativeNoteMcpContentDto(
@@ -192,7 +226,12 @@ public sealed record NativeNoteMcpDetailPageRequest(
     int ExtractionOffset = 0,
     int ExtractionLimit = 25,
     int TagOffset = 0,
-    int TagLimit = 100);
+    int TagLimit = 100,
+    int VersionOffset = 0,
+    int ConflictOffset = 0,
+    int ConflictLimit = 20,
+    int MaterialFileOffset = 0,
+    int MaterialFileLimit = 50);
 
 public sealed record NativeNoteMcpBlockDto(
     Guid BlockId,
@@ -276,7 +315,17 @@ public sealed record NativeNoteMcpVersionsDto(
     bool HasConflict,
     IReadOnlyList<NativeNoteMcpMaterialVersionDto> Versions,
     IReadOnlyList<NativeNoteMcpMaterialVersionDto> ConflictCandidates,
-    NativeNoteMcpReceiptDto Receipt);
+    NativeNoteMcpReceiptDto Receipt,
+    NativeNoteMcpMaterialVersionDto? Current = null,
+    int VersionOffset = 0,
+    int VersionLimit = 0,
+    bool VersionHasMore = false,
+    int? VersionNextOffset = null,
+    int ConflictTotal = 0,
+    int ConflictOffset = 0,
+    int ConflictLimit = 0,
+    bool ConflictHasMore = false,
+    int? ConflictNextOffset = null);
 
 public sealed record NativeNoteMcpResultsDto(
     Guid NoteId,

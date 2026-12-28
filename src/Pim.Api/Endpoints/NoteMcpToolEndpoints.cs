@@ -13,7 +13,9 @@ public static partial class NoteMcpEndpoints
     private static void MapToolEndpoints(RouteGroupBuilder group)
     {
         group.MapGet("/tool/notes/{noteId:guid}", async (Guid noteId,
-            bool? includeResults, int? versionLimit, int? markdownOffset,
+            bool? includeResults, int? versionLimit, int? versionOffset,
+            int? conflictOffset, int? conflictLimit, int? materialFileOffset,
+            int? materialFileLimit, int? markdownOffset,
             int? markdownLimit, int? blocksOffset, int? blocksLimit,
             int? blockTextOffset, int? blockTextLimit,
             int? recordingsOffset, int? recordingsLimit, int? transcriptOffset,
@@ -47,7 +49,12 @@ public static partial class NoteMcpEndpoints
                 ExtractionOffset: extractionOffset ?? 0,
                 ExtractionLimit: extractionLimit ?? 10,
                 TagOffset: tagOffset ?? 0,
-                TagLimit: tagLimit ?? 50);
+                TagLimit: tagLimit ?? 50,
+                VersionOffset: versionOffset ?? 0,
+                ConflictOffset: conflictOffset ?? 0,
+                ConflictLimit: conflictLimit ?? 20,
+                MaterialFileOffset: materialFileOffset ?? 0,
+                MaterialFileLimit: materialFileLimit ?? 50);
             var detail = await service.GetToolDetailAsync(noteId, includeResults ?? true,
                 versionLimit ?? 20, page, ct);
             var suggestionItems = await suggestions.ListForMcpAsync(noteId, null, ct,

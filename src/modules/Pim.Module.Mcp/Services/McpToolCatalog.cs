@@ -143,9 +143,9 @@ public static class McpToolCatalog
         Add(tools, "notes", "get_native_notes",
             "List the current user's native notes with recycle-bin status, revision and conflict counts. Never returns another account's notes.");
         Add(tools, "notes", "get_note",
-            "Read a native-note aggregate for the current account within a 44 KiB response budget. Markdown, block text, recordings, recording material references, transcripts, suggestion descriptions, extractions and tags expose total/offset/continuation fields. Follow each next offset to read remaining content. Large result contents can be read with get_note_result, and binary materials with get_native_note_package.");
+            "Read a native-note aggregate for the current account within a 44 KiB response budget. Markdown, block text, recordings, recording material references, transcripts, suggestion descriptions, extractions, tags, versions and conflict candidates expose total/offset/continuation fields. Material file metadata is bounded by materialFileOffset/materialFileLimit and can be continued for Current, Versions and ConflictCandidates. If tags are truncated, repeat get_note with the same noteId and the returned tagOffset/tagLimit page. Follow each next offset to read remaining content. Large result contents can be read with get_note_result, and binary materials with get_native_note_package.");
         Add(tools, "notes", "get_native_note_versions",
-            "Get the current version and every conflict candidate for one native note, plus the revision required for CAS writes.");
+            "Get one bounded page of material versions and conflict candidates for one native note, plus totals, continuation offsets and the revision required for CAS writes. Current is returned separately so version paging never hides the CAS target. Material file metadata has its own bounded continuation.");
         Add(tools, "notes", "get_note_result",
             "Get derived processing tasks and result artifacts for one native note, including failure/retry visibility.");
         Add(tools, "notes", "get_note_processing",

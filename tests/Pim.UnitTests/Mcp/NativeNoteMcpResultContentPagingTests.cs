@@ -109,6 +109,85 @@ public sealed class NativeNoteMcpResultContentPagingTests
         Assert.InRange(bytes.Length, 1, 44 * 1024);
     }
 
+    [Fact]
+    public void NativeNoteAggregateBoundsMaterialFilesForCurrentAndPagedVersions()
+    {
+        var current = CreateMaterialVersion(128, 220);
+        var conflict = CreateMaterialVersion(128, 220);
+        var detail = new NativeNoteMcpToolDetailDto(
+            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), current.VersionId, true, 2,
+            DateTimeOffset.UnixEpoch, current, [current], [conflict], null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            VersionTotal: 2,
+            ConflictCandidateTotal: 1);
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(fitted,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.True(fitted.ResponseTruncated);
+        Assert.NotNull(fitted.Current);
+        Assert.True(fitted.Current!.Files.Count < 128);
+        Assert.Equal(fitted.Current.Files.Count, fitted.Current.FilesLimit);
+        Assert.True(fitted.Current.FilesHaveMore);
+        Assert.True(fitted.Current.NextFilesOffset > 0);
+        Assert.True(fitted.Versions[0].FilesHaveMore);
+        Assert.True(fitted.ConflictCandidates[0].Files.Count < 128);
+        Assert.True(fitted.ConflictCandidates[0].FilesHaveMore);
+        Assert.InRange(bytes.Length, 1, 44 * 1024);
+    }
+
+    [Fact]
+    public void NativeNoteAggregateTagFallbackKeepsNoteScopedContinuation()
+    {
+        var detail = new NativeNoteMcpToolDetailDto(
+            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), null, false, 0,
+            DateTimeOffset.UnixEpoch, null, [], [], null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            Tags: [new NativeNoteTagSummaryDto(Guid.NewGuid(), new string('t', 60_000))],
+            TagTotal: 8,
+            TagOffset: 3,
+            TagHasMore: true);
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+
+        Assert.Empty(fitted.Tags!);
+        Assert.True(fitted.TagHasMore);
+        Assert.Equal(3, fitted.TagNextOffset);
+        Assert.Equal(1, fitted.TagLimit);
+        Assert.Equal("get_note", fitted.TagReadTool);
+    }
+
+    [Fact]
+    public void NativeNoteAggregateVersionAndConflictPagesRetainContinuation()
+    {
+        var versions = Enumerable.Range(0, 64)
+            .Select(_ => CreateMaterialVersion(1, 1_000))
+            .ToArray();
+        var conflicts = Enumerable.Range(0, 64)
+            .Select(_ => CreateMaterialVersion(1, 1_000))
+            .ToArray();
+        var detail = new NativeNoteMcpToolDetailDto(
+            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), null, true, versions.Length,
+            DateTimeOffset.UnixEpoch, null, versions, conflicts, null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            VersionTotal: versions.Length,
+            ConflictCandidateTotal: conflicts.Length);
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+
+        Assert.True(fitted.ResponseTruncated);
+        Assert.True(fitted.VersionHasMore);
+        Assert.True(fitted.VersionNextOffset > 0);
+        Assert.Equal(fitted.Versions.Count, fitted.VersionLimit);
+        Assert.True(fitted.ConflictCandidateHasMore);
+        Assert.True(fitted.ConflictCandidateNextOffset > 0);
+        Assert.Equal(fitted.ConflictCandidates.Count, fitted.ConflictCandidateLimit);
+    }
+
     [Theory]
     [InlineData("record-synthesis", "complete_record")]
     [InlineData("analysis-synthesis", "independent_analysis")]
@@ -166,4 +245,13 @@ public sealed class NativeNoteMcpResultContentPagingTests
         false,
         DateTimeOffset.UnixEpoch,
         true);
+
+    private static NativeNoteMcpMaterialVersionDto CreateMaterialVersion(
+        int fileCount, int pathLength) => new(
+        Guid.NewGuid(), Guid.NewGuid(), null, null, "Uploaded", DateTimeOffset.UnixEpoch,
+        true, false, DateTimeOffset.UnixEpoch, null, null,
+        Enumerable.Range(0, fileCount).Select(index => new NativeNoteMcpMaterialDto(
+            Guid.NewGuid(), index, new string('p', pathLength), "Photo", new string('a', 64),
+            1, "image/png", "get_native_note_package")).ToArray(),
+        0, fileCount, false, null, fileCount);
 }
