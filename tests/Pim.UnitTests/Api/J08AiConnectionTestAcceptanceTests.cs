@@ -495,13 +495,10 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         using var request = JsonDocument.Parse(requestMessagesJson);
         var message = Assert.Single(request.RootElement.EnumerateArray().ToArray());
         var content = message.GetProperty("content").EnumerateArray().ToArray();
-        var requestAudio = content
-            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
-            .GetProperty("input_audio");
+        var audioPart = Assert.Single(content);
+        Assert.Equal("input_audio", audioPart.GetProperty("type").GetString());
+        var requestAudio = audioPart.GetProperty("input_audio");
         Assert.Equal("wav", requestAudio.GetProperty("format").GetString());
-        Assert.Contains("请逐字转写这段音频", content
-            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "text")
-            .GetProperty("text").GetString(), StringComparison.Ordinal);
 
         using var metadata = JsonDocument.Parse(metadataJson);
         var root = metadata.RootElement.GetProperty("connectionTestAudio");

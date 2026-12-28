@@ -44,10 +44,10 @@ internal static class AiResponseContentAudit
                 redactions.Add(new(value, replacement, appliesToTranscript, exactMatchOnly));
         }
 
-        void AddUrlForms(string value, string replacement)
+        void AddUrlForms(string value, string replacement, bool appliesToTranscript)
         {
-            Add(value, replacement);
-            Add(JsonEncodedText.Encode(value).ToString(), replacement);
+            Add(value, replacement, appliesToTranscript);
+            Add(JsonEncodedText.Encode(value).ToString(), replacement, appliesToTranscript);
             for (var slashEscapes = 0; slashEscapes <= 2; slashEscapes++)
             {
                 var slashEscapedValue = EscapeJsonDelimiter(value, '/', "/", slashEscapes);
@@ -60,14 +60,14 @@ internal static class AiResponseContentAudit
                     {
                         var fullyEscapedValue = EscapeJsonDelimiter(
                             ampersandEscapedValue, '=', "u003d", equalsEscapes);
-                        Add(fullyEscapedValue, slashEscapedReplacement);
+                        Add(fullyEscapedValue, slashEscapedReplacement, appliesToTranscript);
                     }
                 }
             }
             var encodedValue = Uri.EscapeDataString(value);
-            var encodedReplacement = Uri.EscapeDataString(replacement);
-            Add(encodedValue, encodedReplacement);
-            Add(encodedValue.ToLowerInvariant(), encodedReplacement.ToLowerInvariant());
+            var encodedReplacement = appliesToTranscript ? replacement : Uri.EscapeDataString(replacement);
+            Add(encodedValue, encodedReplacement, appliesToTranscript);
+            Add(encodedValue.ToLowerInvariant(), encodedReplacement.ToLowerInvariant(), appliesToTranscript);
         }
 
         static string EscapeJsonDelimiter(string value, char delimiter, string escapedValue, int backslashCount) =>
@@ -76,14 +76,18 @@ internal static class AiResponseContentAudit
                 : value.Replace(delimiter.ToString(), new string('\\', backslashCount) + escapedValue,
                     StringComparison.Ordinal);
 
-        AddUrlForms(remoteAudioUrl, safeUrl);
+        AddUrlForms(remoteAudioUrl, safeUrl, appliesToTranscript: false);
+        AddUrlForms(remoteAudioUrl, "[REDACTED_REMOTE_AUDIO_URL]", appliesToTranscript: true);
         Uri? decodedUri = null;
         try
         {
             var decodedUrl = Uri.UnescapeDataString(remoteAudioUrl);
             if (!string.Equals(decodedUrl, remoteAudioUrl, StringComparison.Ordinal) &&
                 Uri.TryCreate(decodedUrl, UriKind.Absolute, out decodedUri))
-                AddUrlForms(decodedUrl, decodedUri.GetLeftPart(UriPartial.Path));
+            {
+                AddUrlForms(decodedUrl, decodedUri.GetLeftPart(UriPartial.Path), appliesToTranscript: false);
+                AddUrlForms(decodedUrl, "[REDACTED_REMOTE_AUDIO_URL]", appliesToTranscript: true);
+            }
         }
         catch (UriFormatException)
         {
