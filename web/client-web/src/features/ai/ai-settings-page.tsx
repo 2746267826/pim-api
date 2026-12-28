@@ -216,7 +216,7 @@ function Workspace({ userId }: { userId: string }) {
             })}</div>
             <div className="space-y-2 rounded-ctl border border-border p-3">
               <div><p className="text-sm font-medium text-text-1">按用途默认模型</p>
-                <p className="mt-1 text-xs leading-5 text-text-3">用途未选择时沿用上方文本/视觉默认；选择后不会再静默改用其他模型。笔记整理需要声明的能力覆盖本次材料（含图片时必须有视觉，含录音时必须有音频理解）。</p></div>
+                <p className="mt-1 text-xs leading-5 text-text-3">用途未选择时沿用上方文本/视觉默认；选择后不会再静默改用其他模型。笔记整理需要声明的能力覆盖本次材料（含图片时必须有视觉，含录音时必须有音频理解）。旧配置若不满足能力会标记为待更换，其他设置仍可保存。</p></div>
               <div className="grid gap-3 md:grid-cols-3">
                 {purposeFields.map((field) => {
                   const chosen = settings.data![field.key]

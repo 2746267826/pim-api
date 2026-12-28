@@ -169,6 +169,28 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Equal(40001, rejected.ErrorCode);
     }
 
+    [Fact]
+    public async Task LegacyNoteOrganizationDefaultCanBeReadAndClearedWhileUnrelatedSettingsRemainEditable()
+    {
+        var textOnly = await Model();
+        var config = await Settings.GetSettingsAsync(default);
+        config = await Settings.SaveSettingsAsync(new(config.Revision, true, textOnly.Id, null, null), default);
+        var runtime = await _db.AiModelRuntime.SingleAsync();
+        runtime.NoteOrganizationModelId = textOnly.Id;
+        await _db.SaveChangesAsync();
+
+        var legacy = await Settings.GetSettingsAsync(default);
+        Assert.Equal(textOnly.Id, legacy.NoteOrganizationModelId);
+
+        var unrelatedSave = await Settings.SaveSettingsAsync(
+            new(legacy.Revision, true, textOnly.Id, null, null), default);
+        Assert.Equal(textOnly.Id, unrelatedSave.NoteOrganizationModelId);
+
+        var cleared = await Settings.SaveSettingsAsync(new(unrelatedSave.Revision, true, textOnly.Id, null, null)
+        { NoteOrganizationModelId = Guid.Empty }, default);
+        Assert.Null(cleared.NoteOrganizationModelId);
+    }
+
     [Theory]
     [InlineData("file:///etc/passwd")]
     [InlineData("https://user:pass@example.com/v1")]

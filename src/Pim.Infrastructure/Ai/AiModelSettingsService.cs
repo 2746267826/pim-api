@@ -190,17 +190,17 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
                 ? ClearEmpty(request.CalendarPlanningModelId)
                 : row?.CalendarPlanningModelId
         };
-        foreach (var (id, flag) in new[]
+        foreach (var (id, flag, validate) in new[]
                  {
-                     (textModelId, AiModelCapabilityFlags.Text),
-                     (visionModelId, AiModelCapabilityFlags.Vision),
-                     (transcriptionModelId, AiModelCapabilityFlags.Transcription),
-                     (purposes.NoteOrganization, NoteOrganizationRequiredCapabilities),
-                     (purposes.NoteTodo, AiModelCapabilityFlags.Text),
-                     (purposes.CalendarPlanning, AiModelCapabilityFlags.Text)
+                     (textModelId, AiModelCapabilityFlags.Text, true),
+                     (visionModelId, AiModelCapabilityFlags.Vision, true),
+                     (transcriptionModelId, AiModelCapabilityFlags.Transcription, true),
+                     (purposes.NoteOrganization, NoteOrganizationRequiredCapabilities, request.HasNoteOrganizationModelId),
+                     (purposes.NoteTodo, AiModelCapabilityFlags.Text, request.HasNoteTodoModelId),
+                     (purposes.CalendarPlanning, AiModelCapabilityFlags.Text, request.HasCalendarPlanningModelId)
                  })
         {
-            if (id is null) continue;
+            if (id is null || !validate) continue;
             var profile = await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
             if (profile is null || request.Enabled && !profile.Enabled ||
                 (profile.Capabilities & flag) != flag)

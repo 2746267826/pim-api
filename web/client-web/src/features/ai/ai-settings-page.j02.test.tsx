@@ -71,10 +71,10 @@ beforeEach(() => {
   })
   models = [
     model({ id: textAId, name: 'J02 文本甲' }),
-    model({ id: textBId, name: 'J02 文本乙' }),
+    model({ id: textBId, name: 'J02 文本乙', capabilities: ['Text', 'AudioUnderstanding'] }),
     model({ id: visionCId, name: 'J02 视觉丙', capabilities: ['Text', 'Vision', 'AudioUnderstanding'] }),
     model({ id: asrDId, name: 'J02 转写丁', capabilities: ['Transcription'] }),
-    model({ id: textEId, name: 'J02 文本戊' }),
+    model({ id: textEId, name: 'J02 文本戊', capabilities: ['Text', 'AudioUnderstanding'] }),
     model({ id: textFId, name: 'J02 文本己' }),
   ]
   serverSettings = {
@@ -256,16 +256,17 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
   })
 
   it('旧的 Text-only 笔记整理默认仍可见并提供能力合规的替换入口', async () => {
+    serverSettings = { ...serverSettings, noteOrganizationModelId: textAId }
     open()
     await screen.findByRole('switch', { name: '启用 SDK 直连' })
 
-    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 文本乙')
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 文本甲')
     expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('当前配置不满足用途能力')
 
     await userEvent.click(screen.getByRole('combobox', { name: '笔记整理默认模型' }))
-    await userEvent.click(await screen.findByRole('option', { name: 'J02 视觉丙' }))
+    await userEvent.click(await screen.findByRole('option', { name: 'J02 文本乙' }))
     await waitFor(() => expect(fixture.api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
-      noteOrganizationModelId: visionCId,
+      noteOrganizationModelId: textBId,
     })))
   })
 
