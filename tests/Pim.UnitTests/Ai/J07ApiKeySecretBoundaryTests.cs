@@ -4,6 +4,8 @@ using Microsoft.EntityFrameworkCore;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
 using Xunit;
@@ -184,10 +186,85 @@ public sealed class J07ApiKeySecretBoundaryTests : IDisposable
         Assert.Empty(await _db.AiModelProfiles.AsNoTracking().ToListAsync());
     }
 
+    [Fact]
+    public async Task RemoteModelDestinationsRequireHttpsWhileLoopbackHttpRemainsAvailable()
+    {
+        var insecure = await Assert.ThrowsAsync<DomainException>(() =>
+            _settings.SaveAsync(null, CreateRequest(endpoint: "http://provider.invalid/v1"), default));
+        Assert.Equal(40001, insecure.ErrorCode);
+        Assert.Contains("HTTPS", insecure.Message, StringComparison.Ordinal);
+
+        var loopback = await _settings.SaveAsync(null,
+            CreateRequest(endpoint: "http://127.0.0.1:5858/v1", name: "J07 本机合成服务"), default);
+        Assert.Equal("http://127.0.0.1:5858/v1/", loopback.BaseUrl);
+    }
+
+    [Fact]
+    public async Task BatchDestinationMustBeTrustedAndChangingOrRemovingItRequiresAKey()
+    {
+        var settings = MimoSettings();
+        var untrusted = await Assert.ThrowsAsync<DomainException>(() => settings.SaveAsync(null,
+            CreateMultimodalRequest("https://batch-api-cn.attacker.invalid/v1"), default));
+        Assert.Equal(40001, untrusted.ErrorCode);
+        Assert.Empty(await _db.AiModelProfiles.AsNoTracking().ToListAsync());
+
+        var created = await settings.SaveAsync(null,
+            CreateMultimodalRequest("https://batch-api-cn.xiaomimimo.com/v1"), default);
+        var before = await SnapshotAsync();
+        var movedWithoutKey = await Assert.ThrowsAsync<DomainException>(() => settings.SaveAsync(created.Id,
+            CreateMultimodalRequest("https://batch-api-us.xiaomimimo.com/v1", key: null,
+                revision: created.Revision), default));
+        Assert.Contains("Batch地址已变化", movedWithoutKey.Message, StringComparison.Ordinal);
+        Assert.Equal(before, await SnapshotAsync());
+
+        var moved = await settings.SaveAsync(created.Id,
+            CreateMultimodalRequest("https://batch-api-us.xiaomimimo.com/v1", RotatedKey,
+                created.Revision), default);
+        Assert.Equal("https://batch-api-us.xiaomimimo.com/v1/", moved.AsrBatchBaseUrl);
+        Assert.Equal(RotatedKey, _protector.Unprotect((await SnapshotAsync()).Secret));
+
+        var removedWithoutKey = await Assert.ThrowsAsync<DomainException>(() => settings.SaveAsync(moved.Id,
+            CreateMultimodalRequest(null, key: null, revision: moved.Revision), default));
+        Assert.Contains("Batch地址已变化", removedWithoutKey.Message, StringComparison.Ordinal);
+
+        var removed = await settings.SaveAsync(moved.Id,
+            CreateMultimodalRequest(null, RotatedKey, moved.Revision), default);
+        Assert.Null(removed.AsrBatchBaseUrl);
+    }
+
+    [Fact]
+    public async Task ApiAndBatchAddressesRejectCurrentOrPreviousCredentials()
+    {
+        var apiLeak = await Assert.ThrowsAsync<DomainException>(() =>
+            _settings.SaveAsync(null, CreateRequest(endpoint: InitialEndpoint + "/" + InitialKey), default));
+        Assert.Contains("不能夹带密钥", apiLeak.Message, StringComparison.Ordinal);
+
+        var settings = MimoSettings();
+        var created = await settings.SaveAsync(null,
+            CreateMultimodalRequest("https://batch-api-cn.xiaomimimo.com/v1"), default);
+        var batchLeak = await Assert.ThrowsAsync<DomainException>(() => settings.SaveAsync(created.Id,
+            CreateMultimodalRequest("https://batch-api-us.xiaomimimo.com/v1/" + InitialKey,
+                RotatedKey, created.Revision), default));
+        Assert.Contains("不能夹带密钥", batchLeak.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(InitialKey, batchLeak.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(RotatedKey, batchLeak.Message, StringComparison.Ordinal);
+        Assert.Equal(created.AsrBatchBaseUrl, (await SnapshotAsync()).BatchBaseUrl);
+    }
+
     private static SaveAiModelRequest CreateRequest(string key = InitialKey,
         string endpoint = InitialEndpoint, string? name = null) =>
         new(name ?? "J07 合成模型", endpoint, "j07-synthetic-model", true,
             [AiModelCapability.Text], 60, 1024, key);
+
+    private static SaveAiModelRequest CreateMultimodalRequest(string? batchBaseUrl,
+        string? key = InitialKey, Guid? revision = null) =>
+        new("J07 MiMo 合成模型", "https://api.xiaomimimo.com/v1/", MimoMultimodalPreset.FlashModel,
+            true, [AiModelCapability.Transcription], 60, 1024, key, revision,
+            MimoMultimodalPreset.PresetId, batchBaseUrl);
+
+    private AiModelSettingsService MimoSettings() => new(_db, _protector,
+        new AiAsrPresetRegistry([new MimoMultimodalPreset(_ =>
+            throw new InvalidOperationException("J07 合成测试不会发送服务商请求"))]));
 
     private static SaveAiModelRequest UpdateRequest(AiModelDto model, string? key,
         string? endpoint = null, Guid? revision = null, string? name = null) =>
@@ -199,8 +276,8 @@ public sealed class J07ApiKeySecretBoundaryTests : IDisposable
     {
         _db.ChangeTracker.Clear();
         var row = await _db.AiModelProfiles.AsNoTracking().SingleAsync();
-        return new StoredRow(row.Name, row.BaseUrl, row.ApiKeySecret, row.Revision);
+        return new StoredRow(row.Name, row.BaseUrl, row.ApiKeySecret, row.Revision, row.AsrBatchBaseUrl);
     }
 
-    private sealed record StoredRow(string Name, string BaseUrl, string Secret, Guid Revision);
+    private sealed record StoredRow(string Name, string BaseUrl, string Secret, Guid Revision, string? BatchBaseUrl);
 }

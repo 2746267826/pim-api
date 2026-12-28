@@ -293,6 +293,13 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install FFmpeg for J08 ASR connection probes
+        if: matrix.name == 'shard-4'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ env.DOTNET_VERSION }}

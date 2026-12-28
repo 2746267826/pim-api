@@ -252,9 +252,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     if (!current.StopRequested) current.Steps[step.Index].Current.Status = "Running";
                 }, ct);
                 await SyncCloudAttemptAsync(owner, id, ct, step.Index, executionEpoch);
+                var consent = state.Request.Consent
+                    ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
                 var request = new AiAsrCallRequest(requestId, owner,
                     new($"segment-{step.Index + 1:D5}.wav", "wav", Convert.ToBase64String(bytes)),
-                    state.Request.Consent, state.Request.Language, state.Request.Consent.ModelId);
+                    consent, state.Request.Language, consent.ModelId);
                 var audioProvenance = new NoteAsrAudioCallProvenance(state.Request.VersionId,
                     state.InputSha256, step.Index, step.RecordingOffset, step.TimelineOffset,
                     step.SourceOffset, step.Samples, NoteAsrPlan.ProviderAudioFormat,
@@ -587,10 +589,12 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var prompt = new AiAsrPromptSnapshot(routedAttempt.PromptRendered,
             rootState.Request.Language, routedAttempt.PromptSha256, routedAttempt.PromptRevision,
             routedAttempt.PromptTemplateSha256, routedAttempt.PromptTemplateRevision);
+        var consent = rootState.Request.Consent
+            ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
         var callRequest = new AiAsrCallRequest(request.ChildRequestId, owner,
             new($"segment-{rootStep.Index + 1:D5}-{SafeBranch(request.Branch)}.wav", "wav",
-                Convert.ToBase64String(bytes)), rootState.Request.Consent, rootState.Request.Language,
-            rootState.Request.Consent.ModelId, prompt);
+                Convert.ToBase64String(bytes)), consent, rootState.Request.Language,
+            consent.ModelId, prompt);
         AiTextCallResultDto result;
         try
         {
