@@ -887,7 +887,7 @@ export async function hydrateInkMaterialBlock(
   block: ParsedInkBlock | (ExistingInkInput & { kind: 'ink' }),
   readFile: (fileIndex: number) => Promise<Uint8Array>,
   renderPreview: (ink: InkDocument) => Promise<Uint8Array> = renderInkPreview,
-): Promise<Extract<MaterialDraftBlock, { kind: 'ink' }>> {
+): Promise<ExistingInkBlock> {
   const rawInkJson = block.rawInkJson ?? JSON.stringify(block.ink)
   const actualInkHash = await sha256Hex(encoder.encode(rawInkJson))
   const recordFailure = (stage: string, failure: unknown) => {
