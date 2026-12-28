@@ -141,11 +141,13 @@ public sealed class NoteDerivedService(
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == selectedModelId, ct)
             ?? throw Conflict("笔记整理默认模型不存在，无法整理笔记");
-        if (!AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text) ||
-            hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision))
-            throw Conflict(hasImages
-                ? "笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型"
-                : "笔记整理默认模型未声明文本能力，请管理员调整用途默认模型");
+        var hasText = AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text);
+        var hasAudioUnderstanding =
+            AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding);
+        if (!hasText || !hasAudioUnderstanding)
+            throw Conflict("笔记整理默认模型必须同时声明文本和音频理解能力，请管理员替换或清除用途默认模型");
+        if (hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision))
+            throw Conflict("笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
             profile.BaseUrl, confirmed);
         var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
