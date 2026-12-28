@@ -743,7 +743,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     })
     page()
 
-    expect(screen.getAllByText('来源短句：明天给客户发送报价单。')).toHaveLength(2)
+    expect(await screen.findAllByText('来源短句：明天给客户发送报价单。')).toHaveLength(2)
     expect(screen.getByText('行动引用：发送报价单')).toBeTruthy()
     expect(screen.getByText('来源与行动引用唯一核验，可跨版本关联')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '核对可能重复' }))
