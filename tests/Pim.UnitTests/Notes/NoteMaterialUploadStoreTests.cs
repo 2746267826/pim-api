@@ -1126,6 +1126,32 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task CloneReusesSharedPhotoAndOriginalFilesWhenCopiedBodyBlockHasNoBlockId()
+    {
+        var source = WithPhotoOriginal(Fixture.Create(), PhotoBytes());
+        var store = Store();
+        await UploadVersion(store, source);
+
+        var next = CopyPhotoBlock(CloneFixture(source));
+        var cloned = await store.CloneAsync(_user, source.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(source.Request.VersionId, next.Request));
+
+        Assert.All(cloned.Files.Where(file => file.Kind is "Photo" or "PhotoOriginal"),
+            file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+        await UploadPart(store, next, 0, 0);
+        await UploadPart(store, next, 1, 0);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+
+        var saved = await store.GetAsync(_user, next.Request.VersionId);
+        using var input = JsonDocument.Parse(saved.InputJson);
+        Assert.Equal(2, input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Count(block => block.GetProperty("kind").GetString() == "photo"));
+        Assert.Equal(1, saved.Files.Count(file => file.Kind == "Photo"));
+        Assert.Equal(1, saved.Files.Count(file => file.Kind == "PhotoOriginal"));
+    }
+
+    [Fact]
     public async Task PhotoOriginalUploadMustMatchItsDeclaredImageSignature()
     {
         var original = WithPhotoOriginal(Fixture.Create(), new byte[] { 0x01, 0x02, 0x03 });
@@ -1418,7 +1444,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     [Fact]
     public async Task ConfirmingCompatibleCandidateSharesCopiedPhotoAndOriginalFilesAcrossBodyBlocks()
     {
-        var baseVersion = WithPhotoOriginal(Fixture.Create());
+        var baseVersion = WithPhotoOriginal(Fixture.Create(), PhotoBytes());
         var store = Store();
         await store.BeginAsync(_user, baseVersion.Request);
         await UploadAll(store, baseVersion);

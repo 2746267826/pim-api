@@ -169,10 +169,32 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
       const ink = raw.ink
       if (!isRecord(ink)) throw new Error('手写向量不符合 Android schema-v1 尺寸或笔画结构')
       const normalizedInk = parseInkDocument(ink, (index) => deriveStrokeId(String(raw.id), index))
+      const previewUnavailable = raw.previewUnavailable === true
+      if (raw.previewUnavailable !== undefined && typeof raw.previewUnavailable !== 'boolean') {
+        throw new Error('手写预览状态无效')
+      }
       // Keep numeric lexemes: Kotlin Float serialization may emit 320.0 where JS emits 320.
       const rawInk = findObjectPropertyRaw(rawBlocks[blockIndex]!, 'ink')
       const inkVectorSha = await sha256Hex(textEncoder.encode(compactJson(rawInk)))
       const path = `assets/${raw.id}-${inkVectorSha}.png`
+      if (previewUnavailable) {
+        blocks.push({
+          id: raw.id,
+          kind: 'ink',
+          ink: normalizedInk,
+          sha256: inkVectorSha,
+          fileIndex: -1,
+          bytes: new Uint8Array(),
+          path,
+          rawInkJson: rawInk,
+          recoveryError: '手写预览暂不可用',
+          recoveryStage: 'preview',
+          recoveryReadOnly: false,
+          source: { ...raw, previewUnavailable: true },
+        })
+        rendered.push('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）')
+        continue
+      }
       const entry = entries.find((candidate) => candidate.path.toLowerCase() === path.toLowerCase())
       if (!entry) throw new Error('手写块缺少与原始向量 SHA-256 匹配的 PNG 预览')
       const bytes = requireEntry(entryMap, entry.path)
@@ -180,7 +202,7 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
         throw new Error(`手写预览为空、超限或不是 PNG：${entry.path}`)
       }
       expectedPaths.add(entry.path)
-      const inkBlock = { id: raw.id, kind: 'ink' as const, ink: normalizedInk, bytes }
+      const inkBlock = { id: raw.id, kind: 'ink' as const, ink: normalizedInk, bytes, source: { ...raw } }
       blocks.push(inkBlock)
       rendered.push(`![手写卡片](${entry.path})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`)
       continue

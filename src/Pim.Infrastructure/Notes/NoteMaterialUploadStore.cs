@@ -1086,11 +1086,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             ct.ThrowIfCancellationRequested();
             var targetFile = files[targetIndex];
+            var sharedPhotoReference = targetFile.Kind is "Photo" or "PhotoOriginal" &&
+                targetFile.BlockId is null;
             if (!sourceByPath.TryGetValue(targetFile.Path, out var sourceFile) ||
                 sourceFile.File.Kind != targetFile.Kind || sourceFile.File.Sha256 != targetFile.Sha256 ||
                 sourceFile.File.SizeBytes != targetFile.SizeBytes || sourceFile.File.RecordingId != targetFile.RecordingId ||
                 sourceFile.File.Segment != targetFile.Segment || sourceFile.File.ChunkIndex != targetFile.ChunkIndex ||
-                sourceFile.File.Samples != targetFile.Samples || sourceFile.File.BlockId != targetFile.BlockId ||
+                sourceFile.File.Samples != targetFile.Samples ||
+                (!sharedPhotoReference && sourceFile.File.BlockId != targetFile.BlockId) ||
                 sourceFile.File.AudioFormat != targetFile.AudioFormat)
                 continue;
             await VerifyFileAsync(userId, sourceVersionId, sourceFile.Index, sourceFile.File, ct);
@@ -2459,13 +2462,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         if (Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() != file.Sha256)
             throw Invalid("材料文件摘要不匹配，未接受为完整版本");
-        if (file.Kind is "Photo" or "InkPreview")
+        if (file.Kind is "Photo" or "PhotoOriginal" or "InkPreview")
         {
             var mime = ImageFileSignature.Detect(header.AsSpan(0, headerLength));
             var valid = file.Path.EndsWith(".png", StringComparison.Ordinal) && mime == "image/png" ||
                 file.Path.EndsWith(".jpg", StringComparison.Ordinal) && mime == "image/jpeg" ||
                 file.Path.EndsWith(".webp", StringComparison.Ordinal) && mime == "image/webp";
-            if (!valid) throw Invalid("照片或手写预览图的文件类型与固定材料不一致");
+            if (!valid) throw Invalid("照片、照片原图或手写预览图的文件类型与固定材料不一致");
         }
         if (file.Kind == "AudioChunk")
         {
