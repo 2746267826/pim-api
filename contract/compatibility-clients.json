@@ -1,5 +1,25 @@
 {
   "schemaVersion": 1,
+  "approvedResponseFieldRemovals": [
+    {
+      "method": "GET",
+      "path": "/api/client/shell/latest",
+      "fields": ["shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion"],
+      "reason": "L01/M06 directly retire the independent shell and its update metadata without a compatibility transition."
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/client/shell/latest",
+      "fields": ["shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion"],
+      "reason": "L01/M06 directly retire the independent shell and its update metadata without a compatibility transition."
+    },
+    {
+      "method": "GET",
+      "path": "/api/version",
+      "fields": ["shellAndroidVersion", "shellWindowsVersion"],
+      "reason": "L01/M06 directly retire the independent shell and its update metadata without a compatibility transition."
+    }
+  ],
   "clients": [
     {
       "repo": "pim-android",

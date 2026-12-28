@@ -29,19 +29,6 @@ export interface AuthResponse {
   user: UserInfo
 }
 
-/** GET /api/version（匿名，非 ApiResponse 封装的裸对象） */
-export interface ApiVersionInfo {
-  version: string
-  capabilities: string[]
-  latestVersion: string | null
-  checkedAt: string | null
-  error: string | null
-  windowsVersion?: string | null
-  androidVersion?: string | null
-  shellWindowsVersion?: string | null
-  shellAndroidVersion?: string | null
-}
-
 /** GET /api/v1/status/summary（status 后端输出为数字枚举，消费时用 normalizeHealthStatus） */
 export interface SystemStatusSummary {
   status: number | string

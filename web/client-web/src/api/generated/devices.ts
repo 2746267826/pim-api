@@ -1451,10 +1451,6 @@ export interface components {
             /** Format: date-time */
             checkedAt?: string | null;
             error?: string | null;
-            shellAndroidUrl?: string | null;
-            shellAndroidVersion?: string | null;
-            shellWindowsUrl?: string | null;
-            shellWindowsVersion?: string | null;
             windowsUrl?: string | null;
             windowsVersion?: string | null;
         };

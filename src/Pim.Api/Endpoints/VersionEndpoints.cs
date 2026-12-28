@@ -11,8 +11,6 @@ public sealed record ApiVersionResponse(
     string? Error,
     string? WindowsVersion = null,
     string? AndroidVersion = null,
-    string? ShellWindowsVersion = null,
-    string? ShellAndroidVersion = null,
     // 尾部追加（可空、向后兼容）：本镜像内嵌的前端是哪一版。
     // 数据来源是镜像内 wwwroot/web-version.json，原样透传；文件缺失或不可读时
     // 返回哨兵值 "unknown"（见 WebVersionProvider.UnknownValue），既不假装有值也不 500。
@@ -46,8 +44,6 @@ public static class VersionEndpoints
                 snap.Error,
                 snap.WindowsUrl != null ? (snap.WindowsVersion ?? snap.LatestVersion) : null,
                 snap.AndroidUrl != null ? (snap.AndroidVersion ?? snap.LatestVersion) : null,
-                snap.ShellWindowsUrl != null ? (snap.ShellWindowsVersion ?? snap.LatestVersion) : null,
-                snap.ShellAndroidUrl != null ? (snap.ShellAndroidVersion ?? snap.LatestVersion) : null,
                 web.Current.Version,
                 web.Current.GitSha,
                 web.Current.BuiltAt));

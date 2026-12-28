@@ -21,22 +21,6 @@
             "nullable": true,
             "type": "string"
           },
-          "shellAndroidUrl": {
-            "nullable": true,
-            "type": "string"
-          },
-          "shellAndroidVersion": {
-            "nullable": true,
-            "type": "string"
-          },
-          "shellWindowsUrl": {
-            "nullable": true,
-            "type": "string"
-          },
-          "shellWindowsVersion": {
-            "nullable": true,
-            "type": "string"
-          },
           "windowsUrl": {
             "nullable": true,
             "type": "string"
