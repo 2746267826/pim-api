@@ -1546,7 +1546,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await UploadAll(store, baseVersion);
         await store.CompleteAsync(_user, baseVersion.Request.VersionId);
 
-        var current = AddAudioBlock(NextVersion(baseVersion, 1, 2, "当前正文"), recordingId);
+        var current = AddAudioBlock(NextVersion(baseVersion, 1, 2, "## 研究方法\n\n保留全部课堂材料。"), recordingId);
         await store.BeginAsync(_user, current.Request);
         await UploadAll(store, current);
         await store.CompleteAsync(_user, current.Request.VersionId);
@@ -1564,7 +1564,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var audio = Assert.Single(input.RootElement.GetProperty("note").GetProperty("blocks")
             .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "audio"));
         Assert.Equal(recordingId, Guid.Parse(audio.GetProperty("recordingId").GetString()!));
-        Assert.Contains("当前正文", input.RootElement.GetProperty("note").GetProperty("blocks")
+        Assert.Contains("候选正文", input.RootElement.GetProperty("note").GetProperty("blocks")
             .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "markdown")
             .Select(block => block.GetProperty("text").GetString()));
         Assert.Single(input.RootElement.GetProperty("recordings").EnumerateArray());

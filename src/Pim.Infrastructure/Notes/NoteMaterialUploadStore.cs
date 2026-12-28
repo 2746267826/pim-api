@@ -512,7 +512,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         currentRoot["schemaVersion"] = 1;
         currentRoot["id"] = newVersionId.ToString("D");
         currentRoot["createdAtMillis"] = nowMillis;
-        var mergedRecordings = SelectMergedRecordings(merged.Value.Note, baseRoot, currentRoot, candidateRoot);
+        var mergedRecordings = SelectMergedRecordings(merged.Value.Note, currentRoot, candidateRoot);
         currentRoot["note"] = merged.Value.Note;
         var recordings = new JsonArray();
         foreach (var recording in mergedRecordings)
@@ -832,45 +832,23 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     private static List<MergedRecording> SelectMergedRecordings(
-        JsonObject mergedNote, JsonObject baseRoot, JsonObject currentRoot, JsonObject candidateRoot)
+        JsonObject mergedNote, JsonObject currentRoot, JsonObject candidateRoot)
     {
-        var baseRecordings = RecordingsById(baseRoot["recordings"]);
         var currentRecordings = RecordingsById(currentRoot["recordings"]);
         var candidateRecordings = RecordingsById(candidateRoot["recordings"]);
-        var currentBlocks = BlocksById(currentRoot["note"]?.AsObject() ??
-            throw new InvalidDataException("Invalid current note metadata"));
-        var candidateBlocks = BlocksById(candidateRoot["note"]?.AsObject() ??
-            throw new InvalidDataException("Invalid candidate note metadata"));
-        var selected = new List<MergedRecording>();
-        var seen = new HashSet<Guid>();
+        var selected = currentRecordings
+            .Select(item => new MergedRecording(item.Key, item.Value, FromCandidate: false))
+            .ToList();
+        var seen = currentRecordings.Keys.ToHashSet();
         foreach (var block in mergedNote["blocks"]!.AsArray())
         {
             var item = block?.AsObject() ?? throw new InvalidDataException("Invalid merged block");
             if (StringAt(item, "kind") != "audio") continue;
-            var blockId = StringAt(item, "id");
             var recordingId = Guid.Parse(StringAt(item, "recordingId"));
             if (!seen.Add(recordingId)) continue;
-
-            currentBlocks.TryGetValue(blockId, out var currentBlock);
-            candidateBlocks.TryGetValue(blockId, out var candidateBlock);
-            currentRecordings.TryGetValue(recordingId, out var currentRecording);
-            candidateRecordings.TryGetValue(recordingId, out var candidateRecording);
-            baseRecordings.TryGetValue(recordingId, out var baseRecording);
-            var currentChanged = !JsonEquivalent(baseRecording, currentRecording);
-            var candidateChanged = !JsonEquivalent(baseRecording, candidateRecording);
-            var useCandidate = currentRecording is null && candidateRecording is not null ||
-                candidateChanged && !currentChanged;
-            var recording = useCandidate ? candidateRecording : currentRecording;
-            if (recording is null)
-            {
-                recording = candidateRecording;
-                useCandidate = true;
-            }
-            if (recording is null)
+            if (!candidateRecordings.TryGetValue(recordingId, out var recording))
                 throw new InvalidDataException("Merged audio block references a missing recording");
-            if (currentBlock is null && candidateBlock is null)
-                throw new InvalidDataException("Merged audio block has no source version");
-            selected.Add(new(recordingId, recording, useCandidate));
+            selected.Add(new(recordingId, recording, FromCandidate: true));
         }
         return selected;
     }
