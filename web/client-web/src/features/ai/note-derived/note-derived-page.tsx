@@ -943,6 +943,10 @@ function ArtifactEditor(props: {
 }
 
 type OverviewModule = NonNullable<NoteDerivedVersion['overviewModules']>[number]
+const overviewModuleNames: Record<string, string> = {
+  text: '文字卡片', bullets: '要点列表', comparison: '比较表',
+  formula: '公式', quote: '引用', timeline: '时间线',
+}
 type OverviewDraft = { headline: string; introduction: string; modules: OverviewModule[] }
 type OverviewVersion = NoteDerivedVersion & {
   overviewHeadline?: string | null
@@ -1187,9 +1191,10 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
   const [history, setHistory] = useState<{ revision: string; canUndo: boolean; canRedo: boolean } | null>(null)
   const overview = parseStoredOverview(stored.draft.text, overviewFromVersion(version))
   const hasPendingChanges = stored.dirty || Boolean(stored.pending) || busy || isComposing || addModule !== null
-  const canEdit = !stored.pending && (version.versionId === headVersionId.current ||
-    (initiallyHead.current && stored.dirty && !blockedByConflict))
-  const canHistory = canEdit && !busy && !stored.dirty && !blockedByConflict
+  const canEdit = !blockedByConflict && (version.versionId === headVersionId.current ||
+    (initiallyHead.current && stored.dirty))
+  const canStructure = canEdit && !stored.pending && !busy
+  const canHistory = canStructure && !stored.dirty
   const blocker = useBlocker(hasPendingChanges)
 
   function commit(record: StoredNoteDerivedDraft) {
@@ -1212,6 +1217,7 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     const persisted = persistStoredDraft(edited.value)
     commit(persisted.ok ? persisted.value : edited.value)
     setStorageError(persisted.ok ? '' : persisted.error.message)
+    if (persisted.ok && !persisted.value.dirty) activeSessionId.current = null
     return true
   }
 
@@ -1224,6 +1230,9 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
       await saveSnapshot(snapshot, editSessionId)
     }).finally(() => {
       queuedDrafts.current.delete(text)
+      if (activeSessionId.current === editSessionId &&
+          latest.current.draft.text === text && !latest.current.dirty && !latest.current.pending)
+        activeSessionId.current = null
       if (!queuedDrafts.current.size && !latest.current.pending && !latest.current.dirty &&
           headVersionId.current) {
         onVersionSaved(headVersionId.current)
@@ -1239,6 +1248,7 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
       const validation = validateOverviewDraft(snapshot)
       if (validation) { setMessage(validation); return }
     }
+    const submittedText = serializeOverviewDraft(snapshot)
     const current = latest.current
     if (current.pending && !retryBody) return
     const started = retryBody ? null : beginManualSave(current.draft)
@@ -1254,7 +1264,7 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     }
     if (started) {
       const reserved = reserveAndPersistIntent({ ...current, draft: started.state },
-        'manual-save', body.revisionId, {}, JSON.stringify(body))
+        'manual-save', body.revisionId, {}, JSON.stringify(body), submittedText)
       if (!reserved.ok) { setStorageError(reserved.error.message); return }
       commit(reserved.value.record)
     }
@@ -1275,11 +1285,9 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
       const pendingId = retryBody?.revisionId ?? body.revisionId
       const cleared = clearStoredIntent(latest.current, pendingId)
       const base = cleared.ok ? cleared.value : latest.current
-      const submittedText = retryBody
-        ? (base.pending?.submittedText ?? serializeOverviewDraft(snapshot))
-        : started!.snapshot.text
+      const confirmedText = retryBody ? (base.pending?.submittedText ?? submittedText) : submittedText
       const nextDraft = headApplied
-        ? { ...base.draft, savedText: submittedText, baseToken: mutation.versionId }
+        ? { ...base.draft, savedText: confirmedText, baseToken: mutation.versionId }
         : base.draft
       const next: StoredNoteDerivedDraft = { ...base, draft: nextDraft,
         dirty: nextDraft.text !== nextDraft.savedText }
@@ -1394,9 +1402,14 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     await saveSnapshot(parseStoredOverview(body.overviewModules
       ? serializeOverviewDraft({ headline: body.overviewHeadline, introduction: body.overviewIntroduction, modules: body.overviewModules })
       : body.contentMarkdown, overviewFromVersion(version)), body.editSessionId ?? null, body)
-    if (!latest.current.pending && !latest.current.dirty && headVersionId.current) {
-      onVersionSaved(headVersionId.current)
-      onChanged()
+    if (!latest.current.pending && headVersionId.current) {
+      if (!latest.current.dirty) {
+        onVersionSaved(headVersionId.current)
+        onChanged()
+      } else if (!blockedByConflictRef.current) {
+        enqueueSave(parseStoredOverview(latest.current.draft.text, overviewFromVersion(version)),
+          activeSessionId.current)
+      }
     }
   }
 
@@ -1446,9 +1459,9 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
       </div>
       <div className="space-y-3">{overview.modules.map((module, index) => <Card key={module.key} className="space-y-3 p-3">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs text-text-3">模块 {index + 1} · {module.kind}</span>
+          <span className="text-xs text-text-3">模块 {index + 1} · {overviewModuleNames[module.kind] ?? module.kind}</span>
           <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild><Button size="sm" variant="ghost" aria-label={`模块 ${module.title} 的操作`} disabled={!canEdit}><MoreHorizontal className="size-4" aria-hidden /></Button></DropdownMenu.Trigger>
+            <DropdownMenu.Trigger asChild><Button size="sm" variant="ghost" aria-label={`模块 ${module.title} 的操作`} disabled={!canStructure}><MoreHorizontal className="size-4" aria-hidden /></Button></DropdownMenu.Trigger>
             <DropdownMenu.Portal><DropdownMenu.Content sideOffset={4} align="end" className="z-50 min-w-36 rounded-ctl border border-border bg-bg p-1 shadow-overlay">
               <DropdownMenu.Item disabled={index === 0} onSelect={() => changeStructure((current) => { const modules = [...current.modules]; [modules[index - 1], modules[index]] = [modules[index]!, modules[index - 1]!]; return { ...current, modules } })} className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-2 text-sm text-text-1 outline-none data-[highlighted]:bg-surface data-[disabled]:opacity-50"><ArrowUp className="size-3.5" aria-hidden />上移</DropdownMenu.Item>
               <DropdownMenu.Item disabled={index === overview.modules.length - 1} onSelect={() => changeStructure((current) => { const modules = [...current.modules]; [modules[index], modules[index + 1]] = [modules[index + 1]!, modules[index]!]; return { ...current, modules } })} className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-2 text-sm text-text-1 outline-none data-[highlighted]:bg-surface data-[disabled]:opacity-50"><ArrowDown className="size-3.5" aria-hidden />下移</DropdownMenu.Item>
@@ -1459,7 +1472,7 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
         <div><Label htmlFor={`overview-module-title-${module.key}`}>模块标题</Label><Input id={`overview-module-title-${module.key}`} className="mt-1" maxLength={200} value={module.title} disabled={!canEdit} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => updateModule(index, { title: event.target.value })} /></div>
         <div><Label>模块正文</Label><div className="mt-1"><OverviewModuleBodyEditor module={module} disabled={!canEdit} label={`${module.title}模块正文`} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(contentMarkdown) => updateModule(index, { contentMarkdown })} /></div></div>
       </Card>)}</div>
-      <Button size="sm" variant="secondary" disabled={!canEdit || overview.modules.length >= 20} onClick={() => setAddModule({ kind: 'text', title: '', contentMarkdown: '' })}><Plus className="size-3.5" aria-hidden />新增模块</Button>
+      <Button size="sm" variant="secondary" disabled={!canStructure || overview.modules.length >= 20} onClick={() => setAddModule({ kind: 'text', title: '', contentMarkdown: '' })}><Plus className="size-3.5" aria-hidden />新增模块</Button>
     </div> : <div className="space-y-4">
       <header className="rounded-ctl border border-primary/20 bg-primary/5 p-4"><h4 className="text-lg font-semibold text-text-1">{overview.headline}</h4><p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-text-2">{overview.introduction}</p></header>
       <div className="grid gap-3 md:grid-cols-2">{overview.modules.map((module) => <article key={module.key} className="min-w-0 rounded-ctl border border-border bg-bg p-4"><h4 className="mb-3 text-sm font-semibold text-text-1">{module.title}</h4><OverviewMarkdownBody module={module} /></article>)}</div>

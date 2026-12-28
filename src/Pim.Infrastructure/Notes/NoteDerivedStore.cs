@@ -655,7 +655,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             ContentMarkdown = contentMarkdown,
             TitleSuggestion = parent.TitleSuggestion,
             Tags = parent.Tags?.ToList() ?? [],
-            OverviewModules = overviewModules,
+            OverviewModules = overviewModules.ToList(),
             OverviewHeadline = overviewHeadline,
             OverviewIntroduction = overviewIntroduction,
             Recommendations = parent.Recommendations?.ToList(),

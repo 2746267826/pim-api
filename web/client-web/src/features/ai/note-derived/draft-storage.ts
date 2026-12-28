@@ -509,6 +509,7 @@ function reserveIntent(
   proposedIntentId: string,
   now: Date,
   requestJson?: string,
+  submittedText?: string,
 ): DraftStorageResult<{ readonly record: StoredNoteDerivedDraft; readonly intent: PendingMutationIntent; readonly reused: boolean }> {
   if (!proposedIntentId.trim()) {
     return { ok: false, error: { code: 'intent-conflict', message: '提交意图标识为空，未保存。' } }
@@ -530,7 +531,7 @@ function reserveIntent(
     intentId: proposedIntentId,
     reservedAt: now.toISOString(),
     ...(kind === 'manual-save' ? {
-      submittedText: record.draft.text,
+      submittedText: submittedText ?? record.draft.text,
       submittedEditRevision: record.draft.editRevision,
       submittedBaseToken: record.draft.baseToken,
     } : {}),
@@ -549,8 +550,9 @@ export function reserveAndPersistIntent(
   proposedIntentId: string,
   options: { maxCharacters?: number; now?: Date; storage?: DraftStoragePort } = {},
   requestJson?: string,
+  submittedText?: string,
 ): DraftStorageResult<{ readonly record: StoredNoteDerivedDraft; readonly intent: PendingMutationIntent; readonly reused: boolean }> {
-  const reserved = reserveIntent(record, kind, proposedIntentId, options.now ?? new Date(), requestJson)
+  const reserved = reserveIntent(record, kind, proposedIntentId, options.now ?? new Date(), requestJson, submittedText)
   if (!reserved.ok) return reserved
   if (reserved.value.reused) return reserved
   const persisted = persistStoredDraft(reserved.value.record, { ...options, allowPendingChange: true })

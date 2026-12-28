@@ -52,6 +52,27 @@ describe('note-derived local draft storage', () => {
     }))
   })
 
+  it('tracks the exact submitted snapshot while retaining newer local text', () => {
+    const base = createStoredDraft(scope, '已确认正文', 'head-1')
+    const edited = editStoredDraft(base, '较新的本机输入')
+    expect(edited.ok).toBe(true)
+    if (!edited.ok) return
+
+    const reserved = reserveAndPersistIntent(
+      edited.value,
+      'manual-save',
+      '55555555-5555-4555-8555-555555555555',
+      {},
+      '{"contentMarkdown":"本次提交快照"}',
+      '本次提交快照',
+    )
+
+    expect(reserved.ok).toBe(true)
+    if (!reserved.ok) return
+    expect(reserved.value.record.draft.text).toBe('较新的本机输入')
+    expect(reserved.value.intent.submittedText).toBe('本次提交快照')
+  })
+
   it('isolates drafts by owner, server, artifact, source version and kind', () => {
     const record = createStoredDraft(scope, 'A 的私有草稿')
     expect(persistStoredDraft(record).ok).toBe(true)
