@@ -7,6 +7,9 @@ namespace Pim.Module.Calendar.Services;
 public static class EventQueryContract
 {
     public const int MaxRangeDays = 366;
+    public const int DefaultPage = 1;
+    public const int DefaultPageSize = 20;
+    public const int MaxPageSize = 100;
 
     private static readonly Regex DateOnlyPattern = new(
         @"^\d{4}-\d{2}-\d{2}$",
@@ -89,6 +92,20 @@ public static class EventQueryContract
             throw new DomainException(02009, $"查询范围过大：最长 {MaxRangeDays} 天。");
 
         return (start.Value, end.Value);
+    }
+
+    public static (int Page, int PageSize) ValidatePagination(int? page, int? pageSize)
+    {
+        var resolvedPage = page ?? DefaultPage;
+        var resolvedPageSize = pageSize ?? DefaultPageSize;
+
+        if (resolvedPage < 1)
+            throw new DomainException(02009, "page 必须从 1 开始。");
+
+        if (resolvedPageSize is < 1 or > MaxPageSize)
+            throw new DomainException(02009, $"pageSize 必须在 1 到 {MaxPageSize} 之间。");
+
+        return (resolvedPage, resolvedPageSize);
     }
 
     /// <summary>

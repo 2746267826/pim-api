@@ -196,23 +196,21 @@ public class CalendarService
     }
 
     // --- Events ---
-    private IQueryable<EventEntity> QueryEventCandidates(DateTimeOffset? start, DateTimeOffset? end)
+    private IQueryable<EventEntity> QueryEventCandidates(DateTimeOffset start, DateTimeOffset end)
     {
         var minValidDate = DateTimeOffset.MinValue.AddYears(100);
         var query = _db.Set<EventEntity>()
             .AsNoTracking()
             .Where(e => e.Calendar.UserId == UserId
                         && (e.IsAllDay || (e.DtStart > minValidDate && e.DtEnd > minValidDate)));
-        if (start is not { } rangeStart || end is not { } rangeEnd)
-            return query;
 
         // A series may start long before the window, and an override can move in or out.
         // Only expansion can decide which occurrences survive both filters.
-        var (firstDate, endDate) = EventQueryContract.GetAllDayDateCandidateWindow(rangeStart, rangeEnd);
+        var (firstDate, endDate) = EventQueryContract.GetAllDayDateCandidateWindow(start, end);
         return query.Where(e => !string.IsNullOrEmpty(e.RRule) || e.IsException
             || (e.IsAllDay && e.AllDayStartDate != null && e.AllDayEndDateExclusive != null
                 ? e.AllDayEndDateExclusive > firstDate && e.AllDayStartDate < endDate
-                : e.DtStart < rangeEnd && e.DtEnd > rangeStart));
+                : e.DtStart < end && e.DtEnd > start));
     }
 
     public virtual async Task<List<EventResponse>> GetEventsAsync(
@@ -230,14 +228,18 @@ public class CalendarService
             .ToList();
     }
 
+    // R02: event pages always have a bounded window. Archive-style reads use
+    // GetEventEntitiesAsync and must not reintroduce an unbounded recurrence path.
     public async Task<PagedResult<EventResponse>> GetEventsPagedAsync(
         string? search, Guid? calendarId,
-        DateTimeOffset? start, DateTimeOffset? end,
+        DateTimeOffset start, DateTimeOffset end,
         int page = 1, int pageSize = 20,
         CancellationToken ct = default)
     {
-        page = Math.Max(1, page);
-        pageSize = Math.Clamp(pageSize, 1, 100);
+        var range = EventQueryContract.Validate(start, end);
+        var pagination = EventQueryContract.ValidatePagination(page, pageSize);
+        page = pagination.Page;
+        pageSize = pagination.PageSize;
         var query = QueryEventCandidates(start, end);
         if (calendarId.HasValue)
             query = query.Where(e => e.CalendarId == calendarId.Value);
@@ -251,9 +253,7 @@ public class CalendarService
 
         var entities = await query.ToListAsync(ct);
 
-        var rangeStart = start ?? DateTimeOffset.MinValue;
-        var rangeEnd = end ?? DateTimeOffset.MaxValue;
-        var expanded = _recurrence.ExpandEventsV2(entities, rangeStart, rangeEnd);
+        var expanded = _recurrence.ExpandEventsV2(entities, range.Start, range.End);
 
         var distinct = expanded
             .Where(x => string.IsNullOrEmpty(search) || x.Entity.Title.Contains(search, StringComparison.Ordinal))

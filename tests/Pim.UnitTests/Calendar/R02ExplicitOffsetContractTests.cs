@@ -197,6 +197,22 @@ public sealed class R02ExplicitOffsetContractTests
                 "2026-09-01T00:00:00Z")).ErrorCode);
     }
 
+    [Fact]
+    public void QueryPagination_UsesStableDefaultsAndRejectsOutOfRangeValues()
+    {
+        Assert.Equal(
+            (EventQueryContract.DefaultPage, EventQueryContract.DefaultPageSize),
+            EventQueryContract.ValidatePagination(null, null));
+        Assert.Equal((2, 100), EventQueryContract.ValidatePagination(2, 100));
+
+        Assert.Equal(02009, Assert.Throws<DomainException>(
+            () => EventQueryContract.ValidatePagination(0, 20)).ErrorCode);
+        Assert.Equal(02009, Assert.Throws<DomainException>(
+            () => EventQueryContract.ValidatePagination(1, 0)).ErrorCode);
+        Assert.Equal(02009, Assert.Throws<DomainException>(
+            () => EventQueryContract.ValidatePagination(1, EventQueryContract.MaxPageSize + 1)).ErrorCode);
+    }
+
     private static CreateEventRequest DeserializeCreate(string? start)
     {
         var json = $$"""

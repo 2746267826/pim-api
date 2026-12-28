@@ -28,50 +28,23 @@ public class RecurrenceService
         return ExpandEventsV2(events, rangeStart, rangeEnd);
     }
 
-    private const int MaxOccurrences = 500;
     private const int MaxOccurrencesPerSeries = 10_000;
-    private const int MaxWindowDays = 1825;
-
-    private DateTimeOffset GetEffectiveRangeEnd(DateTimeOffset rangeStart, DateTimeOffset rangeEnd)
-    {
-        // Only cap unbounded windows (rangeEnd=MaxValue or rangeStart=MinValue).
-        // Finite / normal events with explicit >5yr window must not be truncated.
-        var isUnbounded = rangeEnd == DateTimeOffset.MaxValue || rangeStart == DateTimeOffset.MinValue;
-        if (!isUnbounded) return rangeEnd;
-
-        DateTimeOffset capped;
-        if (rangeStart == DateTimeOffset.MinValue)
-            capped = SafeAddDays(DateTimeOffset.UtcNow, MaxWindowDays);
-        else
-            capped = SafeAddDays(rangeStart, MaxWindowDays);
-
-        _logger.LogWarning("[Recurrence V2] unbounded window capped: rangeStart={Start} rangeEnd={End} -> effectiveEnd={Capped} (MaxWindowDays={Days}, MaxOccurrences={Max})", rangeStart, rangeEnd, capped, MaxWindowDays, MaxOccurrences);
-        return capped;
-    }
-
-    private static DateTimeOffset SafeAddDays(DateTimeOffset date, int days)
-    {
-        try
-        {
-            return date.AddDays(days);
-        }
-        catch (ArgumentOutOfRangeException)
-        {
-            // Overflow when date near MaxValue/MinValue — clamp to boundary
-            return days > 0 ? DateTimeOffset.MaxValue : DateTimeOffset.MinValue;
-        }
-    }
 
     public virtual List<ExpandedEvent> ExpandEventsV2(
         IEnumerable<EventEntity> events,
         DateTimeOffset rangeStart,
         DateTimeOffset rangeEnd)
     {
+        if (rangeStart == DateTimeOffset.MinValue || rangeEnd == DateTimeOffset.MaxValue)
+        {
+            throw new DomainException(
+                02009,
+                "重复日程展开必须提供有界的 start/end 查询范围，不能使用无界 sentinel。");
+        }
+
         if (rangeStart >= rangeEnd)
             return [];
 
-        var effectiveRangeEnd = GetEffectiveRangeEnd(rangeStart, rangeEnd);
-        var capUnbounded = rangeEnd == DateTimeOffset.MaxValue || rangeStart == DateTimeOffset.MinValue;
         var all = events.ToList();
         var exceptionsByMaster = all
             .Where(e => e.IsException && e.SeriesMasterId.HasValue && !string.IsNullOrEmpty(e.RecurrenceId))
@@ -110,7 +83,7 @@ public class RecurrenceService
             {
                 simple++;
                 var simpleEvent = BuildSimpleExpandedEvent(entity);
-                if (OccursInWindow(simpleEvent, rangeStart, effectiveRangeEnd))
+                if (OccursInWindow(simpleEvent, rangeStart, rangeEnd))
                     results.Add(simpleEvent);
                 continue;
             }
@@ -121,9 +94,8 @@ public class RecurrenceService
             var expanded = ExpandRecurring(
                 entity,
                 rangeStart,
-                effectiveRangeEnd,
-                exDates,
-                capUnbounded);
+                rangeEnd,
+                exDates);
             if (expanded.Count == 0 && entity.RRule is not null)
                 errors++;
 
@@ -140,7 +112,7 @@ public class RecurrenceService
                         // Use exception entity's own time and status; keep original recurrenceId.
                         // A moved exception outside the query window must not leak into the page.
                         var exceptionEvent = BuildSimpleExpandedEvent(exception);
-                        if (OccursInWindow(exceptionEvent, rangeStart, effectiveRangeEnd))
+                        if (OccursInWindow(exceptionEvent, rangeStart, rangeEnd))
                         {
                             overlaid.Add(new ExpandedEvent(
                                 exception,
@@ -180,7 +152,7 @@ public class RecurrenceService
                     {
                         var ex = kv.Value;
                         var exceptionEvent = BuildSimpleExpandedEvent(ex);
-                        if (OccursInWindow(exceptionEvent, rangeStart, effectiveRangeEnd))
+                        if (OccursInWindow(exceptionEvent, rangeStart, rangeEnd))
                         {
                             overlaid.Add(new ExpandedEvent(
                                 ex,
@@ -221,8 +193,8 @@ public class RecurrenceService
             }
         }
 
-        _logger.LogInformation("[Recurrence V2] {EventCount} events: {Recurring} recurring, {Simple} simple, {Results} results, {Errors} errors, {Exceptions} overlays (range: {Start} to {End} effective:{EffEnd})",
-            all.Count, recurring, simple, results.Count, errors, exceptionsApplied, rangeStart, rangeEnd, effectiveRangeEnd);
+        _logger.LogInformation("[Recurrence V2] {EventCount} events: {Recurring} recurring, {Simple} simple, {Results} results, {Errors} errors, {Exceptions} overlays (range: {Start} to {End})",
+            all.Count, recurring, simple, results.Count, errors, exceptionsApplied, rangeStart, rangeEnd);
         return results;
     }
 
@@ -253,8 +225,7 @@ public class RecurrenceService
         EventEntity entity,
         DateTimeOffset rangeStart,
         DateTimeOffset rangeEnd,
-        HashSet<string>? exDates = null,
-        bool capUnbounded = true)
+        HashSet<string>? exDates = null)
     {
         var results = new List<ExpandedEvent>();
         var timeZone = EventTimeZoneResolver.Resolve(entity.TimeZoneId, entity.SourceTimeZoneId, entity.OriginalStartTimeZone);
@@ -314,16 +285,8 @@ public class RecurrenceService
             var options = new EvaluationOptions { MaxUnmatchedIncrementsLimit = 500 };
             var occurrences = calEvent.GetOccurrences(evaluationStart, options);
 
-            // Only cap infinite rules (no COUNT and no UNTIL); finite rules respect their COUNT even if >500
-            var rruleUpper = entity.RRule ?? string.Empty;
-            var isInfinite = rruleUpper.IndexOf("COUNT", StringComparison.OrdinalIgnoreCase) < 0
-                          && rruleUpper.IndexOf("UNTIL", StringComparison.OrdinalIgnoreCase) < 0;
-
             foreach (var occ in occurrences)
             {
-                if (capUnbounded && isInfinite && results.Count >= MaxOccurrences)
-                    break;
-
                 DateOnly? occurrenceStartDate = null;
                 DateOnly? occurrenceEndDate = null;
                 DateTimeOffset start;

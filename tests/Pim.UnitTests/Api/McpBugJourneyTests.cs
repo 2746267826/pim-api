@@ -187,6 +187,21 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
         Assert.Equal(ids.OrderBy(x => x), ids);
         var missingWindow = await setup.Rest.GetAsync("/api/v1/calendar/events");
         Assert.Equal(HttpStatusCode.BadRequest, missingWindow.StatusCode);
+        var reversedWindow = await setup.Rest.GetAsync(
+            "/api/v1/calendar/events?start=2026-10-21T00:00:00Z&end=2026-10-20T00:00:00Z");
+        Assert.Equal(HttpStatusCode.BadRequest, reversedWindow.StatusCode);
+        var exactBoundary = await setup.Rest.GetAsync(
+            "/api/v1/calendar/events?start=2026-01-01T00:00:00Z&end=2027-01-02T00:00:00Z");
+        Assert.Equal(HttpStatusCode.OK, exactBoundary.StatusCode);
+        var overBoundary = await setup.Rest.GetAsync(
+            "/api/v1/calendar/events?start=2026-01-01T00:00:00Z&end=2027-01-02T00:00:01Z");
+        Assert.Equal(HttpStatusCode.BadRequest, overBoundary.StatusCode);
+        var invalidPage = await setup.Rest.GetAsync(
+            $"/api/v1/calendar/events?start={args.start}&end={args.end}&page=0");
+        Assert.Equal(HttpStatusCode.BadRequest, invalidPage.StatusCode);
+        var invalidPageSize = await setup.Rest.GetAsync(
+            $"/api/v1/calendar/events?start={args.start}&end={args.end}&pageSize=101");
+        Assert.Equal(HttpStatusCode.BadRequest, invalidPageSize.StatusCode);
 
         var rest = await Success(await setup.Rest.GetAsync(
             $"/api/v1/calendar/events?start={args.start}&end={args.end}&page=1&pageSize=100"));
@@ -205,7 +220,7 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
             $"/api/v1/calendar/events?start={args.start}&end={args.end}&page=2"));
         Assert.Equal(5, restSecond.GetProperty("items").GetArrayLength());
 
-        output.WriteLine("MCP and REST both rejected unbounded history, returned PagedResult with default 20/page, and preserved all 25 timestamp instants across pages.");
+        output.WriteLine("MCP and REST rejected unbounded, reversed, oversized and invalid-page queries, accepted the exact 366-day boundary, returned PagedResult with default 20/page, and preserved all 25 timestamp instants across pages.");
     }
 
     [Fact]
