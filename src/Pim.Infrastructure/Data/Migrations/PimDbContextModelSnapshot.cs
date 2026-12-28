@@ -662,6 +662,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(16)")
                         .HasColumnName("id");
 
+                    b.Property<int>("CallContentRetentionDays")
+                        .HasColumnType("integer")
+                        .HasColumnName("call_content_retention_days")
+                        .HasDefaultValue(30);
+
                     b.Property<Guid?>("CalendarPlanningModelId")
                         .HasColumnType("uuid")
                         .HasColumnName("calendar_planning_model_id");

@@ -49,7 +49,7 @@ public sealed class AiAsrPresetTests : IDisposable
         var settings = useUsageLimits
             ? new AiModelSettingsService(_db, _secrets, Registry, UsageLimits)
             : Settings;
-        var model = await settings.SaveAsync(null, new("MiMo配置", "http://synthetic-asr.invalid/v1/chat/completions", "mimo-v2.5-asr", true,
+        var model = await settings.SaveAsync(null, new("MiMo配置", "https://synthetic-asr.invalid/v1/chat/completions", "mimo-v2.5-asr", true,
             [AiModelCapability.Transcription], timeout, 123, "synthetic-asr-key", AsrPresetId: "mimo-asr"), default);
         var runtime = await settings.GetSettingsAsync(default);
         await settings.SaveSettingsAsync(new(runtime.Revision, true, null, null, model.Id), default);
@@ -139,7 +139,7 @@ public sealed class AiAsrPresetTests : IDisposable
     public async Task ModelConfigurationUsesPresetDefaultsAndNormalizesFullOperation_WithoutChangingLegacyProfiles()
     {
         Assert.Single(Registry.List()); Assert.Equal("mimo-asr", Registry.List()[0].Id);
-        var (_, model) = await Setup(); Assert.Equal("http://synthetic-asr.invalid/v1/", model.BaseUrl); Assert.Equal("mimo-asr", model.AsrPresetId);
+        var (_, model) = await Setup(); Assert.Equal("https://synthetic-asr.invalid/v1/", model.BaseUrl); Assert.Equal("mimo-asr", model.AsrPresetId);
         Assert.DoesNotContain("synthetic-asr-key", JsonSerializer.Serialize(model));
         var edited = await Settings.SaveAsync(model.Id, new(model.Name, model.BaseUrl, model.Model, true, model.Capabilities, 30, 123, ExpectedRevision: model.Revision), default);
         Assert.Equal("mimo-asr", edited.AsrPresetId);

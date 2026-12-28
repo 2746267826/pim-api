@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using Pim.Infrastructure.Ai;
 
 namespace Pim.Infrastructure.Ai.Asr.Mimo;
 
@@ -16,19 +17,24 @@ public sealed record MimoBatchParseLimits(int MaxLineChars = 1024 * 1024, int Ma
 /// </summary>
 public static class MimoBatchResultParser
 {
-    public static MimoBatchReconciliation Reconcile(IReadOnlyCollection<string> expectedCustomIds,
-        string? outputJsonl, string? errorJsonl = null, MimoBatchParseLimits? limits = null) =>
-        Reconcile(expectedCustomIds,
-            outputJsonl is null ? null : new StringReader(outputJsonl),
-            errorJsonl is null ? null : new StringReader(errorJsonl), limits);
+    private const int MaxMalformedEvidenceChars = 2048;
 
     public static MimoBatchReconciliation Reconcile(IReadOnlyCollection<string> expectedCustomIds,
-        Stream? outputJsonl, Stream? errorJsonl = null, MimoBatchParseLimits? limits = null) =>
-        Reconcile(expectedCustomIds, ToReader(outputJsonl), ToReader(errorJsonl), limits);
+        string? outputJsonl, string? errorJsonl = null, MimoBatchParseLimits? limits = null,
+        string? credential = null) =>
+        Reconcile(expectedCustomIds,
+            outputJsonl is null ? null : new StringReader(outputJsonl),
+            errorJsonl is null ? null : new StringReader(errorJsonl), limits, credential);
+
+    public static MimoBatchReconciliation Reconcile(IReadOnlyCollection<string> expectedCustomIds,
+        Stream? outputJsonl, Stream? errorJsonl = null, MimoBatchParseLimits? limits = null,
+        string? credential = null) =>
+        Reconcile(expectedCustomIds, ToReader(outputJsonl), ToReader(errorJsonl), limits, credential);
 
     /// <summary>Streaming entry point. The caller owns and disposes the readers.</summary>
     public static MimoBatchReconciliation Reconcile(IReadOnlyCollection<string> expectedCustomIds,
-        TextReader? outputJsonl, TextReader? errorJsonl, MimoBatchParseLimits? limits = null)
+        TextReader? outputJsonl, TextReader? errorJsonl, MimoBatchParseLimits? limits = null,
+        string? credential = null)
     {
         limits ??= MimoBatchParseLimits.Default;
         if (limits.MaxLineChars <= 0 || limits.MaxLines <= 0 || limits.MaxTotalChars <= 0)
@@ -42,28 +48,33 @@ public static class MimoBatchResultParser
         var order = new List<string>();
         var malformed = 0;
         var lineCount = 0;
+        var malformedEvidence = new List<MimoBatchMalformedLine>();
         var budget = new CharBudget(limits.MaxTotalChars);
 
-        void Read(TextReader? reader)
+        void Read(TextReader? reader, string source)
         {
             if (reader is null) return;
             var lines = new BoundedLineReader(reader, limits, budget);
+            var sourceLineNumber = 0;
             while (true)
             {
                 var line = lines.ReadLine(out var overflow);
                 if (line is null) break;
+                sourceLineNumber++;
                 if (++lineCount > limits.MaxLines)
                     throw new MimoBatchException(42201, "Batch结果JSONL超过行数上限，未解析");
                 if (line.Length == 0 && !overflow) continue;
                 if (overflow)
                 {
                     malformed++;
+                    AddMalformedEvidence(source, sourceLineNumber, line, credential, true, malformedEvidence);
                     continue;
                 }
-                var item = ParseLine(line);
+                var item = ParseLine(line, credential);
                 if (item is null)
                 {
                     malformed++;
+                    AddMalformedEvidence(source, sourceLineNumber, line, credential, false, malformedEvidence);
                     continue;
                 }
                 if (!parsed.TryGetValue(item.CustomId, out var bucket))
@@ -76,8 +87,8 @@ public static class MimoBatchResultParser
             }
         }
 
-        Read(outputJsonl);
-        Read(errorJsonl);
+        Read(outputJsonl, "output");
+        Read(errorJsonl, "error");
 
         var expected = expectedCustomIds.ToHashSet(StringComparer.Ordinal);
         var items = new List<MimoBatchItemOutcome>();
@@ -99,12 +110,15 @@ public static class MimoBatchResultParser
             {
                 duplicates.Add(customId);
                 items.Add(new(customId, MimoBatchItemDisposition.Duplicate, first.StatusCode, first.Content,
-                    first.RawBody, "duplicate", $"同一custom_id出现{bucket.Count}次", false, null, bucket.Count));
+                    first.RawBody, "duplicate", $"同一custom_id出现{bucket.Count}次", false, null, bucket.Count)
+                { RawJsonl = string.Join('\n', bucket.Select(x => x.RawJsonl)),
+                    ContentRedacted = bucket.Any(x => x.ContentRedacted) });
                 continue;
             }
             items.Add(new(customId, first.Disposition, first.StatusCode, first.Content, first.RawBody,
                 first.ErrorCode, first.ErrorMessage, first.AsrValidated, first.AsrErrorCode, 1)
-                { FailureUsageJson = first.FailureUsageJson });
+                { FailureUsageJson = first.FailureUsageJson, RawJsonl = first.RawJsonl,
+                    ContentRedacted = first.ContentRedacted });
         }
 
         foreach (var customId in order)
@@ -114,10 +128,23 @@ public static class MimoBatchResultParser
             unknown.Add(customId);
             items.Add(new(customId, MimoBatchItemDisposition.UnknownCustomId, bucket[0].StatusCode,
                 bucket[0].Content, bucket[0].RawBody, "unknown_custom_id",
-                "结果包含输入批次中不存在的custom_id", false, null, bucket.Count));
+                "结果包含输入批次中不存在的custom_id", false, null, bucket.Count)
+            { RawJsonl = string.Join('\n', bucket.Select(x => x.RawJsonl)),
+                ContentRedacted = bucket.Any(x => x.ContentRedacted) });
         }
 
-        return new(items, missing, duplicates, unknown, malformed);
+        return new MimoBatchReconciliation(items, missing, duplicates, unknown, malformed)
+        { MalformedLineEvidence = malformedEvidence };
+    }
+
+    private static void AddMalformedEvidence(string source, int lineNumber, string line, string? credential,
+        bool lineTruncated, ICollection<MimoBatchMalformedLine> evidence)
+    {
+        var safe = AiCallAudit.Safe(line, credential, out var redacted);
+        var truncated = lineTruncated || safe.Length > MaxMalformedEvidenceChars;
+        var length = Math.Min(safe.Length, MaxMalformedEvidenceChars);
+        if (length > 0 && length < safe.Length && char.IsHighSurrogate(safe[length - 1])) length--;
+        evidence.Add(new MimoBatchMalformedLine(source, lineNumber, safe[..length], truncated, redacted));
     }
 
     private static TextReader? ToReader(Stream? stream) => stream is null
@@ -125,7 +152,17 @@ public static class MimoBatchResultParser
         : new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096,
             leaveOpen: true);
 
-    private static ParsedLine? ParseLine(string line)
+    private static ParsedLine? ParseLine(string line, string? credential)
+    {
+        string safeLine;
+        bool redacted;
+        try { safeLine = AiCallAudit.SafeJson(line, credential, out redacted); }
+        catch (JsonException) { return null; }
+        var parsed = ParseLineContent(safeLine);
+        return parsed is null ? null : parsed with { RawJsonl = safeLine, ContentRedacted = redacted };
+    }
+
+    private static ParsedLine? ParseLineContent(string line)
     {
         try
         {
@@ -196,7 +233,8 @@ public static class MimoBatchResultParser
 
     private sealed record ParsedLine(string CustomId, MimoBatchItemDisposition Disposition,
         int? StatusCode, string? Content, string? RawBody, string? ErrorCode, string? ErrorMessage,
-        bool AsrValidated, string? AsrErrorCode, string? FailureUsageJson = null);
+        bool AsrValidated, string? AsrErrorCode, string? FailureUsageJson = null,
+        string? RawJsonl = null, bool ContentRedacted = false);
 
     /// <summary>Reads one line at a time with hard char caps, without splitting/allocating the whole file.</summary>
     private sealed class CharBudget(long max)

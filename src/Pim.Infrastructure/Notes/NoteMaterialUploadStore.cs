@@ -55,6 +55,49 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     internal int VerifiedFileCacheCount => _verifiedFiles.Count;
     internal int AudioDecodeGateSlotCount => _audioDecodeGates.Length;
 
+    internal async Task<byte[]> DecodeConnectionTestOpusToWavAsync(byte[] source,
+        long maximumSamples, CancellationToken ct)
+    {
+        if (source.Length == 0 || maximumSamples <= 0 ||
+            source.Length > NoteAudioFormats.MaxOpusFileBytes)
+            throw new DomainException(40001, "内置 Ogg 测试样例大小或样本上限无效");
+
+        var path = Path.Combine(Path.GetTempPath(),
+            "pim-j08-audio-" + Guid.NewGuid().ToString("N") + ".ogg");
+        var settings = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+        };
+        if (!OperatingSystem.IsWindows())
+            settings.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        try
+        {
+            await using (var file = new FileStream(path, settings))
+            {
+                await file.WriteAsync(source, ct);
+                await file.FlushAsync(ct);
+                file.Flush(flushToDisk: true);
+            }
+
+            using var pcm = new MemoryStream();
+            var pcmLength = await _audioDecoder.DecodeOpusFileToPcmAsync(path, pcm,
+                maximumSamples, ct);
+            var pcmBytes = checked((int)pcmLength);
+            var wave = new byte[checked(44 + pcmBytes)];
+            NoteAudioFormats.WriteWavHeader(wave, pcmBytes);
+            pcm.GetBuffer().AsSpan(0, pcmBytes).CopyTo(wave.AsSpan(44));
+            return wave;
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
     public async Task<NoteMaterialUploadDto> BeginAsync(Guid userId, BeginNoteMaterialUploadRequest request, CancellationToken ct = default)
     {
         var files = NoteMaterialManifestValidator.Validate(request, ReadLimits);

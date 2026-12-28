@@ -9,6 +9,24 @@ namespace Pim.Infrastructure.Auth;
 
 public static class AdminAuthorizationExtensions
 {
+    public static RouteGroupBuilder RequireCurrentActiveUser(this RouteGroupBuilder group)
+    {
+        group.AddEndpointFilter(async (context, next) =>
+        {
+            var services = context.HttpContext.RequestServices;
+            var currentUser = services.GetRequiredService<ICurrentUserService>();
+            if (currentUser.UserId is not Guid userId) return Results.Unauthorized();
+
+            var db = services.GetRequiredService<PimDbContext>();
+            var active = await db.Users.AsNoTracking()
+                .Where(user => user.Id == userId)
+                .Select(user => user.IsActive)
+                .SingleOrDefaultAsync(context.HttpContext.RequestAborted);
+            return active ? await next(context) : Results.Forbid();
+        });
+        return group;
+    }
+
     public static RouteGroupBuilder RequireCurrentActiveAdmin(this RouteGroupBuilder group)
     {
         group.AddEndpointFilter(async (context, next) =>

@@ -26,7 +26,9 @@ public sealed record AiRequestLogFilter(
     AiRequestStatus? Status,
     Guid? UserId,
     int Page = 1,
-    int PageSize = 50);
+    int PageSize = 50,
+    Guid? ProviderConnectionId = null,
+    Guid? ModelProfileId = null);
 
 public sealed record AiRequestLogListItemDto(
     Guid Id,
@@ -44,7 +46,8 @@ public sealed record AiRequestLogListItemDto(
     Guid? ModelProfileId = null,
     string? ModelProfileName = null,
     string? FinishReason = null,
-    bool? ContentRedacted = null);
+    bool? ContentRedacted = null,
+    DateTimeOffset? InitiatedAt = null);
 
 public sealed record AiRequestLogDetailDto(
     Guid Id,
@@ -114,23 +117,30 @@ public sealed record AiUsageGroupDto(
     int RequestCount,
     int SuccessCount,
     int FailureCount,
-    int PromptTokens,
-    int CompletionTokens,
-    int TotalTokens,
-    decimal EstimatedCost,
+    long PromptTokens,
+    long CompletionTokens,
+    long TotalTokens,
+    decimal? EstimatedCost,
     int RunningCount = 0,
     int UnknownTokenUsageCount = 0,
     int KnownCostRequestCount = 0,
-    double? AverageDurationMs = null);
+    double? AverageDurationMs = null,
+    Guid? ProviderConnectionId = null,
+    Guid? ModelProfileId = null,
+    int PendingCount = 0,
+    int ResultUnknownCount = 0,
+    int CancelledCount = 0,
+    int SubmissionUnknownCount = 0,
+    IReadOnlyList<AiUsageCostTotalDto>? CostTotals = null);
 
 public sealed record AiUsageSummaryDto(
     int RequestCount,
     int SuccessCount,
     int FailureCount,
-    int PromptTokens,
-    int CompletionTokens,
-    int TotalTokens,
-    decimal EstimatedCost,
+    long PromptTokens,
+    long CompletionTokens,
+    long TotalTokens,
+    decimal? EstimatedCost,
     IReadOnlyList<AiUsageGroupDto> ByModule,
     IReadOnlyList<AiUsageGroupDto> ByPurpose,
     IReadOnlyList<AiUsageGroupDto> ByModel,
@@ -138,4 +148,20 @@ public sealed record AiUsageSummaryDto(
     int RunningCount = 0,
     int UnknownTokenUsageCount = 0,
     int KnownCostRequestCount = 0,
-    double? AverageDurationMs = null);
+    double? AverageDurationMs = null,
+    int SubmittedCount = 0,
+    int PendingCount = 0,
+    int ResultUnknownCount = 0,
+    int CancelledCount = 0,
+    int ConfirmedRequestCount = 0,
+    int ConfirmedFailureCount = 0,
+    IReadOnlyList<AiUsageCostTotalDto>? CostTotals = null,
+    double? AverageProviderDurationMs = null,
+    double? AverageBatchWaitMs = null,
+    int NotSubmittedCount = 0,
+    int SubmissionUnknownCount = 0,
+    int UnknownPromptTokenUsageCount = 0,
+    int UnknownCompletionTokenUsageCount = 0,
+    int UnknownTotalTokenUsageCount = 0,
+    IReadOnlyList<AiUsageGroupDto>? ByConnection = null,
+    IReadOnlyList<AiUsageGroupDto>? ByModelProfile = null);

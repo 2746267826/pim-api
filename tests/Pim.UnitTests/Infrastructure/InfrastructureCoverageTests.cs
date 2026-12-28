@@ -642,7 +642,7 @@ public class InfrastructureCoverageTests : ServiceTestBase
         db.AiRequestLogs.Add(new AiRequestLogEntity
         {
             Id = Guid.NewGuid(), Module = "cal", Purpose = "test2", Model = "gpt-4", Status = "failed",
-            StartedAt = DateTimeOffset.UtcNow, PromptTokens = 5
+            StartedAt = DateTimeOffset.UtcNow, InitiatedAt = DateTimeOffset.UtcNow, PromptTokens = 5
         });
         await db.SaveChangesAsync();
         var svc = new AiUsageService(db);

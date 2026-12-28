@@ -22,7 +22,7 @@ public sealed class NotificationCategoryTests
         Assert.Equal(
             "notes.summary_ready,notes.transcription_attention," +
             "notes.organizing_review,uploads.attention_digest," +
-            "calendar.task_completed,calendar.reminder_due",
+            "calendar.task_completed,calendar.reminder_due,ai.usage.limit_reminder",
             string.Join(",", NotificationCategoryKeys.Required));
     }
 
@@ -70,6 +70,22 @@ public sealed class NotificationCategoryTests
         Assert.Contains(
             NotificationCategoryKeys.UploadsAttentionDigest,
             NotificationCategories.AllKeys);
+    }
+
+    [Fact]
+    public void AiUsageReminder_MapsToItsOwnEnabledDeviceCategory()
+    {
+        Assert.Contains(NotificationEventTypes.AiUsageLimitReminder, NotificationEventTypes.All);
+        Assert.Equal(NotificationCategoryKeys.AiUsageLimitReminder,
+            NotificationCategories.ForEventType(NotificationEventTypes.AiUsageLimitReminder));
+        Assert.Contains(NotificationCategoryKeys.AiUsageLimitReminder,
+            NotificationCategories.ProducibleKeys);
+        Assert.True(NotificationPreferencePolicy.IsCategoryEnabled(
+            NotificationEventTypes.AiUsageLimitReminder,
+            taskCompleted: false,
+            noteTranscriptionCompleted: false,
+            noteDerivedCompleted: false,
+            calendarReminder: false));
     }
 
     [Fact]

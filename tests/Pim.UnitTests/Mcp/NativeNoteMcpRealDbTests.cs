@@ -3301,7 +3301,8 @@ public sealed class NativeNoteMcpRealDbTests
                 new SaveAiModelRequest(
                     "native-note-mcp-text-" + Guid.NewGuid().ToString("N"),
                     "https://synthetic.invalid/v1", "native-note-test", true,
-                    [AiModelCapability.Text], 30, 1024, "synthetic-native-note-text-key")));
+                    [AiModelCapability.Text, AiModelCapability.AudioUnderstanding], 30, 1024,
+                    "synthetic-native-note-text-key")));
             var modelId = model.GetProperty("id").GetGuid();
             var settings = await SuccessAsync(await RestA.GetAsync("/api/v1/ai/model-settings"));
             await SuccessAsync(await RestA.PutAsJsonAsync("/api/v1/ai/model-settings",
