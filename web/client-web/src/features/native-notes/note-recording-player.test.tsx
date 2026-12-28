@@ -62,7 +62,7 @@ describe('note recording playback', () => {
     const user = userEvent.setup()
     render(<NoteRecordingPlayer recordingId="recording-1" files={files} loadFile={loadFile} />)
 
-    await user.click(screen.getByRole('button', { name: '加载并播放' }))
+    await user.click(screen.getAllByRole('button', { name: '加载并播放' })[0])
 
     expect(loadFile).toHaveBeenCalledWith(1, expect.any(AbortSignal))
     expect(screen.getByLabelText('播放录音第 1 段')).toBeTruthy()

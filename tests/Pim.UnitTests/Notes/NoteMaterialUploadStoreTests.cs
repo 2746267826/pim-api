@@ -1088,7 +1088,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(completed.IsCurrent);
         Assert.DoesNotContain(completed.Files, file => file.Kind is "Photo" or "PhotoOriginal");
         var sourceVersion = await store.GetAsync(_user, source.Request.VersionId);
-        var retainedOriginal = Assert.Single(sourceVersion.Files.Where(file => file.Kind == "PhotoOriginal"));
+        var retainedOriginal = Assert.Single(sourceVersion.Upload.Files.Where(file => file.Kind == "PhotoOriginal"));
         using var output = new MemoryStream();
         await store.ReadFileAsync(_user, source.Request.VersionId, retainedOriginal.Index, output);
         Assert.Equal(originalPhotoBytes, output.ToArray());
@@ -1115,7 +1115,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(0.45, savedInk.GetProperty("strokes")[0].GetProperty("points")[0]
             .GetProperty("pressure").GetDouble());
         var sourceVersion = await store.GetAsync(_user, source.Request.VersionId);
-        var sourcePreview = Assert.Single(sourceVersion.Files.Where(file => file.Kind == "InkPreview"));
+        var sourcePreview = Assert.Single(sourceVersion.Upload.Files.Where(file => file.Kind == "InkPreview"));
         using var sourcePreviewBytes = new MemoryStream();
         await store.ReadFileAsync(_user, source.Request.VersionId, sourcePreview.Index, sourcePreviewBytes);
         Assert.Equal(source.Content[sourcePreview.Index], sourcePreviewBytes.ToArray());
@@ -1147,8 +1147,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         using var input = JsonDocument.Parse(saved.InputJson);
         Assert.Equal(2, input.RootElement.GetProperty("note").GetProperty("blocks")
             .EnumerateArray().Count(block => block.GetProperty("kind").GetString() == "photo"));
-        Assert.Equal(1, saved.Files.Count(file => file.Kind == "Photo"));
-        Assert.Equal(1, saved.Files.Count(file => file.Kind == "PhotoOriginal"));
+        Assert.Equal(1, saved.Upload.Files.Count(file => file.Kind == "Photo"));
+        Assert.Equal(1, saved.Upload.Files.Count(file => file.Kind == "PhotoOriginal"));
     }
 
     [Fact]

@@ -82,6 +82,7 @@ function Harness({
   sharedHistoryCanRedo = false,
   onSharedHistoryUndo = () => undefined,
   onSharedHistoryRedo = () => undefined,
+  onError = () => undefined,
 }: {
   initial?: MaterialDraftBlock[]
   recordings?: unknown[]

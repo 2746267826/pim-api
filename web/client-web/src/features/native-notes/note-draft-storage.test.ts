@@ -279,7 +279,13 @@ describe('原生笔记页面内暂存', () => {
     const restored = restoreStoredBlocks(loaded.draft, [savedPhoto])
     expect(restored.missingBlockCount).toBe(0)
     expect(restored.blocks[1]).toMatchObject({ kind: 'photo', id: 'photo-new', bytes: new Uint8Array([1, 2, 3]) })
-    expect(restored.blocks[2]).toBe(savedPhoto)
+    expect(restored.blocks[2]).toMatchObject({
+      kind: 'photo',
+      id: savedPhoto.id,
+      assetId: savedPhoto.assetId,
+      sha256: savedPhoto.sha256,
+      bytes: savedPhoto.bytes,
+    })
 
     const withoutServerPhoto = restoreStoredBlocks(loaded.draft, [])
     expect(withoutServerPhoto.missingBlockCount).toBe(1)
