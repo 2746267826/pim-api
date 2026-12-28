@@ -7,6 +7,9 @@ namespace Pim.Module.Calendar.Services;
 public static class EventQueryContract
 {
     public const int MaxRangeDays = 366;
+    public const int DefaultPage = 1;
+    public const int DefaultPageSize = 20;
+    public const int MaxPageSize = 100;
 
     private static readonly Regex DateOnlyPattern = new(
         @"^\d{4}-\d{2}-\d{2}$",
@@ -82,6 +85,9 @@ public static class EventQueryContract
         if (!start.HasValue || !end.HasValue)
             throw new DomainException(02009, "start/end 必填：日程查询必须提供明确时间范围，最长 366 天。");
 
+        if (start.Value == DateTimeOffset.MinValue || end.Value == DateTimeOffset.MaxValue)
+            throw new DomainException(02009, "查询范围必须有界：start/end 不能使用无界 sentinel。");
+
         if (end.Value < start.Value)
             throw new DomainException(02009, "查询范围无效：start 必须早于或等于 end。");
 
@@ -89,6 +95,20 @@ public static class EventQueryContract
             throw new DomainException(02009, $"查询范围过大：最长 {MaxRangeDays} 天。");
 
         return (start.Value, end.Value);
+    }
+
+    public static (int Page, int PageSize) ValidatePagination(int? page, int? pageSize)
+    {
+        var resolvedPage = page ?? DefaultPage;
+        var resolvedPageSize = pageSize ?? DefaultPageSize;
+
+        if (resolvedPage < 1)
+            throw new DomainException(02009, "page 必须从 1 开始。");
+
+        if (resolvedPageSize is < 1 or > MaxPageSize)
+            throw new DomainException(02009, $"pageSize 必须在 1 到 {MaxPageSize} 之间。");
+
+        return (resolvedPage, resolvedPageSize);
     }
 
     /// <summary>
