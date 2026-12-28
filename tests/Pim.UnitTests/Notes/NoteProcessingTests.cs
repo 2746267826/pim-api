@@ -2960,7 +2960,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             1024, "synthetic-asr-key", "mimo-asr");
         var derived = await SaveOrResetModelAsync(client, models, "整理 note-processing",
             "https://derived.invalid/v1/", "synthetic-text",
-            [AiModelCapability.Text, AiModelCapability.Vision], 4096,
+            [AiModelCapability.Text, AiModelCapability.Vision, AiModelCapability.AudioUnderstanding], 4096,
             "synthetic-derived-key", null);
         var settings = await Data<AiModelSettingsDto>(
             await client.GetAsync("/api/v1/ai/model-settings"));
@@ -2993,7 +2993,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
         var models = await Data<IReadOnlyList<AiModelDto>>(
             await client.GetAsync("/api/v1/ai/models"));
         return await SaveOrResetModelAsync(client, models, name, baseUrl, model,
-            [AiModelCapability.Text, AiModelCapability.Vision], 4096,
+            [AiModelCapability.Text, AiModelCapability.Vision, AiModelCapability.AudioUnderstanding], 4096,
             $"synthetic-{model}-key", null);
     }
 

@@ -299,6 +299,9 @@ describe('AI文字调用完整页面', () => {
 
   it('saves explicit purpose defaults while preserving omitted fields', async () => {
     const secondId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    models = models.map((model) => model.id === id
+      ? { ...model, capabilities: ['Text', 'AudioUnderstanding'] as Model['capabilities'] }
+      : model)
     models = [...models, { ...models[0], id: secondId, name: '第二文字模型' }]
     settings = { ...settings, noteOrganizationModelId: id, noteTodoModelId: null, calendarPlanningModelId: null }
     open()
