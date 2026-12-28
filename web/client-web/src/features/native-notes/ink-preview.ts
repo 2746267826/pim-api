@@ -1,15 +1,19 @@
 import { inkStrokeRadius, type InkDocument } from './ink-document'
 
 const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
+const MAX_PREVIEW_WIDTH = 2048
+const MAX_PREVIEW_HEIGHT = 4096
 
 export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
+  const scale = Math.min(1, MAX_PREVIEW_WIDTH / ink.width, MAX_PREVIEW_HEIGHT / ink.height)
   const canvas = document.createElement('canvas')
-  canvas.width = Math.ceil(ink.width)
-  canvas.height = Math.ceil(ink.height)
+  canvas.width = Math.ceil(ink.width * scale)
+  canvas.height = Math.ceil(ink.height * scale)
   const context = canvas.getContext('2d')
   if (!context) throw new Error('浏览器无法创建手写预览画布')
+  if (scale !== 1) context.scale(scale, scale)
   context.fillStyle = '#fff'
-  context.fillRect(0, 0, canvas.width, canvas.height)
+  context.fillRect(0, 0, ink.width, ink.height)
   context.lineCap = 'round'
   context.lineJoin = 'round'
   for (const stroke of ink.strokes) {
