@@ -116,6 +116,7 @@ public sealed class NativeNoteMcpRealDbTests
         {
             noteId = fixture.Request.NoteId,
             requestId = Guid.NewGuid().ToString("D"),
+            expectedRevision = ownerAVersions.GetProperty("revision").GetGuid().ToString("D"),
         });
         Assert.True(writeWithReadToken.IsError);
         Assert.Equal(403, writeWithReadToken.Payload.GetProperty("code").GetInt32());
@@ -275,7 +276,7 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(package),
-                promote = false,
+                expectedCurrentVersionId = Guid.NewGuid().ToString("D"),
             });
         Assert.True(mismatchedReplay.IsError);
         Assert.Equal(409, mismatchedReplay.Payload.GetProperty("code").GetInt32());
@@ -445,6 +446,67 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(400, wrongNote.Payload.GetProperty("code").GetInt32());
         Assert.Equal(1, (await host.CallAsync(host.McpARead, "get_native_notes", new { }))
             .Payload.GetProperty("data").GetProperty("total").GetInt32());
+    }
+
+    [SkippableFact]
+    public async Task NativeNotePackageHttpRouteSupportsRangesAndBindingHeaders()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA);
+        var route = $"/api/v1/native-notes/mcp/notes/{fixture.Request.NoteId:D}/package";
+
+        using var fullResponse = await host.RestA.GetAsync(route);
+        Assert.Equal(HttpStatusCode.OK, fullResponse.StatusCode);
+        var package = await fullResponse.Content.ReadAsByteArrayAsync();
+        Assert.Equal(package.LongLength, fullResponse.Content.Headers.ContentLength);
+        Assert.Equal(fixture.Request.NoteId.ToString("D"),
+            fullResponse.Headers.GetValues("X-PIM-Note-Id").Single());
+        Assert.Equal(fixture.Request.VersionId.ToString("D"),
+            fullResponse.Headers.GetValues("X-PIM-Version-Id").Single());
+        Assert.Equal(Sha256(package),
+            fullResponse.Headers.GetValues("X-PIM-Package-Sha256").Single());
+        Assert.Equal(package.LongLength.ToString(CultureInfo.InvariantCulture),
+            fullResponse.Headers.GetValues("X-PIM-Package-Byte-Length").Single());
+        AssertPackageHeaders(fullResponse);
+
+        using var partialRequest = new HttpRequestMessage(HttpMethod.Get, route);
+        partialRequest.Headers.Range = new RangeHeaderValue(0, 9);
+        using var partialResponse = await host.RestA.SendAsync(partialRequest);
+        Assert.Equal(HttpStatusCode.PartialContent, partialResponse.StatusCode);
+        var partialBytes = await partialResponse.Content.ReadAsByteArrayAsync();
+        Assert.Equal(package[..10], partialBytes);
+        var partialRange = partialResponse.Content.Headers.ContentRange;
+        Assert.NotNull(partialRange);
+        Assert.Equal(0, partialRange.From);
+        Assert.Equal(9, partialRange.To);
+        Assert.Equal(package.LongLength, partialRange.Length);
+        AssertPackageHeaders(partialResponse);
+
+        using var unsatisfiableRequest = new HttpRequestMessage(HttpMethod.Get, route);
+        unsatisfiableRequest.Headers.Range = new RangeHeaderValue(package.LongLength, null);
+        using var unsatisfiableResponse = await host.RestA.SendAsync(unsatisfiableRequest);
+        Assert.Equal(HttpStatusCode.RequestedRangeNotSatisfiable, unsatisfiableResponse.StatusCode);
+        var unsatisfiableRange = unsatisfiableResponse.Content.Headers.ContentRange;
+        Assert.NotNull(unsatisfiableRange);
+        Assert.Equal(package.LongLength, unsatisfiableRange.Length);
+        AssertPackageHeaders(unsatisfiableResponse);
+
+        void AssertPackageHeaders(HttpResponseMessage response)
+        {
+            Assert.Equal("bytes", response.Headers.GetValues("Accept-Ranges").Single());
+            Assert.NotNull(response.Headers.CacheControl);
+            Assert.True(response.Headers.CacheControl!.Private);
+            Assert.True(response.Headers.CacheControl.NoStore);
+            Assert.Equal("attachment", response.Content.Headers.ContentDisposition?.DispositionType);
+            Assert.Equal(fixture.Request.NoteId.ToString("D"),
+                response.Headers.GetValues("X-PIM-Note-Id").Single());
+            Assert.Equal(fixture.Request.VersionId.ToString("D"),
+                response.Headers.GetValues("X-PIM-Version-Id").Single());
+            Assert.Equal(Sha256(package),
+                response.Headers.GetValues("X-PIM-Package-Sha256").Single());
+            Assert.Equal(package.LongLength.ToString(CultureInfo.InvariantCulture),
+                response.Headers.GetValues("X-PIM-Package-Byte-Length").Single());
+        }
     }
 
     [SkippableFact]
@@ -1965,7 +2027,7 @@ public sealed class NativeNoteMcpRealDbTests
                 materialFileIndexes.Add(versionId, indexes);
             }
             foreach (var file in version.GetProperty("files").EnumerateArray())
-                indexes.Add(file.GetProperty("index").GetInt32());
+                indexes.Add(file.GetProperty("fileIndex").GetInt32());
             if (version.GetProperty("filesHaveMore").GetBoolean())
                 nextMaterialOffsets.Add(version.GetProperty("nextFilesOffset").GetInt32());
         }
@@ -2068,11 +2130,15 @@ public sealed class NativeNoteMcpRealDbTests
                 "A failed processing start must leave a visible pending reason or issue");
         }
 
+        var retrySnapshot = await host.CallAsync(host.McpARead, "get_note", new { noteId });
+        var expectedRevision = retrySnapshot.Payload.GetProperty("data")
+            .GetProperty("revision").GetGuid().ToString("D");
         var retry = await host.CallAsync(host.McpAWrite, "retry_note_processing", new
         {
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             versionId = versionId.ToString("D"),
+            expectedRevision,
             stepKeys = new[] { "complete_record" },
             consent = Consent(),
             acknowledgePossibleDuplicateCharge = true,
@@ -2085,6 +2151,7 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
                 versionId = versionId.ToString("D"),
+                expectedRevision,
                 stepKeys = Array.Empty<string>(),
                 consent = Consent(),
                 acknowledgePossibleDuplicateCharge = false,
@@ -2224,7 +2291,7 @@ public sealed class NativeNoteMcpRealDbTests
             expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
         };
         var staleContentHash = await host.CallAsync(host.McpAWrite,
-            "adopt_native_note_result", new
+            "adopt_note_result", new
             {
                 noteId,
                 requestId = Guid.NewGuid().ToString("D"),
@@ -2235,7 +2302,7 @@ public sealed class NativeNoteMcpRealDbTests
             });
         Assert.True(staleContentHash.IsError);
         Assert.Equal(409, staleContentHash.Payload.GetProperty("code").GetInt32());
-        var adopted = await host.CallAsync(host.McpAWrite, "adopt_native_note_result", adoptArgs);
+        var adopted = await host.CallAsync(host.McpAWrite, "adopt_note_result", adoptArgs);
         Assert.False(adopted.IsError, adopted.Payload.GetRawText());
         var adoptedData = adopted.Payload.GetProperty("data");
         Assert.Equal("adopt_note_result",
@@ -2725,7 +2792,7 @@ public sealed class NativeNoteMcpRealDbTests
     public async Task ProcessNoteAcceptsExplicitOrganizationModelForRecordedMaterial()
     {
         await using var host = await McpHost.CreateAsync();
-        var model = await host.ConfigureTextModelAsync();
+        var model = await host.ConfigureTextModelAsync(includeVision: true);
         await host.AuthorizeProcessingAsync();
         var fixture = await host.SeedNoteAsync(host.UserA,
             NoteMaterialUploadStoreTests.Fixture.Create(audioSamples: 160));
@@ -3482,13 +3549,19 @@ public sealed class NativeNoteMcpRealDbTests
                 """);
         }
 
-        public async Task<Guid> ConfigureTextModelAsync()
+        public async Task<Guid> ConfigureTextModelAsync(bool includeVision = false)
         {
+            var capabilities = new List<AiModelCapability>
+            {
+                AiModelCapability.Text,
+                AiModelCapability.AudioUnderstanding,
+            };
+            if (includeVision) capabilities.Add(AiModelCapability.Vision);
             var model = await SuccessAsync(await RestA.PostAsJsonAsync("/api/v1/ai/models",
                 new SaveAiModelRequest(
                     "native-note-mcp-text-" + Guid.NewGuid().ToString("N"),
                     "https://synthetic.invalid/v1", "native-note-test", true,
-                    [AiModelCapability.Text, AiModelCapability.AudioUnderstanding], 30, 1024,
+                    capabilities, 30, 1024,
                     "synthetic-native-note-text-key")));
             var modelId = model.GetProperty("id").GetGuid();
             var settings = await SuccessAsync(await RestA.GetAsync("/api/v1/ai/model-settings"));
@@ -3500,7 +3573,7 @@ public sealed class NativeNoteMcpRealDbTests
 
         public async Task ConfigureProcessingModelsAsync()
         {
-            var textModelId = await ConfigureTextModelAsync();
+            var textModelId = await ConfigureTextModelAsync(includeVision: true);
             var asrModel = await SuccessAsync(await RestA.PostAsJsonAsync("/api/v1/ai/models",
                 new SaveAiModelRequest(
                     "native-note-mcp-asr-" + Guid.NewGuid().ToString("N"),
@@ -3569,7 +3642,7 @@ public sealed class NativeNoteMcpRealDbTests
             var clientId = created.GetProperty("client").GetProperty("id").GetGuid();
             var rawToken = created.GetProperty("token").GetString()!;
             if (McpToolCatalog.ReadTools.Any(item => item.Name == tool &&
-                    item.Group == "native-notes"))
+                    item.Group == "notes"))
             {
                 var permissions = McpToolCatalog.DefaultPermissions();
                 permissions["read"][tool] = true;

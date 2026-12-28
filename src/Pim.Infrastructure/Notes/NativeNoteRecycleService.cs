@@ -182,7 +182,7 @@ public sealed class NativeNoteRecycleService(
         {
             // A retry after a successful restore reaches the active folder. Let the store
             // return its idempotent result while still rejecting a purged folder.
-            return await materials.RestoreFolderTreeAsync(owner, folderId,
+            return await RestoreFolderTreeAndMarkNotesAsync(owner, folderId,
                 expectedDeletedAt, confirmRootFallback, ct, expectedRestoredName);
         }
         if (preview.ParentMissing && !confirmRootFallback)
@@ -213,8 +213,30 @@ public sealed class NativeNoteRecycleService(
                 // Permanently purged notes are intentionally omitted from the restored tree.
             }
         }
-        return await materials.RestoreFolderTreeAsync(owner, folderId,
+        return await RestoreFolderTreeAndMarkNotesAsync(owner, folderId,
             expectedDeletedAt, confirmRootFallback, ct, expectedRestoredName);
+    }
+
+    private async Task<NativeNoteFolderRecycleDto> RestoreFolderTreeAndMarkNotesAsync(
+        Guid owner, Guid folderId, DateTimeOffset expectedDeletedAt,
+        bool confirmRootFallback, CancellationToken ct, string? expectedRestoredName)
+    {
+        var restored = await materials.RestoreFolderTreeAsync(owner, folderId,
+            expectedDeletedAt, confirmRootFallback, ct, expectedRestoredName);
+        if (processingService is null) return restored;
+
+        // Processing writes require an active note and active parent folders. Mark only
+        // after the folder tree has been made active, including the idempotent retry path.
+        foreach (var noteId in await materials.GetFolderNoteIdsAsync(owner, folderId, ct))
+        {
+            await AdvisoryLock.RunAsync(db, LockKey(owner, noteId), async () =>
+            {
+                if (await IsActiveNoteAsync(owner, noteId, ct))
+                    await processingService.MarkRestoredAsync(owner, noteId, ct);
+                return true;
+            }, ct);
+        }
+        return restored;
     }
 
     public async Task<bool> PurgeFolderAsync(Guid owner, Guid folderId,
@@ -329,7 +351,7 @@ public sealed class NativeNoteRecycleService(
 
             if (!preserveFolderAssignment)
                 await materials.DetachRestoredNoteFromDeletedFolderAsync(owner, noteId, ct);
-            if (processingService is not null)
+            if (processingService is not null && !preserveFolderAssignment)
                 await processingService.MarkRestoredAsync(owner, noteId, ct);
             return new NativeNoteRecycleResult(noteId, "笔记", false, "笔记已在笔记库中，无需重复恢复");
         }
@@ -372,7 +394,7 @@ public sealed class NativeNoteRecycleService(
         }
 
         await AbandonPendingIntentAsync(owner, noteId, deleted.DeletedAt, ct);
-        if (processingService is not null)
+        if (processingService is not null && !preserveFolderAssignment)
             await processingService.MarkRestoredAsync(owner, noteId, ct);
 
         return new NativeNoteRecycleResult(

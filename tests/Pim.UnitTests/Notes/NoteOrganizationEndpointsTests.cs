@@ -15,6 +15,7 @@ using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Storage;
 using Pim.UnitTests.Api;
+using Pim.UnitTests.Mcp;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -33,7 +34,10 @@ public sealed partial class NoteOrganizationEndpointsTests : IDisposable
             .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(_storage, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_storage, "binary"))
-                .UseSetting("DataProtection:KeysPath", Path.Combine(_storage, "keys")));
+                .UseSetting("DataProtection:KeysPath", Path.Combine(_storage, "keys"))
+                .ConfigureServices(services => services.AddSingleton<INoteMcpOperationLedger>(
+                    new NoteMcpOperationStoreTests.MemoryLedger(
+                        new NoteMcpOperationOptions()))));
 
     [Fact]
     public async Task TagsAreAccountScopedCaseInsensitiveReusedAndManuallyDeduplicated()

@@ -19,6 +19,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
 using Pim.UnitTests.Api;
+using Pim.UnitTests.Mcp;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -129,7 +130,10 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
-                .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys")));
+                .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"))
+                .ConfigureServices(services => services.AddSingleton<INoteMcpOperationLedger>(
+                    new NoteMcpOperationStoreTests.MemoryLedger(
+                        new NoteMcpOperationOptions()))));
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
             "derived-recovery-owner", "admin");
         _owner = session.UserId;

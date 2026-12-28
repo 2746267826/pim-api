@@ -468,8 +468,14 @@ public sealed class McpToolExecutor
     }
 
     private static bool IsRedacted(JsonNode? value)
-        => value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text) &&
-           text.StartsWith("[redacted", StringComparison.Ordinal);
+        => value switch
+        {
+            JsonValue jsonValue => jsonValue.TryGetValue<string>(out var text) &&
+                text.StartsWith("[redacted", StringComparison.Ordinal),
+            JsonObject jsonObject => jsonObject.Any(property => IsRedacted(property.Value)),
+            JsonArray jsonArray => jsonArray.Any(IsRedacted),
+            _ => false,
+        };
 
     // ===================== dispatch =====================
 

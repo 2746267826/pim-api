@@ -425,7 +425,7 @@ public sealed class McpToolContractTests
         Assert.Contains("expectedCurrentVersionId", upload.Description, StringComparison.Ordinal);
         Assert.Contains("expectedRevision", upload.Description, StringComparison.Ordinal);
         Assert.Contains("conflict candidate", upload.Description, StringComparison.Ordinal);
-        Assert.Equal(new[] { "noteId", "requestId", "packageBase64" },
+        Assert.Equal(new[] { "noteId", "packageBase64", "requestId" },
             upload.InputSchema.GetProperty("required").EnumerateArray()
                 .Select(value => value.GetString()).OrderBy(value => value, StringComparer.Ordinal));
     }

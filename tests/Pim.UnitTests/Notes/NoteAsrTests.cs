@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
@@ -32,7 +33,10 @@ namespace Pim.UnitTests.Notes;
 public sealed class NoteAsrTests : IAsyncLifetime
 {
     private const string Route = "/api/v1/native-notes/asr-tasks";
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
     private readonly string _root = Path.Combine(Path.GetTempPath(), "pim-note-asr", Guid.NewGuid().ToString("N"));
     private WebApplicationFactory<Program> _factory = null!;
     private WebApplication _provider = null!;

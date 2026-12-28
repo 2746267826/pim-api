@@ -1001,7 +1001,6 @@ internal sealed class NoteTaskSuggestionService(
                 entity.AllDay ? "all-day" : "timed",
                 FingerprintPart(entity.AllDayStartDate?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
                 FingerprintPart(entity.AllDayEndDateExclusive?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
-                FingerprintPart(entity.TimeZoneId?.Trim()),
                 entity.IsReminderOn ? "reminder-on" : "reminder-off",
                 entity.ReminderMinutesBeforeStart?.ToString(CultureInfo.InvariantCulture) ?? "-")
             : string.Join('|',

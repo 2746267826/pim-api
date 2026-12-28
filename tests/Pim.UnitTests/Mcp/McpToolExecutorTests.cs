@@ -1567,13 +1567,15 @@ public sealed class McpToolExecutorTests : IDisposable
         const string restoredFolder = "private-restored-folder-name-r05";
         const string renamedTag = "private-tag-name-r05";
         const string previewedTagName = "private-previewed-tag-name-r05";
-        var readPermissions = McpToolCatalog.DefaultPermissions();
-        readPermissions["read"]["get_native_note_tag_rename_preview"] = true;
+        var permissions = McpToolCatalog.DefaultPermissions();
+        permissions["write"] = permissions["write"]
+            .ToDictionary(pair => pair.Key, _ => true);
+        permissions["read"]["get_native_note_tag_rename_preview"] = true;
         var clientId = await _db.Set<McpClientEntity>()
             .Where(client => client.CreatedBy == _owner)
             .Select(client => client.Id)
             .SingleAsync();
-        await _verifyService.UpdateAsync(clientId, null, readPermissions, _owner);
+        await _verifyService.UpdateAsync(clientId, null, permissions, _owner);
 
         var preview = await CallTool("get_native_note_tag_rename_preview",
             new Dictionary<string, JsonElement>

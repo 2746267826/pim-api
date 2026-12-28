@@ -2354,7 +2354,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return latest;
     }
 
-    private static Guid RevisionOf(Ledger ledger, Guid noteId)
+    private static Guid RevisionOf(Ledger ledger, Guid noteId, Guid? excludedVersionId = null)
     {
         var builder = new StringBuilder(256);
         builder.Append(Key(noteId)).Append('|').Append(NoteStatus(ledger, noteId))
@@ -2366,7 +2366,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (noteState is { Status: "Active" })
             builder.Append("|restored:").Append(noteState.UpdatedAt.UtcTicks);
         foreach (var (key, entry) in ledger.Versions
-                     .Where(item => item.Value.NoteId == noteId)
+                     .Where(item => item.Value.NoteId == noteId &&
+                         (excludedVersionId is null || item.Key != Key(excludedVersionId.Value)))
                      .OrderBy(item => item.Key, StringComparer.Ordinal))
         {
             builder.Append('|').Append(key).Append(':').Append(entry.Phase).Append(':')

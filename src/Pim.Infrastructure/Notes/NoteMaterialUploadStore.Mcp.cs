@@ -73,7 +73,7 @@ public sealed partial class NoteMaterialUploadStore
             return currentVersionId is null && !hasOtherVersion && !ledger.Notes.ContainsKey(Key(noteId));
 
         return currentVersionId is not null &&
-            RevisionOf(ledger, noteId) == publication.ExpectedRevision;
+            RevisionOf(ledger, noteId, versionId) == publication.ExpectedRevision;
     }
 
     private void ApplyMcpEdit(Ledger ledger, BeginNoteMaterialUploadRequest request,

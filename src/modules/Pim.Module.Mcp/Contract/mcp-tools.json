@@ -2589,7 +2589,7 @@
   },
   {
     "name": "get_native_note_versions",
-    "description": "Get independent pages of material versions and conflict candidates for one native note. The response includes total/versionOffset/versionLimit/versionHasMore/versionNextOffset and conflictTotal/conflictOffset/conflictLimit/conflictHasMore/conflictNextOffset, plus the revision required for CAS writes. Current is returned separately so version paging never hides the CAS target. Material file metadata is bounded by the shared materialFileOffset/materialFileLimit. Each returned version has its own filesOffset/totalFiles/nextFilesOffset. To drain all files without losing metadata, keep offset and conflictOffset fixed, repeat from the smallest non-null nextFilesOffset while any item has filesHaveMore, and deduplicate by (versionId, fileIndex).",
+    "description": "Get independent continuation pages of material versions and conflict candidates for one native note. The response includes total/versionOffset/versionLimit/versionHasMore/versionNextOffset and conflictTotal/conflictOffset/conflictLimit/conflictHasMore/conflictNextOffset, plus the revision required for CAS writes. Current is returned separately so version paging never hides the CAS target. Material file metadata is bounded by the shared materialFileOffset/materialFileLimit. Each returned version has its own filesOffset/totalFiles/nextFilesOffset. To drain all files without losing metadata, keep offset and conflictOffset fixed, repeat from the smallest non-null nextFilesOffset while any item has filesHaveMore, and deduplicate by (versionId, fileIndex).",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5595,7 +5595,7 @@
   },
   {
     "name": "process_note",
-    "description": "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default ASR to new_recordings, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version. Optional ASR and organization target fields are validated against enabled models, credentials, route consent and revisions, then frozen for this processing operation.",
+    "description": "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default to new_recordings for recordingScope, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version. Optional ASR and organization target fields are validated against enabled models, credentials, route consent and revisions, then frozen for this processing operation.",
     "inputSchema": {
       "properties": {
         "noteId": {

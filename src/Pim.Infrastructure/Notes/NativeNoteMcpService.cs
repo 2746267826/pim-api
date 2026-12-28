@@ -395,8 +395,20 @@ public sealed partial class NativeNoteMcpService(
         UploadPackageAsync(Guid noteId, NativeNoteMcpPackageRequest request, CancellationToken ct)
     {
         var owner = Owner;
-        var packageBytes = DecodePackageBase64(request.PackageBase64 ?? string.Empty);
-        var packageSha = Hash(packageBytes);
+        var packageBase64 = request.PackageBase64 ?? string.Empty;
+        byte[]? packageBytes = null;
+        DomainException? packageDecodeError = null;
+        try
+        {
+            packageBytes = DecodePackageBase64(packageBase64);
+        }
+        catch (DomainException error)
+        {
+            packageDecodeError = error;
+        }
+        var packageFingerprint = packageBytes is null
+            ? Hash(Encoding.UTF8.GetBytes(packageBase64))
+            : Hash(packageBytes);
         return await operations.RunAsync(
             owner,
             request.RequestId,
@@ -405,14 +417,16 @@ public sealed partial class NativeNoteMcpService(
             new
             {
                 noteId,
-                packageSha256 = packageSha,
-                packageByteLength = packageBytes.LongLength,
+                packageSha256 = packageFingerprint,
+                packageByteLength = packageBytes?.LongLength ?? packageBase64.Length,
                 ExpectedCurrentVersionId = request.ExpectedCurrentVersionId,
                 ExpectedRevision = request.ExpectedRevision,
             },
             async lockedCt =>
             {
-                var package = ParsePackage(noteId, packageBytes,
+                if (packageDecodeError is not null) throw packageDecodeError;
+                var validatedPackageBytes = packageBytes!;
+                var package = ParsePackage(noteId, validatedPackageBytes,
                     StableVersionId(owner, noteId, request.RequestId));
                 NativeNoteMcpSnapshotDto? snapshot = null;
                 try
@@ -482,8 +496,8 @@ public sealed partial class NativeNoteMcpService(
                     after.Revision,
                     conflict,
                     after.ConflictCandidates.Select(candidate => MapMaterialVersion(candidate)).ToArray(),
-                    packageBytes.LongLength,
-                    packageSha);
+                    validatedPackageBytes.LongLength,
+                    packageFingerprint);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpPackageUploadDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
