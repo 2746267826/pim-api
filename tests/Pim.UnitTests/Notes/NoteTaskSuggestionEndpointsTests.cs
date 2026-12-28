@@ -106,6 +106,8 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
             Assert.True(suggestionSchema.GetProperty("properties").TryGetProperty(field, out _));
         Assert.True(suggestionSchema.GetProperty("properties")
             .TryGetProperty("possibleDuplicates", out _));
+        var linkedObject = suggestionSchema.GetProperty("properties").GetProperty("linkedObject");
+        Assert.True(linkedObject.GetProperty("nullable").GetBoolean());
         var updateProperties = schemas.GetProperty(nameof(UpdateNoteTaskSuggestionRequest))
             .GetProperty("properties");
         foreach (var field in new[] { "start", "end", "timeZoneId" })

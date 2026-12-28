@@ -13462,7 +13462,7 @@ export interface components {
             id: string;
             kind: components["schemas"]["NoteTaskSuggestionKindDto"];
             linkHistory?: components["schemas"]["NoteTaskSuggestionLinkDto"][] | null;
-            linkedObject?: components["schemas"]["NoteTaskSuggestionLinkedObjectDto"];
+            linkedObject?: components["schemas"]["NoteTaskSuggestionLinkedObjectDto"] | null;
             /** Format: uuid */
             noteId: string;
             /** Format: int32 */

@@ -9088,7 +9088,13 @@
             "type": "array"
           },
           "linkedObject": {
-            "$ref": "#/components/schemas/NoteTaskSuggestionLinkedObjectDto"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/NoteTaskSuggestionLinkedObjectDto"
+              }
+            ],
+            "nullable": true,
+            "type": "object"
           },
           "noteId": {
             "format": "uuid",
