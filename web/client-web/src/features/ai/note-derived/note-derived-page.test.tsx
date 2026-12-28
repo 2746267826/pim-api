@@ -21,6 +21,7 @@ const auth = vi.hoisted(() => ({ user: { id: '11111111-1111-4111-8111-1111111111
 const derived = vi.hoisted(() => ({
   sources: vi.fn(), destinations: vi.fn(), limits: vi.fn(), tasks: vi.fn(), task: vi.fn(), steps: vi.fn(),
   start: vi.fn(), stop: vi.fn(), retry: vi.fn(), artifacts: vi.fn(), artifact: vi.fn(), version: vi.fn(), saveManual: vi.fn(), select: vi.fn(),
+  editHistory: vi.fn(), undoEditHistory: vi.fn(), redoEditHistory: vi.fn(),
 }))
 const assistant = vi.hoisted(() => ({
   noteAsrTasks: vi.fn(), noteAsrDestinations: vi.fn(), asrRouteConfig: vi.fn(), asrRoutingNodes: vi.fn(),
@@ -117,6 +118,23 @@ const version: NoteDerivedVersion = {
   aiCallLogId: null, modelProfileId: destinationId, modelRevision: destinationRevision, modelEndpoint: destination.endpoint,
   coverage, hasConflict: false, createdAt: '2026-10-29T00:00:00Z', isHead: false,
 }
+const overviewRevision = 'abababab-abab-4bab-8bab-abababababab'
+const overviewArtifact: NoteDerivedArtifact = {
+  ...artifact,
+  kind: 'IndependentAnalysis',
+  revision: overviewRevision,
+  headVersionId: versionId,
+  versions: [{ ...artifact.versions[0]!, isHead: true }],
+}
+const overviewVersion: NoteDerivedVersion = {
+  ...version,
+  kind: 'IndependentAnalysis',
+  isHead: true,
+  contentMarkdown: '# 课堂结论\n\n本节内容说明。\n\n## 主线\n\n第一步',
+  overviewHeadline: '课堂结论',
+  overviewIntroduction: '本节内容说明。',
+  overviewModules: [{ key: 'route', kind: 'text', title: '主线', contentMarkdown: '第一步' }],
+}
 
 let client: QueryClient
 function page() {
@@ -149,6 +167,15 @@ beforeEach(() => {
   derived.artifacts.mockResolvedValue([]); derived.version.mockResolvedValue(version)
   derived.saveManual.mockResolvedValue({ artifact, versionId, hasConflict: true })
   derived.select.mockResolvedValue({ ...artifact, headVersionId: versionId })
+  derived.editHistory.mockResolvedValue({ revision: overviewRevision, canUndo: true, canRedo: false })
+  derived.undoEditHistory.mockImplementation(async (_noteId: string, operation: { operationId: string }) => ({
+    revision: overviewRevision, canUndo: false, canRedo: true,
+    confirmedOperationId: operation.operationId,
+  }))
+  derived.redoEditHistory.mockImplementation(async (_noteId: string, operation: { operationId: string }) => ({
+    revision: overviewRevision, canUndo: true, canRedo: false,
+    confirmedOperationId: operation.operationId,
+  }))
   assistant.noteAsrTasks.mockResolvedValue([])
   assistant.noteAsrDestinations.mockResolvedValue({ total: 0, items: [] })
   assistant.asrRouteConfig.mockResolvedValue({
@@ -1282,4 +1309,95 @@ it('preserves input typed while a manual save is awaiting its receipt', async ()
   await screen.findByText(/保存期间的新输入仍保留/)
   expect((screen.getByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('保存前文本，保存期间的新输入')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
+})
+
+it('anchors the new overview module form to its add control', async () => {
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  const trigger = screen.getByRole('button', { name: '新增模块' })
+  await userEvent.click(trigger)
+
+  const dialog = screen.getByRole('dialog', { name: '新增概览模块' })
+  expect(trigger.parentElement?.contains(dialog)).toBe(true)
+  expect(screen.getByLabelText('模块正文')).toBeTruthy()
+})
+
+it('persists the original overview undo operation and verifies its receipt after a lost response', async () => {
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+  derived.artifact.mockResolvedValue(overviewArtifact)
+  let confirmedOperationId: string | null = null
+  derived.editHistory.mockImplementation(async (_noteId: string, operationId?: string) => ({
+    revision: overviewRevision,
+    canUndo: true,
+    canRedo: false,
+    confirmedOperationId: operationId === confirmedOperationId ? operationId : null,
+  }))
+  derived.undoEditHistory.mockRejectedValueOnce(new Error('synthetic lost response'))
+
+  const first = page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  await waitFor(() => expect((screen.getByRole('button', { name: '撤销' }) as HTMLButtonElement).disabled).toBe(false))
+  await userEvent.click(await screen.findByRole('button', { name: '撤销' }))
+  await screen.findByRole('button', { name: '核对原撤销或重做' })
+
+  const storageKey = Object.keys(localStorage).find((key) => key.startsWith('pim.noteDerivedHistoryIntent.v1/'))
+  expect(storageKey).toBeTruthy()
+  const pendingRecord = JSON.parse(localStorage.getItem(storageKey!)!) as {
+    state: string
+    intentId: string
+    requestJson: string
+  }
+  expect(pendingRecord.state).toBe('pending')
+  const intent = JSON.parse(pendingRecord.requestJson) as {
+    operation: { operationId: string }
+  }
+  expect(intent.operation.operationId).toBe(pendingRecord.intentId)
+
+  confirmedOperationId = intent.operation.operationId
+  first.unmount()
+  page(); await chooseSource()
+  await screen.findByRole('button', { name: '核对原撤销或重做' })
+  await userEvent.click(screen.getByRole('button', { name: '核对原撤销或重做' }))
+  await waitFor(() => expect(JSON.parse(localStorage.getItem(storageKey!)!).state).toBe('cleared'))
+  expect(derived.undoEditHistory).toHaveBeenCalledOnce()
+  const submitted = derived.undoEditHistory.mock.calls[0]?.[1] as { operationId: string } | undefined
+  expect(submitted?.operationId).toBe(intent.operation.operationId)
+})
+
+it('does not replay an overview undo against a newer history revision', async () => {
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+  derived.artifact.mockResolvedValue({ ...overviewArtifact, revision: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' })
+  let serverRevision = overviewRevision
+  derived.editHistory.mockImplementation(async (_noteId: string) => ({
+    revision: serverRevision,
+    canUndo: true,
+    canRedo: false,
+    confirmedOperationId: null,
+  }))
+  derived.undoEditHistory.mockRejectedValueOnce(new Error('synthetic lost response'))
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  await waitFor(() => expect((screen.getByRole('button', { name: '撤销' }) as HTMLButtonElement).disabled).toBe(false))
+  await userEvent.click(await screen.findByRole('button', { name: '撤销' }))
+  await screen.findByRole('button', { name: '核对原撤销或重做' })
+  const storageKey = Object.keys(localStorage).find((key) => key.startsWith('pim.noteDerivedHistoryIntent.v1/'))
+  expect(storageKey).toBeTruthy()
+  const pendingRecord = JSON.parse(localStorage.getItem(storageKey!)!) as {
+    intentId: string
+    requestJson: string
+  }
+  const intent = JSON.parse(pendingRecord.requestJson) as { operation: { operationId: string } }
+  expect(intent.operation.operationId).toBe(pendingRecord.intentId)
+  serverRevision = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+
+  await userEvent.click(screen.getByRole('button', { name: '核对原撤销或重做' }))
+  expect(await screen.findByText('笔记历史已变化；原撤销或重做未执行，请按当前历史重新操作。')).toBeTruthy()
+  expect(derived.undoEditHistory).toHaveBeenCalledOnce()
+  expect(JSON.parse(localStorage.getItem(storageKey!)!).state).toBe('cleared')
 })

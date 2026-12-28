@@ -20,6 +20,7 @@ public sealed class NoteDerivedService(
     NoteDerivedJob job,
     NoteMaterialUploadStore materials,
     NoteAsrTaskStore asrTasks,
+    NoteAsrService asr,
     NoteDerivedSnapshotBuilder snapshots,
     PimDbContext db,
     ICurrentUserService user,
@@ -426,12 +427,11 @@ public sealed class NoteDerivedService(
     {
         return await asrTasks.WithLockAsync(owner, async lockedCt =>
         {
-            var history = await asrTasks.ReadTranscriptEditHistoryLockedAsync(owner, noteId,
+            var history = await asr.ReconcileTranscriptEditHistoryLockedAsync(owner, noteId,
                 lockedCt);
             var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(new
             {
-                artifactId, beforeVersionId, afterVersionId = request.RevisionId,
-                editSessionId = request.EditSessionId
+                artifactId, request
             }, Json));
             if (history.OperationReceipts.TryGetValue(request.RevisionId, out var receipt))
             {

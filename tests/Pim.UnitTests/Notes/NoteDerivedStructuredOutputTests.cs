@@ -113,4 +113,25 @@ public sealed class NoteDerivedStructuredOutputTests
         Assert.Null(parsed.Recommendations);
         Assert.Throws<InvalidDataException>(() => NoteDerivedStructuredOutput.ParseOverview(response));
     }
+
+    [Fact]
+    public void ManualOverviewModulesKeepStableKeysAndValidateSupportedShapes()
+    {
+        var modules = new[]
+        {
+            new NoteDerivedOverviewModuleDto("route", "text", "主线", ""),
+            new NoteDerivedOverviewModuleDto("actions", "bullets", "后续安排", "- 确认时间")
+        };
+
+        var validated = NoteDerivedStructuredOutput.ValidateManualOverviewModules(modules);
+
+        Assert.Equal(["route", "actions"], validated.Select(module => module.Key));
+        Assert.Equal(string.Empty, validated[0].ContentMarkdown);
+        Assert.Throws<InvalidDataException>(() =>
+            NoteDerivedStructuredOutput.ValidateManualOverviewModules(
+                [modules[0], modules[0]]));
+        Assert.Throws<InvalidDataException>(() =>
+            NoteDerivedStructuredOutput.ValidateManualOverviewModules(
+                [new("comparison", "未知类型", "表格", "| A | B |\n| --- | --- |\n| 1 | 2 |")]));
+    }
 }

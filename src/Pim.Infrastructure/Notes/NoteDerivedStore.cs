@@ -603,27 +603,40 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
         var matches = artifact.HeadRevision == request.ExpectedHeadRevision &&
             artifact.HeadVersionId == request.ExpectedHeadVersionId;
+        var hasStructuredOverview = request.OverviewModules is not null ||
+            request.OverviewHeadline is not null || request.OverviewIntroduction is not null;
         IReadOnlyList<NoteDerivedOverviewModuleDto> overviewModules;
-        try
+        string? overviewHeadline;
+        string? overviewIntroduction;
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            !hasStructuredOverview)
         {
-            overviewModules = request.OverviewModules is null
-                ? parent.OverviewModules?.ToList() ?? []
-                : NoteDerivedStructuredOutput.ValidateManualOverviewModules(request.OverviewModules);
+            overviewModules = [];
+            overviewHeadline = null;
+            overviewIntroduction = null;
         }
-        catch (InvalidDataException error)
+        else
         {
-            throw Invalid(error.Message);
+            try
+            {
+                overviewModules = request.OverviewModules is null
+                    ? parent.OverviewModules?.ToList() ?? []
+                    : NoteDerivedStructuredOutput.ValidateManualOverviewModules(request.OverviewModules);
+            }
+            catch (InvalidDataException error)
+            {
+                throw Invalid(error.Message);
+            }
+            overviewHeadline = request.OverviewHeadline ?? parent.OverviewHeadline;
+            overviewIntroduction = request.OverviewIntroduction ?? parent.OverviewIntroduction;
         }
-        var overviewHeadline = request.OverviewHeadline ?? parent.OverviewHeadline;
-        var overviewIntroduction = request.OverviewIntroduction ?? parent.OverviewIntroduction;
         if (artifact.Kind != NoteDerivedArtifactKind.IndependentAnalysis &&
             (request.OverviewModules is not null || request.OverviewHeadline is not null ||
              request.OverviewIntroduction is not null || request.EditSessionId is not null))
             throw Invalid("只有概览产物可以提交概览内容");
         var contentMarkdown = request.ContentMarkdown;
         if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
-            (request.OverviewModules is not null || request.OverviewHeadline is not null ||
-             request.OverviewIntroduction is not null))
+            hasStructuredOverview)
         {
             try
             {
@@ -637,6 +650,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             contentMarkdown = NoteDerivedStructuredOutput.BuildManualOverviewMarkdown(
                 overviewHeadline!, overviewIntroduction!, overviewModules);
         }
+        if (contentMarkdown.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
+            throw new DomainException(41301, "人工修订正文超过允许长度，原稿保留");
         var contentHash = Hash(contentMarkdown);
         var version = new NoteDerivedVersionState
         {

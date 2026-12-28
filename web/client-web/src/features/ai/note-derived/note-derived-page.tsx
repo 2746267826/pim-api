@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useBlocker, useSearchParams } from 'react-router'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import { ArrowDown, ArrowUp, MoreHorizontal, Play, Plus, Redo2, RefreshCw, ShieldCheck, Square, Trash2, Undo2 } from 'lucide-react'
-import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Input, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
+import { Button, Card, EmptyState, Input, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { useAuth } from '@/features/auth/auth-context'
 import { formatTime } from '@/lib/datetime'
 import { aiApi, type NoteAsrTask } from '../api'
@@ -16,7 +16,9 @@ import { NoteExportDialog } from '@/features/native-notes/note-export-dialog'
 import {
   noteDerivedApi,
   type NoteDerivedArtifact,
+  type NoteDerivedEditHistory,
   type NoteDerivedDestination,
+  type NoteDerivedEditHistoryOperation,
   type NoteDerivedLimits,
   type NoteDerivedSource,
   type NoteDerivedSteps,
@@ -30,14 +32,18 @@ import {
 import {
   canAdoptSelectedVersion,
   canonicalServerBinding,
+  clearOverviewHistoryIntent,
   clearStoredIntent,
   createStoredDraft,
   editStoredDraft,
   loadStoredDraft,
+  loadOverviewHistoryIntent,
   persistStoredDraft,
   reserveAndPersistIntent,
+  reserveOverviewHistoryIntent,
   type NoteDerivedArtifactKind,
   type NoteDerivedDraftScope,
+  type PendingOverviewHistoryIntent,
   type StoredNoteDerivedDraft,
 } from './draft-storage'
 import { pendingArtifactVersion } from './pending-artifact-version'
@@ -958,6 +964,22 @@ type OverviewManualRevision = SaveNoteDerivedManual & {
   overviewIntroduction: string
   editSessionId?: string
 }
+type OverviewHistoryIntent = {
+  noteId: string
+  redo: boolean
+  operation: NoteDerivedEditHistoryOperation
+}
+
+function isOverviewHistoryIntent(value: unknown): value is OverviewHistoryIntent {
+  if (!value || typeof value !== 'object') return false
+  const intent = value as Record<string, unknown>
+  if (typeof intent.noteId !== 'string' || !intent.noteId.trim() || typeof intent.redo !== 'boolean' ||
+      !intent.operation || typeof intent.operation !== 'object') return false
+  const operation = intent.operation as Record<string, unknown>
+  return typeof operation.operationId === 'string' && Boolean(operation.operationId.trim()) &&
+    typeof operation.expectedUserId === 'string' && Boolean(operation.expectedUserId.trim()) &&
+    typeof operation.expectedHistoryRevision === 'string' && Boolean(operation.expectedHistoryRevision.trim())
+}
 
 function parseOverviewMarkdown(markdown: string, fallbackModules: readonly OverviewModule[] = []): OverviewDraft {
   const lines = markdown.replace(/\r/g, '').split('\n')
@@ -1171,8 +1193,16 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     artifact.kind, showVersionDetails ? undefined : version.versionId, artifact.noteId)
   const loaded = useMemo(() => loadLocalRecord(scope), [scope.ownerId, scope.serverBinding,
     scope.artifactId, scope.sourceVersionId, scope.kind, scope.artifactVersionId, scope.noteId])
+  const historyIntentScope: NoteDerivedDraftScope = {
+    ownerId, serverBinding, artifactId: artifact.artifactId,
+    sourceVersionId: version.sourceVersionId, kind: artifact.kind, noteId: artifact.noteId,
+  }
+  const loadedHistoryIntent = useMemo(() => loadOverviewHistoryIntent(historyIntentScope),
+    [ownerId, serverBinding, artifact.artifactId, version.sourceVersionId, artifact.kind, artifact.noteId])
   const [stored, setStored] = useState(() => normalizedOverviewRecord(loaded.record, scope, version))
-  const [storageError, setStorageError] = useState(loaded.error ?? '')
+  const [storageError, setStorageError] = useState(loaded.error ?? loadedHistoryIntent.error?.message ?? '')
+  const [pendingHistoryIntent, setPendingHistoryIntent] = useState<PendingOverviewHistoryIntent | null>(
+    loadedHistoryIntent.ok ? loadedHistoryIntent.value : null)
   const [message, setMessage] = useState('')
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -1190,10 +1220,11 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
   const blockedByConflictRef = useRef(false)
   const [history, setHistory] = useState<{ revision: string; canUndo: boolean; canRedo: boolean } | null>(null)
   const overview = parseStoredOverview(stored.draft.text, overviewFromVersion(version))
-  const hasPendingChanges = stored.dirty || Boolean(stored.pending) || busy || isComposing || addModule !== null
-  const canEdit = !blockedByConflict && (version.versionId === headVersionId.current ||
+  const pendingHistory = Boolean(pendingHistoryIntent)
+  const hasPendingChanges = stored.dirty || Boolean(stored.pending) || Boolean(pendingHistoryIntent) || busy || isComposing || addModule !== null
+  const canEdit = !blockedByConflict && !pendingHistoryIntent && (version.versionId === headVersionId.current ||
     (initiallyHead.current && stored.dirty))
-  const canStructure = canEdit && !stored.pending && !busy
+  const canStructure = canEdit && !stored.pending && !pendingHistoryIntent && !busy
   const canHistory = canStructure && !stored.dirty
   const blocker = useBlocker(hasPendingChanges)
 
@@ -1244,6 +1275,7 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
 
   async function saveSnapshot(snapshot: OverviewDraft, editSessionId: string | null, retryBody?: OverviewManualRevision) {
     if (!artifact.headVersionId || (!retryBody && blockedByConflictRef.current)) return
+    if (editSessionId && activeSessionId.current === editSessionId) activeSessionId.current = null
     if (!retryBody) {
       const validation = validateOverviewDraft(snapshot)
       if (validation) { setMessage(validation); return }
@@ -1377,15 +1409,16 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
       const current = await noteDerivedApi.editHistory(artifact.noteId)
       const operation = { expectedHistoryRevision: current.revision, expectedUserId: ownerId,
         operationId: createAiRequestId() }
-      const result = redo
-        ? await noteDerivedApi.redoEditHistory(artifact.noteId, operation)
-        : await noteDerivedApi.undoEditHistory(artifact.noteId, operation)
-      const refreshed = await noteDerivedApi.artifact(artifact.artifactId)
-      setHistory(result)
-      setEditing(false)
-      activeSessionId.current = null
-      if (refreshed.headVersionId) onVersionSaved(refreshed.headVersionId)
-      onChanged()
+      const intent: OverviewHistoryIntent = { noteId: artifact.noteId, redo, operation }
+      const reserved = reserveOverviewHistoryIntent(historyIntentScope, operation.operationId,
+        JSON.stringify(intent))
+      if (!reserved.ok) {
+        setStorageError(reserved.error.message)
+        return
+      }
+      setPendingHistoryIntent(reserved.value)
+      setStorageError('')
+      await runHistoryIntent(intent)
     } catch (error) {
       setMessage(failureText(error, showVersionDetails, '撤销或重做未确认，请刷新历史后重试。'))
     } finally {
@@ -1393,9 +1426,81 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     }
   }
 
+  async function runHistoryIntent(intent: OverviewHistoryIntent) {
+    const operationId = intent.operation.operationId
+    const current = await noteDerivedApi.editHistory(intent.noteId, operationId)
+    setHistory(current)
+    if (current.confirmedOperationId === operationId) {
+      await finishHistoryIntent(intent, current)
+      return
+    }
+    if (current.revision !== intent.operation.expectedHistoryRevision) {
+      const refreshed = await noteDerivedApi.artifact(artifact.artifactId)
+      finishHistoryLocalState(operationId, refreshed)
+      setEditing(false)
+      setMessage('笔记历史已变化；原撤销或重做未执行，请按当前历史重新操作。')
+      return
+    }
+
+    const result = intent.redo
+      ? await noteDerivedApi.redoEditHistory(intent.noteId, intent.operation)
+      : await noteDerivedApi.undoEditHistory(intent.noteId, intent.operation)
+    if (result.confirmedOperationId !== operationId)
+      throw new Error('服务器尚未确认原撤销或重做操作')
+    await finishHistoryIntent(intent, result)
+  }
+
+  async function finishHistoryIntent(
+    intent: OverviewHistoryIntent,
+    result: NoteDerivedEditHistory,
+  ) {
+    if (result.confirmedOperationId !== intent.operation.operationId)
+      throw new Error('服务器尚未确认原撤销或重做操作')
+    const refreshed = await noteDerivedApi.artifact(artifact.artifactId)
+    setHistory(result)
+    finishHistoryLocalState(intent.operation.operationId, refreshed)
+    setEditing(false)
+  }
+
+  function finishHistoryLocalState(operationId: string, refreshed: NoteDerivedArtifact) {
+    const cleared = clearOverviewHistoryIntent(historyIntentScope, operationId)
+    if (cleared.ok) setPendingHistoryIntent(null)
+    else setStorageError(cleared.error.message)
+    headVersionId.current = refreshed.headVersionId
+    headRevision.current = refreshed.revision
+    activeSessionId.current = null
+    if (refreshed.headVersionId) onVersionSaved(refreshed.headVersionId)
+    onChanged()
+  }
+
   async function replayPending() {
-    const requestJson = latest.current.pending?.requestJson
-    if (!requestJson || busy) return
+    if (busy) return
+    const historyPending = pendingHistoryIntent
+    if (historyPending) {
+      let parsed: unknown
+      try { parsed = JSON.parse(historyPending.requestJson) }
+      catch { setStorageError('原撤销或重做意图无法解析；本机仍保留原操作标识。'); return }
+      if (!isOverviewHistoryIntent(parsed)) {
+        setStorageError('原撤销或重做意图无法解析；本机仍保留原操作标识。')
+        return
+      }
+      const intent = parsed
+      if (intent.noteId !== artifact.noteId || intent.operation.operationId !== historyPending.intentId ||
+          intent.operation.expectedUserId !== ownerId) {
+        setStorageError('原撤销或重做意图与当前笔记不匹配；本机仍保留原操作标识。')
+        return
+      }
+      setBusy(true)
+      setMessage('')
+      try { await runHistoryIntent(intent) }
+      catch (error) {
+        setMessage(failureText(error, showVersionDetails, '撤销或重做未确认，请继续核对原操作。'))
+      } finally { setBusy(false) }
+      return
+    }
+    const pending = latest.current.pending
+    const requestJson = pending?.requestJson
+    if (!pending || !requestJson) return
     let body: OverviewManualRevision
     try { body = JSON.parse(requestJson) as OverviewManualRevision }
     catch { setStorageError('原概览保存意图无法解析，草稿仍留在本机。'); return }
@@ -1440,11 +1545,11 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div><h3 className="text-sm font-semibold text-text-1">概览速览</h3><p className="mt-1 text-xs text-text-3">结论、说明和模块按当前顺序呈现。</p></div>
       <div className="flex flex-wrap items-center gap-2">
-        <StatusBadge tone={busy ? 'info' : stored.dirty || stored.pending ? 'warn' : 'neutral'} dot={false}>
-          {stored.pending ? '保存待核对' : busy ? '正在同步' : stored.dirty ? '有未同步修改' : '已同步'}
+        <StatusBadge tone={busy ? 'info' : stored.dirty || stored.pending || pendingHistory ? 'warn' : 'neutral'} dot={false}>
+          {pendingHistory ? '历史操作待核对' : stored.pending ? '保存待核对' : busy ? '正在同步' : stored.dirty ? '有未同步修改' : '已同步'}
         </StatusBadge>
-        {editing ? <Button size="sm" variant="secondary" disabled={busy || Boolean(stored.pending)} onClick={finishEditing}>完成</Button>
-          : <Button size="sm" variant="secondary" disabled={!canEdit || blockedByConflict || Boolean(stored.pending)} onClick={() => setEditing(true)}>编辑概览</Button>}
+        {editing ? <Button size="sm" variant="secondary" disabled={busy || Boolean(stored.pending) || pendingHistory} onClick={finishEditing}>完成</Button>
+          : <Button size="sm" variant="secondary" disabled={!canEdit || blockedByConflict || Boolean(stored.pending) || pendingHistory} onClick={() => setEditing(true)}>编辑概览</Button>}
       </div>
     </div>
     {editing ? <div className="flex flex-wrap items-center gap-2">
@@ -1472,7 +1577,16 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
         <div><Label htmlFor={`overview-module-title-${module.key}`}>模块标题</Label><Input id={`overview-module-title-${module.key}`} className="mt-1" maxLength={200} value={module.title} disabled={!canEdit} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => updateModule(index, { title: event.target.value })} /></div>
         <div><Label>模块正文</Label><div className="mt-1"><OverviewModuleBodyEditor module={module} disabled={!canEdit} label={`${module.title}模块正文`} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(contentMarkdown) => updateModule(index, { contentMarkdown })} /></div></div>
       </Card>)}</div>
-      <Button size="sm" variant="secondary" disabled={!canStructure || overview.modules.length >= 20} onClick={() => setAddModule({ kind: 'text', title: '', contentMarkdown: '' })}><Plus className="size-3.5" aria-hidden />新增模块</Button>
+      <div className="relative inline-block max-w-full">
+        <Button size="sm" variant="secondary" disabled={!canStructure || overview.modules.length >= 20} onClick={() => setAddModule({ kind: 'text', title: '', contentMarkdown: '' })}><Plus className="size-3.5" aria-hidden />新增模块</Button>
+        {addModule && <div role="dialog" aria-label="新增概览模块" className="absolute left-0 top-full z-40 mt-2 max-h-[min(70vh,32rem)] w-[min(520px,calc(100vw-3rem))] space-y-3 overflow-y-auto rounded-ctl border border-border bg-bg p-4 shadow-overlay">
+          <div><h4 className="text-sm font-semibold text-text-1">新增概览模块</h4><p className="mt-1 text-xs leading-5 text-text-3">选择文字卡片或要点列表，添加后可以继续调整顺序。</p></div>
+          <div><Label htmlFor={`overview-new-kind-${artifact.artifactId}`}>模块类型</Label><Select id={`overview-new-kind-${artifact.artifactId}`} ariaLabel="模块类型" className="mt-1 w-full" value={addModule.kind} options={[{ value: 'text', label: '文字卡片' }, { value: 'bullets', label: '要点列表' }]} onValueChange={(value) => setAddModule((current) => current ? { ...current, kind: value as 'text' | 'bullets' } : current)} /></div>
+          <div><Label htmlFor={`overview-new-title-${artifact.artifactId}`}>模块标题</Label><Input id={`overview-new-title-${artifact.artifactId}`} className="mt-1" maxLength={200} value={addModule.title} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => setAddModule((current) => current ? { ...current, title: event.target.value } : current)} /></div>
+          <div><Label htmlFor={`overview-new-content-${artifact.artifactId}`}>模块正文</Label><Textarea id={`overview-new-content-${artifact.artifactId}`} className="mt-1 min-h-28" maxLength={50000} value={addModule.contentMarkdown} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => setAddModule((current) => current ? { ...current, contentMarkdown: event.target.value } : current)} /></div>
+          <div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setAddModule(null)}>取消</Button><Button variant="primary" disabled={!addModule.title.trim() || overview.modules.length >= 20} onClick={submitNewModule}>添加模块</Button></div>
+        </div>}
+      </div>
     </div> : <div className="space-y-4">
       <header className="rounded-ctl border border-primary/20 bg-primary/5 p-4"><h4 className="text-lg font-semibold text-text-1">{overview.headline}</h4><p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-text-2">{overview.introduction}</p></header>
       <div className="grid gap-3 md:grid-cols-2">{overview.modules.map((module) => <article key={module.key} className="min-w-0 rounded-ctl border border-border bg-bg p-4"><h4 className="mb-3 text-sm font-semibold text-text-1">{module.title}</h4><OverviewMarkdownBody module={module} /></article>)}</div>
@@ -1480,16 +1594,8 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
     </div>}
     {storageError && <p role="alert" className="rounded-ctl bg-warn-soft p-3 text-xs leading-5 text-warn">{storageError}</p>}
     {message && <p role="status" className="rounded-ctl bg-surface p-3 text-xs leading-5 text-text-2">{message}</p>}
-    {stored.pending && <div className="space-y-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><p>概览保存回执尚未确认；本机输入仍保留。</p><Button size="sm" disabled={busy || !stored.pending.requestJson} onClick={() => void replayPending()}>核对原保存</Button></div>}
+    {(stored.pending || pendingHistoryIntent) && <div className="space-y-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><p>{pendingHistory ? '撤销或重做回执尚未核对；原操作标识已保留。' : '概览保存回执尚未确认；本机输入仍保留。'}</p><Button size="sm" disabled={busy || (pendingHistory ? !pendingHistoryIntent?.requestJson : !stored.pending?.requestJson)} onClick={() => void replayPending()}>{pendingHistory ? '核对原撤销或重做' : '核对原保存'}</Button></div>}
     {blockedByConflict && !stored.pending && <div className="flex flex-wrap items-center gap-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><span>当前服务器版本已变化，草稿保持在本机。</span><Button size="sm" variant="secondary" disabled={busy} onClick={() => void refreshConflictBase()}>刷新当前版本</Button></div>}
-    <Dialog open={addModule !== null} onOpenChange={(open) => { if (!open) setAddModule(null) }}>
-      <DialogContent className="max-w-[520px]"><DialogHeader title="新增概览模块" description="选择文字卡片或要点列表，添加后可以继续调整顺序。" />
-        <DialogBody className="space-y-3"><div><Label htmlFor={`overview-new-kind-${artifact.artifactId}`}>模块类型</Label><Select id={`overview-new-kind-${artifact.artifactId}`} ariaLabel="模块类型" className="mt-1 w-full" value={addModule?.kind ?? 'text'} options={[{ value: 'text', label: '文字卡片' }, { value: 'bullets', label: '要点列表' }]} onValueChange={(value) => setAddModule((current) => current ? { ...current, kind: value as 'text' | 'bullets' } : current)} /></div>
-          <div><Label htmlFor={`overview-new-title-${artifact.artifactId}`}>模块标题</Label><Input id={`overview-new-title-${artifact.artifactId}`} className="mt-1" maxLength={200} value={addModule?.title ?? ''} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => setAddModule((current) => current ? { ...current, title: event.target.value } : current)} /></div>
-          <div><Label htmlFor={`overview-new-content-${artifact.artifactId}`}>模块正文</Label><Textarea id={`overview-new-content-${artifact.artifactId}`} className="mt-1 min-h-28" maxLength={50000} value={addModule?.contentMarkdown ?? ''} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => setAddModule((current) => current ? { ...current, contentMarkdown: event.target.value } : current)} /></div>
-        </DialogBody><DialogFooter><Button variant="ghost" onClick={() => setAddModule(null)}>取消</Button><Button variant="primary" disabled={!addModule?.title.trim() || overview.modules.length >= 20} onClick={submitNewModule}>添加模块</Button></DialogFooter>
-      </DialogContent>
-    </Dialog>
   </section>
 }
 

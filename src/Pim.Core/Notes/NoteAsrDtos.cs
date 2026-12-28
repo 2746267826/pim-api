@@ -25,7 +25,8 @@ public sealed record NoteAsrTranscriptEditSessionRequest(Guid OperationId, Guid 
 public sealed record NoteAsrTranscriptHistoryOperationRequest(Guid OperationId, Guid ExpectedUserId,
     Guid ExpectedHistoryRevision);
 
-public sealed record NoteAsrTranscriptHistoryDto(Guid Revision, bool CanUndo, bool CanRedo);
+public sealed record NoteAsrTranscriptHistoryDto(Guid Revision, bool CanUndo, bool CanRedo,
+    Guid? ConfirmedOperationId = null);
 
 public sealed record NoteAsrSpeakerAssignmentRequest(Guid OperationId, Guid ExpectedUserId,
     Guid ExpectedRevision, Guid ExpectedSpeakerRevision, Guid? SpeakerId = null, string? Name = null,

@@ -12821,6 +12821,8 @@ export interface components {
             modelRevision?: string | null;
             /** Format: uuid */
             observedHeadVersionId?: string | null;
+            overviewHeadline?: string | null;
+            overviewIntroduction?: string | null;
             overviewModules?: components["schemas"]["NoteDerivedOverviewModuleDto"][] | null;
             /** Format: uuid */
             parentVersionId?: string | null;
@@ -13430,9 +13432,14 @@ export interface components {
         SaveNoteDerivedManualRevisionRequest: {
             contentMarkdown: string;
             /** Format: uuid */
+            editSessionId?: string | null;
+            /** Format: uuid */
             expectedHeadRevision: string;
             /** Format: uuid */
             expectedHeadVersionId?: string | null;
+            overviewHeadline?: string | null;
+            overviewIntroduction?: string | null;
+            overviewModules?: components["schemas"]["NoteDerivedOverviewModuleDto"][] | null;
             /** Format: uuid */
             revisionId: string;
         };

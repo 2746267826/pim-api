@@ -50,6 +50,9 @@ export const STORAGE_KEYS = {
   fileAccountId: 'pim.fileAccountId',
   transferHistory: 'pim.transferHistory',
   transferHistoryClearEpoch: 'pim.transferHistoryClearEpoch',
+  /** 本机 AI 派生草稿和跨版本概览历史回执，动态键按账号、服务器和笔记隔离。 */
+  noteDerivedDraftPrefix: 'pim.noteDerivedDraft.v1',
+  noteDerivedHistoryIntentPrefix: 'pim.noteDerivedHistoryIntent.v1',
   labelingCustomCategories: 'pim.labelingCategories',
   quickNoteDialogPosition: 'pim.quickNoteDialog',
   exhibition: 'pim.exhibition',

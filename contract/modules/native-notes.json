@@ -7737,6 +7737,14 @@
             "nullable": true,
             "type": "string"
           },
+          "overviewHeadline": {
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewIntroduction": {
+            "nullable": true,
+            "type": "string"
+          },
           "overviewModules": {
             "items": {
               "$ref": "#/components/schemas/NoteDerivedOverviewModuleDto"
@@ -9786,6 +9794,11 @@
             "minLength": 1,
             "type": "string"
           },
+          "editSessionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "expectedHeadRevision": {
             "format": "uuid",
             "type": "string"
@@ -9794,6 +9807,23 @@
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "overviewHeadline": {
+            "maxLength": 200,
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewIntroduction": {
+            "maxLength": 4000,
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewModules": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedOverviewModuleDto"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "revisionId": {
             "format": "uuid",

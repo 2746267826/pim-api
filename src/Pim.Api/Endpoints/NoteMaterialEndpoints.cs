@@ -77,9 +77,9 @@ public static class NoteMaterialEndpoints
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteMaterialVersionDto>.Ok(await store.GetCurrentAsync(UserId(user), noteId, ct))))
             .Produces<ApiResponse<NoteMaterialVersionDto>>().Produces(401).Produces<ApiResponse<string>>(404);
-        group.MapGet("/{noteId:guid}/edit-history", async (Guid noteId, NoteAsrService asr,
+        group.MapGet("/{noteId:guid}/edit-history", async (Guid noteId, Guid? operationId, NoteAsrService asr,
             CancellationToken ct) =>
-            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.NoteEditHistoryAsync(noteId, ct))))
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.NoteEditHistoryAsync(noteId, ct, operationId))))
             .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(401).Produces<ApiResponse<string>>(404)
             .Produces<ApiResponse<string>>(409);
         group.MapPost("/{noteId:guid}/edit-history/undo", async (Guid noteId,

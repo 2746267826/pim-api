@@ -4,14 +4,17 @@ import {
   MAX_LOCAL_DRAFT_CHARACTERS,
   canAdoptSelectedVersion,
   canonicalServerBinding,
+  clearOverviewHistoryIntent,
   clearStoredIntent,
   createStoredDraft,
   editStoredDraft,
   listStoredAiDrafts,
+  loadOverviewHistoryIntent,
   loadStoredDraft,
   noteDerivedDraftStorageKey,
   persistStoredDraft,
   reserveAndPersistIntent,
+  reserveOverviewHistoryIntent,
   type NoteDerivedDraftScope,
   type StoredNoteDerivedDraft,
 } from './draft-storage'
@@ -23,6 +26,11 @@ const scope: NoteDerivedDraftScope = {
   sourceVersionId: '33333333-3333-4333-8333-333333333333',
   kind: 'CompleteRecord',
 }
+const historyScope: NoteDerivedDraftScope = {
+  ...scope,
+  kind: 'IndependentAnalysis',
+  noteId: '44444444-4444-4444-8444-444444444444',
+}
 
 beforeEach(() => localStorage.clear())
 afterEach(() => {
@@ -31,6 +39,75 @@ afterEach(() => {
 })
 
 describe('note-derived local draft storage', () => {
+  it('keeps overview history intent across selected result versions for one note', () => {
+    const requestJson = JSON.stringify({
+      noteId: historyScope.noteId,
+      redo: false,
+      operation: { operationId: 'history-operation-1' },
+    })
+    const reserved = reserveOverviewHistoryIntent(historyScope, 'history-operation-1', requestJson)
+    expect(reserved.ok).toBe(true)
+    if (!reserved.ok) return
+
+    expect(loadOverviewHistoryIntent({
+      ...historyScope,
+      sourceVersionId: '55555555-5555-4555-8555-555555555555',
+      artifactVersionId: '66666666-6666-4666-8666-666666666666',
+    })).toEqual({ ok: true, value: reserved.value })
+    expect(loadOverviewHistoryIntent({ ...historyScope, noteId: 'another-note' })).toEqual({ ok: true, value: null })
+    expect(loadOverviewHistoryIntent({ ...historyScope, ownerId: 'another-owner' })).toEqual({ ok: true, value: null })
+  })
+
+  it('reuses only the same overview history operation and payload', () => {
+    const requestJson = '{"operationId":"history-operation-2"}'
+    const first = reserveOverviewHistoryIntent(historyScope, 'history-operation-2', requestJson)
+    expect(first.ok).toBe(true)
+    if (!first.ok) return
+
+    expect(reserveOverviewHistoryIntent(historyScope, 'history-operation-2', requestJson)).toEqual(first)
+    expect(reserveOverviewHistoryIntent(historyScope, 'history-operation-3', requestJson)).toEqual(expect.objectContaining({
+      ok: false,
+      error: expect.objectContaining({ code: 'intent-conflict' }),
+    }))
+    expect(reserveOverviewHistoryIntent(historyScope, 'history-operation-2', '{"changed":true}')).toEqual(expect.objectContaining({
+      ok: false,
+      error: expect.objectContaining({ code: 'intent-conflict' }),
+    }))
+  })
+
+  it('clears only a matching overview history receipt and leaves a cleared marker', () => {
+    const requestJson = '{"operationId":"history-operation-4"}'
+    const reserved = reserveOverviewHistoryIntent(historyScope, 'history-operation-4', requestJson)
+    expect(reserved.ok).toBe(true)
+    if (!reserved.ok) return
+
+    expect(clearOverviewHistoryIntent(historyScope, 'another-operation')).toEqual(expect.objectContaining({
+      ok: false,
+      error: expect.objectContaining({ code: 'intent-conflict' }),
+    }))
+    expect(loadOverviewHistoryIntent(historyScope)).toEqual({ ok: true, value: reserved.value })
+    expect(clearOverviewHistoryIntent(historyScope, 'history-operation-4')).toEqual({ ok: true, value: null })
+    expect(loadOverviewHistoryIntent(historyScope)).toEqual({ ok: true, value: null })
+    const key = Object.keys(localStorage).find((item) => item.startsWith('pim.noteDerivedHistoryIntent.v1/'))
+    expect(key).toBeTruthy()
+    expect(JSON.parse(localStorage.getItem(key!)!).state).toBe('cleared')
+  })
+
+  it('preserves a corrupt overview history record for explicit recovery', () => {
+    const key = `pim.noteDerivedHistoryIntent.v1/${[historyScope.ownerId, historyScope.serverBinding, historyScope.artifactId, historyScope.noteId].map(encodeURIComponent).join('/')}`
+    localStorage.setItem(key, '{invalid')
+
+    expect(loadOverviewHistoryIntent(historyScope)).toEqual(expect.objectContaining({
+      ok: false,
+      error: expect.objectContaining({ code: 'corrupt' }),
+    }))
+    expect(clearOverviewHistoryIntent(historyScope, 'history-operation-5')).toEqual(expect.objectContaining({
+      ok: false,
+      error: expect.objectContaining({ code: 'corrupt' }),
+    }))
+    expect(localStorage.getItem(key)).toBe('{invalid')
+  })
+
   it('restores body, dirty state and pending intent after a refresh', () => {
     const base = createStoredDraft(scope, '已保存正文', 'head-1')
     const edited = editStoredDraft(base, '尚未保存的人工正文')
