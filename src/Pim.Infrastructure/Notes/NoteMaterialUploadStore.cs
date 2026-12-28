@@ -1021,7 +1021,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
-        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest" or "Photo" or "PhotoOriginal" or "InkPreview"))
+        // Recordings are append-only source material across note edits. Photos and ink previews
+        // are validated from the target note and may be edited or removed in a new version.
+        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest"))
         {
             if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
                     file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
