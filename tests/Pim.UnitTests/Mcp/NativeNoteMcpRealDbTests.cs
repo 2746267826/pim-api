@@ -20,6 +20,7 @@ using Pim.Core.Common;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notes;
+using Pim.Module.Calendar.Entities;
 using Pim.Module.Mcp.Services;
 using Pim.Module.NoteTaskSuggestions.Entities;
 using Pim.Module.NoteTaskSuggestions.DTOs;
@@ -1993,6 +1994,7 @@ public sealed class NativeNoteMcpRealDbTests
         var artifact = await host.DerivedStore.EnsureArtifactAsync(host.UserA, noteId,
             NoteDerivedArtifactKind.CompleteRecord, default);
         var derivedVersionId = Guid.NewGuid();
+        const string derivedContent = "# 采用测试\n\n已覆盖真实 PostgreSQL 派生版本。";
         await host.DerivedStore.AppendGeneratedAsync(host.UserA, artifact.ArtifactId,
             new NoteDerivedVersionDraft(
                 derivedVersionId,
@@ -2001,7 +2003,7 @@ public sealed class NativeNoteMcpRealDbTests
                 null,
                 fixture.Request.VersionId,
                 null,
-                "# 采用测试\n\n已覆盖真实 PostgreSQL 派生版本。",
+                derivedContent,
                 new string('a', 64),
                 new string('b', 64),
                 "plan-v1",
@@ -2326,7 +2328,8 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("eventId").GetGuid();
         await using var scope = host.Factory.Services.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        var created = await db.Events.AsNoTracking().SingleAsync(item => item.Id == eventId);
+        var created = await db.Set<EventEntity>().AsNoTracking()
+            .SingleAsync(item => item.Id == eventId);
         Assert.True(created.IsAllDay);
         Assert.Equal(startDate, created.AllDayStartDate);
         Assert.Equal(endDate, created.AllDayEndDateExclusive);
