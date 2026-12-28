@@ -1,6 +1,5 @@
 import { ApiError, apiGet, apiPost, type BrowserRequestSession, type FetchOptions } from '@/api/client'
 import type { components as FileComponents } from '@/api/generated/files'
-import type { components as NativeNoteComponents } from '@/api/generated/native-notes'
 import type { components } from '@/api/generated/workspace'
 
 export type UnifiedRecycleBinItem = components['schemas']['UnifiedRecycleBinItemDto']
@@ -39,10 +38,43 @@ export type UnifiedRecycleBinRestoreResponse = components['schemas']['UnifiedRec
 export type RecycleBinPurgeRequest = components['schemas']['RecycleBinPurgeRequest']
 export type RecycleBinItemResult = components['schemas']['RecycleBinItemResultDto']
 export type RecycleBinBatchReceipt = components['schemas']['RecycleBinBatchReceiptDto']
-export type NativeNoteDetail = NativeNoteComponents['schemas']['NativeNoteMcpDetailDto']
+// The detail and operation routes are intentionally excluded from Swagger. Keep only the
+// response fields the recycle-bin reader and retry flow consume here.
+export type NativeNoteDetail = {
+  noteId: string
+  title: string
+  status: string
+  revision: string
+  currentVersionId?: string | null
+  current?: NativeNoteMaterialVersion | null
+  versions: NativeNoteMaterialVersion[]
+  processing?: { asr: { state: string } } | null
+  derivedArtifacts: NativeNoteResultArtifact[]
+}
+export type NativeNoteMaterialVersion = {
+  noteId: string
+  versionId: string
+  phase: string
+  isCurrent: boolean
+  hasConflict: boolean
+}
+export type NativeNoteResultVersion = {
+  versionId: string
+  author: string
+  sourceVersionId: string
+  contentSha256: string
+  isHead: boolean
+  hasConflict: boolean
+}
+export type NativeNoteResultArtifact = {
+  artifactId: string
+  kind: string
+  headVersionId?: string | null
+  versions: NativeNoteResultVersion[]
+}
 export type NativeNoteRestoreRetryState = {
   note: NativeNoteDetail
-  operation: NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']
+  operation: { operation: string; state: string }
 }
 
 export function getUnifiedRecycleBin(
@@ -130,7 +162,7 @@ export async function getNativeNoteRestoreRetryState(
   const encodedRequestId = encodeURIComponent(requestId)
   const [note, operation] = await Promise.all([
     getNativeNoteDetail(noteId, false),
-    apiGet<NativeNoteComponents['schemas']['NativeNoteMcpOperationStatusDto']>(
+    apiGet<{ operation: string; state: string }>(
       `/api/v1/native-notes/mcp/notes/${encodedNoteId}/operations/${encodedRequestId}`,
     ),
   ])

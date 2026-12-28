@@ -3590,7 +3590,7 @@ async def get_note(
     so until every returned version reports filesHaveMore=false. If the response
     reports another continuation, repeat this note-scoped tool with its returned
     offset and limit. If tagReadTagsOnly is true, repeat with tagsOnly=true, the
-    same noteId, and the returned tagOffset/tagLimit. The narrow response mode
+    same noteId, setting tagOffset to tagNextOffset and retaining tagLimit. The narrow response mode
     keeps the tag page reachable when the aggregate budget removed a tag.
     """
     params = _clean_params(

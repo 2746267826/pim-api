@@ -2,9 +2,9 @@ import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { noteDerivedApi } from '@/features/ai/note-derived/api'
 import { bindNativeNotesApi } from '@/features/native-notes/api'
 import { parseMaterialVersion, sha256Hex, type NoteMaterialUpload, type ParsedNoteMaterial } from '@/features/native-notes/material-model'
-import { getNativeNoteDetail, type NativeNoteDetail, type UnifiedRecycleBinItem } from './api'
+import { getNativeNoteDetail, type NativeNoteDetail, type NativeNoteResultArtifact, type UnifiedRecycleBinItem } from './api'
 
-export type RecycledArtifact = NativeNoteDetail['derivedArtifacts'][number]
+export type RecycledArtifact = NativeNoteResultArtifact
 export type RecycledNoteReader = ReturnType<typeof bindRecycledNoteReader>
 export type RecycledMaterial = { upload: NoteMaterialUpload; parsed: ParsedNoteMaterial }
 export type TranscriptTask = { taskId: string; attemptId?: string | null }

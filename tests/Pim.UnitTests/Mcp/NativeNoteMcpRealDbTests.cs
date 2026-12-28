@@ -1845,6 +1845,51 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Equal(1, data.GetProperty("conflictNextOffset").GetInt32());
         Assert.Equal(JsonValueKind.Object, data.GetProperty("current").ValueKind);
 
+        var aggregatePage = await host.CallAsync(host.McpARead, "get_note", new
+        {
+            noteId,
+            includeResults = false,
+            versionLimit = 1,
+            versionOffset = 1,
+            conflictOffset = 0,
+            conflictLimit = 1,
+            materialFileLimit = 1,
+        });
+
+        Assert.False(aggregatePage.IsError, aggregatePage.Payload.GetRawText());
+        var aggregateData = aggregatePage.Payload.GetProperty("data");
+        Assert.Equal(3, aggregateData.GetProperty("versionTotal").GetInt32());
+        Assert.Equal(1, aggregateData.GetProperty("versionOffset").GetInt32());
+        Assert.True(aggregateData.GetProperty("versionHasMore").GetBoolean());
+        Assert.Equal(2, aggregateData.GetProperty("versionNextOffset").GetInt32());
+        Assert.Equal(2, aggregateData.GetProperty("conflictCandidateTotal").GetInt32());
+        Assert.Equal(1, aggregateData.GetProperty("conflictCandidateLimit").GetInt32());
+        Assert.True(aggregateData.GetProperty("conflictCandidateHasMore").GetBoolean());
+        Assert.Equal(1, aggregateData.GetProperty("conflictCandidateNextOffset").GetInt32());
+        Assert.Single(aggregateData.GetProperty("current").GetProperty("files").EnumerateArray());
+        Assert.True(aggregateData.GetProperty("current").GetProperty("filesHaveMore").GetBoolean());
+
+        var aggregateLastPage = await host.CallAsync(host.McpARead, "get_note", new
+        {
+            noteId,
+            includeResults = false,
+            versionLimit = aggregateData.GetProperty("versionLimit").GetInt32(),
+            versionOffset = aggregateData.GetProperty("versionNextOffset").GetInt32(),
+            conflictOffset = aggregateData.GetProperty("conflictCandidateNextOffset").GetInt32(),
+            conflictLimit = aggregateData.GetProperty("conflictCandidateLimit").GetInt32(),
+            materialFileLimit = 1,
+        });
+        Assert.False(aggregateLastPage.IsError, aggregateLastPage.Payload.GetRawText());
+        var aggregateLastData = aggregateLastPage.Payload.GetProperty("data");
+        Assert.False(aggregateLastData.GetProperty("versionHasMore").GetBoolean());
+        Assert.False(aggregateLastData.GetProperty("conflictCandidateHasMore").GetBoolean());
+        Assert.Single(aggregateLastData.GetProperty("versions").EnumerateArray());
+        Assert.Single(aggregateLastData.GetProperty("conflictCandidates").EnumerateArray());
+        Assert.True(aggregateLastData.GetProperty("versions")[0]
+            .GetProperty("files").EnumerateArray().Any());
+        Assert.True(aggregateLastData.GetProperty("conflictCandidates")[0]
+            .GetProperty("files").EnumerateArray().Any());
+
         var lastPage = await host.CallAsync(host.McpARead, "get_native_note_versions", new
         {
             noteId,
@@ -1864,38 +1909,47 @@ public sealed class NativeNoteMcpRealDbTests
 
         var materialFileIndexes = new Dictionary<Guid, HashSet<int>>();
         var materialFileTotals = new Dictionary<Guid, int>();
-        var materialFileOffset = 0;
-        JsonElement materialPageData = data;
-        while (true)
+        var conflictVersionIds = new HashSet<Guid>();
+        foreach (var initialMaterialPageData in new[] { data, lastData })
         {
-            var nextMaterialOffsets = new List<int>();
-            CaptureMaterialFiles(materialPageData.GetProperty("current"),
-                nextMaterialOffsets);
-            foreach (var version in materialPageData.GetProperty("versions").EnumerateArray())
-                CaptureMaterialFiles(version, nextMaterialOffsets);
-            foreach (var conflict in materialPageData.GetProperty("conflictCandidates").EnumerateArray())
-                CaptureMaterialFiles(conflict, nextMaterialOffsets);
-
-            if (nextMaterialOffsets.Count == 0) break;
-            var nextMaterialFileOffset = nextMaterialOffsets.Min();
-            Assert.True(nextMaterialFileOffset > materialFileOffset);
-            materialFileOffset = nextMaterialFileOffset;
-            var materialPage = await host.CallAsync(host.McpARead,
-                "get_native_note_versions", new
+            var materialFileOffset = 0;
+            var materialPageData = initialMaterialPageData;
+            while (true)
+            {
+                var nextMaterialOffsets = new List<int>();
+                CaptureMaterialFiles(materialPageData.GetProperty("current"),
+                    nextMaterialOffsets);
+                foreach (var version in materialPageData.GetProperty("versions").EnumerateArray())
+                    CaptureMaterialFiles(version, nextMaterialOffsets);
+                foreach (var conflict in materialPageData.GetProperty("conflictCandidates").EnumerateArray())
                 {
-                    noteId,
-                    offset = 1,
-                    limit = 1,
-                    conflictOffset = 0,
-                    conflictLimit = 1,
-                    materialFileOffset,
-                    materialFileLimit = 1,
-                });
-            Assert.False(materialPage.IsError, materialPage.Payload.GetRawText());
-            materialPageData = materialPage.Payload.GetProperty("data");
+                    conflictVersionIds.Add(conflict.GetProperty("versionId").GetGuid());
+                    CaptureMaterialFiles(conflict, nextMaterialOffsets);
+                }
+
+                if (nextMaterialOffsets.Count == 0) break;
+                var nextMaterialFileOffset = nextMaterialOffsets.Min();
+                Assert.True(nextMaterialFileOffset > materialFileOffset);
+                materialFileOffset = nextMaterialFileOffset;
+                var materialPage = await host.CallAsync(host.McpARead,
+                    "get_native_note_versions", new
+                    {
+                        noteId,
+                        offset = initialMaterialPageData.GetProperty("versionOffset").GetInt32(),
+                        limit = initialMaterialPageData.GetProperty("versionLimit").GetInt32(),
+                        conflictOffset = initialMaterialPageData.GetProperty("conflictOffset").GetInt32(),
+                        conflictLimit = initialMaterialPageData.GetProperty("conflictLimit").GetInt32(),
+                        materialFileOffset,
+                        materialFileLimit = 1,
+                    });
+                Assert.False(materialPage.IsError, materialPage.Payload.GetRawText());
+                materialPageData = materialPage.Payload.GetProperty("data");
+            }
         }
 
         Assert.NotEmpty(materialFileTotals);
+        Assert.Equal(data.GetProperty("total").GetInt32(), materialFileTotals.Count);
+        Assert.Equal(data.GetProperty("conflictTotal").GetInt32(), conflictVersionIds.Count);
         foreach (var (versionId, totalFiles) in materialFileTotals)
             Assert.Equal(totalFiles, materialFileIndexes[versionId].Count);
 

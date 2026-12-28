@@ -323,7 +323,9 @@ public sealed class McpToolContractTests
             StringComparison.Ordinal);
         Assert.Contains("versionNextOffset", versions.Description, StringComparison.Ordinal);
         Assert.Contains("conflictNextOffset", versions.Description, StringComparison.Ordinal);
-        Assert.Contains("tagOffset/tagLimit", aggregate.Description, StringComparison.Ordinal);
+        Assert.Contains("tagOffset to tagNextOffset", aggregate.Description,
+            StringComparison.Ordinal);
+        Assert.Contains("retaining tagLimit", aggregate.Description, StringComparison.Ordinal);
         Assert.Contains("tagsOnly=true", aggregate.Description, StringComparison.Ordinal);
         Assert.Contains("smallest non-null nextFilesOffset", aggregate.Description,
             StringComparison.Ordinal);
