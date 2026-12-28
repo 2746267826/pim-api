@@ -296,6 +296,17 @@ public sealed class NotificationDeliveryWorker(
                     ct);
                 return;
             }
+            if (delivery.Event.ResolvedAt is not null)
+            {
+                await SetDeliveryStateAsync(
+                    delivery,
+                    NotificationDeliveryStatuses.Suppressed,
+                    "event_resolved",
+                    "问题已解决，未发送通知",
+                    now,
+                    ct);
+                return;
+            }
 
             var devicePreferences = await NotificationDevicePreferences.LoadAsync(
                 db, delivery.UserId, delivery.DeviceId, ct);

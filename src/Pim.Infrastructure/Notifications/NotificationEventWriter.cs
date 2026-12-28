@@ -307,17 +307,45 @@ public sealed class NotificationEventWriter(
         CancellationToken ct)
     {
         var now = clock.GetUtcNow();
-        await db.NotificationEvents
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var matchingEvents = db.NotificationEvents
+            .IgnoreQueryFilters()
             .Where(x => x.UserId == userId &&
                         x.EventType == eventType &&
                         x.SourceNoteId == noteId &&
                         x.SourceVersionId == versionId &&
-                        (sourceRunId == null || x.SourceRunId == sourceRunId) &&
-                        x.ResolvedAt == null &&
-                        x.InvalidatedAt == null)
+                        x.InvalidatedAt == null);
+        if (sourceRunId is { } runId)
+            matchingEvents = matchingEvents.Where(x => x.SourceRunId == runId);
+
+        await matchingEvents
+            .Where(x => x.ResolvedAt == null)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.ResolvedAt, now)
                 .SetProperty(x => x.UpdatedAt, now), ct);
+
+        var resolvedEventIds = await matchingEvents
+            .Where(x => x.ResolvedAt != null)
+            .Select(x => x.Id)
+            .ToArrayAsync(ct);
+        if (resolvedEventIds.Length > 0)
+        {
+            await db.NotificationDeliveries
+                .IgnoreQueryFilters()
+                .Where(delivery => delivery.UserId == userId &&
+                                   resolvedEventIds.Contains(delivery.EventId) &&
+                                   (delivery.Status == NotificationDeliveryStatuses.Pending ||
+                                    delivery.Status == NotificationDeliveryStatuses.Retrying))
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(delivery => delivery.Status, NotificationDeliveryStatuses.Suppressed)
+                    .SetProperty(delivery => delivery.NextAttemptAt, now)
+                    .SetProperty(delivery => delivery.LockedUntil, (DateTimeOffset?)null)
+                    .SetProperty(delivery => delivery.LockedBy, (string?)null)
+                    .SetProperty(delivery => delivery.LastErrorCode, "event_resolved")
+                    .SetProperty(delivery => delivery.LastErrorMessage, "问题已解决，未发送通知")
+                    .SetProperty(delivery => delivery.UpdatedAt, now), ct);
+        }
+        await transaction.CommitAsync(ct);
     }
 
     public async Task<NotificationEnqueueOutcome> TryEnqueueAsync(

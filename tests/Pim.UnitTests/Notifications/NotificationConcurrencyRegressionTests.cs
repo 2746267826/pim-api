@@ -81,6 +81,36 @@ public sealed class NotificationConcurrencyRegressionTests
     }
 
     [SkippableFact]
+    public async Task ManualRetry_RejectsResolvedEvent_WhenResolutionCommitsAfterInitialRead()
+    {
+        var (temp, clock, user, fake) = await NewDatabaseAsync();
+        await using var _ = temp;
+        var deliveryId = await PrepareDeliveryAsync(temp, clock, user, fake);
+        await SetDeadLetterAsync(temp.ConnectionString, deliveryId);
+
+        var interceptor = new MutateAfterDeliveryReadInterceptor(
+            temp.ConnectionString,
+            $"""
+             UPDATE notification_events
+             SET resolved_at = now(), updated_at = now()
+             WHERE id = (
+                 SELECT event_id FROM notification_deliveries WHERE id = '{deliveryId:D}'
+             )
+             """);
+        await using var db = NewDbContext(temp.ConnectionString, interceptor);
+        var query = new NotificationQueryService(db, new FixedCurrentUser(user), clock);
+
+        var error = await Assert.ThrowsAsync<DomainException>(
+            () => query.RetryDeliveryAsync(deliveryId, CancellationToken.None));
+
+        Assert.Equal(40901, error.ErrorCode);
+        var stored = await NotificationTestSupport.ReadDeliveryAsync(
+            temp.ConnectionString, deliveryId);
+        Assert.Equal(NotificationDeliveryStatuses.DeadLetter, stored.Status);
+        Assert.Equal(1, interceptor.Mutations);
+    }
+
+    [SkippableFact]
     public async Task DeviceRebind_LocksDuplicateSubscriptionsBeforeSuppressingTheirDeliveries()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();

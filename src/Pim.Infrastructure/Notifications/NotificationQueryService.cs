@@ -412,17 +412,30 @@ public sealed class NotificationQueryService(
                 .Where(d => d.Id == id && d.UserId == userId)
                 .Select(d => new
                 {
+                    d.EventId,
                     d.SubscriptionId,
-                    d.Status,
-                    d.Event.CreatedAt,
-                    d.Event.ExpiresAt
+                    d.Status
                 })
                 .SingleOrDefaultAsync(ct)
                 ?? throw new DomainException(40401, "投递记录不存在");
 
-            if (current.CreatedAt < now.AddDays(-90) ||
-                current.ExpiresAt is { } expiry && expiry <= now)
+            var notification = await db.NotificationEvents
+                .FromSqlInterpolated($"""
+                    SELECT * FROM notification_events
+                    WHERE id = {current.EventId}
+                      AND user_id = {userId}
+                    FOR SHARE
+                    """)
+                .IgnoreQueryFilters()
+                .AsNoTracking()
+                .SingleOrDefaultAsync(ct)
+                ?? throw new DomainException(40401, "通知不存在");
+
+            if (notification.CreatedAt < now.AddDays(-90) ||
+                notification.ExpiresAt is { } expiry && expiry <= now)
                 throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
+            if (notification.ResolvedAt is not null)
+                throw new DomainException(40901, "通知对应的问题已解决，不能重新投递");
 
             // A worker claim can land between the read above and the write below. Retry only
             // flips a row that is still DeadLetter/Skipped; once claimed or delivered the
@@ -436,8 +449,8 @@ public sealed class NotificationQueryService(
                 current.Status != NotificationDeliveryStatuses.Skipped)
                 throw new DomainException(40901, "仅失败或跳过的投递可以重试");
 
-            // Lock ordering is subscription -> delivery, matching the worker and revocation
-            // paths, so a manual retry cannot deadlock with an in-flight delivery.
+            // Lock the event before subscription and delivery, matching worker dispatch and
+            // attention resolution so a resolved event cannot be reopened after a stale read.
             var activeSubscription = await db.NotificationSubscriptions
                 .FromSqlInterpolated($"""
                     SELECT * FROM notification_subscriptions
@@ -500,6 +513,8 @@ public sealed class NotificationQueryService(
         if (eventEntity.CreatedAt < now.AddDays(-90) ||
             eventEntity.ExpiresAt is { } expiry && expiry <= now)
             throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
+        if (eventEntity.ResolvedAt is not null)
+            throw new DomainException(40901, "通知对应的问题已解决，不能重新投递");
         if (eventEntity.FanoutStatus is not ("DeadLetter" or "Failed"))
             throw new DomainException(40901, "仅分发死信可以重试");
         if (eventEntity.ReadAt is not null || eventEntity.InvalidatedAt is not null)
@@ -542,6 +557,8 @@ public sealed class NotificationQueryService(
         if (delivery.Event.CreatedAt < now.AddDays(-90) ||
             delivery.Event.ExpiresAt is { } expiry && expiry <= now)
             throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
+        if (delivery.Event.ResolvedAt is not null)
+            throw new DomainException(40901, "通知对应的问题已解决，不能重新投递");
         if (delivery.Status is NotificationDeliveryStatuses.Pending
             or NotificationDeliveryStatuses.Retrying
             or NotificationDeliveryStatuses.Processing)

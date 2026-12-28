@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Pim.Core.Exceptions;
 using Pim.Core.Notifications;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notifications;
@@ -102,6 +103,88 @@ public sealed class NotificationNativePushRealDbTests
         Assert.Equal("notes.summary_ready", fcmMessage.CategoryKey);
         Assert.Equal(fcmMessage.CategoryKey, wnsMessage.CategoryKey);
         Assert.Equal(fcmMessage.SourceRunId, wnsMessage.SourceRunId);
+    }
+
+    [SkippableFact]
+    public async Task ResolvedAttention_SuppressesPendingDeliveriesAndRejectsManualRetries()
+    {
+        var (temp, clock, user) = await NewDatabaseAsync();
+        await using var databaseScope = temp;
+        var transport = new FakePushTransport();
+        var noteId = Guid.NewGuid();
+        var versionId = Guid.NewGuid();
+        var transcriptionRunId = Guid.NewGuid();
+        var derivedRunId = Guid.NewGuid();
+
+        await using var db = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        _ = await NotificationTestSupport.SubscribeAsync(
+            db, user, transport, clock, deviceId: "attention-device");
+        var writer = NotificationTestSupport.NewWriter(db, clock);
+        Assert.Equal(
+            NotificationEnqueueOutcome.Enqueued,
+            await writer.TryEnqueueAsync(
+                user,
+                NotificationEventDrafts.NoteTranscriptionAttention(
+                    transcriptionRunId, noteId, versionId, Guid.NewGuid()),
+                CancellationToken.None));
+        Assert.Equal(
+            NotificationEnqueueOutcome.Enqueued,
+            await writer.TryEnqueueAsync(
+                user,
+                NotificationEventDrafts.NoteDerivedAttention(
+                    derivedRunId, noteId, versionId, Guid.NewGuid()),
+                CancellationToken.None));
+
+        var worker = NewWorker(db, [transport], clock);
+        await worker.FanoutOnceAsync(CancellationToken.None);
+        var notificationIds = await db.NotificationEvents
+            .IgnoreQueryFilters()
+            .Select(notification => notification.Id)
+            .ToArrayAsync();
+        var deliveryIds = await db.NotificationDeliveries
+            .IgnoreQueryFilters()
+            .Select(delivery => delivery.Id)
+            .ToArrayAsync();
+        Assert.Equal(2, notificationIds.Length);
+        Assert.Equal(2, deliveryIds.Length);
+
+        await writer.ResolveTranscriptionAttentionAsync(
+            user, noteId, versionId, CancellationToken.None);
+        await writer.ResolveDerivedAttentionAsync(
+            user, noteId, versionId, derivedRunId, CancellationToken.None);
+        var deliveryStates = await db.NotificationDeliveries
+            .IgnoreQueryFilters()
+            .Select(delivery => delivery.Status)
+            .ToArrayAsync();
+        Assert.All(deliveryStates, status =>
+            Assert.Equal(NotificationDeliveryStatuses.Suppressed, status));
+
+        await db.NotificationDeliveries
+            .IgnoreQueryFilters()
+            .Where(delivery => delivery.Id == deliveryIds[0])
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(delivery => delivery.Status, NotificationDeliveryStatuses.Processing)
+                .SetProperty(delivery => delivery.LockedUntil, clock.GetUtcNow().AddMinutes(1))
+                .SetProperty(delivery => delivery.LockedBy, "resolved-worker"));
+        await worker.DeliverClaimedAsync(
+            [new NotificationDeliveryWorker.DeliveryClaim(deliveryIds[0], "resolved-worker")],
+            CancellationToken.None);
+        Assert.Equal(0, transport.Calls);
+        Assert.Equal(
+            NotificationDeliveryStatuses.Suppressed,
+            await db.NotificationDeliveries
+                .IgnoreQueryFilters()
+                .Where(delivery => delivery.Id == deliveryIds[0])
+                .Select(delivery => delivery.Status)
+                .SingleAsync());
+
+        var query = new NotificationQueryService(db, new FixedCurrentUser(user), clock);
+        foreach (var deliveryId in deliveryIds)
+            await Assert.ThrowsAsync<DomainException>(async () =>
+                await query.RetryDeliveryAsync(deliveryId, CancellationToken.None));
+        foreach (var notificationId in notificationIds)
+            await Assert.ThrowsAsync<DomainException>(async () =>
+                await query.RetryEventAsync(notificationId, CancellationToken.None));
     }
 
     [SkippableFact]
