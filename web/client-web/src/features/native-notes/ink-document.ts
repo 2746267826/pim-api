@@ -39,7 +39,13 @@ export const THICK_WIDTH = 6
 export const DEFAULT_STROKE_WIDTH = 2.5
 export const MAX_STROKES = 10_000
 export const MAX_POINTS = 50_000
+/** Maximum coordinate space used by interactive rendering. Raw document dimensions remain intact. */
+export const MAX_INK_RENDER_DIMENSION = 1_048_576
 export const ERASER_RADIUS = 12
+
+export function safeInkRenderDimension(value: number): number {
+  return Math.max(1, Math.min(Number.isFinite(value) ? value : 1, MAX_INK_RENDER_DIMENSION))
+}
 
 const EPSILON = 1e-9
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i

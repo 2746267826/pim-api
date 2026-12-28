@@ -1,41 +1,50 @@
-import { inkStrokeRadius, type InkDocument } from './ink-document'
+import { inkStrokeRadius, safeInkRenderDimension, type InkDocument } from './ink-document'
 
 const MAX_PREVIEW_BYTES = 40 * 1024 * 1024
 const MAX_PREVIEW_WIDTH = 2048
 const MAX_PREVIEW_HEIGHT = 4096
 
 export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
-  const scale = Math.min(1, MAX_PREVIEW_WIDTH / ink.width, MAX_PREVIEW_HEIGHT / ink.height)
+  const renderWidth = safeInkRenderDimension(ink.width)
+  const renderHeight = safeInkRenderDimension(ink.height)
+  const coordinateScale = Math.min(renderWidth / ink.width, renderHeight / ink.height)
+  const previewScale = Math.min(1, MAX_PREVIEW_WIDTH / renderWidth, MAX_PREVIEW_HEIGHT / renderHeight)
   const canvas = document.createElement('canvas')
-  canvas.width = Math.ceil(ink.width * scale)
-  canvas.height = Math.ceil(ink.height * scale)
+  canvas.width = Math.max(1, Math.ceil(renderWidth * previewScale))
+  canvas.height = Math.max(1, Math.ceil(renderHeight * previewScale))
   const context = canvas.getContext('2d')
   if (!context) throw new Error('浏览器无法创建手写预览画布')
   context.fillStyle = '#fff'
   context.fillRect(0, 0, canvas.width, canvas.height)
-  if (scale !== 1) context.scale(scale, scale)
+  if (previewScale !== 1) context.scale(previewScale, previewScale)
   context.lineCap = 'round'
   context.lineJoin = 'round'
+  const projectPoint = (point: InkDocument['strokes'][number]['points'][number]) => ({
+    x: renderWidth * (point.x / ink.width),
+    y: renderHeight * (point.y / ink.height),
+  })
   for (const stroke of ink.strokes) {
-    const first = stroke.points[0]!
+    const first = projectPoint(stroke.points[0]!)
     context.beginPath()
     if (stroke.pressureEnabled) {
       context.fillStyle = stroke.color
       for (let index = 0; index < stroke.points.length; index++) {
-        const point = stroke.points[index]!
+        const rawPoint = stroke.points[index]!
+        const point = projectPoint(rawPoint)
         context.beginPath()
-        context.arc(point.x, point.y, inkStrokeRadius(stroke, point.pressure), 0, Math.PI * 2)
+        context.arc(point.x, point.y, inkStrokeRadius(stroke, rawPoint.pressure) * coordinateScale, 0, Math.PI * 2)
         context.fill()
-        const previous = stroke.points[index - 1]
-        if (!previous) continue
+        const rawPrevious = stroke.points[index - 1]
+        if (!rawPrevious) continue
+        const previous = projectPoint(rawPrevious)
         const dx = point.x - previous.x
         const dy = point.y - previous.y
         const distance = Math.hypot(dx, dy)
         if (!distance) continue
         const nx = -dy / distance
         const ny = dx / distance
-        const firstRadius = inkStrokeRadius(stroke, previous.pressure)
-        const secondRadius = inkStrokeRadius(stroke, point.pressure)
+        const firstRadius = inkStrokeRadius(stroke, rawPrevious.pressure) * coordinateScale
+        const secondRadius = inkStrokeRadius(stroke, rawPoint.pressure) * coordinateScale
         context.beginPath()
         context.moveTo(previous.x + nx * firstRadius, previous.y + ny * firstRadius)
         context.lineTo(point.x + nx * secondRadius, point.y + ny * secondRadius)
@@ -46,15 +55,18 @@ export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
       }
       continue
     }
-    context.lineWidth = stroke.width
+    context.lineWidth = stroke.width * coordinateScale
     if (stroke.points.length === 1) {
       context.fillStyle = stroke.color
-      context.arc(first.x, first.y, stroke.width / 2, 0, Math.PI * 2)
+      context.arc(first.x, first.y, stroke.width * coordinateScale / 2, 0, Math.PI * 2)
       context.fill()
     } else {
       context.strokeStyle = stroke.color
       context.moveTo(first.x, first.y)
-      for (const point of stroke.points.slice(1)) context.lineTo(point.x, point.y)
+      for (const point of stroke.points.slice(1)) {
+        const projected = projectPoint(point)
+        context.lineTo(projected.x, projected.y)
+      }
       context.stroke()
     }
   }

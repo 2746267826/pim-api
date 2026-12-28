@@ -23,6 +23,7 @@ import {
   inkStrokeRadius,
   parseInkDocument,
   replaceInkStrokes,
+  safeInkRenderDimension,
   type InkDocument,
   type InkEraserMode,
   type InkPoint,
@@ -157,8 +158,8 @@ export function InkCanvasEditor({
   const [viewBox, setViewBox] = useState<ViewBox>(() => ({
     x: 0,
     y: 0,
-    width: parsed.ink.width,
-    height: parsed.ink.height,
+    width: safeInkRenderDimension(parsed.ink.width),
+    height: safeInkRenderDimension(parsed.ink.height),
   }))
   const viewBoxRef = useRef(viewBox)
   const [activePoints, setActivePoints] = useState<InkPoint[]>([])
@@ -224,12 +225,14 @@ export function InkCanvasEditor({
       const factor = Math.exp(event.deltaY * 0.0015)
       const bounds = node.getBoundingClientRect()
       const current = viewBoxRef.current
+      const safeWidth = safeInkRenderDimension(ink.width)
+      const safeHeight = safeInkRenderDimension(ink.height)
       const nextWidth = clamp(
         current.width * factor,
-        Math.min(MIN_ZOOM_WIDTH, ink.width),
-        ink.width * MAX_ZOOM_MULTIPLE,
+        Math.min(MIN_ZOOM_WIDTH, safeWidth),
+        safeWidth * MAX_ZOOM_MULTIPLE,
       )
-      const nextHeight = nextWidth * current.height / current.width
+      const nextHeight = Math.min(safeHeight * MAX_ZOOM_MULTIPLE, nextWidth * current.height / current.width)
       const renderWidth = bounds.width || current.width
       const renderHeight = bounds.height || current.height
       const centerX = current.x + (event.clientX - bounds.left) * current.width / renderWidth
@@ -243,7 +246,7 @@ export function InkCanvasEditor({
     }
     node.addEventListener('wheel', handler, { passive: false })
     return () => node.removeEventListener('wheel', handler)
-  }, [ink.width, saving])
+  }, [ink.height, ink.width, saving])
 
   useEffect(() => {
     if (!brushPanelOpen && !eraserPanelOpen) return
@@ -270,16 +273,28 @@ export function InkCanvasEditor({
   }
 
   function applyViewBox(next: ViewBox) {
-    viewBoxRef.current = next
-    setViewBox(next)
+    const safeWidth = safeInkRenderDimension(inkRef.current.width)
+    const safeHeight = safeInkRenderDimension(inkRef.current.height)
+    const width = clamp(Number.isFinite(next.width) ? next.width : safeWidth,
+      Math.min(MIN_ZOOM_WIDTH, safeWidth), safeWidth * MAX_ZOOM_MULTIPLE)
+    const height = clamp(Number.isFinite(next.height) ? next.height : safeHeight,
+      Math.min(MIN_ZOOM_WIDTH, safeHeight), safeHeight * MAX_ZOOM_MULTIPLE)
+    const normalized = {
+      x: Number.isFinite(next.x) ? next.x : 0,
+      y: Number.isFinite(next.y) ? next.y : 0,
+      width,
+      height,
+    }
+    viewBoxRef.current = normalized
+    setViewBox(normalized)
   }
 
   function zoomView(multiplier: number) {
     const current = viewBoxRef.current
     const nextWidth = clamp(
       current.width / multiplier,
-      Math.min(MIN_ZOOM_WIDTH, inkRef.current.width),
-      inkRef.current.width * MAX_ZOOM_MULTIPLE,
+      Math.min(MIN_ZOOM_WIDTH, safeInkRenderDimension(inkRef.current.width)),
+      safeInkRenderDimension(inkRef.current.width) * MAX_ZOOM_MULTIPLE,
     )
     const scale = nextWidth / current.width
     const nextHeight = current.height * scale
@@ -297,11 +312,11 @@ export function InkCanvasEditor({
     const current = viewBoxRef.current
     const bounds = svgRef.current?.getBoundingClientRect()
     const nextWidth = clamp(
-      bounds?.width || inkRef.current.width,
-      Math.min(MIN_ZOOM_WIDTH, inkRef.current.width),
-      inkRef.current.width * MAX_ZOOM_MULTIPLE,
+      bounds?.width || safeInkRenderDimension(inkRef.current.width),
+      Math.min(MIN_ZOOM_WIDTH, safeInkRenderDimension(inkRef.current.width)),
+      safeInkRenderDimension(inkRef.current.width) * MAX_ZOOM_MULTIPLE,
     )
-    const nextHeight = nextWidth * inkRef.current.height / inkRef.current.width
+    const nextHeight = nextWidth * safeInkRenderDimension(inkRef.current.height) / safeInkRenderDimension(inkRef.current.width)
     const centerX = current.x + current.width / 2
     const centerY = current.y + current.height / 2
     applyViewBox({
@@ -336,12 +351,12 @@ export function InkCanvasEditor({
       x: clamp(
         currentViewBox.x + (event.clientX - bounds.left) * currentViewBox.width / renderWidth,
         0,
-        ink.width,
+        safeInkRenderDimension(ink.width),
       ),
       y: clamp(
         currentViewBox.y + (event.clientY - bounds.top) * currentViewBox.height / renderHeight,
         0,
-        ink.height,
+        safeInkRenderDimension(ink.height),
       ),
       pressure,
     }
@@ -413,8 +428,8 @@ export function InkCanvasEditor({
       startViewBox: viewBoxRef.current,
       startClientX: event.clientX, startClientY: event.clientY,
       startWidth: inkRef.current.width, startHeight: inkRef.current.height,
-      scaleX: bounds.width ? inkRef.current.width / bounds.width : 1,
-      scaleY: bounds.height ? inkRef.current.height / bounds.height : 1,
+      scaleX: bounds.width ? safeInkRenderDimension(inkRef.current.width) / bounds.width : 1,
+      scaleY: bounds.height ? safeInkRenderDimension(inkRef.current.height) / bounds.height : 1,
     }
     event.stopPropagation()
     event.currentTarget.setPointerCapture?.(event.pointerId)
@@ -544,8 +559,10 @@ export function InkCanvasEditor({
       stroke.points.map((point) => point.x + maximumStrokeRadius(stroke) + 12)))
     const maxY = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
       stroke.points.map((point) => point.y + maximumStrokeRadius(stroke) + 12)))
-    const width = Math.max(maxX, gesture.startWidth + (clientX - gesture.startClientX) * gesture.scaleX)
-    const height = Math.max(maxY, gesture.startHeight + (clientY - gesture.startClientY) * gesture.scaleY)
+    const width = Math.max(maxX, finiteResizeDimension(gesture.startWidth,
+      (clientX - gesture.startClientX) * gesture.scaleX))
+    const height = Math.max(maxY, finiteResizeDimension(gesture.startHeight,
+      (clientY - gesture.startClientY) * gesture.scaleY))
     commitInk({ ...gesture.baseInk, width, height })
     if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
       gesture.startViewBox.x === 0 && gesture.startViewBox.y === 0) {
@@ -755,8 +772,8 @@ export function InkCanvasEditor({
     const distance = Math.max(1, Math.hypot(second.clientX - first.clientX, second.clientY - first.clientY))
     const nextWidth = clamp(
       gesture.startViewBox.width * gesture.startDistance / distance,
-      Math.min(MIN_ZOOM_WIDTH, inkRef.current.width),
-      inkRef.current.width * MAX_ZOOM_MULTIPLE,
+      Math.min(MIN_ZOOM_WIDTH, safeInkRenderDimension(inkRef.current.width)),
+      safeInkRenderDimension(inkRef.current.width) * MAX_ZOOM_MULTIPLE,
     )
     const nextHeight = nextWidth * gesture.startViewBox.height / gesture.startViewBox.width
     const anchorX = gesture.startViewBox.x + (startCenterX - bounds.left) * gesture.startViewBox.width / renderWidth
@@ -999,7 +1016,7 @@ export function InkCanvasEditor({
       onPointerCancel={handleSvgPointerCancel}
       onLostPointerCapture={handleSvgPointerLostCapture}
     >
-      <rect width={ink.width} height={ink.height} fill="#fff" />
+      <rect width={safeInkRenderDimension(ink.width)} height={safeInkRenderDimension(ink.height)} fill="#fff" />
       {ink.strokes.map((stroke, index) => <InkStrokeView
         key={ink.strokeIds[index] ?? index}
         stroke={stroke}
@@ -1015,7 +1032,7 @@ export function InkCanvasEditor({
         r={ERASER_RADIUS}
         fill="none"
         stroke="#64748b"
-        strokeWidth={Math.max(1, viewBox.width / ink.width)}
+        strokeWidth={Math.max(1, viewBox.width / safeInkRenderDimension(ink.width))}
         strokeDasharray="4 3"
         pointerEvents="none"
       />}
@@ -1048,7 +1065,7 @@ export function InkCanvasEditor({
           disabled={!activeSession || saving || gestureActive} onClick={showActualSize}>100%</Button>
         <Button size="sm" variant="ghost" aria-label="适宽显示手写卡片"
           disabled={!activeSession || saving || gestureActive}
-          onClick={() => applyViewBox({ x: 0, y: 0, width: ink.width, height: ink.height })}>适宽</Button>
+          onClick={() => applyViewBox({ x: 0, y: 0, width: safeInkRenderDimension(ink.width), height: safeInkRenderDimension(ink.height) })}>适宽</Button>
       </div>
     </div>
 
@@ -1149,6 +1166,11 @@ function readFingerWriting(): boolean {
 
 function maximumStrokeRadius(stroke: InkStroke) {
   return inkStrokeRadius(stroke, 1)
+}
+
+function finiteResizeDimension(start: number, delta: number): number {
+  const next = start + delta
+  return Number.isFinite(next) ? next : start
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

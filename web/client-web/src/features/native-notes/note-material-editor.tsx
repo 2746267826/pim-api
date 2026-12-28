@@ -677,6 +677,10 @@ function LoadedEditor({
   const mobileActionDockRef = useRef<HTMLDivElement>(null)
   const [keyboardInset, setKeyboardInset] = useState(0)
   const useSharedEditHistory = Boolean(baseVersionId && isCurrent && !dirty && !busy && !frozen)
+  const loadRecordingFile = useCallback(async (fileIndex: number, signal: AbortSignal) => {
+    if (!baseVersionId) throw new Error('当前笔记没有可读取的固定录音版本')
+    return api.fileBytes(baseVersionId, fileIndex, signal)
+  }, [api, baseVersionId])
   const editHistoryReadError = editHistoryActionError ||
     (editHistory.isError ? errorText(editHistory.error) : '')
   const targetNoticeRef = useRef<HTMLDivElement>(null)
@@ -1583,6 +1587,7 @@ function LoadedEditor({
       assertUploadSessionActive(session)
       if (upload.isCurrent) {
         continuousEditorRef.current?.markInkPreviewsSynced(saveBlocks)
+        continuousEditorRef.current?.resetLocalHistory()
       }
       // The confirmed server version is now the accepted content for this
       // account/server; keep the offline cache in step so a former pending hit
@@ -2014,6 +2019,8 @@ function LoadedEditor({
           onInkPendingChange={setInkPending}
           onRetryInk={retryInkMaterial}
           recordings={preservedRecordings}
+          recordingFiles={preservedFiles}
+          loadRecordingFile={loadRecordingFile}
           sharedHistoryCanUndo={editHistory.data?.canUndo ?? false}
           sharedHistoryCanRedo={editHistory.data?.canRedo ?? false}
           sharedHistoryEnabled={useSharedEditHistory}

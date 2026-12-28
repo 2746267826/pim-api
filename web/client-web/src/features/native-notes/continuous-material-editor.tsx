@@ -32,7 +32,7 @@ import {
   type Node as ProseMirrorNode,
   type NodeType,
 } from '@tiptap/pm/model'
-import { TextSelection } from '@tiptap/pm/state'
+import { EditorState, TextSelection } from '@tiptap/pm/state'
 import type { Step } from '@tiptap/pm/transform'
 import { closeHistory } from '@tiptap/pm/history'
 import StarterKit from '@tiptap/starter-kit'
@@ -72,11 +72,13 @@ import { Button, Label, StatusBadge } from '@/components/ui'
 import { cn } from '@/lib/utils'
 import { InkCanvasEditor, InkStrokeView, type InkDocument } from './ink-canvas-editor'
 import { PhotoImageEditor } from './photo-image-editor'
-import { parseInkDocument } from './ink-document'
+import { parseInkDocument, safeInkRenderDimension } from './ink-document'
+import { NoteRecordingPlayer, type NoteRecordingPlayerProps } from './note-recording-player'
 import {
   createMaterialId,
   isExistingInkBlock,
   type MaterialDraftBlock,
+  type PreservedMaterialFile,
   type SupportedPhotoMime,
 } from './material-model'
 import {
@@ -98,6 +100,8 @@ const NoteDocument = TiptapNode.create({
 interface MaterialNodeOptions {
   resolveBlock: (blockId: string, contentRevision: string) => MaterialDraftBlock | undefined
   resolveRecording: (recordingId: string) => unknown | undefined
+  resolveRecordingFiles: (recordingId: string) => PreservedMaterialFile[]
+  loadRecordingFile?: NoteRecordingPlayerProps['loadFile']
   resolveMaterialSearch: (blockId: string) => MaterialSearchDecoration | null
   subscribeMaterialSearch: (listener: () => void) => () => void
   resolveInkEditor: (blockId: string) => ActiveInkEditor | null
@@ -160,6 +164,7 @@ export interface ContinuousMaterialEditorHandle {
   getBlocks: () => MaterialDraftBlock[]
   getMarkdownPreview: () => string
   markInkPreviewsSynced: (savedBlocks: MaterialDraftBlock[]) => void
+  resetLocalHistory: () => void
   focus: () => void
 }
 
@@ -175,6 +180,8 @@ interface ContinuousMaterialEditorProps {
   onRetryInk?: (blockId: string) => Promise<Extract<MaterialDraftBlock, { kind: 'ink' }> | undefined>
   onBlocksChange?: (blocks: MaterialDraftBlock[]) => void
   recordings?: unknown[]
+  recordingFiles?: PreservedMaterialFile[]
+  loadRecordingFile?: NoteRecordingPlayerProps['loadFile']
   onError: (message: string) => void
   sharedHistoryCanUndo?: boolean
   sharedHistoryCanRedo?: boolean
@@ -258,6 +265,7 @@ const MaterialNode = TiptapNode.create<MaterialNodeOptions>({
     return {
       resolveBlock: () => undefined,
       resolveRecording: () => undefined,
+      resolveRecordingFiles: () => [],
       resolveMaterialSearch: () => null,
       subscribeMaterialSearch: () => () => undefined,
       resolveInkEditor: () => null,
@@ -368,6 +376,7 @@ function MaterialNodeView({ node, extension, editor, selected }: NodeViewProps) 
 
   if (block.kind === 'audio') {
     const recording = options.resolveRecording(block.recordingId)
+    const recordingFiles = options.resolveRecordingFiles(block.recordingId)
     return <NodeViewWrapper
       className={cn(
         'my-4 flex items-center gap-3 rounded-ctl border bg-bg px-4 py-3',
@@ -388,6 +397,10 @@ function MaterialNodeView({ node, extension, editor, selected }: NodeViewProps) 
         {options.showTechnicalDetails() && <p className="mono mt-0.5 break-all text-[10px] text-text-4">{block.id}</p>}
       </div>
       <StatusBadge className="ml-auto shrink-0" tone="info" dot={false}>原始录音</StatusBadge>
+      <div className="basis-full">
+        <NoteRecordingPlayer recordingId={block.recordingId} files={recordingFiles}
+          recordingNumber={materialOrdinal ?? undefined} loadFile={options.loadRecordingFile} />
+      </div>
     </NodeViewWrapper>
   }
 
@@ -652,7 +665,7 @@ function safeInkDimensions(value: Record<string, unknown>): { width: number; hei
   const height = value.height
   if (typeof width !== 'number' || !Number.isFinite(width) || width < 80 ||
       typeof height !== 'number' || !Number.isFinite(height) || height < 80) return null
-  return { width, height }
+  return { width: safeInkRenderDimension(width), height: safeInkRenderDimension(height) }
 }
 
 function useObjectUrl(block: MaterialDraftBlock | undefined) {
@@ -687,6 +700,8 @@ export const ContinuousMaterialEditor = forwardRef<
   onRetryInk,
   onBlocksChange,
   recordings = [],
+  recordingFiles = [],
+  loadRecordingFile,
   onError,
   sharedHistoryCanUndo = false,
   sharedHistoryCanRedo = false,
@@ -702,6 +717,8 @@ export const ContinuousMaterialEditor = forwardRef<
     block,
   ])))
   const recordingsRef = useRef(recordings)
+  const recordingFilesRef = useRef(recordingFiles)
+  const recordingFileLoaderRef = useRef(loadRecordingFile)
   const originalIdsRef = useRef(new Set(initialBlocks.map((block) => block.id)))
   const sourceByIdRef = useRef(new Map(initialBlocks.flatMap((block) =>
     block.kind === 'markdown' && block.source ? [[block.id, block.source] as const] : [])))
@@ -787,6 +804,10 @@ export const ContinuousMaterialEditor = forwardRef<
   useEffect(() => {
     recordingsRef.current = recordings
   }, [recordings])
+  useEffect(() => {
+    recordingFilesRef.current = recordingFiles
+    recordingFileLoaderRef.current = loadRecordingFile
+  }, [loadRecordingFile, recordingFiles])
   useLayoutEffect(() => {
     if (sameMaterialSearch(materialSearchRef.current, searchMaterial)) return
     materialSearchRef.current = searchMaterial
@@ -833,6 +854,11 @@ export const ContinuousMaterialEditor = forwardRef<
         resolveBlock: (blockId: string, contentRevision: string) => resolveBlock(blockId, contentRevision),
         resolveRecording: (recordingId: string) => recordingsRef.current.find((recording) =>
           recordingIdOf(recording) === recordingId),
+        // Keep the complete manifest array so the player can use each file's
+        // original manifest index when it calls the version file endpoint.
+        resolveRecordingFiles: () => recordingFilesRef.current,
+        loadRecordingFile: (fileIndex: number, signal: AbortSignal) =>
+          recordingFileLoaderRef.current?.(fileIndex, signal) ?? Promise.reject(new Error('录音文件暂不可用')),
         resolveMaterialSearch: (blockId: string) =>
           materialSearchRef.current && (
             materialSearchRef.current.sourceId === `image:${blockId}` ||
@@ -1152,12 +1178,25 @@ export const ContinuousMaterialEditor = forwardRef<
     editor.view.dispatch(transaction)
   }, [editor, resolveBlock])
 
+  const resetLocalHistory = useCallback(() => {
+    if (!editor) return
+    const state = EditorState.create({
+      schema: editor.state.schema,
+      doc: editor.state.doc,
+      selection: editor.state.selection,
+      plugins: editor.state.plugins,
+    })
+    editor.view.updateState(state)
+    lastSelectionRef.current = selectionPoint(editor)
+  }, [editor])
+
   useImperativeHandle(ref, () => ({
     getBlocks,
     getMarkdownPreview: () => projectMaterialMarkdown(getBlocks()),
     markInkPreviewsSynced,
+    resetLocalHistory,
     focus: () => editor?.commands.focus(),
-  }), [editor, getBlocks, markInkPreviewsSynced])
+  }), [editor, getBlocks, markInkPreviewsSynced, resetLocalHistory])
 
   function restoreInsertionPoint() {
     if (!editor) return 1

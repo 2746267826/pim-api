@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest'
 import {
   BLUE_COLOR,
   LEGACY_INK_COLOR,
+  MAX_INK_RENDER_DIMENSION,
   RED_COLOR,
   eraseInk,
   parseInkDocument,
   replaceInkStrokes,
+  safeInkRenderDimension,
   type InkDocument,
 } from './ink-document'
 
@@ -47,6 +49,19 @@ describe('D04 ink document', () => {
     expect(parsed.width).toBe(4096)
     expect(parsed.height).toBe(8192)
     expect(parsed.strokes[0]?.points[0]).toMatchObject({ x: 4095, y: 8191 })
+  })
+
+  it('keeps raw extreme dimensions while limiting only the interactive render space', () => {
+    const parsed = parseInkDocument({
+      width: Number.MAX_VALUE,
+      height: Number.MAX_VALUE,
+      strokes: [{ points: [{ x: Number.MAX_VALUE, y: Number.MAX_VALUE }] }],
+    })
+
+    expect(parsed.width).toBe(Number.MAX_VALUE)
+    expect(parsed.height).toBe(Number.MAX_VALUE)
+    expect(safeInkRenderDimension(parsed.width)).toBe(MAX_INK_RENDER_DIMENSION)
+    expect(safeInkRenderDimension(parsed.height)).toBe(MAX_INK_RENDER_DIMENSION)
   })
 
   it('rejects canvas dimensions below the schema-v1 minimum', () => {

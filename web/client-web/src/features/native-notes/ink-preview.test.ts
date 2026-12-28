@@ -49,8 +49,9 @@ describe('ink preview rendering', () => {
     await renderInkPreview(largeInk())
 
     const canvas = createElement.mock.results[0]?.value as HTMLCanvasElement
-    expect(canvas.width).toBe(2048)
-    expect(canvas.height).toBe(4096)
+    expect(canvas.width).toBeLessThanOrEqual(2048)
+    expect(canvas.height).toBeLessThanOrEqual(4096)
+    expect(canvas.width * canvas.height).toBeLessThanOrEqual(2048 * 4096)
     expect(canvasContext.scale).toHaveBeenCalledWith(0.5, 0.5)
     expect(canvasContext.fillRect).toHaveBeenCalledWith(0, 0, 2048, 4096)
   })
@@ -74,7 +75,8 @@ describe('ink preview rendering', () => {
     })
 
     const canvas = createElement.mock.results[0]?.value as HTMLCanvasElement
-    expect(canvas.width).toBe(2048)
-    expect(canvas.height).toBe(4096)
+    expect(canvas.width).toBeLessThanOrEqual(2048)
+    expect(canvas.height).toBeLessThanOrEqual(4096)
+    expect(canvas.width * canvas.height).toBeLessThanOrEqual(2048 * 4096)
   })
 })

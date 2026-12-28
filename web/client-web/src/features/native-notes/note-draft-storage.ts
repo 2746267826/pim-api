@@ -837,8 +837,29 @@ export function restoreStoredBlocks(
     }
     if (stored.saved) {
       const source = serverById.get(stored.id)
-      if (source?.kind === stored.kind) {
-        blocks.push(source)
+      if (source?.kind === 'photo' && stored.kind === 'photo') {
+        blocks.push({
+          ...source,
+          ...(stored.displayWidth === undefined ? {} : { displayWidth: stored.displayWidth }),
+          ...(stored.originalAssetId === undefined ? {} : { originalAssetId: stored.originalAssetId }),
+          ...(stored.originalMimeType === undefined ? {} : { originalMimeType: stored.originalMimeType }),
+          ...(stored.originalSha256 === undefined ? {} : { originalSha256: stored.originalSha256 }),
+          ...(stored.originalFileIndex === undefined ? {} : { originalFileIndex: stored.originalFileIndex }),
+        })
+      } else if (source?.kind === 'ink' && stored.kind === 'ink') {
+        blocks.push({
+          ...source,
+          ...(stored.sha256 === undefined ? {} : { sha256: stored.sha256 }),
+          ...(stored.fileIndex === undefined ? {} : { fileIndex: stored.fileIndex }),
+          ...(stored.path === undefined ? {} : { path: stored.path }),
+          ...(stored.previewSha256 === undefined ? {} : { previewSha256: stored.previewSha256 }),
+          ...(stored.rawInkJson === undefined ? {} : { rawInkJson: stored.rawInkJson }),
+          ...(stored.recoveryError === undefined ? {} : { recoveryError: stored.recoveryError }),
+          ...(stored.recoveryStage === undefined ? {} : { recoveryStage: stored.recoveryStage }),
+          ...(stored.recoveryReadOnly === undefined ? {} : { recoveryReadOnly: stored.recoveryReadOnly }),
+          ...(stored.previewNeedsSync === undefined ? {} : { previewNeedsSync: stored.previewNeedsSync }),
+          ...(stored.source === undefined ? {} : { source: stored.source }),
+        })
       } else {
         missingBlockCount += 1
       }

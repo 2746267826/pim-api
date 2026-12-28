@@ -12,6 +12,7 @@ import {
   noteDraftStorageKey,
   restoreStoredBlocks,
   saveNoteDraft,
+  type StoredNoteDraft,
   type NoteDraftScope,
 } from './note-draft-storage'
 
@@ -283,6 +284,47 @@ describe('原生笔记页面内暂存', () => {
     const withoutServerPhoto = restoreStoredBlocks(loaded.draft, [])
     expect(withoutServerPhoto.missingBlockCount).toBe(1)
     expect(withoutServerPhoto.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new'])
+  })
+
+  it('固定版本回填时保留暂存的照片派生显示和原图元数据', () => {
+    const draft: StoredNoteDraft = {
+      schemaVersion: 1,
+      binding: scope,
+      title: '照片元数据恢复',
+      blocks: [{
+        kind: 'photo',
+        id: savedPhoto.id,
+        saved: true,
+        displayWidth: 180,
+        originalAssetId: 'draft-original',
+        originalMimeType: 'image/webp',
+        originalSha256: 'b'.repeat(64),
+        originalFileIndex: 8,
+      }],
+      baseVersionId: 'version-1',
+      folderId: null,
+      updatedAt: now.toISOString(),
+      localRevision: 1,
+      localWriteId: 'draft-write',
+    }
+    const restored = restoreStoredBlocks(draft, [{
+      ...savedPhoto,
+      displayWidth: 640,
+      originalAssetId: 'server-original',
+      originalMimeType: 'image/png',
+      originalSha256: 'c'.repeat(64),
+      originalFileIndex: 3,
+    }])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks[0]).toMatchObject({
+      displayWidth: 180,
+      originalAssetId: 'draft-original',
+      originalMimeType: 'image/webp',
+      originalSha256: 'b'.repeat(64),
+      originalFileIndex: 8,
+      bytes: savedPhoto.bytes,
+    })
   })
 
   it('可恢复的新照片和新手写不产生“未写入页面暂存”恢复警告', () => {
