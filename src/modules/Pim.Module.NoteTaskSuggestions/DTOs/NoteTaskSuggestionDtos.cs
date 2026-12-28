@@ -29,6 +29,13 @@ public enum NoteTaskSuggestionExtractionStatusDto
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
+public enum NoteTaskSuggestionSourceKindDto
+{
+    TextModel,
+    DerivedRecommendations
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
 public enum NoteTaskSuggestionObjectStateDto
 {
     Active,
@@ -58,9 +65,9 @@ public sealed record NoteTaskSuggestionExtractionDto(
     string SourceInputSha256,
     string SourceManifestSha256,
     Guid? SourceGenerationTaskId,
-    Guid ModelProfileId,
-    Guid ModelRevision,
-    string ModelEndpoint,
+    Guid? ModelProfileId,
+    Guid? ModelRevision,
+    string? ModelEndpoint,
     string PromptVersion,
     NoteTaskSuggestionExtractionStatusDto Status,
     Guid Revision,
@@ -72,7 +79,16 @@ public sealed record NoteTaskSuggestionExtractionDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
     DateTimeOffset? StartedAt,
-    DateTimeOffset? FinishedAt);
+    DateTimeOffset? FinishedAt,
+    NoteTaskSuggestionSourceKindDto SourceKind = NoteTaskSuggestionSourceKindDto.TextModel);
+
+public sealed record ImportNoteDerivedRecommendationsRequest(
+    Guid RequestId,
+    Guid ExpectedUserId,
+    Guid NoteId,
+    Guid ArtifactId,
+    Guid VersionId,
+    [property: Required, MaxLength(64)] string ExpectedContentSha256);
 
 public sealed record NoteTaskSuggestionDto(
     Guid Id,
@@ -108,7 +124,8 @@ public sealed record NoteTaskSuggestionDto(
     string? Resolution = null,
     NoteTaskSuggestionLinkedObjectDto? LinkedObject = null,
     IReadOnlyList<NoteTaskSuggestionLinkDto>? LinkHistory = null,
-    IReadOnlyList<NoteTaskSuggestionDuplicateCandidateDto>? PossibleDuplicates = null);
+    IReadOnlyList<NoteTaskSuggestionDuplicateCandidateDto>? PossibleDuplicates = null,
+    string? ActionReference = null);
 
 public sealed record NoteTaskSuggestionLinkedObjectDto(
     NoteTaskSuggestionObjectStateDto State,
@@ -132,6 +149,14 @@ public sealed record NoteTaskSuggestionDuplicateCandidateDto(
     string Resolution,
     DateTimeOffset? ConfirmedAt,
     NoteTaskSuggestionLinkedObjectDto LinkedObject);
+
+public sealed record NoteTaskSuggestionLinkCandidateDto(
+    Guid TargetId,
+    NoteTaskSuggestionKindDto Kind,
+    NoteTaskSuggestionLinkedObjectDto LinkedObject);
+
+public sealed record NoteTaskSuggestionLinkCandidateListDto(
+    IReadOnlyList<NoteTaskSuggestionLinkCandidateDto> Items);
 
 public sealed record NoteTaskSuggestionLinkDto(
     Guid TargetId,
@@ -171,6 +196,11 @@ public sealed record ConfirmNoteTaskSuggestionRequest(
     Guid RequestId,
     Guid ExpectedRevision,
     bool CreateSeparate = false);
+
+public sealed record RecreateNoteTaskSuggestionRequest(
+    Guid RequestId,
+    Guid ExpectedRevision,
+    Guid ExpectedPreviousTargetId);
 
 public sealed record LinkExistingNoteTaskSuggestionRequest(
     Guid RequestId,

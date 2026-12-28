@@ -15,17 +15,23 @@ internal sealed class AiTextNoteTaskSuggestionModelClient(
     public async Task<NoteTaskSuggestionModelResult> ExtractAsync(
         Guid owner, NoteTaskSuggestionExtractionEntity extraction, CancellationToken ct)
     {
+        var modelId = extraction.ModelProfileId ??
+            throw new InvalidDataException("文本模型提取记录缺少模型标识");
+        var modelRevision = extraction.ModelRevision ??
+            throw new InvalidDataException("文本模型提取记录缺少模型修订");
+        var endpoint = extraction.ModelEndpoint ??
+            throw new InvalidDataException("文本模型提取记录缺少服务地址");
         var consent = new AiVisionDestinationConsent(
-            extraction.ModelProfileId,
-            extraction.ModelRevision,
-            extraction.ModelEndpoint,
+            modelId,
+            modelRevision,
+            endpoint,
             Confirmed: true);
         var request = new AiTextCallRequest(
             extraction.Id,
             owner,
             NoteTaskSuggestionPrompt.BuildUserPrompt(extraction.SourceContentMarkdown),
             NoteTaskSuggestionPrompt.SystemPrompt,
-            extraction.ModelProfileId);
+            modelId);
 
         var result = await calls.CallForOwnerAsync(
             owner,

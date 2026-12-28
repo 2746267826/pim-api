@@ -10,14 +10,36 @@ export type NoteTaskSuggestionLinkedObject = components['schemas']['NoteTaskSugg
 export type NoteTaskSuggestionDuplicateCandidate = components['schemas']['NoteTaskSuggestionDuplicateCandidateDto']
 export type NoteTaskSuggestionExtractionStatus = components['schemas']['NoteTaskSuggestionExtractionStatusDto']
 export type StartNoteTaskSuggestionExtraction = components['schemas']['StartNoteTaskSuggestionExtractionRequest']
+export type ImportNoteDerivedRecommendations = {
+  requestId: string
+  expectedUserId: string
+  noteId: string
+  artifactId: string
+  versionId: string
+  expectedContentSha256: string
+}
 export type UpdateNoteTaskSuggestion = components['schemas']['UpdateNoteTaskSuggestionRequest']
 export type ConfirmNoteTaskSuggestion = components['schemas']['ConfirmNoteTaskSuggestionRequest']
+export type RecreateNoteTaskSuggestion = components['schemas']['RecreateNoteTaskSuggestionRequest']
 export type LinkExistingNoteTaskSuggestion = components['schemas']['LinkExistingNoteTaskSuggestionRequest']
 export type DismissNoteTaskSuggestion = components['schemas']['DismissNoteTaskSuggestionRequest']
+export type NoteTaskSuggestionLinkCandidate = {
+  targetId: string
+  kind: NoteTaskSuggestion['kind']
+  linkedObject: NonNullable<NoteTaskSuggestion['linkedObject']>
+}
+export type NoteTaskSuggestionLinkCandidateList = { items: NoteTaskSuggestionLinkCandidate[] }
 
 const root = '/api/v1/native-notes/task-suggestions'
 
 export const noteTaskSuggestionsApi = {
+  importDerivedRecommendations: (body: ImportNoteDerivedRecommendations) =>
+    apiPost<NoteTaskSuggestionExtraction>(root + '/derived-recommendations/import', body),
+  linkCandidates: (id: string, query: string, signal?: AbortSignal) =>
+    apiGet<NoteTaskSuggestionLinkCandidateList>(
+      root + '/' + encodeURIComponent(id) + '/link-candidates?query=' + encodeURIComponent(query),
+      { signal },
+    ),
   list: (noteId: string, signal?: AbortSignal) =>
     apiGet<NoteTaskSuggestionList>(`${root}?noteId=${encodeURIComponent(noteId)}`, { signal }),
   get: (id: string, signal?: AbortSignal) =>
@@ -36,6 +58,6 @@ export const noteTaskSuggestionsApi = {
     apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/restore`, body),
   linkExisting: (id: string, body: LinkExistingNoteTaskSuggestion) =>
     apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/link-existing`, body),
-  recreate: (id: string, body: ConfirmNoteTaskSuggestion) =>
+  recreate: (id: string, body: RecreateNoteTaskSuggestion) =>
     apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/recreate`, body),
 }

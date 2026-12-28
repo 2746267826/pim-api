@@ -1,6 +1,10 @@
-import type { StartNoteTaskSuggestionExtraction } from './api'
+import type {
+  ImportNoteDerivedRecommendations,
+  StartNoteTaskSuggestionExtraction,
+} from './api'
 
 const extractionPrefix = 'pim.note-task-suggestions.extraction-intent.v1'
+const recommendationImportPrefix = 'pim.note-task-suggestions.recommendation-import-intent.v1'
 const extractionStatePrefix = 'pim.note-task-suggestions.extraction-state.v1'
 const confirmPrefix = 'pim.note-task-suggestions.confirm-intent.v1'
 
@@ -23,6 +27,73 @@ export type ExtractionIntentState =
   | { kind: 'none' }
   | { kind: 'ready'; value: StartNoteTaskSuggestionExtraction }
   | { kind: 'blocked'; message: string }
+
+export type RecommendationImportIntentState =
+  | { kind: 'none' }
+  | { kind: 'ready'; value: ImportNoteDerivedRecommendations }
+  | { kind: 'blocked'; message: string }
+
+export const recommendationImportIntentScope = (
+  userId: string,
+  serverBinding: string,
+  versionId: string,
+) => scope(recommendationImportPrefix, userId, serverBinding, versionId)
+
+export function loadRecommendationImportIntent(
+  userId: string,
+  serverBinding: string,
+  noteId: string,
+  artifactId: string,
+  versionId: string,
+  contentSha256: string,
+): RecommendationImportIntentState {
+  try {
+    const raw = window.localStorage.getItem(
+      recommendationImportIntentScope(userId, serverBinding, versionId),
+    )
+    if (!raw) return { kind: 'none' }
+    const value: unknown = JSON.parse(raw)
+    if (validRecommendationImport(value, userId, noteId, artifactId, versionId, contentSha256))
+      return { kind: 'ready', value }
+    return {
+      kind: 'blocked',
+      message: '本机保存的结构化建议导入请求与当前账号或固定笔记版本不一致。为避免重复操作，入口已锁定。',
+    }
+  } catch {
+    return {
+      kind: 'blocked',
+      message: '本机保存的结构化建议导入请求无法读取，入口已锁定。请核对服务器状态。',
+    }
+  }
+}
+
+export function saveRecommendationImportIntent(
+  userId: string,
+  serverBinding: string,
+  versionId: string,
+  intent: ImportNoteDerivedRecommendations,
+): string | null {
+  if (!validRecommendationImport(
+    intent, userId, intent.noteId, intent.artifactId, versionId, intent.expectedContentSha256,
+  )) return '结构化建议导入请求内容无效，已停止发送。'
+  return save(recommendationImportIntentScope(userId, serverBinding, versionId), intent,
+    '本机无法保存结构化建议导入请求标识，已停止发送。')
+}
+
+export function clearRecommendationImportIntent(
+  userId: string,
+  serverBinding: string,
+  noteId: string,
+  artifactId: string,
+  versionId: string,
+  contentSha256: string,
+  requestId: string,
+) {
+  clearIf(recommendationImportIntentScope(userId, serverBinding, versionId),
+    (value: unknown) => validRecommendationImport(
+      value, userId, noteId, artifactId, versionId, contentSha256,
+    ) && value.requestId === requestId)
+}
 
 export type ConfirmIntentState =
   | { kind: 'none' }
@@ -273,4 +344,18 @@ function validExtraction(
       !isUuid(value.consent.modelId) || !isUuid(value.consent.modelRevision) ||
       !isText(value.consent.endpoint) || value.consent.confirmed !== true) return false
   return SHA256.test(value.expectedContentSha256 as string)
+}
+
+function validRecommendationImport(
+  value: unknown,
+  userId: string,
+  noteId: string,
+  artifactId: string,
+  versionId: string,
+  contentSha256: string,
+): value is ImportNoteDerivedRecommendations {
+  return isRecord(value) && isUuid(value.requestId) && value.expectedUserId === userId &&
+    value.noteId === noteId && value.artifactId === artifactId && value.versionId === versionId &&
+    value.expectedContentSha256 === contentSha256 &&
+    SHA256.test(value.expectedContentSha256 as string)
 }

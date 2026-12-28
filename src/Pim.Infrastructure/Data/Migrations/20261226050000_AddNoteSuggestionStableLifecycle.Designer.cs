@@ -4953,6 +4953,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
 
+                    b.Property<Guid?>("RecreationSourceTargetId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("recreation_source_target_id");
+
                     b.Property<string>("Operation")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -8398,6 +8402,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(2000)")
                         .HasColumnName("source_reference");
 
+                    b.Property<string>("ActionReference")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("action_reference");
+
                     b.Property<Guid>("ExtractionId")
                         .HasColumnType("uuid")
                         .HasColumnName("extraction_id");
@@ -8426,6 +8435,10 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<int>("Priority")
                         .HasColumnType("integer")
                         .HasColumnName("priority");
+
+                    b.Property<int?>("RecommendationIndex")
+                        .HasColumnType("integer")
+                        .HasColumnName("recommendation_index");
 
                     b.Property<Guid>("Revision")
                         .IsConcurrencyToken()
@@ -8505,6 +8518,10 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.HasIndex("TaskId");
 
                     b.HasIndex("UserId", "NoteId", "StableItemKey", "CreatedAt");
+
+                    b.HasIndex("UserId", "ArtifactVersionId", "RecommendationIndex")
+                        .IsUnique()
+                        .HasFilter("\"recommendation_index\" IS NOT NULL");
 
                     b.HasIndex("UserId", "ConfirmRequestId")
                         .IsUnique()
@@ -8623,16 +8640,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("finished_at");
 
                     b.Property<string>("ModelEndpoint")
-                        .IsRequired()
                         .HasMaxLength(2048)
                         .HasColumnType("character varying(2048)")
                         .HasColumnName("model_endpoint");
 
-                    b.Property<Guid>("ModelProfileId")
+                    b.Property<Guid?>("ModelProfileId")
                         .HasColumnType("uuid")
                         .HasColumnName("model_profile_id");
 
-                    b.Property<Guid>("ModelRevision")
+                    b.Property<Guid?>("ModelRevision")
                         .HasColumnType("uuid")
                         .HasColumnName("model_revision");
 
@@ -8687,6 +8703,13 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")
                         .HasColumnName("source_manifest_sha256");
+
+                    b.Property<string>("SourceKind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("TextModel")
+                        .HasColumnName("source_kind");
 
                     b.Property<DateTimeOffset?>("StartedAt")
                         .HasColumnType("timestamp with time zone")

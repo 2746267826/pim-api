@@ -9,6 +9,7 @@ public sealed class NoteTaskSuggestionExtractionEntityConfiguration
     public void Configure(EntityTypeBuilder<NoteTaskSuggestionExtractionEntity> builder)
     {
         builder.Property(x => x.Revision).IsConcurrencyToken();
+        builder.Property(x => x.SourceKind).HasDefaultValue(NoteTaskSuggestionSourceKinds.TextModel);
         builder.HasIndex(x => new { x.UserId, x.RequestId }).IsUnique();
         builder.HasIndex(x => new { x.UserId, x.Status, x.UpdatedAt });
         builder.HasIndex(x => new { x.UserId, x.NoteId, x.CreatedAt });
@@ -30,6 +31,9 @@ public sealed class NoteTaskSuggestionEntityConfiguration
         builder.HasIndex(x => x.TaskId);
         builder.HasIndex(x => x.EventId);
         builder.HasIndex(x => new { x.UserId, x.NoteId, x.StableItemKey, x.CreatedAt });
+        builder.HasIndex(x => new { x.UserId, x.ArtifactVersionId, x.RecommendationIndex })
+            .IsUnique()
+            .HasFilter("\"recommendation_index\" IS NOT NULL");
         builder.HasIndex(x => new { x.UserId, x.NoteId, x.ItemFingerprint }).IsUnique()
             .HasDatabaseName("IX_note_task_suggestions_note_fingerprint_confirmed")
             .HasFilter("\"status\" = 'Confirmed' AND \"item_fingerprint\" IS NOT NULL");

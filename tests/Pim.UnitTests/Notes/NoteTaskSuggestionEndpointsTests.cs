@@ -91,8 +91,12 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/restore", out _));
         Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/link-existing", out _));
         Assert.True(paths.TryGetProperty(NoteTaskSuggestionEndpointPaths.Root + "/{id}/recreate", out _));
-        Assert.False(paths.TryGetProperty(
-            NoteTaskSuggestionEndpointPaths.Root + "/derived-recommendations/import", out _));
+        Assert.True(paths.TryGetProperty(
+            NoteTaskSuggestionEndpointPaths.ImportDerivedRecommendations, out var recommendationImport));
+        Assert.True(recommendationImport.TryGetProperty("post", out var importOperation));
+        Assert.True(importOperation.GetProperty("responses").TryGetProperty("202", out _));
+        Assert.True(paths.TryGetProperty(
+            NoteTaskSuggestionEndpointPaths.Root + "/{id}/link-candidates", out _));
 
         var schemas = document.RootElement.GetProperty("components").GetProperty("schemas");
         Assert.True(schemas.TryGetProperty(nameof(StartNoteTaskSuggestionExtractionRequest), out _));
@@ -101,13 +105,25 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionKindDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionObjectStateDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDuplicateCandidateDto), out _));
+        Assert.True(schemas.TryGetProperty(nameof(ImportNoteDerivedRecommendationsRequest), out _));
+        Assert.True(schemas.TryGetProperty(nameof(RecreateNoteTaskSuggestionRequest), out _));
+        Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionLinkCandidateListDto), out _));
         var suggestionSchema = schemas.GetProperty(nameof(NoteTaskSuggestionDto));
-        foreach (var field in new[] { "kind", "start", "end", "timeZoneId", "eventId" })
+        foreach (var field in new[]
+        {
+            "kind", "start", "end", "timeZoneId", "eventId", "sourceReference",
+            "actionReference", "stableItemKey", "possibleDuplicates"
+        })
             Assert.True(suggestionSchema.GetProperty("properties").TryGetProperty(field, out _));
-        Assert.True(suggestionSchema.GetProperty("properties")
-            .TryGetProperty("possibleDuplicates", out _));
         var linkedObject = suggestionSchema.GetProperty("properties").GetProperty("linkedObject");
         Assert.True(linkedObject.GetProperty("nullable").GetBoolean());
+        var extractionProperties = schemas.GetProperty(nameof(NoteTaskSuggestionExtractionDto))
+            .GetProperty("properties");
+        Assert.True(extractionProperties.TryGetProperty("sourceKind", out _));
+        Assert.True(extractionProperties.GetProperty("modelProfileId").GetProperty("nullable").GetBoolean());
+        var recreateProperties = schemas.GetProperty(nameof(RecreateNoteTaskSuggestionRequest))
+            .GetProperty("properties");
+        Assert.True(recreateProperties.TryGetProperty("expectedPreviousTargetId", out _));
         var updateProperties = schemas.GetProperty(nameof(UpdateNoteTaskSuggestionRequest))
             .GetProperty("properties");
         foreach (var field in new[] { "start", "end", "timeZoneId" })

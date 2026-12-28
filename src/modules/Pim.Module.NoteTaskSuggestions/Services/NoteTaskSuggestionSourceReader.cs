@@ -13,6 +13,7 @@ internal sealed record NoteTaskSuggestionSource(
     Guid? GenerationTaskId)
 {
     public string SourceReferenceCorpus { get; init; } = string.Empty;
+    public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
 }
 
 internal interface INoteTaskSuggestionSourceReader
@@ -39,7 +40,8 @@ internal sealed class DerivedNoteTaskSuggestionSourceReader(NoteDerivedService d
             version.ManifestSha256,
             version.GenerationTaskId)
         {
-            SourceReferenceCorpus = sourceReferenceCorpus
+            SourceReferenceCorpus = sourceReferenceCorpus,
+            Recommendations = version.Recommendations
         };
     }
 }

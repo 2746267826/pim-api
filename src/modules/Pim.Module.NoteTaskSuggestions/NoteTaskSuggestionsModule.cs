@@ -39,6 +39,25 @@ public sealed class NoteTaskSuggestionsModule : IModule
         var group = endpoints.MapGroup(NoteTaskSuggestionEndpointPaths.Root)
             .RequireAuthorization();
 
+        group.MapPost("/derived-recommendations/import", async (
+            [FromBody] ImportNoteDerivedRecommendationsRequest request,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+        {
+            var result = await service.ImportDerivedRecommendationsAsync(request, ct);
+            return Results.Accepted(
+                NoteTaskSuggestionEndpointPaths.Extraction(result.Id),
+                ApiResponse<NoteTaskSuggestionExtractionDto>.Ok(result));
+        })
+        .Produces<ApiResponse<NoteTaskSuggestionExtractionDto>>(202)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(403)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
+        .Produces<ApiResponse<string>>(503)
+        .Produces<ApiResponse<string>>(500);
+
         group.MapPost("/extractions", async (
             [FromBody] StartNoteTaskSuggestionExtractionRequest request,
             [FromServices] NoteTaskSuggestionService service,
@@ -89,6 +108,20 @@ public sealed class NoteTaskSuggestionsModule : IModule
         .Produces<ApiResponse<NoteTaskSuggestionDto>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/{id:guid}/link-candidates", async (
+            Guid id,
+            [FromQuery, BindRequired] string query,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteTaskSuggestionLinkCandidateListDto>.Ok(
+                await service.SearchLinkCandidatesAsync(id, query, ct))))
+        .Produces<ApiResponse<NoteTaskSuggestionLinkCandidateListDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(500);
 
         group.MapPut("/{id:guid}", async (
@@ -161,7 +194,7 @@ public sealed class NoteTaskSuggestionsModule : IModule
 
         group.MapPost("/{id:guid}/recreate", async (
             Guid id,
-            [FromBody] ConfirmNoteTaskSuggestionRequest request,
+            [FromBody] RecreateNoteTaskSuggestionRequest request,
             [FromServices] NoteTaskSuggestionService service,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NoteTaskSuggestionDto>.Ok(
@@ -199,7 +232,9 @@ public static class NoteTaskSuggestionEndpointPaths
     public const string Root = "/api/v1/native-notes/task-suggestions";
 
     public static string Extraction(Guid id) => $"{Root}/extractions/{id:D}";
+    public const string ImportDerivedRecommendations = $"{Root}/derived-recommendations/import";
     public static string Suggestion(Guid id) => $"{Root}/{id:D}";
+    public static string LinkCandidates(Guid id) => $"{Suggestion(id)}/link-candidates";
     public static string Confirm(Guid id) => $"{Suggestion(id)}/confirm";
     public static string Dismiss(Guid id) => $"{Suggestion(id)}/dismiss";
     public static string Restore(Guid id) => $"{Suggestion(id)}/restore";

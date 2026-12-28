@@ -8,7 +8,7 @@ import { ApiError } from '@/api/client'
 import { NoteTaskSuggestionsPanel } from './note-task-suggestions-panel'
 import {
   confirmIntentScope,
-  extractionIntentScope,
+  recommendationImportIntentScope,
   saveConfirmIntent,
   saveExtractionId,
 } from './intent-storage'
@@ -16,16 +16,16 @@ import type {
   NoteTaskSuggestion,
   NoteTaskSuggestionExtraction,
 } from './api'
-import type { NoteDerivedDestination, NoteDerivedVersion } from '../api'
+import type { NoteDerivedVersion } from '../api'
 
 const derived = vi.hoisted(() => ({
   version: vi.fn(),
-  destinations: vi.fn(),
 }))
 const api = vi.hoisted(() => ({
   list: vi.fn(),
   get: vi.fn(),
   startExtraction: vi.fn(),
+  importDerivedRecommendations: vi.fn(),
   extraction: vi.fn(),
   update: vi.fn(),
   confirm: vi.fn(),
@@ -58,19 +58,7 @@ const versionId = '44444444-4444-4444-8444-444444444444'
 const extractionId = '55555555-5555-4555-8555-555555555555'
 const suggestionId = '66666666-6666-4666-8666-666666666666'
 const suggestionRevision = '77777777-7777-4777-8777-777777777777'
-const modelId = '88888888-8888-4888-8888-888888888888'
-const modelRevision = '99999999-9999-4999-8999-999999999999'
 const contentSha256 = 'a'.repeat(64)
-
-const destination: NoteDerivedDestination = {
-  backgroundProcessingAvailable: true,
-  capabilities: ['Text'],
-  displayName: '合成文本目标',
-  endpoint: 'https://text.synthetic.invalid/v1/',
-  model: 'synthetic-text',
-  modelId,
-  modelRevision,
-}
 const version: NoteDerivedVersion = {
   aiCallLogId: null,
   artifactId,
@@ -84,13 +72,24 @@ const version: NoteDerivedVersion = {
   isHead: true,
   kind: 'CompleteRecord',
   manifestSha256: 'c'.repeat(64),
-  modelEndpoint: destination.endpoint,
-  modelProfileId: modelId,
-  modelRevision,
+  modelEndpoint: null,
+  modelProfileId: null,
+  modelRevision: null,
   observedHeadVersionId: null,
   parentVersionId: null,
   planVersion: 'v1',
   promptVersion: 'p1',
+  recommendations: [{
+    kind: 'Task',
+    title: '发送客户报价单',
+    description: '核对报价单后发送。',
+    priority: 5,
+    due: null,
+    start: null,
+    end: null,
+    timeZoneId: null,
+    sourceReference: '明天给客户发送报价单。',
+  }],
   sourceCompleteRecordVersionId: null,
   sourceVersionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   versionId,
@@ -116,6 +115,9 @@ const suggestion: NoteTaskSuggestion = {
   sourceGenerationTaskId: null,
   sourceInputSha256: version.inputSha256,
   sourceManifestSha256: version.manifestSha256,
+  sourceReference: '明天给客户发送报价单。',
+  actionReference: '发送报价单',
+  stableItemKey: 'stable-source-key',
   start: null,
   status: 'Draft',
   taskBookId: null,
@@ -134,9 +136,9 @@ const extraction: NoteTaskSuggestionExtraction = {
   errorMessage: null,
   finishedAt: null,
   id: extractionId,
-  modelEndpoint: destination.endpoint,
-  modelProfileId: modelId,
-  modelRevision,
+  modelEndpoint: null,
+  modelProfileId: null,
+  modelRevision: null,
   noteId,
   promptVersion: 'task-suggestions-v1',
   requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
@@ -146,6 +148,7 @@ const extraction: NoteTaskSuggestionExtraction = {
   sourceInputSha256: version.inputSha256,
   sourceManifestSha256: version.manifestSha256,
   startedAt: '2026-11-01T10:02:00Z',
+  sourceKind: 'DerivedRecommendations',
   status: 'Queued',
   suggestionCount: 0,
   updatedAt: '2026-11-01T10:02:00Z',
@@ -177,28 +180,13 @@ function page(showTechnicalDetails = true) {
   )
 }
 
-async function chooseDestination() {
-  const trigger = await screen.findByRole('combobox', { name: '文本模型目标' })
-  fireEvent.pointerDown(trigger, { button: 0, pointerType: 'mouse' })
-  fireEvent.click(trigger)
-  const listbox = await screen.findByRole('listbox')
-  fireEvent.click(within(listbox).getByRole('option', { name: /合成文本目标/ }))
-}
-
-async function chooseAndConfirmCharge() {
-  await chooseDestination()
-  await userEvent.click(screen.getByRole('checkbox', {
-    name: /确认将固定版本完整正文发送到所选文本模型/,
-  }))
-}
-
 beforeEach(() => {
   localStorage.clear()
   vi.resetAllMocks()
   derived.version.mockResolvedValue(version)
-  derived.destinations.mockResolvedValue({ total: 1, items: [destination] })
   api.list.mockResolvedValue({ total: 0, items: [] })
   api.startExtraction.mockResolvedValue(extraction)
+  api.importDerivedRecommendations.mockResolvedValue(extraction)
   api.extraction.mockResolvedValue(extraction)
   api.restore.mockResolvedValue(suggestion)
   api.linkExisting.mockResolvedValue(suggestion)
@@ -224,19 +212,33 @@ afterEach(() => {
 })
 
 describe('NoteTaskSuggestionsPanel', () => {
-  it('preselects the NoteTodo purpose default returned by the server', async () => {
-    derived.destinations.mockResolvedValue({
-      total: 1,
-      items: [destination],
-      defaultModelId: modelId,
-      purpose: 'NoteTodo',
-    })
+  it('shows the fixed version recommendations and their exact source quote', async () => {
     page()
 
-    await waitFor(() => expect(
-      screen.getByRole('combobox', { name: '文本模型目标' }).textContent,
-    ).toContain('合成文本目标'))
-    expect(derived.destinations).toHaveBeenCalledWith('NoteTodo', expect.any(AbortSignal))
+    expect(await screen.findByText('本版本已保存 1 条结构化推荐。')).toBeTruthy()
+    expect(screen.getByText('导入此版本的结构化建议')).toBeTruthy()
+    expect(screen.getByText('来源短句：明天给客户发送报价单。')).toBeTruthy()
+    expect(api.startExtraction).not.toHaveBeenCalled()
+  })
+
+  it('shows a structured recommendation without a source and requires an explicit resolution', async () => {
+    derived.version.mockResolvedValue({
+      ...version,
+      recommendations: [{ ...version.recommendations![0], sourceReference: null }],
+    })
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      stableItemKey: null,
+      sourceReference: null,
+      actionReference: null,
+    }] })
+    page()
+
+    expect(await screen.findByText('未提供来源短句，需人工核对。')).toBeTruthy()
+    expect(screen.getByText('未提供来源短句，无法自动跨版本关联')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '确认加入任务' })).toBeNull()
+    expect(screen.getByRole('button', { name: '关联已有' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '明确另建' })).toBeTruthy()
   })
 
   it('hides frozen digests, task ids and revisions from ordinary users', async () => {
@@ -245,10 +247,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     page(false)
 
     expect(await screen.findByText('任务与日程建议')).toBeTruthy()
-    expect(screen.getByText(/只从当前内容的正文提取/)).toBeTruthy()
-    expect(screen.getByRole('checkbox', {
-      name: /确认将当前完整正文发送到所选文本模型/,
-    })).toBeTruthy()
+    expect(screen.getByText(/当前固定派生版本已保存的结构化推荐/)).toBeTruthy()
     expect(screen.queryByText(/固定内容 SHA-256/)).toBeNull()
     expect(screen.queryByText(/固定提示/)).toBeNull()
     expect(screen.queryByText(/本版本建议/)).toBeNull()
@@ -259,7 +258,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     expect(screen.queryByText(new RegExp(contentSha256.slice(0, 12)))).toBeNull()
   })
 
-  it('hides raw extraction status and diagnostics from ordinary users', async () => {
+  it('hides raw import status and diagnostics from ordinary users', async () => {
     saveExtractionId(userId, serverBinding, versionId, extractionId)
     api.extraction.mockResolvedValue({
       ...extraction,
@@ -269,13 +268,13 @@ describe('NoteTaskSuggestionsPanel', () => {
     })
     page(false)
 
-    expect(await screen.findByText('提取记录')).toBeTruthy()
-    expect(screen.getByText('提取状态待核对')).toBeTruthy()
-    expect(screen.getByText(/提取未完整完成/)).toBeTruthy()
+    expect(await screen.findByText('导入记录')).toBeTruthy()
+    expect(screen.getByText('导入状态待核对')).toBeTruthy()
+    expect(screen.getByText(/导入未完整完成/)).toBeTruthy()
     expect(screen.queryAllByText(/VendorPhase|provider extraction diagnostic|provider-error-code/)).toHaveLength(0)
   })
 
-  it('keeps raw extraction status and diagnostics for admins', async () => {
+  it('keeps raw import status and diagnostics for admins', async () => {
     saveExtractionId(userId, serverBinding, versionId, extractionId)
     api.extraction.mockResolvedValue({
       ...extraction,
@@ -289,79 +288,45 @@ describe('NoteTaskSuggestionsPanel', () => {
     expect(screen.getByText(/provider extraction diagnostic/)).toBeTruthy()
   })
 
-  it('hides raw extraction read errors from ordinary users', async () => {
+  it('hides raw import read errors from ordinary users', async () => {
     saveExtractionId(userId, serverBinding, versionId, extractionId)
     api.extraction.mockRejectedValue(new Error('provider extraction read diagnostic'))
     page(false)
 
-    expect(await screen.findByText('提取状态读取失败')).toBeTruthy()
-    expect(screen.getByText(/提取状态暂时无法读取/)).toBeTruthy()
+    expect(await screen.findByText('导入状态读取失败')).toBeTruthy()
+    expect(screen.getByText(/导入状态暂时无法读取/)).toBeTruthy()
     expect(screen.queryAllByText(/provider extraction read diagnostic/)).toHaveLength(0)
   })
 
-  it('shows only the shared display name in ordinary-user text target labels', async () => {
-    page(false)
-    await screen.findByText('任务与日程建议')
-    await chooseDestination()
-
-    expect(screen.getByRole('combobox', { name: '文本模型目标' }).textContent).toBe('合成文本目标')
-    expect(screen.queryByText(new RegExp(destination.model))).toBeNull()
-  })
-
-  it('keeps the underlying text model available to admins', async () => {
-    page(true)
-    await screen.findByText('本版本建议')
-    await chooseDestination()
-
-    expect(screen.getByRole('combobox', { name: '文本模型目标' }).textContent).toContain(
-      `合成文本目标 · ${destination.model}`,
-    )
-  })
-
-  it('does not request extraction before explicit charge consent and freezes the owned artifact digest', async () => {
+  it('imports only the structured recommendations with the fixed version digest', async () => {
     page()
-    await chooseDestination()
-    expect(api.startExtraction).not.toHaveBeenCalled()
-    expect((screen.getByRole('button', {
-      name: '确认并提取任务与日程建议',
-    }) as HTMLButtonElement).disabled).toBe(true)
+    await userEvent.click(await screen.findByRole('button', { name: '导入此版本的结构化建议' }))
 
-    await userEvent.click(screen.getByRole('checkbox', {
-      name: /确认将固定版本完整正文发送到所选文本模型/,
-    }))
-    await userEvent.click(screen.getByRole('button', { name: '确认并提取任务与日程建议' }))
-
-    await waitFor(() => expect(api.startExtraction).toHaveBeenCalledOnce())
-    expect(api.startExtraction).toHaveBeenCalledWith(expect.objectContaining({
+    await waitFor(() => expect(api.importDerivedRecommendations).toHaveBeenCalledOnce())
+    expect(api.importDerivedRecommendations).toHaveBeenCalledWith(expect.objectContaining({
       expectedUserId: userId,
       noteId,
       artifactId,
       versionId,
       expectedContentSha256: contentSha256,
-      acknowledgePossibleCharge: true,
-      consent: {
-        modelId,
-        modelRevision,
-        endpoint: destination.endpoint,
-        confirmed: true,
-      },
     }))
-    expect(api.startExtraction.mock.calls[0]?.[0].requestId).toMatch(/^[0-9a-f-]{36}$/)
+    expect(api.startExtraction).not.toHaveBeenCalled()
+    expect(api.importDerivedRecommendations.mock.calls[0]?.[0].requestId).toMatch(/^[0-9a-f-]{36}$/)
   })
 
-  it('reuses the persisted extraction UUID after a lost response', async () => {
-    api.startExtraction.mockRejectedValueOnce(new Error('response lost'))
+  it('reuses the persisted structured-import UUID after a lost response', async () => {
+    api.importDerivedRecommendations.mockRejectedValueOnce(new Error('response lost'))
     page()
-    await chooseAndConfirmCharge()
-    await userEvent.click(screen.getByRole('button', { name: '确认并提取任务与日程建议' }))
+    await userEvent.click(await screen.findByRole('button', { name: '导入此版本的结构化建议' }))
 
     expect(await screen.findByText(/已冻结请求标识/)).toBeTruthy()
-    const firstRequestId = api.startExtraction.mock.calls[0]?.[0].requestId
-    expect(localStorage.getItem(extractionIntentScope(userId, serverBinding, versionId))).toContain(firstRequestId)
+    const firstRequestId = api.importDerivedRecommendations.mock.calls[0]?.[0].requestId
+    expect(localStorage.getItem(recommendationImportIntentScope(
+      userId, serverBinding, versionId))).toContain(firstRequestId)
 
-    await userEvent.click(screen.getByRole('button', { name: '按原提取标识重试' }))
-    await waitFor(() => expect(api.startExtraction).toHaveBeenCalledTimes(2))
-    expect(api.startExtraction.mock.calls[1]?.[0].requestId).toBe(firstRequestId)
+    await userEvent.click(screen.getByRole('button', { name: '按原导入标识重试' }))
+    await waitFor(() => expect(api.importDerivedRecommendations).toHaveBeenCalledTimes(2))
+    expect(api.importDerivedRecommendations.mock.calls[1]?.[0].requestId).toBe(firstRequestId)
   })
 
   it('reuses the frozen confirm UUID after a lost response', async () => {
@@ -565,7 +530,11 @@ describe('NoteTaskSuggestionsPanel', () => {
   })
 
   it('explains when an extracted item has no source quote for cross-version identity', async () => {
-    api.list.mockResolvedValue({ total: 1, items: [suggestion] })
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      stableItemKey: null,
+      sourceReference: null,
+    }] })
     page()
 
     expect(await screen.findByText('未提供来源短句，无法自动跨版本关联')).toBeTruthy()
@@ -716,12 +685,13 @@ describe('NoteTaskSuggestionsPanel', () => {
     expect(screen.queryByText(/创建任务/)).toBeNull()
   })
 
-  it('offers summary suggestions through the existing consented extraction flow', async () => {
+  it('disables structured import when the fixed version has no saved recommendations', async () => {
+    derived.version.mockResolvedValue({ ...version, recommendations: null })
     page()
 
-    expect(await screen.findByRole('button', { name: '确认并提取任务与日程建议' })).toBeTruthy()
-    expect(await screen.findByText(/来源短句需通过服务端固定原始语料唯一精确匹配/)).toBeTruthy()
-    expect(derived.destinations).toHaveBeenCalledWith('NoteTodo', expect.any(AbortSignal))
+    const importButton = await screen.findByRole('button', { name: '导入此版本的结构化建议' })
+    expect((importButton as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByText(/当前版本没有保存结构化推荐/)).toBeTruthy()
     expect(api.startExtraction).not.toHaveBeenCalled()
   })
 
@@ -773,7 +743,8 @@ describe('NoteTaskSuggestionsPanel', () => {
     page()
 
     expect(await screen.findByText('来源短句：明天给客户发送报价单。')).toBeTruthy()
-    expect(screen.getByText('来源唯一匹配，已建立跨版本事项身份')).toBeTruthy()
+    expect(screen.getByText('行动引用：发送报价单')).toBeTruthy()
+    expect(screen.getByText('来源与行动引用唯一核验，可跨版本关联')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '核对可能重复' }))
     const dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
     expect(within(dialog).getByText('发送客户报价单')).toBeTruthy()
@@ -963,5 +934,49 @@ describe('NoteTaskSuggestionsPanel', () => {
       expectedRevision: suggestionRevision,
     })
     expect(await screen.findByText(/已重新添加任务/)).toBeTruthy()
+  })
+
+  it('lets a current draft explicitly recreate a deleted duplicate and sends its expected target id', async () => {
+    const deletedTargetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      due: '2026-11-05T01:00:00Z',
+      possibleDuplicates: [{
+        suggestionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        targetId: deletedTargetId,
+        kind: 'Task',
+        resolution: 'Created',
+        confirmedAt: '2026-11-01T10:03:00Z',
+        linkedObject: {
+          state: 'Deleted', title: '已删除的旧任务', description: null, priority: 5,
+          due: null, start: null, end: null, taskBookId: null, calendarId: null,
+          completedAt: null, timeZoneId: null, isAllDay: null, location: null,
+        },
+      }],
+    }] })
+    api.recreate.mockResolvedValue({
+      ...suggestion,
+      status: 'Confirmed',
+      taskId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      linkedObject: {
+        state: 'Active', title: suggestion.title, description: suggestion.description,
+        priority: suggestion.priority, due: suggestion.due, start: null, end: null,
+        taskBookId: null, calendarId: null, completedAt: null,
+      },
+    })
+    page()
+
+    await userEvent.click(await screen.findByRole('button', { name: '核对可能重复' }))
+    const dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
+    expect(within(dialog).getByText(/已删除。你可以保留历史/)).toBeTruthy()
+    await userEvent.click(within(dialog).getByRole('button', { name: '确认重新添加' }))
+
+    await waitFor(() => expect(api.recreate).toHaveBeenCalledOnce())
+    expect(api.recreate).toHaveBeenCalledWith(suggestionId, {
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      expectedRevision: suggestionRevision,
+      expectedPreviousTargetId: deletedTargetId,
+    })
+    expect(api.confirm).not.toHaveBeenCalled()
   })
 })

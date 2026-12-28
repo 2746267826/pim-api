@@ -1,13 +1,12 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ClipboardCheck, ListChecks, RefreshCw, ShieldCheck } from 'lucide-react'
+import { ClipboardCheck, ListChecks, RefreshCw, Search, ShieldCheck } from 'lucide-react'
 import { Link } from 'react-router'
 import { calendarsApi, taskBooksApi } from '@/features/calendar/api'
 import type { CalendarBook, TaskBook } from '@/features/calendar/types'
 import {
   Button,
   Card,
-  Checkbox,
   Dialog,
   DialogBody,
   DialogContent,
@@ -24,28 +23,27 @@ import {
   TwoStepButton,
 } from '@/components/ui'
 import type { Tone } from '@/components/ui'
-import { noteDerivedApi, type NoteDerivedDestination } from '../api'
+import { noteDerivedApi } from '../api'
 import { createAiRequestId } from '../../request-id'
 import { ApiError } from '@/api/client'
 import {
   noteTaskSuggestionsApi,
   type NoteTaskSuggestion,
   type NoteTaskSuggestionExtraction,
-  type StartNoteTaskSuggestionExtraction,
+  type ImportNoteDerivedRecommendations,
   type UpdateNoteTaskSuggestion,
 } from './api'
 import {
   clearConfirmIntent,
-  clearExtractionIntent,
+  clearRecommendationImportIntent,
   loadConfirmIntent,
   loadExtractionId,
-  loadExtractionIntent,
+  loadRecommendationImportIntent,
   resetConfirmIntent,
   saveConfirmIntent,
   saveExtractionId,
-  saveExtractionIntent,
   type ConfirmIntentState,
-  type ExtractionIntentState,
+  type RecommendationImportIntentState,
   type SuggestionResolutionAction,
 } from './intent-storage'
 import {
@@ -73,10 +71,10 @@ const statusName = (suggestion: NoteTaskSuggestion) => suggestion.status === 'Co
     (suggestion.kind === 'Event' ? '已加入日程' : '已加入任务')
   : statusNames[suggestion.status] ?? suggestion.status
 const extractionNames: Record<string, string> = {
-  Queued: '排队中',
-  Running: '提取中',
-  Succeeded: '提取完成',
-  Failed: '提取失败',
+  Queued: '导入排队中',
+  Running: '正在导入',
+  Succeeded: '导入完成',
+  Failed: '导入失败',
 }
 const priorityOptions = [
   { value: '1', label: '低' },
@@ -97,10 +95,8 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : '
 const failureText = (error: unknown, showTechnicalDetails: boolean, fallback: string) =>
   showTechnicalDetails && error instanceof Error && error.message.trim() ? error.message : fallback
 const extractionLabel = (status: string, showTechnicalDetails: boolean) =>
-  extractionNames[status] ?? (showTechnicalDetails ? status : '提取状态待核对')
+  extractionNames[status] ?? (showTechnicalDetails ? status : '导入状态待核对')
 const suggestionStatusLabel = (suggestion: NoteTaskSuggestion) => statusName(suggestion)
-const destinationKey = (value: NoteDerivedDestination) =>
-  `${value.modelId}/${value.modelRevision}/${value.endpoint}`
 const suggestionFields = (suggestion: NoteTaskSuggestion) => {
   const timeZoneId = suggestion.timeZoneId?.trim() ?? ''
   return {
@@ -117,8 +113,7 @@ const suggestionFields = (suggestion: NoteTaskSuggestion) => {
 }
 
 /**
- * Owner-scoped note task suggestion lifecycle. It only reads the shared note
- * destination catalogue and never queries admin model settings or credentials.
+ * Owner-scoped lifecycle for recommendations already saved on a derived note version.
  */
 export function NoteTaskSuggestionsPanel({
   userId,
@@ -140,9 +135,7 @@ export function NoteTaskSuggestionsPanel({
   onTaskCreated?: (suggestion: NoteTaskSuggestion) => void
 }) {
   const qc = useQueryClient()
-  const [destinationId, setDestinationId] = useState('')
-  const [chargeConfirmed, setChargeConfirmed] = useState(false)
-  const [intentState, setIntentState] = useState<ExtractionIntentState>({ kind: 'none' })
+  const [intentState, setIntentState] = useState<RecommendationImportIntentState>({ kind: 'none' })
   const [extractionId, setExtractionId] = useState(() => loadExtractionId(userId, serverBinding, versionId))
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
@@ -151,11 +144,6 @@ export function NoteTaskSuggestionsPanel({
   const version = useQuery({
     queryKey: ['note-derived', userId, serverBinding, 'task-suggestion-source', artifactId, versionId],
     queryFn: ({ signal }) => noteDerivedApi.version(artifactId, versionId, signal),
-  })
-  const destinations = useQuery({
-    queryKey: ['note-derived', userId, serverBinding, 'destinations', 'NoteTodo'],
-    queryFn: ({ signal }) => noteDerivedApi.destinations('NoteTodo', signal),
-    enabled: Boolean(version.data),
   })
   const calendars = useQuery({
     queryKey: ['note-task-suggestions', userId, serverBinding, 'event-calendars'],
@@ -179,10 +167,6 @@ export function NoteTaskSuggestionsPanel({
       query.state.data?.status === 'Queued' || query.state.data?.status === 'Running' ? 3_000 : false,
   })
 
-  const textDestinations = useMemo(() =>
-    (destinations.data?.items ?? []).filter((item) => item.capabilities.includes('Text')),
-  [destinations.data])
-  const selectedDestination = textDestinations.find((item) => destinationKey(item) === destinationId) ?? null
   const versionItems = suggestions.data?.items
     .filter((item) => item.versionId === versionId)
     .sort((left, right) => left.ordinal - right.ordinal) ?? []
@@ -197,8 +181,6 @@ export function NoteTaskSuggestionsPanel({
   const intentBlocked = intentState.kind === 'blocked' ? intentState.message : ''
 
   useEffect(() => {
-    setDestinationId('')
-    setChargeConfirmed(false)
     setIntentState({ kind: 'none' })
     setExtractionId(loadExtractionId(userId, serverBinding, versionId))
     setBusy('')
@@ -207,14 +189,8 @@ export function NoteTaskSuggestionsPanel({
   }, [userId, serverBinding, versionId])
 
   useEffect(() => {
-    if (destinationId || !destinations.data?.defaultModelId) return
-    const preferred = textDestinations.find((item) => item.modelId === destinations.data?.defaultModelId)
-    if (preferred) setDestinationId(destinationKey(preferred))
-  }, [destinationId, destinations.data?.defaultModelId, textDestinations])
-
-  useEffect(() => {
     if (!version.data) return
-    setIntentState(loadExtractionIntent(
+    setIntentState(loadRecommendationImportIntent(
       userId, serverBinding, noteId, artifactId, versionId, version.data.contentSha256))
   }, [artifactId, noteId, serverBinding, userId, version.data, versionId])
 
@@ -223,21 +199,20 @@ export function NoteTaskSuggestionsPanel({
     if (extractionStatus !== 'Succeeded') return
     const count = extraction.data?.suggestionCount ?? 0
     setNotice(count > 0
-      ? showTechnicalDetails
-        ? `已固定本次笔记版本并生成 ${count} 条建议。请逐条核对后再创建任务或日程。`
-        : `已生成 ${count} 条任务或日程建议。请逐条核对后再创建。`
-      : '提取完成；本次没有新增建议。相同固定版本已存在的待确认候选不会重复生成，请直接核对列表。')
+      ? `已从固定版本导入 ${count} 条建议。请逐条核对后再创建任务或日程。`
+      : '导入完成；本次没有新增建议。固定版本中已导入的推荐不会重复生成，请直接核对列表。')
     void qc.invalidateQueries({ queryKey: ['note-task-suggestions', userId, serverBinding, noteId] })
   }, [extraction.data?.suggestionCount, extractionStatus, noteId, qc, serverBinding, showTechnicalDetails, userId])
 
   const sourceReady = Boolean(version.data)
-  const canExtract = Boolean(
-    sourceReady && selectedDestination && chargeConfirmed && !busy &&
+  const hasStructuredRecommendations = version.data?.recommendations != null
+  const canImport = Boolean(
+    sourceReady && hasStructuredRecommendations && !busy &&
     !activeExtraction && !intentBlocked,
   )
 
-  function freezeExtraction(): StartNoteTaskSuggestionExtraction | null {
-    if (!version.data || !selectedDestination) return null
+  function freezeImport(): ImportNoteDerivedRecommendations | null {
+    if (!version.data || !hasStructuredRecommendations) return null
     return {
       requestId: createAiRequestId(),
       expectedUserId: userId,
@@ -245,76 +220,62 @@ export function NoteTaskSuggestionsPanel({
       artifactId,
       versionId,
       expectedContentSha256: version.data.contentSha256,
-      consent: {
-        modelId: selectedDestination.modelId,
-        modelRevision: selectedDestination.modelRevision,
-        endpoint: selectedDestination.endpoint,
-        confirmed: true,
-      },
-      acknowledgePossibleCharge: true,
     }
   }
 
-  async function submitExtraction(body: StartNoteTaskSuggestionExtraction) {
-    setBusy('extract')
+  async function submitImport(body: ImportNoteDerivedRecommendations) {
+    setBusy('import')
     setNotice('')
     setError('')
     try {
-      const created = await noteTaskSuggestionsApi.startExtraction(body)
+      const created = await noteTaskSuggestionsApi.importDerivedRecommendations(body)
       if (version.data) {
-        clearExtractionIntent(userId, serverBinding, noteId, artifactId, versionId,
+        clearRecommendationImportIntent(userId, serverBinding, noteId, artifactId, versionId,
           version.data.contentSha256, body.requestId)
       }
       saveExtractionId(userId, serverBinding, versionId, created.id)
       setIntentState({ kind: 'none' })
       setExtractionId(created.id)
-      setChargeConfirmed(false)
-      setNotice(showTechnicalDetails
-        ? '任务与日程提取已受理。固定正文快照和服务商目标已保存；页面会轮询真实状态，不会在本机自动改用另一模型。'
-        : '任务与日程提取已受理。本次正文和服务商目标已保存；页面会轮询真实状态，不会自动改用另一模型。')
+      setNotice('已受理当前固定派生版本中保存的结构化推荐；不会再次调用模型。页面会核对并导入这些建议。')
     } catch (failure) {
-      setError(`${failureText(failure, showTechnicalDetails, '提取提交未确认，请刷新核对')}。已冻结请求标识；请使用原提取请求核对，不会自动创建第二次付费请求。`)
+      setError(`${failureText(failure, showTechnicalDetails, '导入提交未确认，请刷新核对')}。已冻结请求标识；重试会沿用原导入请求。`)
     } finally {
       setBusy('')
     }
   }
 
-  async function beginExtraction() {
+  async function beginImport() {
     if (busy || activeExtraction || intentBlocked) return
-    const frozen = intent ?? freezeExtraction()
+    const frozen = intent ?? freezeImport()
     if (!frozen) return
     if (!intent) {
-      if (!chargeConfirmed) return
-      const storageError = saveExtractionIntent(userId, serverBinding, versionId, frozen)
+      const storageError = saveRecommendationImportIntent(userId, serverBinding, versionId, frozen)
       if (storageError) {
         setError(storageError)
         return
       }
       setIntentState({ kind: 'ready', value: frozen })
     }
-    await submitExtraction(frozen)
+    await submitImport(frozen)
   }
 
   async function refreshAll() {
     await Promise.all([
       suggestions.refetch(),
       extractionId ? extraction.refetch() : Promise.resolve(),
-      destinations.refetch(),
     ])
   }
 
-  return <Card className={`space-y-4 p-5 ${className ?? ''}`}>
+  return <Card className={['space-y-4 p-5', className].filter(Boolean).join(' ')}>
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div className="flex items-start gap-3">
         <span className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/10 text-primary">
           <ListChecks className="size-4" aria-hidden />
         </span>
         <div>
-          <h2 className="text-sm font-semibold text-text-1">从笔记提取任务与日程建议</h2>
+          <h2 className="text-sm font-semibold text-text-1">总结中的任务与日程建议</h2>
           <p className="mt-1 max-w-2xl text-xs leading-5 text-text-3">
-            {showTechnicalDetails
-              ? '只从当前固定版本的正文提取；来源、内容摘要、文本模型和地址会在发送前冻结。建议不会自动变成任务或日程。'
-              : '只从当前内容的正文提取；文本模型和发送地址会在发送前确认。建议不会自动变成任务或日程。'}
+            当前固定派生版本的结构化推荐会作为待确认候选显示。候选不会自动创建任务或日程。
           </p>
         </div>
       </div>
@@ -327,71 +288,62 @@ export function NoteTaskSuggestionsPanel({
     <div className="rounded-ctl border border-info-border bg-info-soft px-3 py-2.5 text-xs leading-5 text-text-2">
       <div className="flex items-start gap-2">
         <ShieldCheck className="mt-0.5 size-4 shrink-0 text-info" aria-hidden />
-        <p>提取会调用管理员已启用的共享文本目标，可能产生 Token 费用。确认创建时会复用现有任务系统，同时校验日历、任务本和账号归属。</p>
+        <p>直接导入当前固定派生版本已保存的结构化推荐，不会再次调用模型。确认候选后才会创建或关联任务与日程。</p>
       </div>
     </div>
 
-    {(version.isError || destinations.isError || suggestions.isError || calendars.isError || taskBooks.isError) &&
+    {(version.isError || suggestions.isError || calendars.isError || taskBooks.isError) &&
       <InlineAlert tone="crit" title="任务建议数据未完整加载">
-        {failureText(version.error ?? destinations.error ?? suggestions.error ?? calendars.error ?? taskBooks.error, showTechnicalDetails, '请刷新核对')}。已加载内容保持不变，不会自动新建请求。
+        {failureText(version.error ?? suggestions.error ?? calendars.error ?? taskBooks.error, showTechnicalDetails, '请刷新核对')}。已加载内容保持不变，不会自动创建对象。
       </InlineAlert>}
     {error && <InlineAlert tone="crit" title="建议操作未确认">{error}</InlineAlert>}
     {notice && <InlineAlert tone="ok" title="任务与日程建议">{notice}</InlineAlert>}
-    {intentBlocked && <InlineAlert tone="warn" title="提取入口已锁定">{intentBlocked}</InlineAlert>}
+    {intentBlocked && <InlineAlert tone="warn" title="导入入口已锁定">{intentBlocked}</InlineAlert>}
     <div className="rounded-ctl border border-info-border bg-info-soft px-3 py-2.5 text-xs leading-5 text-text-2">
-      <p>总结中的任务与日程建议由现有任务建议服务提取。来源短句需通过服务端固定原始语料唯一精确匹配后，才会跨次沿用同一事项身份。</p>
+      <p>每条建议显示其保存的来源短句。只有来源和行动引用都能在固定原始材料中唯一核验时，才会跨版本沿用同一事项身份。</p>
     </div>
 
-    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(260px,.7fr)]">
-      <div className="space-y-2">
-        <Label htmlFor="note-task-suggestion-destination">文本模型目标</Label>
-        {destinations.isPending || version.isPending
-          ? <Skeleton className="h-9" />
-          : !sourceReady
-            ? <InlineAlert tone="warn">
-                {showTechnicalDetails
-                  ? '当前材料版本没有可核对的派生正文摘要，暂时不能提取任务或日程建议。'
-                  : '当前内容暂时无法核对，不能提取任务或日程建议。'}
-              </InlineAlert>
-            : !textDestinations.length
-              ? <InlineAlert tone="warn">暂无可用的共享文本模型目标。普通账号不能读取或配置管理员凭据。</InlineAlert>
-              : <Select id="note-task-suggestion-destination" ariaLabel="文本模型目标"
-                  value={destinationId} onValueChange={setDestinationId}
-                  disabled={Boolean(intent) || Boolean(intentBlocked) || Boolean(activeExtraction)}
-                  placeholder="选择本次提取目标"
-                  options={textDestinations.map((item) => ({
-                    value: destinationKey(item),
-                    label: `${item.displayName}${showTechnicalDetails ? ` · ${item.model}` : ''}`,
-                  }))} className="w-full" />}
-      </div>
-      <div className="space-y-2">
-        <Label>发送范围</Label>
-        <div className="flex items-start gap-2 rounded-ctl border border-border p-3">
-          <Checkbox id="note-task-suggestion-charge" checked={chargeConfirmed}
-            disabled={!selectedDestination || Boolean(activeExtraction) ||
-              Boolean(intent) || Boolean(intentBlocked)}
-            onCheckedChange={setChargeConfirmed} />
-          <label htmlFor="note-task-suggestion-charge" className="text-xs leading-5 text-text-2">
-            {showTechnicalDetails
-              ? '确认将固定版本完整正文发送到所选文本模型，并确认整批可能产生现金费用。'
-              : '确认将当前完整正文发送到所选文本模型，并确认整批可能产生现金费用。'}
-          </label>
+    {version.data?.recommendations && version.data.recommendations.length > 0 && <section
+      aria-label="固定派生版本推荐来源" className="space-y-2 rounded-ctl border border-border px-3 py-2.5">
+      <h3 className="text-xs font-semibold text-text-1">固定版本的推荐与来源</h3>
+      <ol className="space-y-2">{version.data.recommendations.map((recommendation, index) => <li
+        key={`${index}/${recommendation.kind}/${recommendation.title}`}
+        className="rounded-ctl bg-surface px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge tone="neutral" size="xs">{recommendation.kind === 'Event' ? '日程' : '任务'}</StatusBadge>
+          <span className="text-xs font-medium text-text-1">{recommendation.title}</span>
         </div>
-        <Button className="w-full" variant="primary"
-          loading={busy === 'extract'}
-          disabled={intent
-            ? Boolean(activeExtraction) || Boolean(intentBlocked)
-            : !canExtract}
-          onClick={() => void beginExtraction()}>
-          <ClipboardCheck className="size-4" aria-hidden />
-          {intent ? '按原提取标识重试' : activeExtraction ? '提取处理中' : '确认并提取任务与日程建议'}
-        </Button>
+        {recommendation.sourceReference
+          ? <p className="mt-1 border-l-2 border-border pl-2 text-xs leading-5 text-text-3">
+              来源短句：{recommendation.sourceReference}
+            </p>
+          : <p className="mt-1 text-xs text-text-3">未提供来源短句，需人工核对。</p>}
+      </li>)}</ol>
+    </section>}
+
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-ctl border border-border p-3">
+      <div className="min-w-0 space-y-1 text-xs text-text-2">
+        {version.isPending
+          ? <Skeleton className="h-8 w-56" />
+          : !sourceReady
+            ? <span>当前派生版本暂时无法读取。</span>
+            : !hasStructuredRecommendations
+              ? <span>当前版本没有保存结构化推荐。请打开包含推荐事项的整理版本。</span>
+              : <span>本版本已保存 {version.data?.recommendations?.length ?? 0} 条结构化推荐。</span>}
       </div>
+      <Button variant="primary" loading={busy === 'import'}
+        disabled={intent
+          ? Boolean(activeExtraction) || Boolean(intentBlocked)
+          : !canImport}
+        onClick={() => void beginImport()}>
+        <ClipboardCheck className="size-4" aria-hidden />
+        {intent ? '按原导入标识重试' : activeExtraction ? '导入处理中' : '导入此版本的结构化建议'}
+      </Button>
     </div>
 
     {extraction.data && <ExtractionState extraction={extraction.data} showTechnicalDetails={showTechnicalDetails} />}
-    {extraction.isError && <InlineAlert tone="warn" title="提取状态读取失败">
-      {failureText(extraction.error, showTechnicalDetails, '提取状态暂时无法读取，请刷新核对')}。现有建议仍可读取；不会自动重新发送模型请求。
+    {extraction.isError && <InlineAlert tone="warn" title="导入状态读取失败">
+      {failureText(extraction.error, showTechnicalDetails, '导入状态暂时无法读取，请刷新核对')}。现有建议仍可读取；不会自动重复导入。
     </InlineAlert>}
 
     <div className="space-y-3 border-t border-border pt-4">
@@ -408,7 +360,7 @@ export function NoteTaskSuggestionsPanel({
       {suggestions.isPending
         ? <Skeleton className="h-24" />
         : !visibleItems.length && !dismissedItems.length
-          ? <EmptyState size="sm" title="还没有任务或日程建议" description="明确确认费用后提取；模型只会生成候选，不会直接写入任务或日程。" />
+          ? <EmptyState size="sm" title="还没有任务或日程建议" description="导入当前固定派生版本的结构化推荐后，核对候选并选择创建或关联。" />
           : <div className="space-y-3">
             {visibleItems.map((suggestion) => (
               <SuggestionRow
@@ -450,7 +402,7 @@ function ExtractionState({ extraction, showTechnicalDetails }: {
 }) {
   return <div className="flex flex-wrap items-center justify-between gap-2 rounded-ctl border border-border bg-surface px-3 py-2.5 text-xs text-text-2">
     <span>
-      <span className="font-medium">提取记录</span> · 已尝试 {extraction.attemptCount} 次
+      <span className="font-medium">导入记录</span> · 已核对 {extraction.attemptCount} 次
     </span>
     <span className="flex items-center gap-2">
       <StatusBadge tone={extractionTone(extraction.status)}>{extractionLabel(extraction.status, showTechnicalDetails)}</StatusBadge>
@@ -459,7 +411,7 @@ function ExtractionState({ extraction, showTechnicalDetails }: {
       <span className="w-full text-crit">
         {showTechnicalDetails
           ? extraction.errorMessage
-          : '提取未完整完成，请刷新核对；现有建议仍可读取，不会自动重发。'}
+          : '导入未完整完成，请刷新核对；现有建议仍可读取，不会自动重复导入。'}
       </span>
     )}
   </div>
@@ -551,6 +503,8 @@ function SuggestionRow({
     NonNullable<NoteTaskSuggestion['possibleDuplicates']>[number] | null
   >(null)
   const [recreateOpen, setRecreateOpen] = useState(false)
+  const [linkOpen, setLinkOpen] = useState(false)
+  const [linkQuery, setLinkQuery] = useState('')
   const [title, setTitle] = useState(suggestion.title)
   const [description, setDescription] = useState(suggestion.description ?? '')
   const [priority, setPriority] = useState(String(suggestion.priority))
@@ -571,6 +525,14 @@ function SuggestionRow({
   const confirmBlocked = confirmIntent.kind === 'blocked' ? confirmIntent.message : ''
   const confirmLocked = Boolean(frozenConfirm) || Boolean(confirmBlocked)
   const draft = suggestion.status === 'Draft'
+  const requiresExplicitChoice = !suggestion.stableItemKey ||
+    (suggestion.possibleDuplicates?.length ?? 0) > 0
+  const linkCandidates = useQuery({
+    queryKey: ['note-task-suggestion-link-candidates', userId, serverBinding, suggestion.id, linkQuery],
+    queryFn: ({ signal }) => noteTaskSuggestionsApi.linkCandidates(
+      suggestion.id, linkQuery.trim(), signal),
+    enabled: linkOpen && linkQuery.trim().length >= 2,
+  })
   const validTimeZone = isIanaTimeZone(timeZoneId)
   const completeEventRange = Boolean(start && end)
   const storedEventRange = Boolean(suggestion.start && suggestion.end)
@@ -596,6 +558,12 @@ function SuggestionRow({
       disabled: calendar.canEdit === false || Boolean(calendar.outlookCalendarBindingId),
     })),
   ]
+
+  function openLinkDialog() {
+    setLinkQuery(suggestion.title.slice(0, 100))
+    setLinkOpen(true)
+    setError('')
+  }
 
   function restoreServerFields() {
     const fields = suggestionFields(suggestion)
@@ -849,7 +817,10 @@ function SuggestionRow({
             targetId: resolutionIntent.targetId!,
           })
         : resolutionIntent.action === 'Recreate'
-          ? await noteTaskSuggestionsApi.recreate(suggestion.id, request)
+          ? await noteTaskSuggestionsApi.recreate(suggestion.id, {
+              ...request,
+              expectedPreviousTargetId: resolutionIntent.previousTargetId!,
+            })
           : await noteTaskSuggestionsApi.confirm(suggestion.id, {
               ...request,
               ...(resolutionIntent.action === 'CreateSeparate' ? { createSeparate: true } : {}),
@@ -858,6 +829,7 @@ function SuggestionRow({
       setConfirmIntent({ kind: 'none' })
       setDuplicateCandidate(null)
       setRecreateOpen(false)
+      setLinkOpen(false)
       const message = resolutionIntent.action === 'LinkExisting'
         ? `已关联现有${isTask ? '任务' : '日程'}；卡片现在读取该对象的当前内容。`
         : resolutionIntent.action === 'Recreate'
@@ -1003,11 +975,14 @@ function SuggestionRow({
               {suggestion.sourceReference && <p className="mt-2 border-l-2 border-border pl-2 text-xs leading-5 text-text-3">
                 来源短句：{suggestion.sourceReference}
               </p>}
+              {suggestion.actionReference && <p className="mt-1 border-l-2 border-border pl-2 text-xs leading-5 text-text-3">
+                行动引用：{suggestion.actionReference}
+              </p>}
               <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-text-4">
                 <span>{suggestion.stableItemKey
-                  ? '来源唯一匹配，已建立跨版本事项身份'
+                  ? '来源与行动引用唯一核验，可跨版本关联'
                   : suggestion.sourceReference
-                    ? '来源短句未唯一匹配，需人工核对'
+                    ? '来源或行动引用未唯一核验，需人工核对'
                     : '未提供来源短句，无法自动跨版本关联'}</span>
                 {showTechnicalDetails && suggestion.stableItemKey && <span>稳定事项键：{suggestion.stableItemKey}</span>}
                 {showTechnicalDetails && suggestion.resolution && <span>处理方式：{suggestion.resolution}</span>}
@@ -1032,12 +1007,14 @@ function SuggestionRow({
                 frozenConfirm.action, frozenConfirm.targetId, frozenConfirm.previousTargetId)}
               armLabel="按原请求再次确认">重试未确认的操作</TwoStepButton>
           : <>
-              <TwoStepButton size="sm" variant="primary"
-                disabled={Boolean(busy) || Boolean(confirmBlocked) || !eventReady}
-                onConfirm={() => resolveSuggestion('Create')}
-                armLabel={isTask ? '再次点击确认加入任务' : '再次点击确认加入日程'}>
-                {isTask ? '确认加入任务' : '确认加入日程'}
-              </TwoStepButton>
+              {!requiresExplicitChoice && <TwoStepButton size="sm" variant="primary"
+                  disabled={Boolean(busy) || Boolean(confirmBlocked) || !eventReady}
+                  onConfirm={() => resolveSuggestion('Create')}
+                  armLabel={isTask ? '再次点击确认加入任务' : '再次点击确认加入日程'}>
+                  {isTask ? '确认加入任务' : '确认加入日程'}
+                </TwoStepButton>}
+              <Button size="sm" variant="secondary" disabled={Boolean(busy) || Boolean(confirmBlocked)}
+                onClick={openLinkDialog}><Search className="size-4" aria-hidden />关联已有</Button>
               <TwoStepButton size="sm" variant="ghost"
                 disabled={Boolean(busy) || Boolean(confirmBlocked) || !eventReady}
                 onConfirm={() => resolveSuggestion('CreateSeparate')}
@@ -1081,6 +1058,74 @@ function SuggestionRow({
     {!editing && eventHint && <InlineAlert tone="warn" className="mt-3">{eventHint}</InlineAlert>}
     {confirmBlocked && <InlineAlert tone="warn" className="mt-3">{confirmBlocked}</InlineAlert>}
     {!editing && !duplicateCandidate && !recreateOpen && error && <InlineAlert tone="crit" className="mt-3">{error}</InlineAlert>}
+    <Dialog open={linkOpen} onOpenChange={(open) => {
+      if (!open && !busy) {
+        setLinkOpen(false)
+        setError('')
+      }
+    }}>
+      {linkOpen && <DialogContent className="max-w-[720px]">
+        <DialogHeader title={isTask ? '关联已有任务' : '关联已有日程'}
+          description="关联只记录事项来源，不会修改已有对象的内容。" />
+        <DialogBody className="space-y-3">
+          <div className="space-y-1">
+            <Label htmlFor={`suggestion-link-query-${suggestion.id}`}>搜索标题或说明</Label>
+            <Input id={`suggestion-link-query-${suggestion.id}`} value={linkQuery}
+              maxLength={100} onChange={(event) => setLinkQuery(event.target.value)} />
+          </div>
+          {linkQuery.trim().length < 2
+            ? <p className="text-xs text-text-3">请输入至少 2 个字进行搜索。</p>
+            : linkCandidates.isPending
+              ? <Skeleton className="h-20" />
+              : linkCandidates.isError
+                ? <InlineAlert tone="crit" title="现有对象未能读取">
+                    {failureText(linkCandidates.error, showTechnicalDetails, '请刷新后重新搜索。')}
+                  </InlineAlert>
+                : !linkCandidates.data?.items.length
+                  ? <EmptyState size="sm" title="没有匹配的现有对象" description="修改搜索词后重试，或返回明确选择另建。" />
+                  : <ul className="max-h-80 space-y-2 overflow-y-auto">
+                      {linkCandidates.data.items.map((candidate) => <li key={candidate.targetId}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-ctl border border-border bg-surface px-3 py-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium text-text-1">
+                              {candidate.linkedObject.title ?? '对象内容待核对'}
+                            </span>
+                            <StatusBadge tone={candidate.linkedObject.state === 'Deleted' ||
+                              candidate.linkedObject.state === 'Missing' ? 'warn' : 'neutral'} size="xs">
+                              {objectStateNames[candidate.linkedObject.state] ?? candidate.linkedObject.state}
+                            </StatusBadge>
+                          </div>
+                          {candidate.linkedObject.description && <p className="mt-1 whitespace-pre-wrap text-xs text-text-3">
+                            {candidate.linkedObject.description}
+                          </p>}
+                          {candidate.kind === 'Task' && candidate.linkedObject.due &&
+                            <p className="mt-1 text-xs text-text-3">
+                              截止：{toLocalInputValue(candidate.linkedObject.due).replace('T', ' ')}
+                            </p>}
+                          {candidate.kind === 'Event' &&
+                            <p className="mt-1 text-xs text-text-3">日程时间：{formatEventRange(
+                              candidate.linkedObject.start, candidate.linkedObject.end,
+                              candidate.linkedObject.timeZoneId)}</p>}
+                        </div>
+                        <Button size="sm" variant="secondary" disabled={Boolean(busy) || Boolean(confirmBlocked) ||
+                          candidate.linkedObject.state === 'Deleted' || candidate.linkedObject.state === 'Missing'}
+                          onClick={() => void resolveSuggestion('LinkExisting', candidate.targetId)}>
+                          关联此对象
+                        </Button>
+                      </li>)}
+                    </ul>}
+          {confirmBlocked && <InlineAlert tone="warn">{confirmBlocked}</InlineAlert>}
+          {error && <InlineAlert tone="crit" title="关联未确认">{error}</InlineAlert>}
+        </DialogBody>
+        <DialogFooter>
+          {confirmLocked && <Button size="sm" variant="ghost" disabled={Boolean(busy)}
+            loading={busy === 'reconcile'} onClick={() => void reconcileConfirm()}>核对服务器状态</Button>}
+          <Button size="sm" variant="ghost" disabled={Boolean(busy)}
+            onClick={() => { setLinkOpen(false); setError('') }}>取消</Button>
+        </DialogFooter>
+      </DialogContent>}
+    </Dialog>
     <Dialog open={Boolean(duplicateCandidate)} onOpenChange={(open) => {
       if (!open && !busy) {
         setDuplicateCandidate(null)
@@ -1104,6 +1149,9 @@ function SuggestionRow({
               {suggestion.sourceReference && <p className="mt-2 border-l-2 border-border pl-2 text-xs leading-5 text-text-3">
                 来源短句：{suggestion.sourceReference}
               </p>}
+              {suggestion.actionReference && <p className="mt-1 border-l-2 border-border pl-2 text-xs leading-5 text-text-3">
+                行动引用：{suggestion.actionReference}
+              </p>}
             </section>
             <section className="rounded-ctl border border-border p-3">
               <h3 className="text-xs font-semibold text-text-1">已加入的对象</h3>
@@ -1118,6 +1166,9 @@ function SuggestionRow({
           </div>
           {confirmBlocked && <InlineAlert tone="warn">{confirmBlocked}</InlineAlert>}
           {frozenConfirm && <InlineAlert tone="warn">上一操作已固定请求身份和目标。重试会沿用原操作，或先核对服务器状态。</InlineAlert>}
+          {duplicateCandidate.linkedObject.state === 'Deleted' && <InlineAlert tone="warn">
+            此关联对象已删除。你可以保留历史并明确重新添加一个替代对象。
+          </InlineAlert>}
           {error && <InlineAlert tone="crit" title="操作未确认">{error}</InlineAlert>}
         </DialogBody>
         <DialogFooter>
@@ -1133,6 +1184,11 @@ function SuggestionRow({
             <Button size="sm" variant="secondary" disabled={Boolean(busy) ||
               duplicateCandidate.linkedObject.state === 'Deleted' || duplicateCandidate.linkedObject.state === 'Missing'}
               onClick={() => void resolveSuggestion('LinkExisting', duplicateCandidate.targetId)}>关联已有</Button>
+            {duplicateCandidate.linkedObject.state === 'Deleted' && <Button size="sm" variant="primary"
+              disabled={Boolean(busy) || Boolean(confirmBlocked) || !eventReady}
+              onClick={() => void resolveSuggestion('Recreate', undefined, duplicateCandidate.targetId)}>
+              确认重新添加
+            </Button>}
             <Button size="sm" variant="primary" disabled={Boolean(busy) || !eventReady}
               onClick={() => void resolveSuggestion('CreateSeparate')}>明确另建一条</Button>
           </>}

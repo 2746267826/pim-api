@@ -1,8 +1,10 @@
+using System.Globalization;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notes;
@@ -54,34 +56,44 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 !string.Equals(source.ContentSha256, extraction.SourceContentSha256,
                     StringComparison.OrdinalIgnoreCase))
                 throw new DomainException(40901, "固定总结/概览来源已变化，请重新核对");
-            var result = await model.ExtractAsync(owner, extraction, ct);
-            logId = result.LogId;
-            if (result.Status == AiRequestStatus.Running)
-                return;
-            if (result.Status != AiRequestStatus.Succeeded || string.IsNullOrWhiteSpace(result.ResponseText))
-            {
-                await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
-                    "ai_" + result.Status.ToString().ToLowerInvariant(),
-                    result.ErrorMessage ?? "文本模型未返回可用的任务建议；不会自动重发",
-                    extraction.Revision, ct);
-                return;
-            }
             IReadOnlyList<NoteTaskSuggestionDraft> drafts;
-            try
+            if (extraction.SourceKind == NoteTaskSuggestionSourceKinds.DerivedRecommendations)
             {
-                drafts = NoteTaskSuggestionPrompt.Parse(result.ResponseText);
+                if (source.Recommendations is null)
+                    throw new DomainException(40901, "固定派生版本未保存结构化 recommendations");
+                drafts = source.Recommendations.Select((recommendation, index) =>
+                    FromDerivedRecommendation(recommendation, index)).ToArray();
             }
-            catch (InvalidDataException error)
+            else
             {
-                await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
-                    "model_output_invalid",
-                    error.Message, extraction.Revision, ct);
-                return;
+                var result = await model.ExtractAsync(owner, extraction, ct);
+                logId = result.LogId;
+                if (result.Status == AiRequestStatus.Running)
+                    return;
+                if (result.Status != AiRequestStatus.Succeeded || string.IsNullOrWhiteSpace(result.ResponseText))
+                {
+                    await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
+                        "ai_" + result.Status.ToString().ToLowerInvariant(),
+                        result.ErrorMessage ?? "文本模型未返回可用的任务建议；不会自动重发",
+                        extraction.Revision, ct);
+                    return;
+                }
+                try
+                {
+                    drafts = NoteTaskSuggestionPrompt.Parse(result.ResponseText);
+                }
+                catch (InvalidDataException error)
+                {
+                    await FailAsync(owner, extractionId, extraction.NoteId, result.LogId,
+                        "model_output_invalid",
+                        error.Message, extraction.Revision, ct);
+                    return;
+                }
             }
 
             await PersistSuccessAsync(
                 owner, extractionId, extraction.NoteId, extraction.Revision,
-                result.LogId, drafts, source.SourceReferenceCorpus, ct);
+                logId, drafts, source.SourceReferenceCorpus, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -180,7 +192,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         Guid extractionId,
         Guid noteId,
         Guid expectedRevision,
-        Guid logId,
+        Guid? logId,
         IReadOnlyList<NoteTaskSuggestionDraft> drafts,
         string sourceReferenceCorpus,
         CancellationToken ct)
@@ -222,6 +234,10 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                      x.Status == NoteTaskSuggestionStatuses.Confirmed ||
                      x.Status == NoteTaskSuggestionStatuses.Dismissed))
                 .ToListAsync(ct);
+            var existingRecommendationIndexes = existingItems
+                .Where(x => x.RecommendationIndex.HasValue)
+                .Select(x => x.RecommendationIndex!.Value)
+                .ToHashSet();
             var eventCalendarId = existingItems.Any(x => x.Kind == NoteTaskSuggestionKinds.Event) ||
                 drafts.Any(x => x.Kind == NoteTaskSuggestionKindDto.Event)
                     ? await calendar.GetOrCreateDefaultEventCalendarIdAsync(owner, ct)
@@ -234,10 +250,19 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 .ThenBy(x => x.Id)
                 .ToListAsync(ct);
             var knownItems = priorItems.Concat(existingItems).ToArray();
-            var activeTaskIds = await ActiveTaskIdsAsync(owner, knownItems, ct);
-            var activeEventIds = await ActiveEventIdsAsync(owner, knownItems, ct);
+            var activeTaskIds = await ExistingTaskIdsAsync(owner, knownItems, ct);
+            var activeEventIds = await ExistingEventIdsAsync(owner, knownItems, ct);
             var seenFingerprints = new HashSet<string>(StringComparer.Ordinal);
             var seenStableKeys = new HashSet<string>(StringComparer.Ordinal);
+            var stableKeyCounts = drafts
+                .Select(draft => HasUniqueActionIdentity(sourceReferenceCorpus, draft,
+                    out var sourceReference, out var actionReference)
+                    ? NoteTaskSuggestionService.StableItemKeyFor(
+                        extraction.NoteId, draft.Kind.ToString(), sourceReference, actionReference)
+                    : null)
+                .Where(key => key is not null)
+                .GroupBy(key => key!, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
             foreach (var item in existingItems)
             {
                 if (item.Status is NoteTaskSuggestionStatuses.Draft or
@@ -265,6 +290,9 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             var added = 0;
             foreach (var draft in drafts)
             {
+                if (draft.RecommendationIndex is { } recommendationIndex &&
+                    existingRecommendationIndexes.Contains(recommendationIndex))
+                    continue;
                 var entity = new NoteTaskSuggestionEntity
                 {
                     UserId = owner,
@@ -286,15 +314,21 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                     EndAt = draft.End,
                     TimeZoneId = draft.TimeZoneId,
                     SourceReference = draft.SourceReference,
+                    ActionReference = draft.ActionReference,
+                    RecommendationIndex = draft.RecommendationIndex,
                     Status = NoteTaskSuggestionStatuses.Draft,
                     CreatedAt = now,
                     UpdatedAt = now
                 };
-                if (draft.SourceReference is { Length: > 0 } reference &&
-                    NoteTaskSuggestionService.HasUniqueSourceReference(
-                        sourceReferenceCorpus, reference, out var uniqueReference) && uniqueReference)
-                    entity.StableItemKey = NoteTaskSuggestionService.StableItemKeyFor(
-                        entity.NoteId, entity.Kind, reference);
+                if (HasUniqueActionIdentity(sourceReferenceCorpus, draft,
+                        out var sourceReference, out var actionReference))
+                {
+                    entity.ActionReference = actionReference;
+                    var candidateKey = NoteTaskSuggestionService.StableItemKeyFor(
+                        entity.NoteId, entity.Kind, sourceReference, actionReference);
+                    if (stableKeyCounts[candidateKey] == 1)
+                        entity.StableItemKey = candidateKey;
+                }
 
                 NoteTaskSuggestionEntity? prior = null;
                 if (entity.StableItemKey is { } stableKey)
@@ -325,7 +359,8 @@ internal sealed class NoteTaskSuggestionExtractionJob(
 
                 var fingerprint = NoteTaskSuggestionService.ItemFingerprint(
                     entity, NoteTaskSuggestionService.FingerprintCalendarId(entity, eventCalendarId));
-                if (prior is null && !seenFingerprints.Add(fingerprint))
+                if (prior is null && entity.StableItemKey is null &&
+                    draft.RecommendationIndex is null && !seenFingerprints.Add(fingerprint))
                     continue;
                 db.Set<NoteTaskSuggestionEntity>().Add(entity);
                 if (entity.Status == NoteTaskSuggestionStatuses.Confirmed &&
@@ -348,7 +383,58 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         }, ct);
     }
 
-    private async Task<HashSet<Guid>> ActiveTaskIdsAsync(
+    private static NoteTaskSuggestionDraft FromDerivedRecommendation(
+        NoteDerivedTaskSuggestionDraft recommendation, int index)
+    {
+        if (!Enum.TryParse<NoteTaskSuggestionKindDto>(recommendation.Kind, out var kind) ||
+            !Enum.IsDefined(kind))
+            throw new InvalidDataException("固定派生版本包含不支持的 recommendation kind");
+
+        DateTimeOffset? due = null;
+        DateTimeOffset? start = null;
+        DateTimeOffset? end = null;
+        if (kind == NoteTaskSuggestionKindDto.Task && recommendation.Due is { } dueText)
+        {
+            if (!DateTimeOffset.TryParse(dueText, CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedDue))
+                throw new InvalidDataException("固定派生版本包含不可解析的任务截止时间");
+            due = parsedDue;
+        }
+        else if (kind == NoteTaskSuggestionKindDto.Event && recommendation.Start is { } startText &&
+            recommendation.End is { } endText)
+        {
+            if (!NoteTaskSuggestionTimeZone.TryConvertToUtc(startText, recommendation.TimeZoneId,
+                    out var parsedStart, out _) ||
+                !NoteTaskSuggestionTimeZone.TryConvertToUtc(endText, recommendation.TimeZoneId,
+                    out var parsedEnd, out _) || parsedEnd <= parsedStart)
+                throw new InvalidDataException("固定派生版本包含不可核对的日程时间或时区");
+            start = parsedStart;
+            end = parsedEnd;
+        }
+
+        return new(kind, recommendation.Title, recommendation.Description, recommendation.Priority,
+            due, start, end, recommendation.TimeZoneId, recommendation.SourceReference,
+            recommendation.ActionReference, index);
+    }
+
+    private static bool HasUniqueActionIdentity(
+        string sourceReferenceCorpus,
+        NoteTaskSuggestionDraft draft,
+        out string sourceReference,
+        out string actionReference)
+    {
+        sourceReference = draft.SourceReference ?? string.Empty;
+        actionReference = draft.ActionReference ?? string.Empty;
+        if (sourceReference.Length == 0 || actionReference.Length == 0 ||
+            !NoteTaskSuggestionService.HasUniqueSourceReference(
+                sourceReferenceCorpus, sourceReference, out var uniqueSource) || !uniqueSource ||
+            !NoteTaskSuggestionService.HasUniqueSourceReference(
+                sourceReference, actionReference, out var uniqueAction) || !uniqueAction)
+            return false;
+        return true;
+    }
+
+    private async Task<HashSet<Guid>> ExistingTaskIdsAsync(
         Guid owner,
         IReadOnlyList<NoteTaskSuggestionEntity> items,
         CancellationToken ct)
@@ -361,7 +447,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         if (ids.Length == 0)
             return [];
 
-        return (await db.Set<TaskEntity>().AsNoTracking()
+        return (await db.Set<TaskEntity>().IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.UserId == owner && ids.Contains(x.Id))
             .Select(x => x.Id)
             .ToListAsync(ct)).ToHashSet();
@@ -443,7 +529,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 TimeSpan.Zero)
             : null;
 
-    private async Task<HashSet<Guid>> ActiveEventIdsAsync(
+    private async Task<HashSet<Guid>> ExistingEventIdsAsync(
         Guid owner,
         IReadOnlyList<NoteTaskSuggestionEntity> items,
         CancellationToken ct)
@@ -456,7 +542,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         if (ids.Length == 0)
             return [];
 
-        return (await db.Set<EventEntity>().AsNoTracking()
+        return (await db.Set<EventEntity>().IgnoreQueryFilters().AsNoTracking()
             .Where(x => ids.Contains(x.Id) && x.Calendar.UserId == owner)
             .Select(x => x.Id)
             .ToListAsync(ct)).ToHashSet();

@@ -35,6 +35,12 @@ public static class NoteTaskSuggestionExtractionStatuses
     public static readonly string[] All = [Queued, Running, Succeeded, Failed];
 }
 
+public static class NoteTaskSuggestionSourceKinds
+{
+    public const string TextModel = "TextModel";
+    public const string DerivedRecommendations = "DerivedRecommendations";
+}
+
 [Table("note_task_suggestion_extractions")]
 public sealed class NoteTaskSuggestionExtractionEntity : IUserOwnedEntity
 {
@@ -50,10 +56,12 @@ public sealed class NoteTaskSuggestionExtractionEntity : IUserOwnedEntity
     [Column("source_manifest_sha256"), MaxLength(64)] public string SourceManifestSha256 { get; set; } = "";
     [Column("source_generation_task_id")] public Guid? SourceGenerationTaskId { get; set; }
     [Column("source_content_markdown")] public string SourceContentMarkdown { get; set; } = "";
-    [Column("model_profile_id")] public Guid ModelProfileId { get; set; }
-    [Column("model_revision")] public Guid ModelRevision { get; set; }
-    [Column("model_endpoint"), MaxLength(2048)] public string ModelEndpoint { get; set; } = "";
+    [Column("model_profile_id")] public Guid? ModelProfileId { get; set; }
+    [Column("model_revision")] public Guid? ModelRevision { get; set; }
+    [Column("model_endpoint"), MaxLength(2048)] public string? ModelEndpoint { get; set; }
     [Column("prompt_version"), MaxLength(64)] public string PromptVersion { get; set; } = "";
+    [Column("source_kind"), MaxLength(32)] public string SourceKind { get; set; } =
+        NoteTaskSuggestionSourceKinds.TextModel;
     [Column("status"), MaxLength(32)] public string Status { get; set; } = NoteTaskSuggestionExtractionStatuses.Queued;
     [Column("revision")] public Guid Revision { get; set; } = Guid.NewGuid();
     [Column("attempt_count")] public int AttemptCount { get; set; }
@@ -96,8 +104,11 @@ public sealed class NoteTaskSuggestionEntity : IUserOwnedEntity
     [Column("confirm_request_id")] public Guid? ConfirmRequestId { get; set; }
     [Column("task_id")] public Guid? TaskId { get; set; }
     [Column("event_id")] public Guid? EventId { get; set; }
+    [Column("recreation_source_target_id")] public Guid? RecreationSourceTargetId { get; set; }
     [Column("stable_item_key"), MaxLength(64)] public string? StableItemKey { get; set; }
     [Column("source_reference"), MaxLength(2_000)] public string? SourceReference { get; set; }
+    [Column("action_reference"), MaxLength(2_000)] public string? ActionReference { get; set; }
+    [Column("recommendation_index")] public int? RecommendationIndex { get; set; }
     [Column("item_fingerprint"), MaxLength(64)] public string? ItemFingerprint { get; set; }
     [Column("resolution"), MaxLength(32)] public string? Resolution { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
