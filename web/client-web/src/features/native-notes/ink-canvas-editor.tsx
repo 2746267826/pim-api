@@ -14,6 +14,7 @@ import {
   ERASER_RADIUS,
   GREEN_COLOR,
   INK_COLOR,
+  MAX_INK_RENDER_DIMENSION,
   MEDIUM_WIDTH,
   RED_COLOR,
   THICK_WIDTH,
@@ -559,10 +560,10 @@ export function InkCanvasEditor({
       stroke.points.map((point) => point.x + maximumStrokeRadius(stroke) + 12)))
     const maxY = Math.max(80, ...gesture.baseInk.strokes.flatMap((stroke) =>
       stroke.points.map((point) => point.y + maximumStrokeRadius(stroke) + 12)))
-    const width = Math.max(maxX, finiteResizeDimension(gesture.startWidth,
-      (clientX - gesture.startClientX) * gesture.scaleX))
-    const height = Math.max(maxY, finiteResizeDimension(gesture.startHeight,
-      (clientY - gesture.startClientY) * gesture.scaleY))
+    const width = Math.min(MAX_INK_RENDER_DIMENSION, Math.max(maxX, finiteResizeDimension(gesture.startWidth,
+      (clientX - gesture.startClientX) * gesture.scaleX)))
+    const height = Math.min(MAX_INK_RENDER_DIMENSION, Math.max(maxY, finiteResizeDimension(gesture.startHeight,
+      (clientY - gesture.startClientY) * gesture.scaleY)))
     commitInk({ ...gesture.baseInk, width, height })
     if (gesture.startViewBox.width === gesture.startWidth && gesture.startViewBox.height === gesture.startHeight &&
       gesture.startViewBox.x === 0 && gesture.startViewBox.y === 0) {

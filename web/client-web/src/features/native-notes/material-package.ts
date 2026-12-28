@@ -188,8 +188,8 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
         throw new Error('手写预览状态无效')
       }
       // Keep numeric lexemes: Kotlin Float serialization may emit 320.0 where JS emits 320.
-      const rawInk = findObjectPropertyRaw(rawBlocks[blockIndex]!, 'ink')
-      const inkVectorSha = await sha256Hex(textEncoder.encode(compactJson(rawInk)))
+      const rawInk = compactJson(findObjectPropertyRaw(rawBlocks[blockIndex]!, 'ink'))
+      const inkVectorSha = await sha256Hex(textEncoder.encode(rawInk))
       const path = `assets/${raw.id}-${inkVectorSha}.png`
       if (previewUnavailable) {
         blocks.push({

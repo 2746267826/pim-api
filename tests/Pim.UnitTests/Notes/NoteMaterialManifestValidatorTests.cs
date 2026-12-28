@@ -66,6 +66,26 @@ public sealed class NoteMaterialManifestValidatorTests
     }
 
     [Fact]
+    public void RejectsInkCanvasDimensionsBeyondTheBoundedSourceRange()
+    {
+        var request = BuildRequest(new
+        {
+            width = 1_048_577.0,
+            height = 240.0,
+            strokes = new[]
+            {
+                new { points = new[] { new { x = 1_048_576.0, y = 239.0 } } },
+            },
+        });
+
+        var error = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(request, Options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("手写卡片尺寸无效", error.Message);
+    }
+
+    [Fact]
     public void AcceptsValidInkWhenItsPreviewIsExplicitlyUnavailable()
     {
         var request = BuildRequest(new
@@ -223,6 +243,27 @@ public sealed class NoteMaterialManifestValidatorTests
         Assert.Contains(files, file => file.Kind == "PhotoOriginal" &&
             file.Path == $"originals/{original.OriginalAssetId:D}.jpg" &&
             file.Sha256 == original.OriginalSha256 && file.BlockId == original.BlockId.ToString("D"));
+    }
+
+    [Fact]
+    public void RejectsPhotoOriginalAboveThePerFileLimitWhenVersionCapacityAllowsIt()
+    {
+        var photo = new PhotoDescriptor(Guid.NewGuid(), Guid.NewGuid(), new string('a', 64),
+            OriginalAssetId: Guid.NewGuid(), OriginalMimeType: "image/jpeg", OriginalSha256: new string('b', 64),
+            OriginalSizeBytes: 32L * 1024 * 1024 + 1);
+        var request = BuildPhotoRequest(photo);
+        var options = new NoteMaterialUploadOptions
+        {
+            StorageRoot = Path.GetTempPath(),
+            MaxVersionBytes = 64L * 1024 * 1024,
+            MaxUserReservedBytes = 64L * 1024 * 1024,
+        };
+
+        var error = Assert.Throws<DomainException>(() =>
+            NoteMaterialManifestValidator.Validate(request, options));
+
+        Assert.Equal(40001, error.ErrorCode);
+        Assert.Equal("照片大小无效或超过 32 MB", error.Message);
     }
 
     [Theory]
@@ -684,11 +725,11 @@ public sealed class NoteMaterialManifestValidatorTests
             $"![照片](assets/{photo.AssetId:D}.png)"));
         var noteBytes = Encoding.UTF8.GetByteCount(noteJson);
         var markdownBytes = Encoding.UTF8.GetByteCount(markdown);
-        var photoFiles = new Dictionary<string, (string Kind, string Sha256, string? BlockId)>();
+        var photoFiles = new Dictionary<string, (string Kind, string Sha256, string? BlockId, long SizeBytes)>();
         foreach (var photo in photos)
         {
             AddPhotoFile(photoFiles, $"assets/{photo.AssetId:D}.png", "Photo",
-                photo.Sha256, photo.BlockId.ToString("D"));
+                photo.Sha256, photo.BlockId.ToString("D"), photo.PhotoSizeBytes);
             if (includeOriginalFiles && photo.OriginalAssetId is { } originalAssetId &&
                 photo.OriginalMimeType is { } originalMimeType && photo.OriginalSha256 is { } originalSha256)
             {
@@ -698,7 +739,7 @@ public sealed class NoteMaterialManifestValidatorTests
                     _ => "unknown",
                 };
                 AddPhotoFile(photoFiles, $"originals/{originalAssetId:D}.{extension}", "PhotoOriginal",
-                    originalSha256, photo.BlockId.ToString("D"));
+                    originalSha256, photo.BlockId.ToString("D"), photo.OriginalSizeBytes);
             }
         }
         var files = new List<object>
@@ -710,7 +751,7 @@ public sealed class NoteMaterialManifestValidatorTests
         };
         files.AddRange(photoFiles.Select(file => (object)new
         {
-            path = file.Key, kind = file.Value.Kind, sha256 = file.Value.Sha256, sizeBytes = 128,
+            path = file.Key, kind = file.Value.Kind, sha256 = file.Value.Sha256, sizeBytes = file.Value.SizeBytes,
             blockId = file.Value.BlockId,
         }));
         var manifestJson = JsonSerializer.Serialize(new
@@ -725,15 +766,15 @@ public sealed class NoteMaterialManifestValidatorTests
         return new(versionId, noteId, null, inputJson, manifestJson, true);
     }
 
-    private static void AddPhotoFile(Dictionary<string, (string Kind, string Sha256, string? BlockId)> files,
-        string path, string kind, string sha256, string blockId)
+    private static void AddPhotoFile(Dictionary<string, (string Kind, string Sha256, string? BlockId, long SizeBytes)> files,
+        string path, string kind, string sha256, string blockId, long sizeBytes)
     {
         if (!files.TryGetValue(path, out var previous))
         {
-            files.Add(path, (kind, sha256, blockId));
+            files.Add(path, (kind, sha256, blockId, sizeBytes));
             return;
         }
-        if (previous.Kind == kind && previous.Sha256 == sha256) files[path] = (kind, sha256, null);
+        if (previous.Kind == kind && previous.Sha256 == sha256) files[path] = (kind, sha256, null, sizeBytes);
     }
 
     private sealed record PhotoDescriptor(
@@ -743,5 +784,7 @@ public sealed class NoteMaterialManifestValidatorTests
         int? DisplayWidth = null,
         Guid? OriginalAssetId = null,
         string? OriginalMimeType = null,
-        string? OriginalSha256 = null);
+        string? OriginalSha256 = null,
+        long PhotoSizeBytes = 128,
+        long OriginalSizeBytes = 128);
 }

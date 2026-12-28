@@ -14,6 +14,8 @@ internal sealed record NoteUploadedMaterial(
 
 internal static partial class NoteMaterialManifestValidator
 {
+    private const double MaxInkSourceDimension = 1_048_576;
+
     internal static IReadOnlyList<NoteUploadedMaterial> Validate(
         BeginNoteMaterialUploadRequest request, NoteMaterialUploadOptions options)
     {
@@ -204,7 +206,8 @@ internal static partial class NoteMaterialManifestValidator
                         audioFormat == NoteAudioFormat.Wav
                             ? "录音 WAV 大小与样本数不一致"
                             : "录音 Opus 文件大小无效或超过 64 MiB");
-                if (source.Kind == "Photo") Require(size is > 0 and <= 32 * 1024 * 1024, "照片大小无效或超过 32 MB");
+                if (source.Kind is "Photo" or "PhotoOriginal")
+                    Require(size is > 0 and <= 32 * 1024 * 1024, "照片大小无效或超过 32 MB");
                 if (source.Kind == "InkPreview") Require(size is > 0 and <= 40 * 1024 * 1024, "手写预览图大小无效或超过 40 MB");
                 total = checked(total + size);
                 Require(total <= options.MaxVersionBytes, "本次材料超过服务器单版本容量上限");
@@ -297,7 +300,8 @@ internal static partial class NoteMaterialManifestValidator
         Require(ink.ValueKind == JsonValueKind.Object, "手写卡片结构无效");
         var width = RequiredNumber(ink, "width", "手写卡片尺寸无效");
         var height = RequiredNumber(ink, "height", "手写卡片尺寸无效");
-        Require(width >= 80 && height >= 80, "手写卡片尺寸无效");
+        Require(width is >= 80 and <= MaxInkSourceDimension &&
+            height is >= 80 and <= MaxInkSourceDimension, "手写卡片尺寸无效");
         var strokes = RequiredArray(ink, "strokes", "手写卡片笔画结构无效");
         Require(strokes.GetArrayLength() <= 10_000, "手写笔画数量超过上限");
         var strokeIds = OptionalArray(ink, "strokeIds", "手写笔迹身份结构无效");

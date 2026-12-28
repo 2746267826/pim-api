@@ -1746,7 +1746,7 @@ function LoadedEditor({
       link.download = `${safePackageName(title)}.zip`
       link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
-      setMessage('已导出 Android schema-v1 笔记包，包含正文、原图、可编辑笔迹与 PNG 预览；不含录音。')
+      setMessage('已导出 Android schema-v1 笔记包，包含正文、原图和可编辑笔迹；按材料状态保留 PNG 预览，不含录音。')
     } catch (failure) {
       if (isUploadSessionActive(session)) setError(`${errorText(failure)}。未导出不完整笔记包。`)
     } finally {
@@ -2017,7 +2017,7 @@ function LoadedEditor({
           onContentStateChange={setHasEditorContent}
           onInkEditorChange={setContinuousInkOpen}
           onInkPendingChange={setInkPending}
-          onRetryInk={retryInkMaterial}
+          onRetryInk={baseVersionId ? retryInkMaterial : undefined}
           recordings={preservedRecordings}
           recordingFiles={preservedFiles}
           loadRecordingFile={loadRecordingFile}

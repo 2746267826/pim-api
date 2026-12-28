@@ -284,6 +284,36 @@ describe('Android schema-v1 note package', () => {
     await expect(exportAndroidNotePackage(rebuilt)).resolves.toBeInstanceOf(Uint8Array)
   })
 
+  it('keeps the ink hash aligned when Android formats the raw ink JSON', async () => {
+    const inkJson = `{
+      \"width\": 320.0,
+      \"height\": 240.0,
+      \"strokes\": []
+    }`
+    const noteJson = '{"schemaVersion":1,"id":"' + noteId + '","revision":0,"title":"D04","createdAtMillis":1,"blocks":[{"id":"' + inkId + '","kind":"ink","ink":' + inkJson + ',"previewUnavailable":true}]}'
+    const archive = zipSync({
+      'note.json': new TextEncoder().encode(noteJson),
+      'document.md': new TextEncoder().encode('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）'),
+    }, { level: 0, mtime: new Date('1980-01-01T00:00:00Z') })
+    const imported = await importAndroidNotePackage(archive)
+    const block = imported.blocks[0]
+
+    expect(block?.kind).toBe('ink')
+    expect(block?.kind === 'ink' && block.rawInkJson).toBe('{\"width\":320.0,\"height\":240.0,\"strokes\":[]}')
+    const rebuilt = await buildMaterialBundle({
+      versionId: '99999999-9999-4999-8999-999999999999',
+      noteId,
+      baseVersionId: null,
+      revision: 2,
+      title: imported.title,
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: imported.blocks,
+    })
+
+    await expect(exportAndroidNotePackage(rebuilt)).resolves.toBeInstanceOf(Uint8Array)
+  })
+
   it('round-trips an exported package through unzip, note.json decode, rezip, and import', async () => {
     const { archive } = await mixedArchive()
     const unzipped = unzipSync(archive)

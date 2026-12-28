@@ -51,17 +51,13 @@ describe('D04 ink document', () => {
     expect(parsed.strokes[0]?.points[0]).toMatchObject({ x: 4095, y: 8191 })
   })
 
-  it('keeps raw extreme dimensions while limiting only the interactive render space', () => {
-    const parsed = parseInkDocument({
+  it('rejects dimensions beyond the bounded source range while keeping render clamping defensive', () => {
+    expect(() => parseInkDocument({
       width: Number.MAX_VALUE,
       height: Number.MAX_VALUE,
       strokes: [{ points: [{ x: Number.MAX_VALUE, y: Number.MAX_VALUE }] }],
-    })
-
-    expect(parsed.width).toBe(Number.MAX_VALUE)
-    expect(parsed.height).toBe(Number.MAX_VALUE)
-    expect(safeInkRenderDimension(parsed.width)).toBe(MAX_INK_RENDER_DIMENSION)
-    expect(safeInkRenderDimension(parsed.height)).toBe(MAX_INK_RENDER_DIMENSION)
+    })).toThrow('画布尺寸超出 schema-v1 范围')
+    expect(safeInkRenderDimension(Number.MAX_VALUE)).toBe(MAX_INK_RENDER_DIMENSION)
   })
 
   it('rejects canvas dimensions below the schema-v1 minimum', () => {
