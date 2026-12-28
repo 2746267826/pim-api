@@ -2,7 +2,6 @@ import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { noteDerivedApi } from '@/features/ai/note-derived/api'
 import { bindNativeNotesApi } from '@/features/native-notes/api'
 import { parseMaterialVersion, sha256Hex, type NoteMaterialUpload, type ParsedNoteMaterial } from '@/features/native-notes/material-model'
-import { getHostSession } from '@/lib/host-session'
 import { getNativeNoteDetail, type NativeNoteDetail, type UnifiedRecycleBinItem } from './api'
 
 export type RecycledArtifact = NativeNoteDetail['derivedArtifacts'][number]
@@ -25,10 +24,8 @@ export function displayedResult(artifact: RecycledArtifact, currentVersionId?: s
 }
 
 export function bindRecycledNoteReader(item: UnifiedRecycleBinItem, session: BrowserRequestSession | null) {
-  const handshake = session ? null : getHostSession()?.handshake
   function assertActive() {
-    const active = session ? session.isCurrent() : handshake?.authenticated && getHostSession()?.handshake === handshake
-    if (!active) throw new DOMException('登录会话已切换', 'AbortError')
+    if (!session?.isCurrent()) throw new DOMException('登录会话已切换', 'AbortError')
   }
   const api = bindNativeNotesApi({ assertActive, getBrowserSession: () => session })
 

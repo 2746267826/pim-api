@@ -9,8 +9,8 @@ import { FirstAdminGate } from '@/features/auth/first-admin-gate'
 
 /*
  * 路由级代码分包：feature 页面全部 React.lazy（ECharts/FullCalendar/TipTap/Leaflet
- * 等大依赖跟随各自页面 chunk，不再进首屏）。壳（AppShell）、守卫、404/占位、
- * Android 内嵌页保持同步（壳常驻无意义分包；内嵌页是 WebView 启动路径，避免闪变）。
+ * 等大依赖跟随各自页面 chunk，不再进首屏）。AppShell、守卫、404/占位与
+ * Android 内嵌页保持同步。
  */
 
 import { lazyPage } from './lazy-page'
@@ -32,18 +32,9 @@ import { recycleBinRoutes } from '@/features/recycle-bin/routes'
 
 const LoginPage = lazyPage(() => import('@/features/auth/pages/login-page'), 'LoginPage')
 const FirstAdminPage = lazyPage(() => import('@/features/auth/pages/first-admin-page'), 'FirstAdminPage')
-const SetupPage = lazyPage(() => import('@/features/server/pages/setup-page'), 'SetupPage')
 
 /** 路由表（对应规格 01 §4 全量路由；P0 先通骨架与设置域，其余为占位页） */
 export const router = createBrowserRouter([
-  {
-    path: '/setup',
-    element: (
-      <Suspense fallback={<div className="grid min-h-dvh place-items-center"><Spinner className="size-6" /></div>}>
-        <SetupPage />
-      </Suspense>
-    ),
-  },
   {
     element: <RequireSetup />,
     children: [

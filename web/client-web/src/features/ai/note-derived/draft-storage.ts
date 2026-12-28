@@ -133,7 +133,7 @@ function currentDocumentOrigin(): string {
   return (globalThis as { location?: { origin?: string } }).location?.origin ?? 'http://localhost'
 }
 
-/** Canonical server identity follows the same configured base / host-origin rules as API calls. */
+/** Canonical server identity follows the same configured base and document-origin rules as API calls. */
 export function canonicalServerBinding(documentOrigin = currentDocumentOrigin()): string {
   try {
     const resolved = new URL(apiUrl('/'), documentOrigin)

@@ -22,8 +22,8 @@ React 19 + TypeScript(strict) + Vite · react-router · TanStack Query v5（唯�
 ## 3. API 地址配置（v0.3 新增）
 
 - 存储：`pim.apiBase`（协议://主机:端口，**不含** /api/v1；空 = 同源）；历史 5 条在 `pim.apiBaseHistory`。
-- 壳（Capacitor/Tauri）内未配置 → `needsServerSetup()` 为真，全路由重定向 `/setup`。
-- 入口：/setup（首启）、/settings/server、侧边栏底部服务器指示、登录页"更换服务器"。
+- 空 API 地址使用浏览器当前部署源，远程地址必须通过 HTTPS 校验。
+- 入口：/settings/server、侧边栏底部服务器指示、登录页更换服务器。
 - 保存后必须：`clearTokens()` + `queryClient.clear()` + 回登录页（令牌按服务器绑定）。
 
 ## 4. TanStack Query 约定
@@ -72,7 +72,7 @@ src/app        路由、守卫、外壳、providers、nav
 src/components/ui    设计系统原语（通用，无业务语义）
 src/components/viz   ECharts 封装与自研图（甘特条/键盘矩阵等）
 src/features/<域>    pages / components / hooks / queries（业务内聚）
-src/embed/android    无壳内嵌页 + 桥客户端
+src/embed/android    Android 内嵌页 + pimAndroid 桥客户端
 ```
 
 - 文件名 kebab-case；组件 PascalCase；hooks `use-x`；域内查询文件固定 `queries.ts`。
@@ -94,9 +94,9 @@ src/embed/android    无壳内嵌页 + 桥客户端
   - [ ] 文件树逐文件夹 20 页硬上限提示
   - [ ] `/status/` 尾斜杠可达
   - [ ] accessToken 15min / refresh 7 天轮换 / 登录限流 429 + Retry-After
-  - [ ] 浏览器跨域需后端 CORS 白名单；壳内走原生通道
+  - [ ] 浏览器跨域需后端 CORS 白名单；Android 内嵌编辑器通过 pimAndroid bridge
 
 ## 11. 提交与阶段
 
 - Conventional Commits（feat/fix/docs/chore + 作用域，如 `feat(calendar): 拖选预填日程弹窗`）。
-- 六阶段：P0 骨架与标准 → P1 今日/日历/任务/确认 → P2 工作台/提醒/报告/习惯/快速记录/数据中心/审计 → P3 PC/浏览器/手机/位置/设备/状态 → P4 文件/设置域/知识库/内嵌+桥 → P5 双壳与打磨。
+- 六阶段：P0 骨架与标准 → P1 今日/日历/任务/确认 → P2 工作台/提醒/报告/习惯/快速记录/数据中心/审计 → P3 PC/浏览器/手机/位置/设备/状态 → P4 文件/设置域/知识库/Android 内嵌+桥 → P5 Web 与 Android 内嵌体验收口。

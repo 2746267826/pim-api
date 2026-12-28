@@ -6,7 +6,6 @@ import {
   getApiBaseIssue,
   getApiBaseHistory,
   getEditableApiBase,
-  needsServerSetup,
   normalizeApiBaseInput,
   setApiBase,
   validateApiBaseInput,
@@ -185,12 +184,5 @@ describe('validateApiBaseInput（Q04 传输门禁）', () => {
     setApiBase('')
     expect(getApiBaseIssue()).toBeNull()
     expect(apiUrl('/api/v1/status')).toBe('/api/v1/status')
-  })
-})
-
-describe('needsServerSetup（壳内未配置 → 首启向导）', () => {
-  it('非壳环境恒为 false', () => {
-    setApiBase('')
-    expect(needsServerSetup()).toBe(false)
   })
 })

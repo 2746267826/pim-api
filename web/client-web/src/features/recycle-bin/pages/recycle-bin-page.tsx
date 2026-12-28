@@ -88,13 +88,13 @@ function ResultDescription({ item, message }: { item: UnifiedRecycleBinItem; mes
 }
 
 export function RecycleBinPage() {
-  const { user, browserSession, hostChannel } = useAuth()
+  const { user, browserSession } = useAuth()
   if (!user) return null
-  const server = hostChannel === 'host' ? window.location.origin : getApiBase()
-  const scope = JSON.stringify([hostChannel, server, user.id, user.role])
+  const server = getApiBase()
+  const scope = JSON.stringify([server, user.id, user.role])
   return (
     <RecycleBinWorkspace key={scope} scope={scope} session={browserSession}
-      ready={hostChannel === 'host' || !!browserSession?.isCurrent()} />
+      ready={!!browserSession?.isCurrent()} />
   )
 }
 
