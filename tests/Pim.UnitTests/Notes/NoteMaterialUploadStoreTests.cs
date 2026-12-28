@@ -1594,6 +1594,44 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmingCompatibleCandidatePreservesLegacyRecordingsWithoutAudioBlock()
+    {
+        var baseVersion = Fixture.Create();
+        var recordingId = RecordingId(baseVersion);
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        Assert.Contains(input.RootElement.GetProperty("recordings").EnumerateArray(), recording =>
+            recording.GetProperty("id").GetString() == recordingId.ToString("D"));
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var recordingFiles = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.TryGetProperty("recordingId", out var id) &&
+                id.GetString() == recordingId.ToString("D"))
+            .ToArray();
+        Assert.Equal(2, recordingFiles.Length);
+        Assert.Equal(2, merged.Upload.Files.Count(file =>
+            file.Kind is "RecordingManifest" or "AudioChunk"));
+    }
+
+    [Fact]
     public async Task ConfirmingCompatibleCandidateAddsNewAudioBlockRecordingManifestAndChunks()
     {
         var baseVersion = Fixture.Create(recordingSamples: Array.Empty<int>());

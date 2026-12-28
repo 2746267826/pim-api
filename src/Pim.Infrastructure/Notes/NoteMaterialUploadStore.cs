@@ -576,6 +576,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var kind = StringAt(blockObject, "kind");
             var blockId = StringAt(blockObject, "id");
             if (kind == "markdown") continue;
+            if (kind == "audio")
+            {
+                // Audio blocks are represented by their recording marker in document.md.
+                // Their RecordingManifest and AudioChunk files are copied below from the
+                // recording selection, so they must not be treated as image materials here.
+                _ = Guid.Parse(StringAt(blockObject, "recordingId"));
+                continue;
+            }
             string path;
             string? sha = null;
             if (kind == "photo")
