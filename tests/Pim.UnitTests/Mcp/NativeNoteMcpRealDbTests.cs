@@ -152,7 +152,9 @@ public sealed class NativeNoteMcpRealDbTests
         var fixture = await host.SeedNoteAsync(host.UserA);
         var noteId = fixture.Request.NoteId;
         const string listPath = "/api/v1/native-notes/mcp/notes";
-        var detailPath = $"{listPath}/{noteId:D}";
+        var detailPath = $"/api/v1/native-notes/mcp/tool/notes/{noteId:D}";
+        var versionsPath = $"{listPath}/{noteId:D}/versions";
+        var packagePath = $"{listPath}/{noteId:D}/package";
 
         // A real /mcp/verify JWT for an ordinary read tool must not inherit any native-note
         // route merely because the method is GET.
@@ -163,8 +165,8 @@ public sealed class NativeNoteMcpRealDbTests
                      {
                          listPath,
                          detailPath,
-                         detailPath + "/versions",
-                         detailPath + "/package",
+                         versionsPath,
+                         packagePath,
                          "/api/v1/native-notes/upload-limits",
                      })
             {
@@ -187,7 +189,7 @@ public sealed class NativeNoteMcpRealDbTests
 
         using var versionsClient = await host.VerifyReadTokenAsync("get_native_note_versions");
         Assert.Equal(HttpStatusCode.OK,
-            (await versionsClient.GetAsync(detailPath + "/versions")).StatusCode);
+            (await versionsClient.GetAsync(versionsPath)).StatusCode);
         // Unmapped native-note GETs stay denied even for a native-note read tool.
         using var unmapped = await versionsClient.GetAsync("/api/v1/native-notes/upload-limits");
         Assert.Equal(HttpStatusCode.Forbidden, unmapped.StatusCode);
@@ -196,12 +198,12 @@ public sealed class NativeNoteMcpRealDbTests
 
         using var operationClient = await host.VerifyReadTokenAsync("get_native_note_operation");
         using var missingOperation = await operationClient.GetAsync(
-            $"{detailPath}/operations/{Guid.NewGuid():D}");
+            $"{listPath}/{noteId:D}/operations/{Guid.NewGuid():D}");
         Assert.Equal(HttpStatusCode.NotFound, missingOperation.StatusCode);
         Assert.Equal(40401,
             (await missingOperation.Content.ReadFromJsonAsync<ApiResponse<string>>())!.Code);
         Assert.Equal(HttpStatusCode.Forbidden,
-            (await operationClient.GetAsync(detailPath + "/versions")).StatusCode);
+            (await operationClient.GetAsync(versionsPath)).StatusCode);
     }
 
     [SkippableFact]
@@ -286,11 +288,18 @@ public sealed class NativeNoteMcpRealDbTests
                 noteId,
                 requestId = requestId.ToString("D"),
                 packageBase64 = Convert.ToBase64String(package),
-                promote = true,
+                expectedCurrentVersionId = versionId.ToString("D"),
                 expectedRevision = Guid.NewGuid().ToString("D"),
             });
         Assert.True(mismatchedRevisionReplay.IsError);
         Assert.Equal(409, mismatchedRevisionReplay.Payload.GetProperty("code").GetInt32());
+
+        var currentVersions = await host.CallAsync(host.McpARead,
+            "get_native_note_versions", new { noteId });
+        Assert.False(currentVersions.IsError, currentVersions.Payload.GetRawText());
+        var currentVersionData = currentVersions.Payload.GetProperty("data");
+        var currentRevision = currentVersionData.GetProperty("revision").GetGuid();
+        var currentVersionId = currentVersionData.GetProperty("currentVersionId").GetGuid();
 
         var staleCurrent = await host.CallAsync(host.McpAWrite, "upload_note_bundle", new
         {
@@ -298,6 +307,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = Guid.NewGuid().ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
             expectedCurrentVersionId = Guid.NewGuid().ToString("D"),
+            expectedRevision = currentRevision.ToString("D"),
         });
         Assert.True(staleCurrent.IsError);
         Assert.Equal(409, staleCurrent.Payload.GetProperty("code").GetInt32());
@@ -306,6 +316,7 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             requestId = Guid.NewGuid().ToString("D"),
             packageBase64 = Convert.ToBase64String(package),
+            expectedCurrentVersionId = currentVersionId.ToString("D"),
             expectedRevision = Guid.NewGuid().ToString("D"),
         });
         Assert.True(staleRevision.IsError);
@@ -2289,6 +2300,7 @@ public sealed class NativeNoteMcpRealDbTests
             artifactId = artifact.ArtifactId.ToString("D"),
             versionId = derivedVersionId.ToString("D"),
             expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
+            expectedContentSha256 = firstContent.GetProperty("contentSha256").GetString(),
         };
         var staleContentHash = await host.CallAsync(host.McpAWrite,
             "adopt_note_result", new
@@ -2972,7 +2984,7 @@ public sealed class NativeNoteMcpRealDbTests
             CancellationToken.None);
         Assert.True(after.Steps[0].NoContentMarked);
         Assert.Equal("NoContent", after.Steps[0].Current.Status);
-        Assert.Single(after.Steps[1].Attempts);
+        Assert.Equal(task.Steps[1].Attempts.Count + 1, after.Steps[1].Attempts.Count);
         Assert.Equal("Queued", after.Steps[1].Current.Status);
     }
 
@@ -2980,7 +2992,7 @@ public sealed class NativeNoteMcpRealDbTests
     {
         modelId = Guid.NewGuid().ToString("D"),
         modelRevision = Guid.NewGuid().ToString("D"),
-        endpoint = "http://127.0.0.1/unused",
+        endpoint = "https://synthetic.invalid/v1",
         confirmed = true,
     };
 

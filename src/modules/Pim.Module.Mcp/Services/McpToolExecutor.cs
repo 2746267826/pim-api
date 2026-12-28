@@ -455,16 +455,45 @@ public sealed class McpToolExecutor
         var prioritized = new JsonObject();
         foreach (var (key, value) in sanitizedArgs)
         {
-            if (IsRedacted(value)) prioritized[key] = value?.DeepClone();
+            if (IsRedacted(value)) prioritized[key] = PrioritizeRedactedFields(value);
         }
         foreach (var (key, value) in sanitizedArgs)
         {
-            if (!IsRedacted(value)) prioritized[key] = value?.DeepClone();
+            if (!IsRedacted(value)) prioritized[key] = PrioritizeRedactedFields(value);
         }
         summary = JsonSerializer.Serialize(prioritized, SerializerOptions);
         return summary.Length <= ActivityParamsSummaryMaxChars
             ? summary
             : summary[..ActivityParamsSummaryMaxChars];
+    }
+
+    private static JsonNode? PrioritizeRedactedFields(JsonNode? value)
+    {
+        if (value is JsonObject jsonObject)
+        {
+            var prioritized = new JsonObject();
+            foreach (var (key, child) in jsonObject)
+            {
+                if (IsRedacted(child))
+                    prioritized[key] = PrioritizeRedactedFields(child);
+            }
+            foreach (var (key, child) in jsonObject)
+            {
+                if (!IsRedacted(child))
+                    prioritized[key] = PrioritizeRedactedFields(child);
+            }
+            return prioritized;
+        }
+
+        if (value is JsonArray jsonArray)
+        {
+            var prioritized = new JsonArray();
+            foreach (var item in jsonArray)
+                prioritized.Add(PrioritizeRedactedFields(item));
+            return prioritized;
+        }
+
+        return value?.DeepClone();
     }
 
     private static bool IsRedacted(JsonNode? value)
