@@ -506,10 +506,45 @@ public sealed class NotificationQueryService(
     public async Task<NotificationDto> RetryEventAsync(Guid id, CancellationToken ct)
     {
         var userId = UserId;
-        var eventEntity = await db.NotificationEvents
+        var now = clock.GetUtcNow();
+        NotificationEventEntity eventEntity;
+        if (db.Database.IsNpgsql())
+        {
+            var strategy = db.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
+            {
+                db.ChangeTracker.Clear();
+                await using var retryTransaction = await db.Database.BeginTransactionAsync(ct);
+                var lockedEvent = await db.NotificationEvents
+                    .FromSqlInterpolated($"""
+                        SELECT * FROM notification_events
+                        WHERE id = {id}
+                          AND user_id = {userId}
+                        FOR UPDATE
+                        """)
+                    .IgnoreQueryFilters()
+                    .SingleOrDefaultAsync(ct)
+                    ?? throw new DomainException(40401, "通知不存在");
+                ValidateEventRetry(lockedEvent, now);
+                ReopenEventFanout(lockedEvent, now);
+                await db.SaveChangesAsync(ct);
+                var result = Map(lockedEvent);
+                await retryTransaction.CommitAsync(ct);
+                return result;
+            });
+        }
+
+        eventEntity = await db.NotificationEvents
             .SingleOrDefaultAsync(x => x.Id == id && x.UserId == userId, ct)
             ?? throw new DomainException(40401, "通知不存在");
-        var now = clock.GetUtcNow();
+        ValidateEventRetry(eventEntity, now);
+        ReopenEventFanout(eventEntity, now);
+        await db.SaveChangesAsync(ct);
+        return Map(eventEntity);
+    }
+
+    private static void ValidateEventRetry(NotificationEventEntity eventEntity, DateTimeOffset now)
+    {
         if (eventEntity.CreatedAt < now.AddDays(-90) ||
             eventEntity.ExpiresAt is { } expiry && expiry <= now)
             throw new DomainException(40901, "通知超过 90 天留存期限，不能重新投递");
@@ -519,6 +554,10 @@ public sealed class NotificationQueryService(
             throw new DomainException(40901, "仅分发死信可以重试");
         if (eventEntity.ReadAt is not null || eventEntity.InvalidatedAt is not null)
             throw new DomainException(40901, "已读或失效通知不能重新投递");
+    }
+
+    private static void ReopenEventFanout(NotificationEventEntity eventEntity, DateTimeOffset now)
+    {
         eventEntity.FanoutStatus = "Pending";
         eventEntity.FanoutAttempts = 0;
         eventEntity.NextFanoutAt = now;
@@ -527,8 +566,6 @@ public sealed class NotificationQueryService(
         eventEntity.LastErrorMessage = null;
         eventEntity.FanoutCompletedAt = null;
         eventEntity.UpdatedAt = now;
-        await db.SaveChangesAsync(ct);
-        return Map(eventEntity);
     }
 
     private async Task<NotificationDeliveryDto> CommitAndLoadAsync(

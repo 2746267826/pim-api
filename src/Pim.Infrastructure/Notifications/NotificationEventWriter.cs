@@ -322,6 +322,9 @@ public sealed class NotificationEventWriter(
             .Where(x => x.ResolvedAt == null)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.ResolvedAt, now)
+                .SetProperty(x => x.FanoutStatus, "Completed")
+                .SetProperty(x => x.FanoutCompletedAt, now)
+                .SetProperty(x => x.LockedUntil, (DateTimeOffset?)null)
                 .SetProperty(x => x.UpdatedAt, now), ct);
 
         var resolvedEventIds = await matchingEvents

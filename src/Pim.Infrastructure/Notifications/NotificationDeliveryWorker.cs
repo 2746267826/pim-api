@@ -77,6 +77,18 @@ public sealed class NotificationDeliveryWorker(
                             .SetProperty(item => item.LastErrorMessage, (string?)null), ct);
                     continue;
                 }
+                if (notification.ResolvedAt is not null)
+                {
+                    await db.NotificationEvents
+                        .Where(item => item.Id == eventId)
+                        .ExecuteUpdateAsync(setters => setters
+                            .SetProperty(item => item.FanoutStatus, "Completed")
+                            .SetProperty(item => item.FanoutCompletedAt, now)
+                            .SetProperty(item => item.LockedUntil, (DateTimeOffset?)null)
+                            .SetProperty(item => item.LastErrorCode, (string?)null)
+                            .SetProperty(item => item.LastErrorMessage, (string?)null), ct);
+                    continue;
+                }
 
                 var subscriptions = new List<NotificationSubscriptionEntity>();
                 if (notification.PushEligible)
@@ -616,6 +628,7 @@ public sealed class NotificationDeliveryWorker(
                   AND e.user_id = {notification.UserId}
                   AND e.read_at IS NULL
                   AND e.invalidated_at IS NULL
+                  AND e.resolved_at IS NULL
                 FOR UPDATE
             ), active_subscription AS MATERIALIZED (
                 SELECT e.id AS event_id, s.id AS subscription_id, s.device_id
@@ -654,6 +667,7 @@ public sealed class NotificationDeliveryWorker(
                 SELECT id FROM notification_events
                 WHERE (fanout_status IN ('Pending', 'Retrying')
                        OR (fanout_status = 'Processing' AND locked_until < @now))
+                  AND resolved_at IS NULL
                   AND next_fanout_at <= @now
                 ORDER BY next_fanout_at
                 LIMIT @limit
@@ -678,7 +692,8 @@ public sealed class NotificationDeliveryWorker(
         // DateTimeOffset comparisons; keep the time window and ordering in memory.
         var candidates = await db.NotificationEvents
             .IgnoreQueryFilters()
-            .Where(e => e.FanoutStatus == "Pending" || e.FanoutStatus == "Retrying")
+            .Where(e => e.ResolvedAt == null &&
+                        (e.FanoutStatus == "Pending" || e.FanoutStatus == "Retrying"))
             .ToListAsync(ct);
         var items = candidates
             .Where(e => e.NextFanoutAt <= now)
