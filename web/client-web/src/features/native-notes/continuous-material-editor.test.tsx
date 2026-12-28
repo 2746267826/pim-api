@@ -399,6 +399,27 @@ describe('continuous native-note material editor', () => {
     expect(Array.from(photos[1]?.originalBytes ?? [])).toEqual(Array.from(originalBytes))
   })
 
+  it('does not open the photo menu after long-pressing a handwriting block', async () => {
+    render(<Harness initial={[blocks[3]!]} />)
+
+    const body = await screen.findByLabelText('笔记正文')
+    const inkNode = body.querySelector('[data-pim-material-id="' + inkId + '"]')
+    expect(inkNode).toBeTruthy()
+    vi.useFakeTimers()
+    try {
+      fireEvent.pointerDown(inkNode!, {
+        pointerId: 7,
+        pointerType: 'touch',
+        clientX: 20,
+        clientY: 20,
+      })
+      vi.advanceTimersByTime(600)
+      expect(screen.queryByRole('menu', { name: '照片操作' })).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('records clipboard failure and links a successful retry to the same material operation', async () => {
     localStorage.removeItem(clipboardDiagnosticHistoryKey)
     configureDiagnosticQueue({

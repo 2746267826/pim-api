@@ -586,6 +586,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
             else if (kind == "ink")
             {
+                if (IsPreviewUnavailable(blockObject)) continue;
                 var ink = blockObject["ink"] ?? throw new InvalidDataException("Invalid merged ink block");
                 path = $"assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png";
             }
@@ -802,8 +803,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             if (kind == "ink")
             {
                 var ink = item["ink"] ?? throw new InvalidDataException("Invalid merged ink block");
-                parts.Add($"![手写卡片](assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png)" +
-                    "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+                if (IsPreviewUnavailable(item))
+                    parts.Add("手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）");
+                else
+                    parts.Add($"![手写卡片](assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png)" +
+                        "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
                 continue;
             }
             throw new InvalidDataException("Invalid merged block kind");
@@ -950,6 +954,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     private static string? OptionalStringAt(JsonObject item, string name) =>
         item[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static bool IsPreviewUnavailable(JsonObject item)
+    {
+        if (!item.TryGetPropertyValue("previewUnavailable", out var value) || value is null)
+            return false;
+        if (value is JsonValue jsonValue && jsonValue.TryGetValue<bool>(out var unavailable))
+            return unavailable;
+        throw new InvalidDataException("Invalid ink preview state");
+    }
 
     private static long LongAt(JsonObject item, string name) =>
         item[name] is JsonValue value && value.TryGetValue<long>(out var number) ? number : 0;

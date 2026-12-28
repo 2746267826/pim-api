@@ -1472,6 +1472,45 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmingCompatibleCandidatePreservesUnavailableInkPreviewWithoutCreatingPreviewFile()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = MarkInkPreviewUnavailable(
+            RelabelPhotoBlockAndAppendMarkdown(NextVersion(baseVersion, 2, 2, "基础正文"), "候选新增内容"));
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var ink = input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Single(block => block.GetProperty("kind").GetString() == "ink");
+        Assert.True(ink.GetProperty("previewUnavailable").GetBoolean());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        Assert.DoesNotContain(manifest.RootElement.GetProperty("files").EnumerateArray(),
+            file => file.GetProperty("kind").GetString() == "InkPreview");
+        var markdownFile = merged.Upload.Files.Single(file => file.Kind == "Markdown");
+        using var markdownBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, markdownFile.Index, markdownBytes);
+        Assert.Contains("手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）",
+            Encoding.UTF8.GetString(markdownBytes.ToArray()));
+    }
+
+    [Fact]
     public async Task RecycledNoteRejectsConflictConfirmationWithoutChangingCandidateCurrentVersionOrFiles()
     {
         var baseVersion = Fixture.Create();
@@ -2958,6 +2997,46 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         files[markdownIndex]!["sha256"] = Hash(content[markdownIndex]);
         files[markdownIndex]!["sizeBytes"] = content[markdownIndex].LongLength;
         manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture MarkInkPreviewUnavailable(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var inkBlock = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "ink")!.AsObject();
+        inkBlock["previewUnavailable"] = true;
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var inkFileIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "InkPreview").index;
+        var oldInkPath = files[inkFileIndex]!["path"]!.GetValue<string>();
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        var markdownText = Encoding.UTF8.GetString(fixture.Content[markdownIndex])
+            .Replace("![手写卡片](" + oldInkPath + ")\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->",
+                "手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）", StringComparison.Ordinal);
+        var markdownBytes = Encoding.UTF8.GetBytes(markdownText);
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        files[markdownIndex]!["sha256"] = Hash(markdownBytes);
+        files[markdownIndex]!["sizeBytes"] = markdownBytes.LongLength;
+        files.RemoveAt(inkFileIndex);
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[markdownIndex] = markdownBytes;
+        content.RemoveAt(inkFileIndex);
         return fixture with
         {
             Request = fixture.Request with

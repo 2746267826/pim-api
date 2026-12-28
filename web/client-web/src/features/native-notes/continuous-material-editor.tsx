@@ -445,7 +445,9 @@ function MaterialNodeView({ node, extension, editor, selected }: NodeViewProps) 
       if (event.pointerType !== 'touch' || !editable || block.kind !== 'photo') return
       clearHoldTimer()
       holdStartRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY }
-      holdTimerRef.current = window.setTimeout(() => setMenuOpen(true), 550)
+      holdTimerRef.current = window.setTimeout(() => {
+        if (block.kind === 'photo') setMenuOpen(true)
+      }, 550)
     }}
     onPointerMove={(event: ReactPointerEvent<HTMLDivElement>) => {
       const start = holdStartRef.current
