@@ -13,7 +13,6 @@ import { RecycleBinPage } from './recycle-bin-page'
 
 const auth = {
   user: { id: 'owner', role: 'user' },
-  hostChannel: 'browser',
   browserSession: null as BrowserRequestSession | null,
 }
 vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => auth }))

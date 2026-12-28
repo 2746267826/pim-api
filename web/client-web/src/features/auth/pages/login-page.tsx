@@ -5,7 +5,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { ApiError, formatRetryAfter } from '@/api/client'
 import { useAuth } from '@/features/auth/auth-context'
-import { Button, EmptyState, Input, InlineAlert, Label } from '@/components/ui'
+import { Button, Input, InlineAlert, Label } from '@/components/ui'
 
 /*
  * WO-AUTH-REGISTER-20261014 REQ-11：登录页只提供登录。
@@ -21,7 +21,7 @@ const loginSchema = z.object({
 })
 
 export function LoginPage() {
-  const { user, login, hostChannel, retryBoot } = useAuth()
+  const { user, login } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const [formError, setFormError] = useState<string | null>(null)
@@ -34,29 +34,6 @@ export function LoginPage() {
   })
 
   if (user) return <Navigate to={from} replace />
-
-  /*
-   * host 通道（规格 §6.1）：直接打开 /login 也显示同一张非账密说明。
-   * 宿主里没有网页账密表单——登录由桌面客户端的登录窗口完成。
-   * 这段文案是既有措辞，按 AC-11.6 必须保持不变。
-   */
-  if (hostChannel === 'host') {
-    return (
-      <div className="grid min-h-dvh place-items-center bg-surface px-4">
-        <div className="w-full max-w-[380px]">
-          <EmptyState
-            title="请在桌面客户端登录"
-            description="嵌入页面不提供账号密码登录或注册。请使用桌面客户端的登录窗口登录，然后点重试。"
-            action={
-              <Button variant="primary" onClick={retryBoot}>
-                重试
-              </Button>
-            }
-          />
-        </div>
-      </div>
-    )
-  }
 
   function toErrorMessage(err: unknown): string {
     if (err instanceof ApiError) {

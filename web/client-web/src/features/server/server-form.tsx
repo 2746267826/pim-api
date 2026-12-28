@@ -3,7 +3,6 @@ import { useNavigate, useSearchParams } from 'react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { ApiError, clearTokens } from '@/api/client'
 import { Button, Chip, InlineAlert, Input, Label } from '@/components/ui'
-import { detectHostChannel } from '@/lib/host-channel'
 import {
   candidateUrl,
   getApiBaseIssue,
@@ -23,7 +22,7 @@ type TestResult =
  * 连接失败 → 可操作的提示。
  * fetch 抛 TypeError 且目标是跨域绝对地址时，最常见原因是服务器未返回
  * CORS 允许头（实测本测试服务器未返回）：浏览器直连被拦，但同源部署与
- * 原生壳（Capacitor/Tauri）不受限。
+ * 浏览器跨域请求需要服务端允许当前来源。
  */
 function failureMessage(err: unknown, url: string): string {
   if (err instanceof DOMException && err.name === 'AbortError') {
@@ -43,14 +42,14 @@ function failureMessage(err: unknown, url: string): string {
   }
   if (crossOrigin) {
     return `浏览器直连被拦截（${detail}）。该源不在服务器的 CORS 白名单里：`
-      + '同源部署请留空地址（走当前部署源）；App/桌面壳不受此限制；'
+      + '同源部署请留空地址（走当前部署源）；'
       + `浏览器跨域必须使用 HTTPS，且服务端需把本源（${window.location.origin}）加入 CORS 白名单。`
   }
   return `无法连接：${detail}`
 }
 
 /**
- * 服务器连接表单（/setup 与 /settings/server 共用）：
+ * 服务器连接表单（迁移页与 /settings/server 共用）：
  * 测试连接走匿名端点 GET /api/version；保存后清令牌与查询缓存并重新登录。
  */
 export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
@@ -105,17 +104,6 @@ export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
   }
 
   async function save() {
-    /*
-     * host 通道（规格 §6.1）：嵌入页的服务器地址由桌面宿主决定，页面里既不能保存，
-     * 也不能因为「切换地址」去 clearTokens（页面根本不该碰令牌 storage）。
-     */
-    if (detectHostChannel() === 'host') {
-      setResult({
-        ok: false,
-        message: '当前是桌面宿主嵌入页：服务器地址由桌面客户端决定，页面里不能修改。',
-      })
-      return
-    }
     const candidate = validateApiBaseInput(value)
     if (!candidate.ok) {
       setResult({ ok: false, message: candidate.message })
