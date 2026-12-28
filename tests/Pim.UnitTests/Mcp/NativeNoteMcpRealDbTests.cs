@@ -2560,6 +2560,31 @@ public sealed class NativeNoteMcpRealDbTests
     }
 
     [SkippableFact]
+    public async Task ProcessNoteAcceptsExplicitOrganizationModelForRecordedMaterial()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var model = await host.ConfigureTextModelAsync();
+        await host.AuthorizeProcessingAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA,
+            NoteMaterialUploadStoreTests.Fixture.Create(audioSamples: 160));
+
+        var started = await host.CallAsync(host.McpAWrite, "process_note", new
+        {
+            noteId = fixture.Request.NoteId,
+            versionId = fixture.Request.VersionId,
+            requestId = Guid.NewGuid(),
+            domains = new[] { "organization" },
+            organizationModelId = model,
+        });
+
+        Assert.False(started.IsError, started.Payload.GetRawText());
+        var task = await host.DerivedStore.TryReadInitialForVersionAsync(host.UserA,
+            fixture.Request.VersionId, CancellationToken.None);
+        Assert.NotNull(task);
+        Assert.Equal(model, task!.Request.Consent.ModelId);
+    }
+
+    [SkippableFact]
     public async Task AutomaticProcessingPreservesSingleDomainMcpSelection()
     {
         await using var host = await McpHost.CreateAsync();

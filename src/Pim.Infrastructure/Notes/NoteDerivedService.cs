@@ -193,7 +193,10 @@ public sealed class NoteDerivedService(
         var hasImages = version.Upload.Files.Any(x => x.Kind is "Photo" or "InkPreview");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
             profile.BaseUrl, confirmed);
-        await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);
+        var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
+        var allowAudioContext = hasRecordings && await AudioContextAllowedAsync(consent, ct);
+        await ValidateDestinationAsync(consent, hasImages, allowAudioContext, ct,
+            requireConfirmed: false);
         return consent;
     }
 
