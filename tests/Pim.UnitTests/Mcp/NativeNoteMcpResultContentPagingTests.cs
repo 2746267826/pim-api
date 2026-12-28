@@ -139,6 +139,35 @@ public sealed class NativeNoteMcpResultContentPagingTests
     }
 
     [Fact]
+    public void NativeNoteAggregateKeepsIndependentMaterialFileCursorsReachable()
+    {
+        var current = CreateMaterialVersion(32, 900);
+        var version = CreateMaterialVersion(64, 900);
+        var conflict = CreateMaterialVersion(16, 900);
+        var detail = new NativeNoteMcpToolDetailDto(
+            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), current.VersionId, true, 2,
+            DateTimeOffset.UnixEpoch, current, [version], [conflict], null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            VersionTotal: 2,
+            ConflictCandidateTotal: 1);
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+
+        Assert.True(fitted.Current!.FilesHaveMore);
+        Assert.True(fitted.Versions[0].FilesHaveMore);
+        Assert.True(fitted.ConflictCandidates[0].FilesHaveMore);
+        Assert.Equal(fitted.Current.FilesOffset + fitted.Current.Files.Count,
+            fitted.Current.NextFilesOffset);
+        Assert.Equal(fitted.Versions[0].FilesOffset + fitted.Versions[0].Files.Count,
+            fitted.Versions[0].NextFilesOffset);
+        Assert.Equal(fitted.ConflictCandidates[0].FilesOffset +
+            fitted.ConflictCandidates[0].Files.Count,
+            fitted.ConflictCandidates[0].NextFilesOffset);
+        Assert.NotEqual(fitted.Current.NextFilesOffset, fitted.Versions[0].NextFilesOffset);
+    }
+
+    [Fact]
     public void NativeNoteAggregateTagFallbackKeepsNoteScopedContinuation()
     {
         var detail = new NativeNoteMcpToolDetailDto(

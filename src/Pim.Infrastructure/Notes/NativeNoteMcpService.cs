@@ -454,7 +454,7 @@ public sealed partial class NativeNoteMcpService(
                     after.CurrentVersionId,
                     after.Revision,
                     conflict,
-                    after.ConflictCandidates.Select(MapMaterialVersion).ToArray(),
+                    after.ConflictCandidates.Select(candidate => MapMaterialVersion(candidate)).ToArray(),
                     packageBytes.LongLength,
                     packageSha);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpPackageUploadDto>(
@@ -516,7 +516,7 @@ public sealed partial class NativeNoteMcpService(
                     MapMaterialVersion(promoted),
                     after.CurrentVersionId,
                     after.Revision,
-                    after.ConflictCandidates.Select(MapMaterialVersion).ToArray());
+                    after.ConflictCandidates.Select(candidate => MapMaterialVersion(candidate)).ToArray());
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpVersionMutationDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,
@@ -1429,7 +1429,7 @@ public sealed partial class NativeNoteMcpService(
         if (fileOffset < 0 || fileLimit < 1)
             throw new DomainException(40001, "材料文件分页范围无效");
         var files = upload.Files.Skip(fileOffset).Take(fileLimit).ToArray();
-        var nextFilesOffset = fileOffset + files.Length < totalFiles
+        int? nextFilesOffset = fileOffset + files.Length < totalFiles
             ? fileOffset + files.Length : null;
         return new(
             upload.VersionId,

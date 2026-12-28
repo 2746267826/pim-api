@@ -319,6 +319,10 @@ public sealed class McpToolContractTests
         Assert.Contains("continuation", aggregate.Description, StringComparison.Ordinal);
         Assert.Contains("continuation", versions.Description, StringComparison.Ordinal);
         Assert.Contains("tagOffset/tagLimit", aggregate.Description, StringComparison.Ordinal);
+        Assert.Contains("smallest non-null nextFilesOffset", aggregate.Description,
+            StringComparison.Ordinal);
+        Assert.Contains("deduplicate by (versionId, fileIndex)", versions.Description,
+            StringComparison.Ordinal);
     }
 
     [Fact]

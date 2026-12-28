@@ -132,7 +132,7 @@ public sealed partial class NativeNoteMcpService
             var conflict = completed.Phase == "Conflict";
             return new NativeNoteMcpPackageUploadDto(MapMaterialVersion(completed),
                 snapshot.CurrentVersionId, snapshot.Revision, conflict,
-                snapshot.ConflictCandidates.Select(MapMaterialVersion).ToArray());
+                snapshot.ConflictCandidates.Select(candidate => MapMaterialVersion(candidate)).ToArray());
         }
         catch
         {

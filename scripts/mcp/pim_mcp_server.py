@@ -3582,9 +3582,14 @@ async def get_note(
 ) -> Any:
     """Read a bounded aggregate of one owner-scoped native note.
 
-    If the response reports a continuation, repeat this note-scoped tool with the
-    returned offset and limit. Tag continuation stays on get_note so it cannot
-    lose the note association.
+    Material file paging uses one shared materialFileOffset for Current, Versions
+    and ConflictCandidates. Keep versionOffset and conflictOffset fixed while
+    draining files, repeat from the smallest non-null nextFilesOffset among
+    versions with filesHaveMore, and merge by (versionId, fileIndex). Keep doing
+    so until every returned version reports filesHaveMore=false. If the response
+    reports another continuation, repeat this note-scoped tool with its returned
+    offset and limit. Tag continuation stays on get_note so it cannot lose the
+    note association.
     """
     params = _clean_params(
         includeResults=includeResults, versionLimit=versionLimit,
@@ -3618,7 +3623,13 @@ async def get_native_note_versions(
     materialFileOffset: int = 0,
     materialFileLimit: int = 50,
 ) -> Any:
-    """Read paged versions and conflict candidates with bounded file metadata."""
+    """Read paged versions and conflict candidates with bounded file metadata.
+
+    materialFileOffset is shared by all returned version groups. Keep offset and
+    conflictOffset fixed while draining files, use the smallest non-null
+    nextFilesOffset among groups with filesHaveMore, and deduplicate files by
+    (versionId, fileIndex).
+    """
     return await _call_api("GET", f"/api/v1/native-notes/mcp/notes/{noteId}/versions",
                            params=_clean_params(
                                offset=offset, limit=limit,

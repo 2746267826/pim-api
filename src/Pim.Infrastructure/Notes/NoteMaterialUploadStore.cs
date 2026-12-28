@@ -1783,13 +1783,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         NoteMaterialUploadDto? current = null;
         if (currentVersionId is { } currentVersion)
         {
-            var currentEntry = entries.First(item => item.Key == Key(currentVersion));
-            current = (await DescribeMcpVersionsAsync(userId, [currentEntry], ledger, ct))
+            var currentVersionEntry = entries.First(item => item.Key == Key(currentVersion));
+            current = (await DescribeMcpVersionsAsync(userId, [currentVersionEntry], ledger, ct))
                 .Single();
         }
-        var versionNextOffset = versionOffset + versions.Count < entries.Length
+        int? versionNextOffset = versionOffset + versions.Count < entries.Length
             ? versionOffset + versions.Count : null;
-        var conflictNextOffset = conflictOffset + conflicts.Count < allConflictEntries.Length
+        int? conflictNextOffset = conflictOffset + conflicts.Count < allConflictEntries.Length
             ? conflictOffset + conflicts.Count : null;
         return new NativeNoteMcpSnapshotDto(
             noteId,
