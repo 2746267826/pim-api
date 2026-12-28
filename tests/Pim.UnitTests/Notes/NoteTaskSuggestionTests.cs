@@ -550,10 +550,11 @@ public sealed class NoteTaskSuggestionTests
         await harness.Job.RunAsync(harness.Owner, extraction.Id, default);
         var items = (await harness.Service.ListAsync(noteId, null, default)).Items;
         Assert.Equal(3, items.Count);
-        var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), items[0].Revision);
+        var confirm = new ConfirmNoteTaskSuggestionRequest(
+            Guid.NewGuid(), items[0].Revision, CreateSeparate: true);
         var task = await harness.Service.ConfirmAsync(items[0].Id, confirm, default);
         var calendarEvent = await harness.Service.ConfirmAsync(items[1].Id,
-            new(Guid.NewGuid(), items[1].Revision), default);
+            new(Guid.NewGuid(), items[1].Revision, CreateSeparate: true), default);
         var draft = items[2];
         await using var other = harness.NewContext();
         var recycle = harness.NewRecycleService(other);
@@ -710,7 +711,8 @@ public sealed class NoteTaskSuggestionTests
         harness.Wire.Reply = """
             {"suggestions":[{"kind":"Event","title":"非默认最早日历日程","description":null,
              "priority":5,"due":null,"start":"2026-12-03T09:00:00Z",
-             "end":"2026-12-03T10:00:00Z","timeZoneId":"UTC"}]}
+             "end":"2026-12-03T10:00:00Z","timeZoneId":"UTC",
+             "sourceReference":"周五下午召开评审会","actionReference":"召开评审会"}]}
             """;
         var explicitExtraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
         await harness.Job.RunAsync(harness.Owner, explicitExtraction.Id, default);
@@ -803,7 +805,8 @@ public sealed class NoteTaskSuggestionTests
         harness.Wire.Reply = """
             {"suggestions":[{"kind":"Event","title":"竞态日程","description":"覆盖真实 PostgreSQL",
              "priority":9,"due":null,"start":"2026-12-05T09:00:00Z",
-             "end":"2026-12-05T10:00:00Z","timeZoneId":"UTC"}]}
+             "end":"2026-12-05T10:00:00Z","timeZoneId":"UTC",
+             "sourceReference":"周五下午召开评审会","actionReference":"召开评审会"}]}
             """;
         var replay = await harness.Service.StartExtractionAsync(harness.Request(), default);
         await using var jobDb = harness.NewContext();
@@ -2300,7 +2303,8 @@ public sealed class NoteTaskSuggestionTests
         await harness.Service.ConfirmAsync(
             defaultEvent.Id, new(Guid.NewGuid(), defaultEvent.Revision), default);
         var confirmed = await harness.Service.ConfirmAsync(
-            explicitEvent.Id, new(Guid.NewGuid(), explicitEvent.Revision), default);
+            explicitEvent.Id,
+            new(Guid.NewGuid(), explicitEvent.Revision, CreateSeparate: true), default);
 
         Assert.Equal(calendar.Id, confirmed.CalendarId);
         Assert.Equal(2, await harness.AdminDb.Set<EventEntity>().CountAsync());
@@ -2449,7 +2453,8 @@ public sealed class NoteTaskSuggestionTests
         var firstEvent = await harness.CreateSuggestionAsync(
             "同名事项", NoteTaskSuggestionKindDto.Event, null, firstStart, firstEnd);
         var secondEvent = await harness.CreateSuggestionAsync(
-            "同名事项", NoteTaskSuggestionKindDto.Event, null, secondStart, secondEnd);
+            "同名事项", NoteTaskSuggestionKindDto.Event, null, secondStart, secondEnd,
+            sourceReference: "周六下午参加复盘会", actionReference: "参加复盘会");
 
         await harness.Service.ConfirmAsync(task.Id, new(Guid.NewGuid(), task.Revision), default);
         await harness.Service.ConfirmAsync(
@@ -2487,7 +2492,8 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_link");
         var first = await harness.CreateSuggestionAsync("第一条");
-        var second = await harness.CreateSuggestionAsync("第二条");
+        var second = await harness.CreateSuggestionAsync("第二条",
+            sourceReference: "再完成实现", actionReference: "完成实现");
         var requestId = Guid.NewGuid();
 
         await harness.Service.ConfirmAsync(first.Id,
@@ -2508,7 +2514,8 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_link_race");
         var first = await harness.CreateSuggestionAsync("并发第一条");
-        var second = await harness.CreateSuggestionAsync("并发第二条");
+        var second = await harness.CreateSuggestionAsync("并发第二条",
+            sourceReference: "再完成实现", actionReference: "完成实现");
         var requestId = Guid.NewGuid();
         await using var secondDb = harness.NewContext();
         var secondService = harness.NewService(secondDb);
@@ -2958,7 +2965,7 @@ public sealed class NoteTaskSuggestionTests
                 NoteId = Guid.NewGuid(),
                 ArtifactId = Guid.NewGuid(),
                 ArtifactVersionId = Guid.NewGuid(),
-                ContentMarkdown = "# 固定笔记\n\n明天先补测试，再完成实现。",
+                ContentMarkdown = "# 固定笔记\n\n明天先补测试，再完成实现。周五下午召开评审会。周六下午参加复盘会。",
                 InputSha256 = NoteTaskSuggestionService.Hash("synthetic-input"),
                 ManifestSha256 = NoteTaskSuggestionService.Hash("synthetic-manifest"),
                 GenerationTaskId = Guid.NewGuid()
@@ -3045,8 +3052,20 @@ public sealed class NoteTaskSuggestionTests
             DateTimeOffset? end = null,
             string? timeZoneId = null,
             string? sourceReference = null,
-            string? actionReference = null)
+            string? actionReference = null,
+            bool useDefaultSourceIdentity = true)
         {
+            if (useDefaultSourceIdentity && sourceReference is null && actionReference is null)
+            {
+                (sourceReference, actionReference) = kind == NoteTaskSuggestionKindDto.Task
+                    ? ("明天先补测试", "先补测试")
+                    : ("周五下午召开评审会", "召开评审会");
+            }
+            else
+            {
+                actionReference ??= sourceReference;
+            }
+
             var extraction = await Service.StartExtractionAsync(Request(), default);
             var payload = new Dictionary<string, object?>
             {
@@ -3061,7 +3080,7 @@ public sealed class NoteTaskSuggestionTests
                 ["end"] = kind == NoteTaskSuggestionKindDto.Event ? end : null,
                 ["timeZoneId"] = kind == NoteTaskSuggestionKindDto.Event ? timeZoneId : null,
                 ["sourceReference"] = sourceReference,
-                ["actionReference"] = actionReference ?? sourceReference
+                ["actionReference"] = actionReference
             };
             Wire.Reply = JsonSerializer.Serialize(new
             {
@@ -3092,7 +3111,8 @@ public sealed class NoteTaskSuggestionTests
                 end,
                 timeZoneId,
                 sourceReference,
-                actionReference);
+                actionReference,
+                useDefaultSourceIdentity: false);
         }
 
         public async Task WaitForJobClaimAsync(Guid extractionId, CancellationToken ct)
@@ -3231,7 +3251,8 @@ public sealed class NoteTaskSuggestionTests
         public string InputSha256 { get; set; } = "";
         public string ManifestSha256 { get; set; } = "";
         public Guid? GenerationTaskId { get; set; }
-        public string SourceReferenceCorpus { get; set; } = "明天先补测试。";
+        public string SourceReferenceCorpus { get; set; } =
+            "明天先补测试，再完成实现。周五下午召开评审会。周六下午参加复盘会。";
         public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; }
         public int ReadCount { get; private set; }
         public Func<Task>? BeforeReturn { get; set; }

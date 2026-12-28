@@ -668,6 +668,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("calendar_planning_model_id");
 
+                    b.Property<int>("CallContentRetentionDays")
+                        .HasColumnType("integer")
+                        .HasColumnName("call_content_retention_days")
+                        .HasDefaultValue(30);
+
                     b.Property<bool>("Enabled")
                         .HasColumnType("boolean")
                         .HasColumnName("enabled");
@@ -4953,10 +4958,6 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
 
-                    b.Property<Guid?>("RecreationSourceTargetId")
-                        .HasColumnType("uuid")
-                        .HasColumnName("recreation_source_target_id");
-
                     b.Property<string>("Operation")
                         .IsRequired()
                         .HasMaxLength(16)
@@ -8391,6 +8392,10 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<Guid?>("EventId")
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
+
+                    b.Property<Guid?>("RecreationSourceTargetId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("recreation_source_target_id");
 
                     b.Property<string>("StableItemKey")
                         .HasMaxLength(64)
