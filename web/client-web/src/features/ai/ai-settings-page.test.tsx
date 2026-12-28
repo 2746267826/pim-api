@@ -317,6 +317,21 @@ describe('AI文字调用完整页面', () => {
     })))
   })
 
+  it('filters note organization defaults by text and audio understanding capabilities', async () => {
+    const audioModelId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    models = [...models, { ...models[0], id: audioModelId, name: '音频理解模型', capabilities: ['Text', 'AudioUnderstanding'] }]
+    open()
+
+    await screen.findByRole('switch', { name: '启用 SDK 直连' })
+    await userEvent.click(screen.getByRole('combobox', { name: '笔记整理默认模型' }))
+    expect(screen.queryByRole('option', { name: '文字主模型' })).toBeNull()
+    expect(await screen.findByRole('option', { name: '音频理解模型' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('option', { name: '音频理解模型' }))
+
+    await userEvent.click(screen.getByRole('combobox', { name: '提取待办默认模型' }))
+    expect(await screen.findByRole('option', { name: '文字主模型' })).toBeTruthy()
+  })
+
   it('does not offer audio understanding as a transcription default', async () => {
     const audioModelId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
     models = [...models, { ...models[0], id: audioModelId, name: '音频理解模型', capabilities: ['Text', 'AudioUnderstanding'] }]

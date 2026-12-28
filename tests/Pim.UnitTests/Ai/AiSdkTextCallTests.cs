@@ -104,7 +104,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task PurposeDefaultsPreserveOmittedFieldsAndClearOnEmptyGuid()
     {
-        var model = await Model();
+        var model = await Model(capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
         var config = await Settings.GetSettingsAsync(default);
         config = await Settings.SaveSettingsAsync(new(config.Revision, true, model.Id, null, null)
         {
@@ -131,6 +131,42 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Null(cleared.NoteOrganizationModelId);
         Assert.Null(cleared.NoteTodoModelId);
         Assert.Null(cleared.CalendarPlanningModelId);
+    }
+
+    [Fact]
+    public async Task NoteOrganizationDefaultRequiresTextAndAudioUnderstanding()
+    {
+        var textOnly = await Model();
+        var config = await Settings.GetSettingsAsync(default);
+
+        var rejected = await Assert.ThrowsAsync<DomainException>(() => Settings.SaveSettingsAsync(
+            new(config.Revision, true, textOnly.Id, null, null)
+            { NoteOrganizationModelId = textOnly.Id }, default));
+
+        Assert.Equal(40001, rejected.ErrorCode);
+        var audioUnderstanding = await Model(capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        config = await Settings.GetSettingsAsync(default);
+        var saved = await Settings.SaveSettingsAsync(
+            new(config.Revision, true, textOnly.Id, null, null)
+            { NoteOrganizationModelId = audioUnderstanding.Id }, default);
+
+        Assert.Equal(audioUnderstanding.Id, saved.NoteOrganizationModelId);
+    }
+
+    [Fact]
+    public async Task EditingNoteOrganizationDefaultCannotRemoveAudioUnderstanding()
+    {
+        var model = await Model(capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        var config = await Settings.GetSettingsAsync(default);
+        await Settings.SaveSettingsAsync(new(config.Revision, true, model.Id, null, null)
+        { NoteOrganizationModelId = model.Id }, default);
+
+        var current = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
+        var rejected = await Assert.ThrowsAsync<DomainException>(() => Settings.SaveAsync(model.Id,
+            new(model.Name, model.BaseUrl, model.Model, true, [AiModelCapability.Text], model.TimeoutSeconds,
+                model.MaxOutputTokens, null, current.Revision), default));
+
+        Assert.Equal(40001, rejected.ErrorCode);
     }
 
     [Theory]

@@ -12,6 +12,9 @@ namespace Pim.Infrastructure.Ai;
 public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector secrets,
     AiAsrPresetRegistry? asrPresets = null, AiUsageLimitService? usageLimits = null)
 {
+    private const int NoteOrganizationRequiredCapabilities =
+        AiModelCapabilityFlags.Text | AiModelCapabilityFlags.AudioUnderstanding;
+
     public async Task<IReadOnlyList<AiModelDto>> ListAsync(CancellationToken ct) =>
         (await db.AiModelProfiles.AsNoTracking().OrderBy(x => x.Name).ToListAsync(ct)).Select(Map).ToArray();
 
@@ -48,7 +51,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
                 config.TranscriptionModelId == row.Id &&
                     !AiModelCapabilityFlags.Has(capabilities, AiModelCapability.Transcription) ||
                 config.NoteOrganizationModelId == row.Id &&
-                    !AiModelCapabilityFlags.Has(capabilities, AiModelCapability.Text) ||
+                    (capabilities & NoteOrganizationRequiredCapabilities) != NoteOrganizationRequiredCapabilities ||
                 config.NoteTodoModelId == row.Id &&
                     !AiModelCapabilityFlags.Has(capabilities, AiModelCapability.Text) ||
                 config.CalendarPlanningModelId == row.Id &&
@@ -192,7 +195,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
                      (textModelId, AiModelCapabilityFlags.Text),
                      (visionModelId, AiModelCapabilityFlags.Vision),
                      (transcriptionModelId, AiModelCapabilityFlags.Transcription),
-                     (purposes.NoteOrganization, AiModelCapabilityFlags.Text),
+                     (purposes.NoteOrganization, NoteOrganizationRequiredCapabilities),
                      (purposes.NoteTodo, AiModelCapabilityFlags.Text),
                      (purposes.CalendarPlanning, AiModelCapabilityFlags.Text)
                  })

@@ -6,7 +6,7 @@ import { useAuth } from '@/features/auth/auth-context'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { formatTime } from '@/lib/datetime'
 import { Button, Card, Chip, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch, Textarea } from '@/components/ui'
-import { aiApi, type AiProviderConnection, type AsrPreset, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings, type UsageGroup } from './api'
+import { aiApi, type AiProviderConnection, type AsrPreset, type CallRequest, type CallResult, type Capability, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings, type UsageGroup } from './api'
 import { createAiRequestId } from './request-id'
 import { capabilityNames, ModelEditor } from './model-editor'
 import { ModelPricingButton } from './model-pricing'
@@ -28,9 +28,9 @@ const usageCostBasisNames: Record<string, string> = {
   provider_estimate: '服务商估算费用',
 }
 const purposeFields = [
-  { key: 'noteOrganizationModelId' as const, label: '笔记整理默认模型' },
-  { key: 'noteTodoModelId' as const, label: '提取待办默认模型' },
-  { key: 'calendarPlanningModelId' as const, label: '日历排程默认模型' },
+  { key: 'noteOrganizationModelId' as const, label: '笔记整理默认模型', requiredCapabilities: ['Text', 'AudioUnderstanding'] as const },
+  { key: 'noteTodoModelId' as const, label: '提取待办默认模型', requiredCapabilities: ['Text'] as const },
+  { key: 'calendarPlanningModelId' as const, label: '日历排程默认模型', requiredCapabilities: ['Text'] as const },
 ]
 function pageTab(value: string | null): PageTab {
   return pageTabs.includes(value as PageTab) ? value as PageTab : 'models'
@@ -216,11 +216,11 @@ function Workspace({ userId }: { userId: string }) {
             })}</div>
             <div className="space-y-2 rounded-ctl border border-border p-3">
               <div><p className="text-sm font-medium text-text-1">按用途默认模型</p>
-                <p className="mt-1 text-xs leading-5 text-text-3">用途未选择时沿用上方文本/视觉默认；选择后不会再静默改用其他模型。笔记整理需要声明的能力覆盖本次材料（含图片时必须有视觉）。</p></div>
+                <p className="mt-1 text-xs leading-5 text-text-3">用途未选择时沿用上方文本/视觉默认；选择后不会再静默改用其他模型。笔记整理需要声明的能力覆盖本次材料（含图片时必须有视觉，含录音时必须有音频理解）。</p></div>
               <div className="grid gap-3 md:grid-cols-3">
                 {purposeFields.map((field) => {
                   const chosen = settings.data![field.key]
-                  const options = models.data!.filter((m) => m.capabilities.includes('Text') && (m.enabled || m.id === chosen))
+                  const options = models.data!.filter((m) => field.requiredCapabilities.every((capability: Capability) => m.capabilities.includes(capability)) && (m.enabled || m.id === chosen))
                   return <div key={field.key}><Label htmlFor={`ai-purpose-${field.key}`}>{field.label}</Label>
                     <Select id={`ai-purpose-${field.key}`} ariaLabel={field.label} value={chosen ?? ''} disabled={busy}
                       options={[{ value: '', label: '沿用类型默认' }, ...options.map((m) => ({ value: m.id, label: m.name + (m.enabled ? '' : '（已停用）') }))]}
