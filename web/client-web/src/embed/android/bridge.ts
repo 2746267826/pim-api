@@ -31,12 +31,6 @@ interface PimAndroidBridge {
   onmessage?: ((event: { data: string }) => void) | null
 }
 
-interface BridgeMessage {
-  type: string
-  requestId?: string
-  payload?: unknown
-}
-
 /** 原生 v1 成功回复没有 `type`；页面只按 `id` 配对，并要求 `version === 1` 且 `ok` 是布尔。 */
 interface NativeV1Reply {
   version?: unknown

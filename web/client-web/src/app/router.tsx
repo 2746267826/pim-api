@@ -1,6 +1,4 @@
-import { Suspense } from 'react'
 import { createBrowserRouter, Navigate } from 'react-router'
-import { Spinner } from '@/components/ui'
 import { RequireAdmin, RequireAuth, RequireSetup } from './guards'
 import { AppShell } from './shell/app-shell'
 import { NotFoundPage, UnderConstruction } from '@/features/placeholders/under-construction'
