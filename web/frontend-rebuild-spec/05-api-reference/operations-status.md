@@ -572,15 +572,13 @@
   | error | string\|null | GitHub 拉取失败信息 |
   | windowsVersion | string\|null | Windows 安装包版本（有 WindowsUrl 时才输出） |
   | androidVersion | string\|null | Android 安装包版本 |
-  | shellWindowsVersion | string\|null | Windows 外壳版本 |
-  | shellAndroidVersion | string\|null | Android 外壳版本 |
 - 来源：后端 `src/Pim.Api/Endpoints/VersionEndpoints.cs:24`、快照 `src/Pim.Api/Services/GitHubReleaseService.cs:11-21`；前端 `src/client-web/src/api/version.ts:2`、调用方 `src/client-web/src/hooks/useVersionInfo.ts:22`
 - 备注：前端 useVersionInfo 用本地版本与 latestVersion 的最后一段数字比较判断更新（useVersionInfo.ts:7-12、24）；本端点不经 ApiResponse 封装（裸对象）。
 
 ### GET /api/client/shell/latest
-- 用途：返回各客户端（Windows/Android 主程序与外壳）最新版本与下载地址。
+- 用途：返回 Windows、Android 原生客户端的最新版本与下载地址。
 - 认证：匿名（`.AllowAnonymous()`，ClientShellModule.cs:56）；旧别名 `/api/v1/client/shell/latest` 同映射（ClientShellModule.cs:57-59，兼容旧版 Android APK）
-- Web 前端使用：否（前端 api 层有封装 `getClientLatest`（version.ts:6-8）但无页面调用；实际消费方为 Android/Windows 客户端的更新检查）
+- Web 前端使用：否（实际消费方为 Android/Windows 客户端的更新检查）
 - Path 参数：无
 - Query 参数：无
 - Body：无
@@ -590,13 +588,9 @@
   | windowsUrl | string\|null | Windows 下载地址 |
   | androidVersion | string\|null | Android 主程序版本 |
   | androidUrl | string\|null | Android 下载地址 |
-  | shellWindowsVersion | string\|null | Windows 外壳版本 |
-  | shellWindowsUrl | string\|null | Windows 外壳下载地址 |
-  | shellAndroidVersion | string\|null | Android 外壳版本 |
-  | shellAndroidUrl | string\|null | Android 外壳下载地址 |
   | checkedAt | string\|null (ISO-8601) | 快照刷新时间 |
   | error | string\|null | 拉取失败信息 |
-- 来源：后端 `src/Pim.Api/Modules/ClientShell/ClientShellModule.cs:56-59`；前端 `src/client-web/src/api/version.ts:6`
+- 来源：后端 `src/Pim.Api/Modules/ClientShell/ClientShellModule.cs:56-59`；消费方为 Windows/Android 客户端
 - 备注：快照有效性判定——任一组件有 URL 才采用快照（防止只有版本号没有下载地址，ClientShellModule.cs:23）；本端点不经 ApiResponse 封装。
 
 ## 统计上报（Stats，旧版 Android）

@@ -12,6 +12,18 @@ import urllib.request
 
 from openapi_modules import ContractError, key_of, load, module_file, restore
 
+APPROVED_RESPONSE_FIELD_REMOVALS = {
+    ("get", "/api/client/shell/latest"): frozenset({
+        "shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion",
+    }),
+    ("get", "/api/v1/client/shell/latest"): frozenset({
+        "shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion",
+    }),
+    ("get", "/api/version"): frozenset({
+        "shellAndroidVersion", "shellWindowsVersion",
+    }),
+}
+
 
 def read_source(client, relative, fixtures, missing_ok=False):
     name = client["repo"]
@@ -56,10 +68,11 @@ def baseline(client, fixtures):
 
 
 class Compatibility:
-    def __init__(self, baseline, current, accepts_unknown):
+    def __init__(self, baseline, current, accepts_unknown, approved_response_field_removals=None):
         self.baseline = baseline
         self.current = current
         self.accepts_unknown = accepts_unknown
+        self.approved_response_field_removals = approved_response_field_removals or {}
         self.visited = set()
         self.problems = []
 
@@ -99,7 +112,8 @@ class Compatibility:
             else:
                 former = self.resolve(self.baseline, before[code])
                 latter = self.resolve(self.current, after[code])
-                self.content(f"{label} response {code}", former, latter, "response")
+                approved_fields = self.approved_response_field_removals.get((method, path), set())
+                self.content(f"{label} response {code}", former, latter, "response", approved_fields)
                 if former.get("headers", {}) != latter.get("headers", {}):
                     self.problem(label, f"success response header contract changed for {code}")
 
@@ -122,14 +136,17 @@ class Compatibility:
             self.schema(f"{label} parameter {key}", param.get("schema", {}), candidate.get("schema", {}),
                         "request")
 
-    def content(self, label, before, after, direction):
+    def content(self, label, before, after, direction, approved_response_field_removals=None):
         old, new = before.get("content", {}), after.get("content", {})
         if old.keys() - new.keys():
             self.problem(label, f"removed media types {sorted(old.keys() - new.keys())}")
         for media in old.keys() & new.keys():
             if old[media].get("encoding") != new[media].get("encoding"):
                 self.problem(label, f"{media} encoding changed")
-            self.schema(f"{label} {media}", old[media].get("schema", {}), new[media].get("schema", {}), direction)
+            self.schema(
+                f"{label} {media}", old[media].get("schema", {}), new[media].get("schema", {}),
+                direction, approved_response_field_removals,
+            )
 
     def resolve(self, document, schema):
         if "$ref" in schema:
@@ -137,7 +154,7 @@ class Compatibility:
             return document["components"][kind][name]
         return schema
 
-    def schema(self, label, old, new, direction):
+    def schema(self, label, old, new, direction, approved_response_field_removals=None):
         if "$ref" in old and "$ref" in new:
             identity = (direction, old["$ref"], new["$ref"])
             if identity in self.visited:
@@ -151,7 +168,10 @@ class Compatibility:
             if len(previous) != len(current):
                 self.problem(label, f"schema alternatives changed: {combinator}")
             for index, (former, latter) in enumerate(zip(previous, current)):
-                self.schema(f"{label}/{combinator}/{index}", former, latter, direction)
+                self.schema(
+                    f"{label}/{combinator}/{index}", former, latter, direction,
+                    approved_response_field_removals,
+                )
         compared = {"description", "example", "examples", "title", "deprecated", "externalDocs",
                     "properties", "items", "required", "enum", "nullable", "additionalProperties",
                     "allOf", "anyOf", "oneOf"}
@@ -184,12 +204,48 @@ class Compatibility:
             self.problem(label, f"new required fields {sorted(new_required - old_required)}")
         if direction == "response" and old_required - new_required:
             self.problem(label, f"formerly required fields may disappear {sorted(old_required - new_required)}")
-        if old_props.keys() - new_props.keys():
-            self.problem(label, f"fields removed {sorted(old_props.keys() - new_props.keys())}")
+        removed_fields = old_props.keys() - new_props.keys()
+        if approved_response_field_removals:
+            removed_fields = removed_fields - approved_response_field_removals
+        if removed_fields:
+            self.problem(label, f"fields removed {sorted(removed_fields)}")
         if direction == "response" and not self.accepts_unknown and new_props.keys() - old_props.keys():
             self.problem(label, f"reader rejects new response fields {sorted(new_props.keys() - old_props.keys())}")
         for name in sorted(old_props.keys() & new_props.keys()):
             self.schema(f"{label}/{name}", old_props[name], new_props[name], direction)
+
+
+def load_approved_response_field_removals(policy):
+    entries = policy.get("approvedResponseFieldRemovals", [])
+    if not isinstance(entries, list):
+        raise ContractError("approvedResponseFieldRemovals must be a list")
+
+    approved = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ContractError("Each approved response field removal must be an object")
+        method, path = entry.get("method"), entry.get("path")
+        fields, reason = entry.get("fields"), entry.get("reason")
+        if not isinstance(method, str) or not method or not isinstance(path, str) or not path:
+            raise ContractError("Approved response field removals need a method and path")
+        if not isinstance(fields, list) or not fields or not all(isinstance(field, str) and field for field in fields):
+            raise ContractError("Approved response field removals need nonempty field names")
+        if len(set(fields)) != len(fields) or not isinstance(reason, str) or not reason.strip():
+            raise ContractError("Approved response field removals need unique fields and a reason")
+        key = (method.lower(), path)
+        if key in approved:
+            raise ContractError(f"Duplicate approved response field removal operation {method.upper()} {path}")
+        allowed_fields = APPROVED_RESPONSE_FIELD_REMOVALS.get(key)
+        if allowed_fields is None:
+            raise ContractError(f"Unapproved response field removal operation {method.upper()} {path}")
+        unapproved_fields = set(fields) - allowed_fields
+        if unapproved_fields:
+            raise ContractError(
+                f"Unapproved response field removal fields for {method.upper()} {path}: "
+                f"{sorted(unapproved_fields)}"
+            )
+        approved[key] = set(fields)
+    return approved
 
 
 def main():
@@ -204,6 +260,7 @@ def main():
     policy = load(args.policy)
     if policy.get("schemaVersion") != 1 or not policy.get("clients"):
         raise ContractError("Expected pinned client compatibility baselines")
+    approved_response_field_removals = load_approved_response_field_removals(policy)
     failures = []
     for client in policy["clients"]:
         before, operations = baseline(client, args.fixture_root)
@@ -211,7 +268,9 @@ def main():
         direct_paths = ["/health", "/api/version"] if client["repo"] == "pim-android" else ["/health"]
         operations.extend({"method": "GET", "path": path} for path in direct_paths
                           if ("GET", path) not in existing)
-        check = Compatibility(before, current, client["acceptsUnknownResponseFields"])
+        check = Compatibility(
+            before, current, client["acceptsUnknownResponseFields"], approved_response_field_removals,
+        )
         for entry in operations:
             check.compare(entry)
         failures.extend(f'{client["release"]} {problem}' for problem in check.problems)

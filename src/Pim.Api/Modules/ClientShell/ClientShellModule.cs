@@ -21,7 +21,7 @@ public static class ClientShellModule
             var snap = gh.Snapshot;
             // Prefer per-component versions parsed from asset filenames; fallback to tag for backward compat
             // Only consider snapshot valid if at least one component has a URL (prevents version without URL)
-            var hasSnapshot = snap.WindowsUrl != null || snap.AndroidUrl != null || snap.ShellWindowsUrl != null || snap.ShellAndroidUrl != null;
+            var hasSnapshot = snap.WindowsUrl != null || snap.AndroidUrl != null;
             if (hasSnapshot)
             {
                 return Results.Ok(new ClientShellLatestResponse(
@@ -29,10 +29,6 @@ public static class ClientShellModule
                     snap.WindowsUrl,
                     snap.AndroidUrl != null ? (snap.AndroidVersion ?? snap.LatestVersion) : null,
                     snap.AndroidUrl,
-                    snap.ShellWindowsUrl != null ? (snap.ShellWindowsVersion ?? snap.LatestVersion) : null,
-                    snap.ShellWindowsUrl,
-                    snap.ShellAndroidUrl != null ? (snap.ShellAndroidVersion ?? snap.LatestVersion) : null,
-                    snap.ShellAndroidUrl,
                     snap.CheckedAt,
                     snap.Error));
             }
@@ -42,10 +38,6 @@ public static class ClientShellModule
                 o.WindowsUrl,
                 o.AndroidVersion,
                 o.AndroidUrl,
-                o.ShellWindowsVersion,
-                o.ShellWindowsUrl,
-                o.ShellAndroidVersion,
-                o.ShellAndroidUrl,
                 snap.CheckedAt,
                 snap.Error));
         }
@@ -68,9 +60,5 @@ public sealed record ClientShellLatestResponse(
     string? WindowsUrl,
     string? AndroidVersion,
     string? AndroidUrl,
-    string? ShellWindowsVersion,
-    string? ShellWindowsUrl,
-    string? ShellAndroidVersion,
-    string? ShellAndroidUrl,
     DateTimeOffset? CheckedAt,
     string? Error);

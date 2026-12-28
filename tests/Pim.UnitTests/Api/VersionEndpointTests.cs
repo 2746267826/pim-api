@@ -98,9 +98,7 @@ public sealed class VersionEndpointTests
         var resp = await client.GetFromJsonAsync<ApiVersionResponse>("/api/version");
         Assert.Equal("2026.10.810", resp!.WindowsVersion);
         Assert.Equal("2026.10.811", resp.AndroidVersion);
-        // /api/version 只暴露各组件版本号；下载地址由 /api/client/shell/latest 提供
-        Assert.Null(resp.ShellWindowsVersion);   // 该仓的 version.json 里没有 shellWindows
-        Assert.Null(resp.ShellAndroidVersion);
+        // /api/version 只暴露原生 Windows 和 Android 客户端版本。
     }
 
     [Fact]
