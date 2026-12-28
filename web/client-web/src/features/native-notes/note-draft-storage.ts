@@ -487,38 +487,38 @@ function serializeBlock(
   }
   if (block.kind === 'photo') {
     const hasOriginal = Boolean(block.originalAssetId && block.originalMimeType && block.originalBytes?.length)
-    const preserveInline = !('sha256' in block) || block.displayWidth !== undefined || hasOriginal
-    if (preserveInline) {
-      if (omitNewAttachments) {
-        if (!('sha256' in block)) return null
-        return {
-          kind: 'photo',
-          id: block.id,
-          saved: true,
-          ...(block.displayWidth === undefined ? {} : { displayWidth: block.displayWidth }),
-          ...(block.originalAssetId === undefined ? {} : { originalAssetId: block.originalAssetId }),
-          ...(block.originalMimeType === undefined ? {} : { originalMimeType: block.originalMimeType }),
-          ...(block.originalSha256 === undefined ? {} : { originalSha256: block.originalSha256 }),
-          ...(block.originalFileIndex === undefined ? {} : { originalFileIndex: block.originalFileIndex }),
-        }
-      }
+    if ('sha256' in block && block.displayWidth === undefined && !hasOriginal) {
+      return { kind: 'photo', id: block.id, saved: true }
+    }
+    if (omitNewAttachments) {
+      if (!('sha256' in block)) return null
       return {
         kind: 'photo',
         id: block.id,
-        saved: false,
-        assetId: block.assetId,
-        mimeType: block.mimeType,
-        placement: block.placement ?? 'inline',
+        saved: true,
         ...(block.displayWidth === undefined ? {} : { displayWidth: block.displayWidth }),
-        ...('sha256' in block ? { sha256: block.sha256, fileIndex: block.fileIndex } : {}),
         ...(block.originalAssetId === undefined ? {} : { originalAssetId: block.originalAssetId }),
         ...(block.originalMimeType === undefined ? {} : { originalMimeType: block.originalMimeType }),
         ...(block.originalSha256 === undefined ? {} : { originalSha256: block.originalSha256 }),
         ...(block.originalFileIndex === undefined ? {} : { originalFileIndex: block.originalFileIndex }),
-        ...(block.originalBytes === undefined ? {} : { originalBytesBase64: bytesToBase64(block.originalBytes) }),
-        ...(block.source === undefined ? {} : { source: block.source }),
-        bytesBase64: bytesToBase64(block.bytes),
       }
+    }
+    return {
+      kind: 'photo',
+      id: block.id,
+      saved: false,
+      assetId: block.assetId,
+      mimeType: block.mimeType,
+      placement: block.placement ?? 'inline',
+      ...(block.displayWidth === undefined ? {} : { displayWidth: block.displayWidth }),
+      ...('sha256' in block ? { sha256: block.sha256, fileIndex: block.fileIndex } : {}),
+      ...(block.originalAssetId === undefined ? {} : { originalAssetId: block.originalAssetId }),
+      ...(block.originalMimeType === undefined ? {} : { originalMimeType: block.originalMimeType }),
+      ...(block.originalSha256 === undefined ? {} : { originalSha256: block.originalSha256 }),
+      ...(block.originalFileIndex === undefined ? {} : { originalFileIndex: block.originalFileIndex }),
+      ...(block.originalBytes === undefined ? {} : { originalBytesBase64: bytesToBase64(block.originalBytes) }),
+      ...(block.source === undefined ? {} : { source: block.source }),
+      bytesBase64: bytesToBase64(block.bytes),
     }
   }
   if (block.kind === 'ink' && 'sha256' in block && block.source?.previewUnavailable === true) {
@@ -561,17 +561,6 @@ function serializeBlock(
     return { kind: block.kind, id: block.id, saved: true }
   }
   if (omitNewAttachments) return null
-  if (block.kind === 'photo') {
-    return {
-      kind: 'photo',
-      id: block.id,
-      saved: false,
-      assetId: block.assetId,
-      mimeType: block.mimeType,
-      placement: block.placement ?? 'inline',
-      bytesBase64: bytesToBase64(block.bytes),
-    }
-  }
   return {
     kind: 'ink',
     id: block.id,

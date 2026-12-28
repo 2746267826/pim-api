@@ -80,8 +80,9 @@ describe('native note material model', () => {
     configureDiagnosticQueue({ ownerScope: diagnosticScope, appVersion: 'test', autoFlush: false })
     try {
       const ink = { width: 320, height: 240, strokes: [{ points: [{ x: 10, y: 12 }] }] }
+      const inkPath = `assets/88888888-8888-4888-8888-888888888888-${await sha256Hex(encoder.encode(JSON.stringify(ink)))}.png`
       const first = await hydrateInkMaterialBlock(
-        { id: '88888888-8888-4888-8888-888888888888', kind: 'ink', ink, fileIndex: -1, previewSha256: '', source: {} },
+        { id: '88888888-8888-4888-8888-888888888888', kind: 'ink', ink, path: inkPath, fileIndex: -1, previewSha256: '', source: {} },
         async () => new Uint8Array(),
         async () => { throw new Error('PNG 重建失败') },
       )
@@ -91,7 +92,7 @@ describe('native note material model', () => {
 
       const preview = new Uint8Array([1, 2, 3])
       const retried = await hydrateInkMaterialBlock(
-        { id: first.id, kind: 'ink', ink, fileIndex: 0, previewSha256: await sha256Hex(preview), source: {} },
+        { id: first.id, kind: 'ink', ink, path: inkPath, fileIndex: 0, previewSha256: await sha256Hex(preview), source: {} },
         async () => preview,
       )
       expect(retried.recoveryError).toBeUndefined()

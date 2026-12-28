@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { Zip, ZipDeflate, unzipSync, zipSync } from 'fflate'
-import { buildMaterialBundle, jsonValuesEqual, sha256Hex, type MaterialBundle } from './material-model'
+import { buildMaterialBundle, isExistingInkBlock, jsonValuesEqual, sha256Hex, type MaterialBundle } from './material-model'
 import {
   assertAndroidNotePackageSize,
   exportAndroidNotePackage,
@@ -256,15 +256,19 @@ describe('Android schema-v1 note package', () => {
     }, { level: 0, mtime: new Date('1980-01-01T00:00:00Z') })
 
     const imported = await importAndroidNotePackage(archive)
-    expect(imported.blocks[0]).toMatchObject({
+    const importedBlock = imported.blocks[0]
+    expect(importedBlock).toMatchObject({
       kind: 'ink',
       fileIndex: -1,
       recoveryStage: 'preview',
       recoveryReadOnly: false,
       source: { previewUnavailable: true },
     })
-    expect(imported.blocks[0]?.kind === 'ink' && imported.blocks[0].bytes).toEqual(new Uint8Array())
-    expect(imported.blocks[0]?.kind === 'ink' && imported.blocks[0].rawInkJson).toBe(JSON.stringify(ink))
+    if (!importedBlock || !isExistingInkBlock(importedBlock)) {
+      throw new Error('预期导入缺少预览的手写块仍保留原稿身份')
+    }
+    expect(importedBlock.bytes).toEqual(new Uint8Array())
+    expect(importedBlock.rawInkJson).toBe(JSON.stringify(ink))
 
     const rebuilt = await buildMaterialBundle({
       versionId: '99999999-9999-4999-8999-999999999999',
@@ -299,7 +303,10 @@ describe('Android schema-v1 note package', () => {
     const block = imported.blocks[0]
 
     expect(block?.kind).toBe('ink')
-    expect(block?.kind === 'ink' && block.rawInkJson).toBe('{\"width\":320.0,\"height\":240.0,\"strokes\":[]}')
+    if (!block || !isExistingInkBlock(block)) {
+      throw new Error('预期原稿向量以 ExistingInkBlock 返回')
+    }
+    expect(block.rawInkJson).toBe('{\"width\":320.0,\"height\":240.0,\"strokes\":[]}')
     const rebuilt = await buildMaterialBundle({
       versionId: '99999999-9999-4999-8999-999999999999',
       noteId,

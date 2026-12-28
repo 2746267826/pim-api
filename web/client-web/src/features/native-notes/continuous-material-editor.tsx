@@ -754,7 +754,6 @@ export const ContinuousMaterialEditor = forwardRef<
       }
     },
   }), [])
-  const mountedRef = useRef(false)
   const pendingPhotoInsertionsRef = useRef(new Map<string, PendingPhotoInsertion>())
   const editorRef = useRef<Editor | null>(null)
   const copiedPhotoRef = useRef<Extract<MaterialDraftBlock, { kind: 'photo' }> | null>(null)
