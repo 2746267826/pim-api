@@ -130,6 +130,27 @@ public sealed class MimoBatchResultParserTests
             limits: new MimoBatchParseLimits(MaxLineChars: 32, MaxLines: 100, MaxTotalChars: 10_000));
         Assert.Equal(1, result.MalformedLines);
         Assert.Equal(MimoBatchItemDisposition.Missing, Assert.Single(result.Items).Disposition);
+        var evidence = Assert.Single(result.MalformedLineEvidence);
+        Assert.Equal("output", evidence.Source);
+        Assert.Equal(1, evidence.LineNumber);
+        Assert.Equal(32, evidence.Evidence.Length);
+        Assert.True(evidence.EvidenceTruncated);
+    }
+
+    [Fact]
+    public void MalformedLine_PreservesBoundedEvidenceAfterCredentialRedaction()
+    {
+        const string credential = "private-test-credential";
+        var line = "{ malformed: '" + credential + "', note: '" + new string('x', 3000) + "' }";
+        var result = MimoBatchResultParser.Reconcile(["a"], null, line, credential: credential);
+        var evidence = Assert.Single(result.MalformedLineEvidence);
+        Assert.Equal("error", evidence.Source);
+        Assert.Equal(1, evidence.LineNumber);
+        Assert.DoesNotContain(credential, evidence.Evidence);
+        Assert.Contains("[REDACTED_CREDENTIAL]", evidence.Evidence);
+        Assert.Equal(2048, evidence.Evidence.Length);
+        Assert.True(evidence.EvidenceTruncated);
+        Assert.True(evidence.ContentRedacted);
     }
 
     [Fact]

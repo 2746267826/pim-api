@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 namespace Pim.Core.Ai;
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
-public enum AiModelCapability { Text, Vision, Transcription }
+public enum AiModelCapability { Text, Vision, Transcription, AudioUnderstanding }
 
 /// <summary>Stored capability bit flags (the enum above is not the persistence representation).</summary>
 public static class AiModelCapabilityFlags
@@ -11,12 +11,14 @@ public static class AiModelCapabilityFlags
     public const int Text = 1;
     public const int Vision = 2;
     public const int Transcription = 4;
+    public const int AudioUnderstanding = 8;
 
     public static int ToFlag(AiModelCapability capability) => capability switch
     {
         AiModelCapability.Text => Text,
         AiModelCapability.Vision => Vision,
         AiModelCapability.Transcription => Transcription,
+        AiModelCapability.AudioUnderstanding => AudioUnderstanding,
         _ => throw new ArgumentOutOfRangeException(nameof(capability), capability, "Unknown AI capability")
     };
 
@@ -39,7 +41,7 @@ public sealed record SaveAiModelRequest(string Name, string BaseUrl, string Mode
 
 public sealed record AiModelSettingsDto(Guid Revision, bool Enabled, Guid? TextModelId,
     Guid? VisionModelId, Guid? TranscriptionModelId, Guid? NoteOrganizationModelId = null,
-    Guid? NoteTodoModelId = null, Guid? CalendarPlanningModelId = null);
+    Guid? NoteTodoModelId = null, Guid? CalendarPlanningModelId = null, int CallContentRetentionDays = 30);
 
 /// <summary>
 /// Settings patch. Legacy clients omit the purpose fields; an omitted field keeps the stored
@@ -47,7 +49,7 @@ public sealed record AiModelSettingsDto(Guid Revision, bool Enabled, Guid? TextM
 /// by the JSON deserializer only when the caller actually sent that property.
 /// </summary>
 public sealed record SaveAiModelSettingsRequest(Guid ExpectedRevision, bool Enabled, Guid? TextModelId,
-    Guid? VisionModelId, Guid? TranscriptionModelId)
+    Guid? VisionModelId, Guid? TranscriptionModelId, int? CallContentRetentionDays = null)
 {
     private Guid? _noteOrganizationModelId;
     private Guid? _noteTodoModelId;

@@ -1638,9 +1638,12 @@ public sealed class NoteDerivedJob(
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == consent.ModelId, ct);
         var runtimeEnabled = await db.AiModelRuntime.AsNoTracking().AnyAsync(x => x.Enabled, ct);
-        var required = state.Plan.Input.Images.Count > 0 ? 3 : 1;
+        var required = AiModelCapabilityFlags.Text |
+            (state.Plan.Input.Images.Count > 0 ? AiModelCapabilityFlags.Vision : 0) |
+            (state.Plan.Input.Audio.Count > 0 ? AiModelCapabilityFlags.AudioUnderstanding : 0);
         if (consent.Confirmed != true || !runtimeEnabled || profile is null || !profile.Enabled ||
-            (profile.Capabilities & required) != required || profile.Capabilities == 4)
+            (profile.Capabilities & required) != required ||
+            profile.Capabilities == AiModelCapabilityFlags.Transcription)
             issues.Add(Issue("destination_unavailable", "生成模型、能力或 SDK 运行配置当前不可用"));
         else if (consent.ModelRevision != profile.Revision ||
             !string.Equals(consent.Endpoint, profile.BaseUrl, StringComparison.Ordinal))

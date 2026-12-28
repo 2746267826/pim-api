@@ -6,9 +6,11 @@ using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Core.Operations;
 using Pim.Core.Storage;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Storage;
 
 namespace Pim.Infrastructure.Notes;
 
@@ -27,10 +29,12 @@ public sealed class NativeNoteRecycleService(
     ILogger<NativeNoteRecycleService>? logger = null,
     NoteProcessingStore? processing = null,
     IEnumerable<INotePurgeContributor>? purgeContributors = null,
-    NoteProcessingService? processingService = null)
+    NoteProcessingService? processingService = null,
+    ManagedBinaryStore? responseContentStore = null)
 {
     private const string AsrSourceType = "native-note-asr-task";
     private const string DerivedSourceType = "native-note-derived-task";
+    private const string BatchSourceType = "note-asr-batch";
     private const string NoteDomain = "note";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly TimeSpan PurgeLease = TimeSpan.FromMinutes(5);
@@ -524,10 +528,12 @@ public sealed class NativeNoteRecycleService(
             // handles: an interrupted purge from an older build may have mixed the two sets.
             var asrSourceIds = asrTaskIds.Select(id => id.ToString("D")).ToArray();
             var derivedSourceIds = derivedTaskIds.Select(id => id.ToString("D")).ToArray();
+            var batchSourceIds = batchJobs.Select(batch => batch.Id.ToString("D")).ToArray();
             var inventory = await db.AiRequestLogs
                 .Where(log => log.UserId == owner && (
                     (log.SourceObjectType == AsrSourceType && asrSourceIds.Contains(log.SourceObjectId)) ||
                     (log.SourceObjectType == DerivedSourceType && derivedSourceIds.Contains(log.SourceObjectId)) ||
+                    (log.SourceObjectType == BatchSourceType && batchSourceIds.Contains(log.SourceObjectId)) ||
                     (log.SourceObjectType != AsrSourceType && log.SourceObjectType != DerivedSourceType &&
                         savedLogIds.Contains(log.Id))))
                 .Select(log => new { log.Id, log.Status, log.ExecutionExpiresAt })
@@ -614,7 +620,12 @@ public sealed class NativeNoteRecycleService(
                 db.AiAsrJobs.RemoveRange(jobs);
                 db.AiCallImages.RemoveRange(images);
                 db.AiCallAudio.RemoveRange(audio);
-                db.AiRequestLogs.RemoveRange(logs);
+                foreach (var log in logs)
+                {
+                    await AiResponseContentAudit.DeleteAsync(responseContentStore, log, ct);
+                    AiRequestContentPurger.ClearLog(log, DateTimeOffset.UtcNow,
+                        "native_note_permanently_deleted");
+                }
             }
 
             // The material ledger keeps the tombstone until PostgreSQL commits below.

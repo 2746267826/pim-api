@@ -22,6 +22,7 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
     public const string Files = "files";
     public const string NoteParts = "note-parts";
     public const string Uploads = "file-uploads";
+    public const string AiResponses = "ai-responses";
     public static string UploadKey => new string('0', 64);
     private readonly ManagedBinaryOptions _options = options.Value;
 
@@ -34,7 +35,8 @@ public sealed partial class ManagedBinaryStore(IOptions<ManagedBinaryOptions> op
 
     public string ObjectPath(Guid userId, string scope, Guid collectionId, string key)
     {
-        if (scope is not (Files or NoteParts or Uploads) || collectionId == Guid.Empty || !Digest().IsMatch(key))
+        if (scope is not (Files or NoteParts or Uploads or AiResponses) ||
+            collectionId == Guid.Empty || !Digest().IsMatch(key))
             throw new DomainException(40001, "存储对象标识无效");
         var path = Path.Combine(AccountDirectory(userId), scope, collectionId.ToString("D"), key + ".blob");
         CheckPath(path); return path;

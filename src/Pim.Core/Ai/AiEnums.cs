@@ -12,5 +12,8 @@ public enum AiRequestStatus
     FailedValidation,
     Running,
     Cancelled,
-    Incomplete
+    Incomplete,
+    Preparing,
+    Queued,
+    Cancelling
 }

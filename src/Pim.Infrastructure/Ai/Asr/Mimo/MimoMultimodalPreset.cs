@@ -1,9 +1,12 @@
-using System.Net;
-using System.Net.Http.Headers;
+using System.ClientModel;
+using System.ClientModel.Primitives;
+using System.Net.Http;
 using System.Text.Encodings.Web;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using OpenAI;
+using OpenAI.Chat;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 
@@ -19,7 +22,6 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
     public const string FlashModel = "mimo-v2.6-flash";
     public const string ProModel = "mimo-v2.6-pro";
     public const int DefaultMaxCompletionTokens = 8192;
-    private const int MaxResponseBytes = 4 * 1024 * 1024;
     // Base64 uses '+'. The default STJ encoder escapes it as \u002B, inflating large audio
     // requests by five bytes per plus even though the JSON value is unchanged. Keep the wire
     // representation at the finite Base64 budget while still emitting valid JSON.
@@ -72,7 +74,9 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
             if (!string.Equals(data, remoteUrl, StringComparison.Ordinal)) throw Mismatch();
         }
         else if (!MimoAudioFormats.MatchesDataUrl(audio.Format, data, audio.Bytes)) throw Mismatch();
-        if (input["format"] is not null && input["format"]!.GetValue<string>() != audio.Format) throw Mismatch();
+        if (input["format"]?.GetValue<string>() != audio.Format ||
+            root["stream"] is not null && root["stream"]!.GetValue<bool>() is not false)
+            throw Mismatch();
         if (!root.TryGetPropertyValue("max_completion_tokens", out var maxTokens) ||
             maxTokens?.GetValue<int>() != connection.MaxOutputTokens) throw Mismatch();
         if (textPart["text"] is not JsonValue textValue ||
@@ -93,29 +97,46 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
             audio.Bytes.Length > maxBytes)
             throw new DomainException(40001, "音频格式、语言或大小不符合MiMo多模态预设");
 
-        var endpoint = new Uri(new Uri(connection.Endpoint), Descriptor.OperationPath).AbsoluteUri;
         var payload = BuildRequest(connection.Model, connection.MaxOutputTokens, audio,
             prompt ?? AiAsrPromptTemplate.Normalize().Snapshot(language));
-        using var ownedHandler = new SocketsHttpHandler { AllowAutoRedirect = false };
-        using var http = invoker(ownedHandler);
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        using var http = invoker(null);
+        var options = new OpenAIClientOptions
         {
-            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            Endpoint = new Uri(connection.Endpoint),
+            Transport = new HttpClientPipelineTransport(http),
+            RetryPolicy = new ClientRetryPolicy(0),
+            NetworkTimeout = TimeSpan.FromSeconds(connection.TimeoutSeconds)
         };
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", connection.ApiKey);
+        var client = new ChatClient(connection.Model, new ApiKeyCredential(connection.ApiKey), options);
         using var callerScope = AiProviderCircuitBreaker.EnterCallerScopeIfUnscoped(ct);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(connection.TimeoutSeconds));
+        var wire = AiTextWireCapture.Current;
+        var payloadBytes = Encoding.UTF8.GetBytes(payload);
         try
         {
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            if ((int)response.StatusCode is >= 300 and <= 399)
-                throw new MimoBatchException(50204, "MiMo多模态服务返回重定向，已拒绝跟随，避免凭据泄漏");
-            if (!response.IsSuccessStatusCode)
-                throw new AiAsrProviderHttpException((int)response.StatusCode,
-                    $"MiMo多模态返回HTTP {(int)response.StatusCode}，本次未自动重试");
-            var raw = await ReadBoundedAsync(response, timeout.Token);
+            wire?.Request(payloadBytes);
+            if (wire is not null) await wire.AttemptAsync();
+            using var content = BinaryContent.Create(BinaryData.FromString(payload));
+            var requestOptions = new RequestOptions { CancellationToken = timeout.Token };
+            var response = await client.CompleteChatAsync(content, requestOptions);
+            var rawBytes = response.GetRawResponse().Content.ToMemory();
+            wire?.Response(rawBytes.ToArray(), complete: true);
+            var raw = Encoding.UTF8.GetString(rawBytes.Span);
             return MimoMultimodalResponseParser.Parse(raw, audio, connection.Model);
+        }
+        catch (ClientResultException error) when (error.Status is >= 300 and <= 399)
+        {
+            throw new MimoBatchException(50204, "MiMo多模态服务返回重定向，已拒绝跟随，避免凭据泄漏");
+        }
+        catch (ClientResultException error) when (error.Status is >= 100 and <= 599)
+        {
+            throw new AiAsrProviderHttpException(error.Status,
+                $"MiMo多模态返回HTTP {error.Status}，本次未自动重试");
+        }
+        catch (ClientResultException error) when (error.InnerException is HttpRequestException)
+        {
+            throw new DomainException(50206, "MiMo多模态连接异常，结果未确认，本次未自动重试");
         }
         catch (OperationCanceledException error) when (error is not AiProviderSendRejectedException &&
             !ct.IsCancellationRequested)
@@ -153,24 +174,6 @@ public sealed class MimoMultimodalPreset(Func<HttpMessageHandler?, HttpClient> i
             },
             stream = false
         }, WireJson);
-    }
-
-    private static async Task<string> ReadBoundedAsync(HttpResponseMessage response, CancellationToken ct)
-    {
-        await using var stream = await response.Content.ReadAsStreamAsync(ct);
-        using var buffer = new MemoryStream();
-        var chunk = new byte[8192];
-        long total = 0;
-        while (true)
-        {
-            var read = await stream.ReadAsync(chunk, ct);
-            if (read <= 0) break;
-            total += read;
-            if (total > MaxResponseBytes)
-                throw new MimoBatchException(50203, "MiMo多模态响应超过4MiB，未保存为完整结果");
-            buffer.Write(chunk, 0, read);
-        }
-        return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
     private static InvalidDataException Mismatch() =>

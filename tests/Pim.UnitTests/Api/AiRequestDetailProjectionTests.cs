@@ -118,9 +118,13 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
 
         using var audioOwnerClient = AuthRegistrationTestHost.Authed(factory, audioOwner.AccessToken);
         var ordinarySelf = await CallDetailAsync(audioOwnerClient, audio.Id);
-        Assert.Equal(HttpStatusCode.Forbidden, ordinarySelf.Status);
+        Assert.Equal(HttpStatusCode.OK, ordinarySelf.Status);
+        var ordinarySelfDetail = ordinarySelf.Envelope.GetProperty("data");
+        Assert.Equal(audio.UserId, ordinarySelfDetail.GetProperty("userId").GetGuid());
+        Assert.Equal(audio.RequestMessagesJson, ordinarySelfDetail.GetProperty("requestMessagesJson").GetString());
+        Assert.Equal(audio.ResponseText, ordinarySelfDetail.GetProperty("responseText").GetString());
         var ordinaryOther = await CallDetailAsync(audioOwnerClient, image.Id);
-        Assert.Equal(HttpStatusCode.Forbidden, ordinaryOther.Status);
+        Assert.Equal(HttpStatusCode.NotFound, ordinaryOther.Status);
         output.WriteLine(
             $"requester=ordinary owner, target=self / audio, HTTP={(int)ordinarySelf.Status}; "
             + $"target=other / image, HTTP={(int)ordinaryOther.Status}");

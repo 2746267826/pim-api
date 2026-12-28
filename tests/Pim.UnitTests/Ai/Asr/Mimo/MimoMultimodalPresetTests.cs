@@ -49,6 +49,48 @@ public sealed class MimoMultimodalPresetTests
     }
 
     [Fact]
+    public async Task Transcribe_UsesSdkRawProtocolForLargeOggAndAuditsOnlyAudioReference()
+    {
+        var (preset, handler) = Create((_, _) => Task.FromResult(Json(new
+        {
+            choices = new[] { new { message = new { content = "0-2秒 | 说话人1: 测试语音。" }, finish_reason = "stop" } },
+            usage = new
+            {
+                prompt_tokens = 20, completion_tokens = 4, total_tokens = 24, seconds = 2.0,
+                prompt_tokens_details = new { audio_tokens = 128 }
+            }
+        })));
+        var bytes = new byte[5 * 1024 * 1024];
+        "OggS"u8.CopyTo(bytes);
+        var audio = new AiAsrInput("fixture.ogg", "ogg", bytes, "sha256-fixture");
+        var audioId = Guid.NewGuid();
+        using var wire = new AiTextWireCapture();
+        wire.SetAsrAudit(body => preset.AuditRequest(body, Connection, audio, audioId, "zh"),
+            maxRequestBytes: 16 * 1024 * 1024);
+
+        var result = await preset.TranscribeAsync(Connection, audio, "zh", default);
+
+        Assert.Equal("stop", result.FinishReason);
+        var request = Assert.Single(handler.Requests);
+        Assert.EndsWith("/chat/completions", request.Uri!.AbsoluteUri);
+        using (var body = JsonDocument.Parse(request.Body))
+        {
+            var root = body.RootElement;
+            Assert.Equal(Connection.Model, root.GetProperty("model").GetString());
+            Assert.Equal(Connection.MaxOutputTokens, root.GetProperty("max_completion_tokens").GetInt32());
+            Assert.False(root.GetProperty("stream").GetBoolean());
+            var audioInput = root.GetProperty("messages")[0].GetProperty("content")[0]
+                .GetProperty("input_audio");
+            Assert.Equal("ogg", audioInput.GetProperty("format").GetString());
+            Assert.Equal(MimoAudioFormats.DataUrl("ogg", bytes), audioInput.GetProperty("data").GetString());
+        }
+        var captured = Assert.IsType<string>(wire.RequestBody);
+        Assert.Contains($"pim-ai-audio:{audioId:D}", captured);
+        Assert.DoesNotContain(Convert.ToBase64String(bytes), captured);
+        Assert.DoesNotContain("data:audio/ogg", captured);
+    }
+
+    [Fact]
     public async Task Transcribe_FallsBackToReasoningContent()
     {
         var (preset, _) = Create((_, _) => Task.FromResult(Json(new
@@ -77,10 +119,11 @@ public sealed class MimoMultimodalPresetTests
     [Fact]
     public async Task Transcribe_NonSuccessStatus_IsNotRetried()
     {
-        var (preset, _) = Create((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)));
+        var (preset, handler) = Create((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway)));
         var error = await Assert.ThrowsAsync<AiAsrProviderHttpException>(() =>
             preset.TranscribeAsync(Connection, Wave(), "zh", default));
         Assert.Equal(502, error.StatusCode);
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
@@ -210,7 +253,8 @@ public sealed class MimoMultimodalPresetTests
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder)
     {
         var handler = new StubHandler(responder);
-        var preset = new MimoMultimodalPreset(_ => new HttpClient(handler)
+        var transport = new AiTextResponseLimitHandler { InnerHandler = handler };
+        var preset = new MimoMultimodalPreset(_ => new HttpClient(transport)
         {
             Timeout = Timeout.InfiniteTimeSpan
         });

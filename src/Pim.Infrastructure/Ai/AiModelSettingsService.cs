@@ -12,6 +12,9 @@ namespace Pim.Infrastructure.Ai;
 public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector secrets,
     AiAsrPresetRegistry? asrPresets = null, AiUsageLimitService? usageLimits = null)
 {
+    private const int NoteOrganizationRequiredCapabilities =
+        AiModelCapabilityFlags.Text | AiModelCapabilityFlags.AudioUnderstanding;
+
     public async Task<IReadOnlyList<AiModelDto>> ListAsync(CancellationToken ct) =>
         (await db.AiModelProfiles.AsNoTracking().OrderBy(x => x.Name).ToListAsync(ct)).Select(Map).ToArray();
 
@@ -23,6 +26,8 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         var capabilities = ToFlags(request.Capabilities);
         var presetId = string.IsNullOrWhiteSpace(request.AsrPresetId) ? null : request.AsrPresetId.Trim();
         var batchBaseUrl = string.IsNullOrWhiteSpace(request.AsrBatchBaseUrl) ? null : Endpoint(request.AsrBatchBaseUrl);
+        ValidateSecureDestination(endpoint, "API地址");
+        if (batchBaseUrl is not null) ValidateSecureDestination(batchBaseUrl, "Batch地址");
         var prompt = request.AsrPrompt is null ? null : AiAsrPromptTemplate.Normalize(request.AsrPrompt);
         if (request.TimeoutSeconds is < 1 or > 600 || request.MaxOutputTokens is < 1 or > 131072)
             throw Invalid("超时须为1–600秒，输出上限须为1–131072 token");
@@ -46,7 +51,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
                 config.TranscriptionModelId == row.Id &&
                     !AiModelCapabilityFlags.Has(capabilities, AiModelCapability.Transcription) ||
                 config.NoteOrganizationModelId == row.Id &&
-                    !AiModelCapabilityFlags.Has(capabilities, AiModelCapability.Text) ||
+                    (capabilities & NoteOrganizationRequiredCapabilities) != NoteOrganizationRequiredCapabilities ||
                 config.NoteTodoModelId == row.Id &&
                     !AiModelCapabilityFlags.Has(capabilities, AiModelCapability.Text) ||
                 config.CalendarPlanningModelId == row.Id &&
@@ -57,7 +62,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         {
             if (await db.AiModelProfiles.CountAsync(ct) >= 64) throw Invalid("最多保存64个模型配置");
             if (string.IsNullOrEmpty(key)) throw Invalid("新模型需要API Key；无鉴权本地服务可填写非空占位值");
-            row = new(); db.AiModelProfiles.Add(row);
+            row = new();
         }
         if (row.AsrPresetId is not null && capabilities != AiModelCapabilityFlags.Transcription)
             throw Invalid("ASR独立配置不可改为文本/视觉配置，请另建模型以隔离凭据");
@@ -68,8 +73,8 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         {
             if (!isAsr || presetId != "mimo-multimodal")
                 throw Invalid("Batch 地址仅用于独立的 MiMo 多模态 ASR 配置");
-            if (!new Uri(batchBaseUrl).Host.Contains("batch-api-", StringComparison.OrdinalIgnoreCase))
-                throw Invalid("MiMo Batch 必须填写 batch-api-* 专用 origin，不能复用实时 ASR 地址");
+            if (!IsTrustedMimoBatchEndpoint(batchBaseUrl))
+                throw Invalid("MiMo Batch 地址须使用受信任的 batch-api-<region>.xiaomimimo.com HTTPS 服务");
         }
         if (request.AsrPrompt is not null && !isAsr)
             throw Invalid("自定义转写提示词只能保存到独立ASR配置");
@@ -79,19 +84,36 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         if (presetId is not null)
         {
             if (!isAsr) throw Invalid("ASR预设需使用独立语音转写配置，不可混用文本/视觉凭据");
-            if (row.AsrPresetId is not null && row.AsrPresetId != presetId && key is null)
+            if (id is not null && row.AsrPresetId != presetId && key is null)
                 throw Invalid("切换ASR厂商预设需要重新填写凭据，不能自动沿用旧密钥");
             var preset = asrPresets?.Resolve(presetId) ?? throw Invalid("ASR预设不可用");
             preset.ValidateModel(model); endpoint = preset.NormalizeEndpoint(endpoint);
         }
+        ValidateSecureDestination(endpoint, "API地址");
         if (id is not null && !string.Equals(row.BaseUrl, endpoint, StringComparison.Ordinal) && key is null)
             throw Invalid("API地址已变化，必须重新填写API Key；不会沿用旧地址的凭据");
+        if (id is not null && !string.Equals(row.AsrBatchBaseUrl, batchBaseUrl, StringComparison.Ordinal) && key is null)
+            throw Invalid("Batch地址已变化，必须重新填写API Key；不会沿用旧地址的凭据");
         var normalized = name.ToUpperInvariant();
         string effectiveKey;
         try { effectiveKey = key ?? secrets.Unprotect(row.ApiKeySecret); }
         catch (System.Security.Cryptography.CryptographicException) { throw Invalid("原凭据无法读取，请填写新API Key再保存"); }
-        if (Uri.UnescapeDataString(endpoint).Contains(effectiveKey, StringComparison.Ordinal))
-            throw Invalid("API地址不能夹带密钥，请将凭据仅填写在API Key字段");
+        var credentialValues = new HashSet<string>(StringComparer.Ordinal) { effectiveKey };
+        if (key is not null && !string.IsNullOrEmpty(row.ApiKeySecret))
+        {
+            try
+            {
+                var previousKey = secrets.Unprotect(row.ApiKeySecret);
+                if (!string.IsNullOrEmpty(previousKey)) credentialValues.Add(previousKey);
+            }
+            catch (System.Security.Cryptography.CryptographicException)
+            {
+                // A newly supplied key can repair an unreadable saved secret.
+            }
+        }
+        if (new[] { endpoint, batchBaseUrl }.Where(value => value is not null)
+            .Any(address => credentialValues.Any(secret => ContainsSecret(address!, secret))))
+            throw Invalid("API地址或Batch地址不能夹带密钥，请将凭据仅填写在API Key字段");
         if (await db.AiModelProfiles.AnyAsync(x => x.NormalizedName == normalized && x.Id != row.Id, ct))
             throw new DomainException(40901, "已有同名模型配置");
         AiProviderConnectionEntity? dedicatedConnection = null;
@@ -110,6 +132,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
             row.AsrPrompt = prompt!.Text == AiAsrPromptTemplate.DefaultText ? null : prompt.Text;
         row.MaxOutputTokens = request.MaxOutputTokens; row.Revision = Guid.NewGuid(); row.UpdatedAt = DateTimeOffset.UtcNow;
         if (key is not null) row.ApiKeySecret = secrets.Protect(key);
+        if (id is null) db.AiModelProfiles.Add(row);
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException)
         {
@@ -147,6 +170,9 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
 
     public async Task<AiModelSettingsDto> SaveSettingsAsync(SaveAiModelSettingsRequest request, CancellationToken ct)
     {
+        if (request.CallContentRetentionDays is { } retentionDays &&
+            retentionDays is not (0 or 7 or 30 or 90))
+            throw Invalid("调用内容保留期限只能选择 7、30、90 天或仅手动清理");
         var row = await db.AiModelRuntime.SingleOrDefaultAsync(ct);
         if ((row?.Revision ?? Guid.Empty) != request.ExpectedRevision) throw Conflict();
         var textModelId = ClearEmpty(request.TextModelId);
@@ -164,19 +190,20 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
                 ? ClearEmpty(request.CalendarPlanningModelId)
                 : row?.CalendarPlanningModelId
         };
-        foreach (var (id, flag) in new[]
+        foreach (var (id, flag, validate) in new[]
                  {
-                     (textModelId, AiModelCapabilityFlags.Text),
-                     (visionModelId, AiModelCapabilityFlags.Vision),
-                     (transcriptionModelId, AiModelCapabilityFlags.Transcription),
-                     (purposes.NoteOrganization, AiModelCapabilityFlags.Text),
-                     (purposes.NoteTodo, AiModelCapabilityFlags.Text),
-                     (purposes.CalendarPlanning, AiModelCapabilityFlags.Text)
+                     (textModelId, AiModelCapabilityFlags.Text, true),
+                     (visionModelId, AiModelCapabilityFlags.Vision, true),
+                     (transcriptionModelId, AiModelCapabilityFlags.Transcription, true),
+                     (purposes.NoteOrganization, NoteOrganizationRequiredCapabilities, request.HasNoteOrganizationModelId),
+                     (purposes.NoteTodo, AiModelCapabilityFlags.Text, request.HasNoteTodoModelId),
+                     (purposes.CalendarPlanning, AiModelCapabilityFlags.Text, request.HasCalendarPlanningModelId)
                  })
         {
-            if (id is null) continue;
+            if (id is null || !validate) continue;
             var profile = await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
-            if (profile is null || request.Enabled && !profile.Enabled || (profile.Capabilities & flag) == 0)
+            if (profile is null || request.Enabled && !profile.Enabled ||
+                (profile.Capabilities & flag) != flag)
                 throw Invalid("默认模型不存在、未启用或未声明对应能力");
             if (flag == AiModelCapabilityFlags.Transcription && string.IsNullOrWhiteSpace(profile.AsrPresetId))
                 throw Invalid("默认语音转写模型必须绑定可用的ASR预设");
@@ -187,6 +214,8 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         row.NoteOrganizationModelId = purposes.NoteOrganization;
         row.NoteTodoModelId = purposes.NoteTodo;
         row.CalendarPlanningModelId = purposes.CalendarPlanning;
+        if (request.CallContentRetentionDays is { } configuredRetentionDays)
+            row.CallContentRetentionDays = configuredRetentionDays;
         row.Revision = Guid.NewGuid();
         try { await db.SaveChangesAsync(ct); }
         catch (DbUpdateConcurrencyException) { throw Conflict(); }
@@ -202,6 +231,31 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         return uri.AbsoluteUri.TrimEnd('/') + "/";
     }
 
+    private static void ValidateSecureDestination(string endpoint, string field)
+    {
+        var uri = new Uri(endpoint);
+        if (uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
+            throw Invalid($"{field}必须使用HTTPS；仅本机回环地址允许HTTP");
+    }
+
+    private static bool IsTrustedMimoBatchEndpoint(string endpoint)
+    {
+        var uri = new Uri(endpoint);
+        const string suffix = ".xiaomimimo.com";
+        const string prefix = "batch-api-";
+        var host = uri.IdnHost;
+        if (!uri.IsDefaultPort || !host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) ||
+            !host.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        var regionLength = host.Length - prefix.Length - suffix.Length;
+        if (regionLength <= 0) return false;
+        var region = host.Substring(prefix.Length, regionLength);
+        return region.Length > 0 &&
+               region.All(character => char.IsAsciiLetterOrDigit(character) || character == '-');
+    }
+
+    private static bool ContainsSecret(string endpoint, string secret) =>
+        Uri.UnescapeDataString(endpoint).Contains(secret, StringComparison.Ordinal);
+
     private static string Clean(string? value, int max, string field)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Trim().Length > max || value.Any(char.IsControl))
@@ -210,7 +264,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
     }
     private static int ToFlags(IReadOnlyList<AiModelCapability>? values)
     {
-        if (values is null || values.Count is < 1 or > 3 || values.Distinct().Count() != values.Count || values.Any(v => !Enum.IsDefined(v)))
+        if (values is null || values.Count is < 1 or > 4 || values.Distinct().Count() != values.Count || values.Any(v => !Enum.IsDefined(v)))
             throw Invalid("请选择至少一种有效模型能力");
         return values.Aggregate(0, (result, item) => result | AiModelCapabilityFlags.ToFlag(item));
     }
@@ -225,7 +279,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         row.ProviderConnectionId);
     private static AiModelSettingsDto Map(AiModelRuntimeEntity row) => new(row.Revision, row.Enabled,
         row.TextModelId, row.VisionModelId, row.TranscriptionModelId, row.NoteOrganizationModelId,
-        row.NoteTodoModelId, row.CalendarPlanningModelId);
+        row.NoteTodoModelId, row.CalendarPlanningModelId, row.CallContentRetentionDays);
     private static Guid? ClearEmpty(Guid? id) => id == Guid.Empty ? null : id;
     private static DomainException Invalid(string message) => new(40001, message);
     private void DetachAfterFailedSave(AiModelProfileEntity row, AiProviderConnectionEntity? dedicatedConnection)

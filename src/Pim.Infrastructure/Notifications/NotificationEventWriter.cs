@@ -129,6 +129,23 @@ public static class NotificationEventDrafts
             SourceNoteId: noteId,
             SourceVersionId: versionId);
 
+    public static NotificationEventDraft AiUsageLimitReminder(
+        Guid reminderId,
+        Guid connectionId,
+        string connectionName,
+        string period,
+        string cycleKey,
+        string level) =>
+        new(
+            NotificationEventTypes.AiUsageLimitReminder,
+            $"ai-usage-reminder:{reminderId:D}",
+            "AI 用量提醒",
+            $"服务连接“{NormalizeDraftText(connectionName)}”在 {cycleKey} 达到" +
+            (level == "reached" ? "提醒值" : "提前提醒") + "。请查看原周期用量明细。",
+            $"/settings/ai?tab=history&connectionId={connectionId:D}&period={Uri.EscapeDataString(period)}" +
+            $"&cycleKey={Uri.EscapeDataString(cycleKey)}&reminderId={reminderId:D}",
+            SourceObjectId: reminderId);
+
     private static string NormalizeDraftText(string value)
     {
         var normalized = value.Trim().ReplaceLineEndings(" ");
