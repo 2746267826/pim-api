@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 'react-router'
 import { NAV_GROUPS } from '@/app/nav'
 import { StorageCachePage } from '@/features/settings/pages/storage-cache-page'
 import { NoteDerivedPage } from './note-derived-page'
@@ -137,10 +137,15 @@ const overviewVersion: NoteDerivedVersion = {
 }
 
 let client: QueryClient
+let pageRouter: ReturnType<typeof createMemoryRouter> | null = null
 function page() {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } })
   const entry = `${window.location.pathname}${window.location.search}`
-  return render(<MemoryRouter initialEntries={[entry]}><QueryClientProvider client={client}><NoteDerivedPage /></QueryClientProvider></MemoryRouter>)
+  pageRouter?.dispose()
+  pageRouter = createMemoryRouter([
+    { path: '*', element: <QueryClientProvider client={client}><NoteDerivedPage /></QueryClientProvider> },
+  ], { initialEntries: [entry] })
+  return render(<RouterProvider router={pageRouter} />)
 }
 async function chooseSource() {
   const label = auth.user.role === 'admin' ? '材料版本' : '选择笔记内容'
@@ -190,7 +195,7 @@ beforeEach(() => {
   taskSuggestions.list.mockResolvedValue({ total: 0, items: [] })
   calendarApi.list.mockResolvedValue([])
 })
-afterEach(() => { cleanup(); client?.clear() })
+afterEach(() => { cleanup(); pageRouter?.dispose(); pageRouter = null; client?.clear() })
 
 it('loads ordinary sources without version controls and never calls admin model settings', async () => {
   auth.user.role = 'user'
