@@ -18,6 +18,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
     PimDbContext db,
     CalendarService calendar,
     INoteTaskSuggestionModelClient model,
+    INoteTaskSuggestionSourceReader sourceReader,
     TimeProvider timeProvider,
     ILogger<NoteTaskSuggestionExtractionJob> logger,
     NoteMaterialUploadStore materials)
@@ -45,6 +46,14 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             var extraction = await TryClaimAsync(owner, extractionId, pending.NoteId, revision, staleBefore, ct);
             if (extraction is null) return;
             revision = extraction.Revision;
+            var source = await sourceReader.ReadAsync(
+                extraction.ArtifactId, extraction.ArtifactVersionId, ct);
+            if (source.NoteId != extraction.NoteId ||
+                source.ArtifactId != extraction.ArtifactId ||
+                source.ArtifactVersionId != extraction.ArtifactVersionId ||
+                !string.Equals(source.ContentSha256, extraction.SourceContentSha256,
+                    StringComparison.OrdinalIgnoreCase))
+                throw new DomainException(40901, "固定总结/概览来源已变化，请重新核对");
             var result = await model.ExtractAsync(owner, extraction, ct);
             logId = result.LogId;
             if (result.Status == AiRequestStatus.Running)
@@ -72,7 +81,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
 
             await PersistSuccessAsync(
                 owner, extractionId, extraction.NoteId, extraction.Revision,
-                result.LogId, drafts, ct);
+                result.LogId, drafts, source.SourceReferenceCorpus, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -173,6 +182,7 @@ internal sealed class NoteTaskSuggestionExtractionJob(
         Guid expectedRevision,
         Guid logId,
         IReadOnlyList<NoteTaskSuggestionDraft> drafts,
+        string sourceReferenceCorpus,
         CancellationToken ct)
     {
         await AdvisoryLock.RunAsync(db, NoteTaskSuggestionService.NoteKey(noteId), async () =>
@@ -209,18 +219,29 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                 .Where(x => x.UserId == owner && x.NoteId == extraction.NoteId &&
                     x.ArtifactVersionId == extraction.ArtifactVersionId &&
                     (x.Status == NoteTaskSuggestionStatuses.Draft ||
-                     x.Status == NoteTaskSuggestionStatuses.Confirmed))
+                     x.Status == NoteTaskSuggestionStatuses.Confirmed ||
+                     x.Status == NoteTaskSuggestionStatuses.Dismissed))
                 .ToListAsync(ct);
             var eventCalendarId = existingItems.Any(x => x.Kind == NoteTaskSuggestionKinds.Event) ||
                 drafts.Any(x => x.Kind == NoteTaskSuggestionKindDto.Event)
                     ? await calendar.GetOrCreateDefaultEventCalendarIdAsync(owner, ct)
                     : (Guid?)null;
-            var activeTaskIds = await ActiveTaskIdsAsync(owner, existingItems, ct);
-            var activeEventIds = await ActiveEventIdsAsync(owner, existingItems, ct);
+            var priorItems = await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+                .Where(x => x.UserId == owner && x.NoteId == extraction.NoteId &&
+                    x.StableItemKey != null)
+                .OrderBy(x => x.CreatedAt)
+                .ThenBy(x => x.Ordinal)
+                .ThenBy(x => x.Id)
+                .ToListAsync(ct);
+            var knownItems = priorItems.Concat(existingItems).ToArray();
+            var activeTaskIds = await ActiveTaskIdsAsync(owner, knownItems, ct);
+            var activeEventIds = await ActiveEventIdsAsync(owner, knownItems, ct);
             var seenFingerprints = new HashSet<string>(StringComparer.Ordinal);
+            var seenStableKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var item in existingItems)
             {
-                if (item.Status == NoteTaskSuggestionStatuses.Draft)
+                if (item.Status is NoteTaskSuggestionStatuses.Draft or
+                    NoteTaskSuggestionStatuses.Dismissed)
                 {
                     seenFingerprints.Add(NoteTaskSuggestionService.ItemFingerprint(
                         item, NoteTaskSuggestionService.FingerprintCalendarId(item, eventCalendarId)));
@@ -264,15 +285,53 @@ internal sealed class NoteTaskSuggestionExtractionJob(
                     StartAt = draft.Start,
                     EndAt = draft.End,
                     TimeZoneId = draft.TimeZoneId,
+                    SourceReference = draft.SourceReference,
                     Status = NoteTaskSuggestionStatuses.Draft,
                     CreatedAt = now,
                     UpdatedAt = now
                 };
+                if (draft.SourceReference is { Length: > 0 } reference &&
+                    NoteTaskSuggestionService.HasUniqueSourceReference(
+                        sourceReferenceCorpus, reference, out var uniqueReference) && uniqueReference)
+                    entity.StableItemKey = NoteTaskSuggestionService.StableItemKeyFor(
+                        entity.NoteId, entity.Kind, reference);
+
+                NoteTaskSuggestionEntity? prior = null;
+                if (entity.StableItemKey is { } stableKey)
+                {
+                    if (!seenStableKeys.Add(stableKey))
+                        continue;
+                    prior = priorItems.LastOrDefault(x => x.StableItemKey == stableKey);
+                    if (prior?.ArtifactVersionId == extraction.ArtifactVersionId)
+                        continue;
+                    if (prior?.Status == NoteTaskSuggestionStatuses.Dismissed)
+                    {
+                        entity.Status = NoteTaskSuggestionStatuses.Dismissed;
+                        entity.DismissedAt = now;
+                    }
+                    else if (prior is { Status: NoteTaskSuggestionStatuses.Confirmed } &&
+                        ImportantFieldsMatch(prior, entity) && HasExistingTarget(
+                            prior, activeTaskIds, activeEventIds))
+                    {
+                        entity.Status = NoteTaskSuggestionStatuses.Confirmed;
+                        entity.TaskId = prior.TaskId;
+                        entity.EventId = prior.EventId;
+                        entity.CalendarId = prior.CalendarId;
+                        entity.TaskBookId = prior.TaskBookId;
+                        entity.Resolution = prior.Resolution ?? "Created";
+                        entity.ConfirmedAt = prior.ConfirmedAt;
+                    }
+                }
+
                 var fingerprint = NoteTaskSuggestionService.ItemFingerprint(
                     entity, NoteTaskSuggestionService.FingerprintCalendarId(entity, eventCalendarId));
-                if (!seenFingerprints.Add(fingerprint))
+                if (prior is null && !seenFingerprints.Add(fingerprint))
                     continue;
                 db.Set<NoteTaskSuggestionEntity>().Add(entity);
+                if (entity.Status == NoteTaskSuggestionStatuses.Confirmed &&
+                    CurrentTargetId(entity) is { } targetId)
+                    await PreserveCurrentLinkAcrossVersionsAsync(
+                        owner, entity, targetId, entity.Resolution ?? "Created", now, ct);
                 added++;
             }
 
@@ -307,6 +366,70 @@ internal sealed class NoteTaskSuggestionExtractionJob(
             .Select(x => x.Id)
             .ToListAsync(ct)).ToHashSet();
     }
+
+    private async Task PreserveCurrentLinkAcrossVersionsAsync(
+        Guid owner,
+        NoteTaskSuggestionEntity entity,
+        Guid targetId,
+        string resolution,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (entity.StableItemKey is not { } stableItemKey)
+            return;
+
+        var suggestionIds = await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == entity.NoteId &&
+                x.StableItemKey == stableItemKey)
+            .Select(x => x.Id)
+            .ToListAsync(ct);
+        suggestionIds.Add(entity.Id);
+        var links = await db.Set<NoteTaskSuggestionLinkEntity>()
+            .Where(x => x.UserId == owner && suggestionIds.Contains(x.SuggestionId) && x.IsCurrent)
+            .ToListAsync(ct);
+        var preserved = links
+            .Where(x => x.Kind == entity.Kind && x.TargetId == targetId)
+            .OrderByDescending(x => x.LinkedAt)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefault();
+        foreach (var link in links)
+        {
+            if (preserved?.Id == link.Id)
+                continue;
+            link.IsCurrent = false;
+            link.ReplacedAt = now;
+        }
+
+        if (preserved is null)
+            db.Set<NoteTaskSuggestionLinkEntity>().Add(new()
+            {
+                UserId = owner,
+                NoteId = entity.NoteId,
+                Suggestion = entity,
+                Kind = entity.Kind,
+                TargetId = targetId,
+                Resolution = resolution,
+                IsCurrent = true,
+                LinkedAt = now
+            });
+    }
+
+    private static Guid? CurrentTargetId(NoteTaskSuggestionEntity entity) =>
+        entity.Kind == NoteTaskSuggestionKinds.Task ? entity.TaskId : entity.EventId;
+
+    private static bool HasExistingTarget(
+        NoteTaskSuggestionEntity entity,
+        IReadOnlySet<Guid> taskIds,
+        IReadOnlySet<Guid> eventIds) =>
+        entity.Kind == NoteTaskSuggestionKinds.Task
+            ? entity.TaskId is { } taskId && taskIds.Contains(taskId)
+            : entity.EventId is { } eventId && eventIds.Contains(eventId);
+
+    private static bool ImportantFieldsMatch(
+        NoteTaskSuggestionEntity previous, NoteTaskSuggestionEntity current) =>
+        previous.Kind == NoteTaskSuggestionKinds.Event
+            ? previous.StartAt == current.StartAt && previous.EndAt == current.EndAt
+            : previous.Due == current.Due;
 
     private async Task<HashSet<Guid>> ActiveEventIdsAsync(
         Guid owner,

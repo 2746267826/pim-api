@@ -2,6 +2,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { ApiError } from '@/api/client'
 import { NoteTaskSuggestionsPanel } from './note-task-suggestions-panel'
@@ -29,13 +30,19 @@ const api = vi.hoisted(() => ({
   update: vi.fn(),
   confirm: vi.fn(),
   dismiss: vi.fn(),
+  restore: vi.fn(),
+  linkExisting: vi.fn(),
+  recreate: vi.fn(),
 }))
 const calendarApi = vi.hoisted(() => ({
   list: vi.fn(),
 }))
+const taskBookApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}))
 vi.mock('../api', () => ({ noteDerivedApi: derived }))
 vi.mock('./api', () => ({ noteTaskSuggestionsApi: api }))
-vi.mock('@/features/calendar/api', () => ({ calendarsApi: calendarApi }))
+vi.mock('@/features/calendar/api', () => ({ calendarsApi: calendarApi, taskBooksApi: taskBookApi }))
 
 beforeAll(() => {
   if (!HTMLElement.prototype.hasPointerCapture) HTMLElement.prototype.hasPointerCapture = () => false
@@ -155,16 +162,18 @@ function page(showTechnicalDetails = true) {
     },
   })
   return render(
-    <QueryClientProvider client={client}>
-      <NoteTaskSuggestionsPanel
-        userId={userId}
-        serverBinding={serverBinding}
-        noteId={noteId}
-        artifactId={artifactId}
-        versionId={versionId}
-        showTechnicalDetails={showTechnicalDetails}
-      />
-    </QueryClientProvider>,
+    <MemoryRouter>
+      <QueryClientProvider client={client}>
+        <NoteTaskSuggestionsPanel
+          userId={userId}
+          serverBinding={serverBinding}
+          noteId={noteId}
+          artifactId={artifactId}
+          versionId={versionId}
+          showTechnicalDetails={showTechnicalDetails}
+        />
+      </QueryClientProvider>
+    </MemoryRouter>,
   )
 }
 
@@ -191,6 +200,9 @@ beforeEach(() => {
   api.list.mockResolvedValue({ total: 0, items: [] })
   api.startExtraction.mockResolvedValue(extraction)
   api.extraction.mockResolvedValue(extraction)
+  api.restore.mockResolvedValue(suggestion)
+  api.linkExisting.mockResolvedValue(suggestion)
+  api.recreate.mockResolvedValue(suggestion)
   calendarApi.list.mockResolvedValue([{
     id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
     name: '默认日历',
@@ -203,6 +215,7 @@ beforeEach(() => {
     canEdit: true,
     defaultMuted: false,
   }])
+  taskBookApi.list.mockResolvedValue([])
 })
 
 afterEach(() => {
@@ -363,13 +376,13 @@ describe('NoteTaskSuggestionsPanel', () => {
       })
     page()
 
-    await userEvent.click(await screen.findByRole('button', { name: '确认创建任务' }))
-    await userEvent.click(screen.getByRole('button', { name: '再次点击创建任务' }))
-    expect(await screen.findByText(/确认请求标识已冻结/)).toBeTruthy()
+    await userEvent.click(await screen.findByRole('button', { name: '确认加入任务' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击确认加入任务' }))
+    expect(await screen.findByText(/操作请求标识已冻结/)).toBeTruthy()
     const firstRequestId = api.confirm.mock.calls[0]?.[1].requestId
     expect(localStorage.getItem(confirmIntentScope(userId, serverBinding, suggestionId))).toContain(firstRequestId)
 
-    await userEvent.click(screen.getByRole('button', { name: '重试未确认的创建' }))
+    await userEvent.click(screen.getByRole('button', { name: '重试未确认的操作' }))
     await userEvent.click(screen.getByRole('button', { name: '按原请求再次确认' }))
     await waitFor(() => expect(api.confirm).toHaveBeenCalledTimes(2))
     expect(api.confirm.mock.calls[1]).toEqual([
@@ -388,7 +401,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     page()
     expect(await screen.findByText(/属于该建议的旧修订/)).toBeTruthy()
     expect((screen.getByRole('button', {
-      name: '确认创建任务',
+      name: '确认加入任务',
     }) as HTMLButtonElement).disabled).toBe(true)
     expect(api.confirm).not.toHaveBeenCalled()
     expect(localStorage.getItem(confirmIntentScope(userId, serverBinding, suggestionId))).toContain(oldRequestId)
@@ -399,6 +412,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     page()
 
     await userEvent.click(await screen.findByRole('button', { name: '编辑' }))
+    expect(screen.getByRole('dialog', { name: '编辑任务建议' })).toBeTruthy()
     const title = screen.getByLabelText('任务标题') as HTMLInputElement
     fireEvent.change(title, { target: { value: '尚未保存的本地标题' } })
     expect(title.value).toBe('尚未保存的本地标题')
@@ -454,10 +468,10 @@ describe('NoteTaskSuggestionsPanel', () => {
       new ApiError('同一笔记中已确认相同的事项；本次未重复创建。', 40901, 409))
     page()
 
-    await userEvent.click(await screen.findByRole('button', { name: '确认创建任务' }))
-    await userEvent.click(screen.getByRole('button', { name: '再次点击创建任务' }))
+    await userEvent.click(await screen.findByRole('button', { name: '确认加入任务' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击确认加入任务' }))
 
-    expect(await screen.findByText(/服务器拒绝了本次确认/)).toBeTruthy()
+    expect(await screen.findByText(/服务器拒绝了本次操作/)).toBeTruthy()
     expect((screen.getByRole('button', { name: '编辑' }) as HTMLButtonElement).disabled)
       .toBe(true)
     expect(localStorage.getItem(confirmIntentScope(userId, serverBinding, suggestionId)))
@@ -487,8 +501,8 @@ describe('NoteTaskSuggestionsPanel', () => {
     expect(await screen.findByText(/任务建议已被修改/)).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: '取消' }))
 
-    await userEvent.click(screen.getByRole('button', { name: '放弃' }))
-    await userEvent.click(screen.getByRole('button', { name: '再次点击确认放弃' }))
+    await userEvent.click(screen.getByRole('button', { name: '忽略' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击确认忽略' }))
     await waitFor(() => expect(api.dismiss).toHaveBeenCalledOnce())
     expect(api.dismiss).toHaveBeenCalledWith(suggestionId, {
       expectedRevision: suggestionRevision,
@@ -506,18 +520,18 @@ describe('NoteTaskSuggestionsPanel', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: '编辑' }))
     await userEvent.click(screen.getByRole('button', { name: '保存修改' }))
-    expect(await screen.findByText(/保存未确认/)).toBeTruthy()
+    expect(await screen.findByText((content) => content.startsWith('保存未确认'))).toBeTruthy()
     expect(screen.queryAllByText(/provider update diagnostic/)).toHaveLength(0)
     await userEvent.click(screen.getByRole('button', { name: '取消' }))
 
-    await userEvent.click(screen.getByRole('button', { name: '放弃' }))
-    await userEvent.click(screen.getByRole('button', { name: '再次点击确认放弃' }))
-    expect(await screen.findByText(/放弃未确认/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '忽略' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击确认忽略' }))
+    expect(await screen.findByText((content) => content.startsWith('忽略未确认'))).toBeTruthy()
     expect(screen.queryAllByText(/provider dismiss diagnostic/)).toHaveLength(0)
 
-    await userEvent.click(screen.getByRole('button', { name: '确认创建任务' }))
-    await userEvent.click(screen.getByRole('button', { name: '再次点击创建任务' }))
-    expect(await screen.findByText(/确认状态未确认/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '确认加入任务' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击确认加入任务' }))
+    expect(await screen.findByText((content) => content.startsWith('确认状态未确认'))).toBeTruthy()
     expect(screen.queryAllByText(/provider confirm diagnostic/)).toHaveLength(0)
     expect(screen.getAllByText('待确认')).not.toHaveLength(0)
   })
@@ -544,10 +558,17 @@ describe('NoteTaskSuggestionsPanel', () => {
     })
     page()
 
-    expect(await screen.findByText('已创建任务')).toBeTruthy()
-    expect(screen.getByText('已放弃')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '确认创建任务' })).toBeNull()
+    expect(await screen.findByText('已加入任务')).toBeTruthy()
+    expect(screen.getByText('已忽略')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '确认加入任务' })).toBeNull()
     expect(screen.queryByRole('button', { name: '编辑' })).toBeNull()
+  })
+
+  it('explains when an extracted item has no source quote for cross-version identity', async () => {
+    api.list.mockResolvedValue({ total: 1, items: [suggestion] })
+    page()
+
+    expect(await screen.findByText('未提供来源短句，无法自动跨版本关联')).toBeTruthy()
   })
 
   it('shows event suggestions in their IANA zone and offers editing and creation', async () => {
@@ -568,8 +589,8 @@ describe('NoteTaskSuggestionsPanel', () => {
     expect(await screen.findByText(/日程时间：/)).toBeTruthy()
     expect(screen.getByText('日程时间：2026-11-21 19:00–20:00 · Asia/Shanghai')).toBeTruthy()
     expect(screen.getByRole('button', { name: '编辑' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '确认创建日程' })).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '确认创建任务' })).toBeNull()
+    expect(screen.getByRole('button', { name: '确认加入日程' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '确认加入任务' })).toBeNull()
     expect(screen.queryByText(/暂不支持/)).toBeNull()
     expect(api.confirm).not.toHaveBeenCalled()
   })
@@ -626,7 +647,7 @@ describe('NoteTaskSuggestionsPanel', () => {
 
     expect(await screen.findByText(/时区未知/)).toBeTruthy()
     expect(screen.getByText(/将按服务端已保存的绝对时间创建/)).toBeTruthy()
-    expect((screen.getByRole('button', { name: '确认创建日程' }) as HTMLButtonElement)
+    expect((screen.getByRole('button', { name: '确认加入日程' }) as HTMLButtonElement)
       .disabled).toBe(false)
 
     await userEvent.click(screen.getByRole('button', { name: '编辑' }))
@@ -660,7 +681,7 @@ describe('NoteTaskSuggestionsPanel', () => {
     page()
 
     expect(await screen.findByText(/日程缺少 IANA 时区且时间不完整/)).toBeTruthy()
-    expect((screen.getByRole('button', { name: '确认创建日程' }) as HTMLButtonElement)
+    expect((screen.getByRole('button', { name: '确认加入日程' }) as HTMLButtonElement)
       .disabled).toBe(true)
   })
 
@@ -683,15 +704,264 @@ describe('NoteTaskSuggestionsPanel', () => {
     })
     page()
 
-    await userEvent.click(await screen.findByRole('button', { name: '确认创建日程' }))
-    await userEvent.click(screen.getByRole('button', { name: '再次点击创建日程' }))
+    await userEvent.click(await screen.findByRole('button', { name: '确认加入日程' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击确认加入日程' }))
 
     await waitFor(() => expect(api.confirm).toHaveBeenCalledOnce())
     expect(api.confirm).toHaveBeenCalledWith(event.id, expect.objectContaining({
       expectedRevision: event.revision,
       requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
     }))
-    expect(await screen.findByText(/已在目标日历创建日程/)).toBeTruthy()
+    expect(await screen.findByText(/已在目标日历加入日程/)).toBeTruthy()
     expect(screen.queryByText(/创建任务/)).toBeNull()
+  })
+
+  it('offers summary suggestions through the existing consented extraction flow', async () => {
+    page()
+
+    expect(await screen.findByRole('button', { name: '确认并提取任务与日程建议' })).toBeTruthy()
+    expect(await screen.findByText(/来源短句需通过服务端固定原始语料唯一精确匹配/)).toBeTruthy()
+    expect(derived.destinations).toHaveBeenCalledWith('NoteTodo', expect.any(AbortSignal))
+    expect(api.startExtraction).not.toHaveBeenCalled()
+  })
+
+  it('shows a floating comparison before linking an existing duplicate', async () => {
+    const existingTaskId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const candidate = {
+      suggestionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      targetId: existingTaskId,
+      kind: 'Task' as const,
+      resolution: 'Created',
+      confirmedAt: '2026-11-01T10:03:00Z',
+      linkedObject: {
+        state: 'Active' as const,
+        title: '已有客户报价任务',
+        description: '已在另一个总结版本加入。',
+        priority: 5,
+        due: null,
+        start: null,
+        end: null,
+        taskBookId: null,
+        calendarId: null,
+        completedAt: null,
+        timeZoneId: null,
+        isAllDay: null,
+        location: null,
+      },
+    }
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      stableItemKey: 'stable-source-key',
+      sourceReference: '明天给客户发送报价单。',
+      possibleDuplicates: [candidate],
+    }] })
+    api.linkExisting.mockResolvedValue({
+      ...suggestion,
+      status: 'Confirmed',
+      resolution: 'Linked',
+      taskId: existingTaskId,
+      linkedObject: candidate.linkedObject,
+      linkHistory: [{
+        targetId: existingTaskId,
+        kind: 'Task',
+        resolution: 'Linked',
+        isCurrent: true,
+        linkedAt: '2026-11-22T10:00:00Z',
+        replacedAt: null,
+      }],
+    })
+    page()
+
+    expect(await screen.findByText('来源短句：明天给客户发送报价单。')).toBeTruthy()
+    expect(screen.getByText('来源唯一匹配，已建立跨版本事项身份')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '核对可能重复' }))
+    const dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
+    expect(within(dialog).getByText('发送客户报价单')).toBeTruthy()
+    expect(within(dialog).getByText(/已有客户报价任务/)).toBeTruthy()
+    await userEvent.click(within(dialog).getByRole('button', { name: '关联已有' }))
+
+    await waitFor(() => expect(api.linkExisting).toHaveBeenCalledOnce())
+    expect(api.linkExisting).toHaveBeenCalledWith(suggestionId, {
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      expectedRevision: suggestionRevision,
+      targetId: existingTaskId,
+    })
+    expect(api.confirm).not.toHaveBeenCalled()
+    expect(await screen.findByText(/已关联现有任务/)).toBeTruthy()
+  })
+
+  it('keeps a possible duplicate undecided when its comparison dialog is cancelled or escaped', async () => {
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      possibleDuplicates: [{
+        suggestionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        targetId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        kind: 'Task',
+        resolution: 'Created',
+        confirmedAt: '2026-11-01T10:03:00Z',
+        linkedObject: {
+          state: 'Active', title: '已有任务', description: null, priority: 5, due: null,
+          start: null, end: null, taskBookId: null, calendarId: null, completedAt: null,
+          timeZoneId: null, isAllDay: null, location: null,
+        },
+      }],
+    }] })
+    page()
+
+    await userEvent.click(await screen.findByRole('button', { name: '核对可能重复' }))
+    let dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
+    await userEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '核对可能重复事项' })).toBeNull())
+    expect(api.linkExisting).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: '核对可能重复' }))
+    dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '核对可能重复事项' })).toBeNull())
+    expect(api.linkExisting).not.toHaveBeenCalled()
+    expect(api.confirm).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '核对可能重复' })).toBeTruthy()
+  })
+
+  it('retries the same frozen link action and target after a lost response', async () => {
+    const existingTaskId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const linked = {
+      ...suggestion,
+      status: 'Confirmed' as const,
+      resolution: 'Linked',
+      taskId: existingTaskId,
+    }
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      possibleDuplicates: [{
+        suggestionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        targetId: existingTaskId,
+        kind: 'Task',
+        resolution: 'Created',
+        confirmedAt: '2026-11-01T10:03:00Z',
+        linkedObject: {
+          state: 'Active', title: '已有任务', description: null, priority: 5, due: null,
+          start: null, end: null, taskBookId: null, calendarId: null, completedAt: null,
+          timeZoneId: null, isAllDay: null, location: null,
+        },
+      }],
+    }] })
+    api.linkExisting.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce(linked)
+    page()
+
+    await userEvent.click(await screen.findByRole('button', { name: '核对可能重复' }))
+    const dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
+    await userEvent.click(within(dialog).getByRole('button', { name: '关联已有' }))
+    expect(await screen.findByText(/请求标识已冻结/)).toBeTruthy()
+    const requestId = api.linkExisting.mock.calls[0]?.[1].requestId
+
+    const openDialog = screen.getByRole('dialog', { name: '核对可能重复事项' })
+    await userEvent.click(within(openDialog).getByRole('button', { name: '重试原操作' }))
+    await userEvent.click(within(openDialog).getByRole('button', { name: '按原请求再次确认' }))
+
+    await waitFor(() => expect(api.linkExisting).toHaveBeenCalledTimes(2))
+    expect(api.linkExisting.mock.calls[1]).toEqual([suggestionId, {
+      requestId,
+      expectedRevision: suggestionRevision,
+      targetId: existingTaskId,
+    }])
+  })
+
+  it('restores a dismissed suggestion from the ignored history', async () => {
+    const dismissed = {
+      ...suggestion,
+      status: 'Dismissed' as const,
+      dismissedAt: '2026-11-22T10:00:00Z',
+    }
+    api.list.mockResolvedValue({ total: 1, items: [dismissed] })
+    api.restore.mockResolvedValue({ ...dismissed, status: 'Draft' })
+    page()
+
+    await userEvent.click(await screen.findByText('已忽略 1 项'))
+    await userEvent.click(screen.getByRole('button', { name: '恢复' }))
+    await userEvent.click(screen.getByRole('button', { name: '再次点击恢复建议' }))
+
+    await waitFor(() => expect(api.restore).toHaveBeenCalledWith(suggestionId, {
+      expectedRevision: suggestionRevision,
+    }))
+    expect(await screen.findByText(/已恢复该建议/)).toBeTruthy()
+  })
+
+  it('requires the explicit separate-create action and preserves its request on confirm', async () => {
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      possibleDuplicates: [{
+        suggestionId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        targetId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        kind: 'Task',
+        resolution: 'Created',
+        confirmedAt: '2026-11-01T10:03:00Z',
+        linkedObject: {
+          state: 'Active', title: '已有任务', description: null, priority: 5,
+          due: null, start: null, end: null, taskBookId: null, calendarId: null,
+          completedAt: null, timeZoneId: null, isAllDay: null, location: null,
+        },
+      }],
+    }] })
+    api.confirm.mockResolvedValue({ ...suggestion, status: 'Confirmed' })
+    page()
+
+    await userEvent.click(await screen.findByRole('button', { name: '核对可能重复' }))
+    const dialog = await screen.findByRole('dialog', { name: '核对可能重复事项' })
+    await userEvent.click(within(dialog).getByRole('button', { name: '明确另建一条' }))
+
+    await waitFor(() => expect(api.confirm).toHaveBeenCalledOnce())
+    expect(api.confirm).toHaveBeenCalledWith(suggestionId, {
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      expectedRevision: suggestionRevision,
+      createSeparate: true,
+    })
+    expect(await screen.findByText(/已按你的选择另建任务/)).toBeTruthy()
+  })
+
+  it('offers replacement only for a deleted linked object and keeps the old target id in the intent', async () => {
+    const deletedTargetId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    api.list.mockResolvedValue({ total: 1, items: [{
+      ...suggestion,
+      status: 'Confirmed',
+      resolution: 'Linked',
+      taskId: deletedTargetId,
+      linkedObject: {
+        state: 'Deleted', title: '已删除的任务', description: null, priority: 5,
+        due: null, start: null, end: null, taskBookId: null, calendarId: null,
+        completedAt: null, timeZoneId: null, isAllDay: null, location: null,
+      },
+      linkHistory: [{
+        targetId: deletedTargetId, kind: 'Task', resolution: 'Linked',
+        isCurrent: true, linkedAt: '2026-11-01T10:00:00Z', replacedAt: null,
+      }],
+    }] })
+    api.recreate.mockResolvedValue({
+      ...suggestion,
+      status: 'Confirmed',
+      resolution: 'Created',
+      taskId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    })
+    page()
+
+    expect(await screen.findByText('当前对象：已删除的任务')).toBeTruthy()
+    expect(screen.getByText('关联历史（1）')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '重新添加' }))
+    const dialog = await screen.findByRole('dialog', { name: '重新添加任务' })
+    expect(within(dialog).getByText(/已删除的任务/)).toBeTruthy()
+    await userEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '重新添加任务' })).toBeNull())
+    expect(api.recreate).not.toHaveBeenCalled()
+
+    await userEvent.click(screen.getByRole('button', { name: '重新添加' }))
+    const reopenedDialog = await screen.findByRole('dialog', { name: '重新添加任务' })
+    await userEvent.click(within(reopenedDialog).getByRole('button', { name: '确认重新添加' }))
+
+    await waitFor(() => expect(api.recreate).toHaveBeenCalledOnce())
+    expect(api.recreate).toHaveBeenCalledWith(suggestionId, {
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      expectedRevision: suggestionRevision,
+    })
+    expect(await screen.findByText(/已重新添加任务/)).toBeTruthy()
   })
 })

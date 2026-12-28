@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
@@ -43,7 +44,7 @@ internal sealed class NoteTaskSuggestionService(
         var existing = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
         await materials.EnsureNoteActiveAsync(owner, request.NoteId, ct);
         if (existing is not null)
-            return ReplayExtraction(existing, fingerprint);
+            return ReplayExtraction(existing, Fingerprint(request, existing.PromptVersion));
         if (jobs is null)
             throw new DomainException(50301,
                 "任务建议后台处理未配置；本次未创建提取记录，请稍后重试");
@@ -71,7 +72,8 @@ internal sealed class NoteTaskSuggestionService(
             {
                 await using var lifecycle = await materials.LockActiveNoteAsync(owner, source.NoteId, ct);
                 var before = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
-                if (before is not null) return (ReplayEntity(before, fingerprint), false);
+                if (before is not null)
+                    return (ReplayEntity(before, Fingerprint(request, before.PromptVersion)), false);
 
                 var entity = new NoteTaskSuggestionExtractionEntity
                 {
@@ -107,7 +109,7 @@ internal sealed class NoteTaskSuggestionService(
             existing = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
             if (existing is null) throw;
             await materials.EnsureNoteActiveAsync(owner, request.NoteId, ct);
-            extraction = ReplayEntity(existing, fingerprint);
+            extraction = ReplayEntity(existing, Fingerprint(request, existing.PromptVersion));
             created = false;
         }
 
@@ -167,7 +169,7 @@ internal sealed class NoteTaskSuggestionService(
             .ThenBy(x => x.Ordinal)
             .Take(200)
             .ToListAsync(ct);
-        return new(items.Count, items.Select(Map).ToArray());
+        return new(items.Count, await MapDetailedAsync(owner, items, ct));
     }
 
     public async Task<NoteTaskSuggestionDto> GetAsync(Guid id, CancellationToken ct)
@@ -178,7 +180,179 @@ internal sealed class NoteTaskSuggestionService(
             ?? throw new DomainException(40401, "任务建议不存在");
         if (!await IsVisibleAsync(owner, entity.NoteId, ct))
             throw new DomainException(40401, "任务建议不存在");
-        return Map(entity);
+        return (await MapDetailedAsync(owner, [entity], ct))[0];
+    }
+
+    private async Task<IReadOnlyList<NoteTaskSuggestionDto>> MapDetailedAsync(
+        Guid owner, IReadOnlyList<NoteTaskSuggestionEntity> items, CancellationToken ct)
+    {
+        if (items.Count == 0) return [];
+        var draftItems = items.Where(x => x.Status == NoteTaskSuggestionStatuses.Draft).ToArray();
+        var stableKeys = draftItems.Where(x => x.StableItemKey is not null)
+            .Select(x => x.StableItemKey!).Distinct().ToArray();
+        var sourceReferences = draftItems.Where(x => x.SourceReference is not null)
+            .Select(x => x.SourceReference!).Distinct().ToArray();
+        var normalizedTitles = draftItems.Select(x => x.Title.Trim().ToLowerInvariant())
+            .Distinct().ToArray();
+        var noteIds = draftItems.Select(x => x.NoteId).Distinct().ToArray();
+        var historyStableKeys = items.Where(x => x.StableItemKey is not null)
+            .Select(x => x.StableItemKey!).Distinct().ToArray();
+        var historyNoteIds = items.Select(x => x.NoteId).Distinct().ToArray();
+        List<NoteTaskSuggestionEntity> potentialDuplicateRows =
+            stableKeys.Length + sourceReferences.Length + normalizedTitles.Length == 0
+            ? []
+            : await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+                .Where(x => x.UserId == owner && noteIds.Contains(x.NoteId) &&
+                    x.Status == NoteTaskSuggestionStatuses.Confirmed &&
+                    (x.StableItemKey != null && stableKeys.Contains(x.StableItemKey) ||
+                     x.SourceReference != null && sourceReferences.Contains(x.SourceReference) ||
+                     normalizedTitles.Contains(x.Title.ToLower())))
+                .OrderByDescending(x => x.ConfirmedAt ?? x.CreatedAt)
+                .ThenByDescending(x => x.CreatedAt)
+                .ToListAsync(ct);
+        var taskIds = items.Where(x => x.TaskId.HasValue).Select(x => x.TaskId!.Value)
+            .Concat(potentialDuplicateRows.Where(x => x.Kind == NoteTaskSuggestionKinds.Task &&
+                x.TaskId.HasValue).Select(x => x.TaskId!.Value))
+            .Distinct().ToArray();
+        var eventIds = items.Where(x => x.EventId.HasValue).Select(x => x.EventId!.Value)
+            .Concat(potentialDuplicateRows.Where(x => x.Kind == NoteTaskSuggestionKinds.Event &&
+                x.EventId.HasValue).Select(x => x.EventId!.Value))
+            .Distinct().ToArray();
+        var suggestionIds = items.Select(x => x.Id).ToArray();
+        var stableSuggestionRows = await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && historyNoteIds.Contains(x.NoteId) &&
+                x.StableItemKey != null &&
+                historyStableKeys.Contains(x.StableItemKey))
+            .Select(x => new { x.Id, x.NoteId, x.StableItemKey })
+            .ToListAsync(ct);
+        var stableSuggestionIdsByKey = stableSuggestionRows
+            .GroupBy(x => (x.NoteId, StableItemKey: x.StableItemKey!))
+            .ToDictionary(x => x.Key, x => x.Select(row => row.Id).ToArray());
+        var historySuggestionIds = suggestionIds
+            .Concat(stableSuggestionRows.Select(x => x.Id))
+            .Distinct()
+            .ToArray();
+
+        var tasks = await db.Set<TaskEntity>().IgnoreQueryFilters().AsNoTracking()
+            .Where(x => x.UserId == owner && taskIds.Contains(x.Id))
+            .ToListAsync(ct);
+        var events = await db.Set<EventEntity>().IgnoreQueryFilters().AsNoTracking()
+            .Where(x => eventIds.Contains(x.Id) && x.Calendar.UserId == owner)
+            .ToListAsync(ct);
+        var links = await db.Set<NoteTaskSuggestionLinkEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && historySuggestionIds.Contains(x.SuggestionId))
+            .OrderBy(x => x.LinkedAt)
+            .ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        var tasksById = tasks.ToDictionary(x => x.Id);
+        var eventsById = events.ToDictionary(x => x.Id);
+        var linksBySuggestion = links.GroupBy(x => x.SuggestionId)
+            .ToDictionary(x => x.Key, x => x.ToArray());
+
+        return items.Select(item =>
+        {
+            var linkedObject = LinkedObjectFor(item, tasksById, eventsById);
+
+            var historySuggestionIdsForItem = item.StableItemKey is { } stableKey &&
+                stableSuggestionIdsByKey.TryGetValue((item.NoteId, stableKey), out var relatedIds)
+                ? relatedIds
+                : new[] { item.Id };
+            var historyLinks = historySuggestionIdsForItem
+                .Where(linksBySuggestion.ContainsKey)
+                .SelectMany(id => linksBySuggestion[id])
+                .OrderBy(link => link.LinkedAt)
+                .ThenBy(link => link.TargetId)
+                .ToArray();
+            var currentLink = historyLinks.Where(link => link.IsCurrent)
+                .OrderByDescending(link => link.LinkedAt)
+                .ThenByDescending(link => link.Id)
+                .FirstOrDefault();
+            var history = historyLinks.Select(link => new NoteTaskSuggestionLinkDto(
+                link.TargetId,
+                Enum.Parse<NoteTaskSuggestionKindDto>(link.Kind),
+                link.Resolution,
+                currentLink?.Id == link.Id,
+                link.LinkedAt,
+                link.ReplacedAt))
+                .ToArray();
+            var possibleDuplicates = PossibleDuplicatesFor(
+                item, potentialDuplicateRows, tasksById, eventsById);
+            return Map(item, linkedObject, history, possibleDuplicates);
+        }).ToArray();
+    }
+
+    private static NoteTaskSuggestionLinkedObjectDto? LinkedObjectFor(
+        NoteTaskSuggestionEntity suggestion,
+        IReadOnlyDictionary<Guid, TaskEntity> tasksById,
+        IReadOnlyDictionary<Guid, EventEntity> eventsById)
+    {
+        if (suggestion.TaskId is { } taskId)
+        {
+            if (!tasksById.TryGetValue(taskId, out var task))
+                return MissingLinkedObject();
+            var state = task.DeletedAt is not null
+                ? NoteTaskSuggestionObjectStateDto.Deleted
+                : task.Status == TaskStatuses.Completed
+                    ? NoteTaskSuggestionObjectStateDto.Completed
+                    : task.Status == TaskStatuses.Cancelled
+                        ? NoteTaskSuggestionObjectStateDto.Cancelled
+                        : NoteTaskSuggestionObjectStateDto.Active;
+            return new(state, task.Title, task.Description, task.Priority, task.Due,
+                task.DtStart, task.PlannedEnd, task.TaskBookId, task.CalendarId, task.CompletedAt);
+        }
+
+        if (suggestion.EventId is not { } eventId)
+            return null;
+        if (!eventsById.TryGetValue(eventId, out var evt))
+            return MissingLinkedObject();
+        var eventState = evt.DeletedAt is not null
+            ? NoteTaskSuggestionObjectStateDto.Deleted
+            : string.Equals(evt.Status, "CANCELLED", StringComparison.OrdinalIgnoreCase)
+                ? NoteTaskSuggestionObjectStateDto.Cancelled
+                : NoteTaskSuggestionObjectStateDto.Active;
+        return new(eventState, evt.Title, evt.Description, null, null, evt.DtStart, evt.DtEnd,
+            null, evt.CalendarId, null, evt.TimeZoneId, evt.IsAllDay, evt.Location);
+    }
+
+    private static NoteTaskSuggestionLinkedObjectDto MissingLinkedObject() =>
+        new(NoteTaskSuggestionObjectStateDto.Missing, null, null, null, null, null, null,
+            null, null, null);
+
+    private static IReadOnlyList<NoteTaskSuggestionDuplicateCandidateDto> PossibleDuplicatesFor(
+        NoteTaskSuggestionEntity suggestion,
+        IReadOnlyList<NoteTaskSuggestionEntity> candidates,
+        IReadOnlyDictionary<Guid, TaskEntity> tasksById,
+        IReadOnlyDictionary<Guid, EventEntity> eventsById)
+    {
+        if (suggestion.Status != NoteTaskSuggestionStatuses.Draft)
+            return [];
+
+        var seenTargets = new HashSet<(string Kind, Guid TargetId)>();
+        var result = new List<NoteTaskSuggestionDuplicateCandidateDto>();
+        foreach (var candidate in candidates)
+        {
+            if (candidate.Id == suggestion.Id || candidate.NoteId != suggestion.NoteId ||
+                candidate.Kind != suggestion.Kind)
+                continue;
+            var sameStableSource = suggestion.StableItemKey is { } stableKey &&
+                candidate.StableItemKey == stableKey;
+            var sameUnverifiedSource = suggestion.SourceReference is { Length: > 0 } sourceReference &&
+                candidate.SourceReference == sourceReference;
+            var sameTitle = string.Equals(candidate.Title.Trim(), suggestion.Title.Trim(),
+                StringComparison.OrdinalIgnoreCase);
+            if (!sameStableSource && !sameUnverifiedSource && !sameTitle)
+                continue;
+            var targetId = CurrentTargetId(candidate);
+            if (targetId is not { } id || !seenTargets.Add((candidate.Kind, id)))
+                continue;
+            var linkedObject = LinkedObjectFor(candidate, tasksById, eventsById);
+            if (linkedObject is null)
+                continue;
+            result.Add(new(candidate.Id, id,
+                Enum.Parse<NoteTaskSuggestionKindDto>(candidate.Kind),
+                candidate.Resolution ?? "Created", candidate.ConfirmedAt, linkedObject));
+        }
+        return result;
     }
 
     public async Task<NoteTaskSuggestionDto> UpdateAsync(
@@ -219,7 +393,7 @@ internal sealed class NoteTaskSuggestionService(
             entity.Revision = Guid.NewGuid();
             entity.UpdatedAt = timeProvider.GetUtcNow();
             await db.SaveChangesAsync(ct);
-            return Map(entity);
+            return (await MapDetailedAsync(owner, [entity], ct))[0];
         }, ct);
     }
 
@@ -233,18 +407,58 @@ internal sealed class NoteTaskSuggestionService(
             await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
             var entity = await RequireSuggestionAsync(owner, id, ct);
             if (entity.Status == NoteTaskSuggestionStatuses.Dismissed)
-                return Map(entity);
+                return (await MapDetailedAsync(owner, [entity], ct))[0];
             RequireDraft(entity);
             if (entity.Revision != request.ExpectedRevision)
                 throw new DomainException(40901, "任务建议已被修改，请刷新后重试");
 
             var now = timeProvider.GetUtcNow();
-            entity.Status = NoteTaskSuggestionStatuses.Dismissed;
-            entity.DismissedAt = now;
-            entity.UpdatedAt = now;
-            entity.Revision = Guid.NewGuid();
+            var rows = entity.StableItemKey is { } stableKey
+                ? await db.Set<NoteTaskSuggestionEntity>().Where(x => x.UserId == owner &&
+                    x.NoteId == noteId && x.StableItemKey == stableKey &&
+                    x.Status == NoteTaskSuggestionStatuses.Draft).ToListAsync(ct)
+                : [entity];
+            foreach (var row in rows)
+            {
+                row.Status = NoteTaskSuggestionStatuses.Dismissed;
+                row.DismissedAt = now;
+                row.UpdatedAt = now;
+                row.Revision = Guid.NewGuid();
+            }
             await db.SaveChangesAsync(ct);
-            return Map(entity);
+            return (await MapDetailedAsync(owner, [entity], ct))[0];
+        }, ct);
+    }
+
+    public async Task<NoteTaskSuggestionDto> RestoreAsync(
+        Guid id, DismissNoteTaskSuggestionRequest request, CancellationToken ct)
+    {
+        var owner = Owner;
+        var noteId = await RequireNoteIdAsync(owner, id, ct);
+        return await AdvisoryLock.RunAsync(db, NoteKey(noteId), async () =>
+        {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
+            var entity = await RequireSuggestionAsync(owner, id, ct);
+            if (entity.Status == NoteTaskSuggestionStatuses.Draft)
+                return (await MapDetailedAsync(owner, [entity], ct))[0];
+            if (entity.Status != NoteTaskSuggestionStatuses.Dismissed ||
+                entity.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "忽略建议已变化，请刷新后重新核对");
+
+            var rows = entity.StableItemKey is { } stableKey
+                ? await db.Set<NoteTaskSuggestionEntity>().Where(x => x.UserId == owner &&
+                    x.NoteId == noteId && x.StableItemKey == stableKey &&
+                    x.Status == NoteTaskSuggestionStatuses.Dismissed).ToListAsync(ct)
+                : [entity];
+            foreach (var row in rows)
+            {
+                row.Status = NoteTaskSuggestionStatuses.Draft;
+                row.DismissedAt = null;
+                row.UpdatedAt = timeProvider.GetUtcNow();
+                row.Revision = Guid.NewGuid();
+            }
+            await db.SaveChangesAsync(ct);
+            return (await MapDetailedAsync(owner, [entity], ct))[0];
         }, ct);
     }
 
@@ -258,6 +472,240 @@ internal sealed class NoteTaskSuggestionService(
         var noteId = await RequireNoteIdAsync(owner, id, ct);
         return await ConfirmCoreAsync(owner, noteId, id, request, ct);
     }
+
+    public async Task<NoteTaskSuggestionDto> LinkExistingAsync(
+        Guid id, LinkExistingNoteTaskSuggestionRequest request, CancellationToken ct)
+    {
+        if (request.RequestId == Guid.Empty || request.TargetId == Guid.Empty)
+            throw new DomainException(40001, "关联请求标识和目标对象标识不能为空");
+        var owner = Owner;
+        var noteId = await RequireNoteIdAsync(owner, id, ct);
+        return await AdvisoryLock.RunAsync(db, NoteKey(noteId), async () =>
+        {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
+            var entity = await RequireSuggestionAsync(owner, id, ct);
+            if (entity.Status == NoteTaskSuggestionStatuses.Confirmed)
+            {
+                if (entity.ConfirmRequestId == request.RequestId &&
+                    CurrentTargetId(entity) == request.TargetId && entity.Resolution == "Linked")
+                    return await ReplayConfirmedAsync(owner, entity, request.RequestId, ct);
+                throw new DomainException(40901, "建议已关联或创建对象；请刷新核对当前关联");
+            }
+            RequireDraft(entity);
+            if (entity.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "任务建议已被修改，请刷新后重试");
+            if (await db.Set<NoteTaskSuggestionEntity>().AnyAsync(x =>
+                    x.UserId == owner && x.ConfirmRequestId == request.RequestId && x.Id != id, ct))
+                throw new DomainException(40901, "关联请求标识已绑定另一条建议，原结果保留");
+
+            Guid targetId;
+            if (entity.Kind == NoteTaskSuggestionKinds.Task)
+            {
+                var task = await db.Set<TaskEntity>().IgnoreQueryFilters()
+                    .SingleOrDefaultAsync(x => x.Id == request.TargetId && x.UserId == owner, ct)
+                    ?? throw new DomainException(40401, "目标任务不存在或当前账号无权访问");
+                if (task.DeletedAt is not null)
+                    throw new DomainException(40901, "目标任务已删除，不能建立新的建议关联");
+                entity.TaskId = task.Id;
+                entity.CalendarId = task.CalendarId;
+                entity.TaskBookId = task.TaskBookId;
+                targetId = task.Id;
+            }
+            else
+            {
+                var evt = await db.Set<EventEntity>().IgnoreQueryFilters()
+                    .Include(x => x.Calendar)
+                    .SingleOrDefaultAsync(x => x.Id == request.TargetId &&
+                        x.Calendar.UserId == owner, ct)
+                    ?? throw new DomainException(40401, "目标日程不存在或当前账号无权访问");
+                if (evt.DeletedAt is not null)
+                    throw new DomainException(40901, "目标日程已删除，不能建立新的建议关联");
+                entity.EventId = evt.Id;
+                entity.CalendarId = evt.CalendarId;
+                targetId = evt.Id;
+            }
+
+            var now = timeProvider.GetUtcNow();
+            entity.Status = NoteTaskSuggestionStatuses.Confirmed;
+            entity.ConfirmRequestId = request.RequestId;
+            entity.Resolution = "Linked";
+            entity.ConfirmedAt = now;
+            entity.UpdatedAt = now;
+            entity.Revision = Guid.NewGuid();
+            await ReplaceCurrentLinkAsync(owner, entity, targetId, "Linked", now, ct);
+            await db.SaveChangesAsync(ct);
+            return (await MapDetailedAsync(owner, [entity], ct))[0];
+        }, ct);
+    }
+
+    public async Task<NoteTaskSuggestionDto> CreateReplacementAsync(
+        Guid id, ConfirmNoteTaskSuggestionRequest request, CancellationToken ct)
+    {
+        if (request.RequestId == Guid.Empty)
+            throw new DomainException(40001, "重新添加请求标识不能为空");
+        var owner = Owner;
+        var noteId = await RequireNoteIdAsync(owner, id, ct);
+        return await AdvisoryLock.RunAsync(db, NoteKey(noteId), async () =>
+        {
+            await using var lifecycle = await materials.LockActiveNoteAsync(owner, noteId, ct);
+            var entity = await RequireSuggestionAsync(owner, id, ct);
+            if (entity.Status != NoteTaskSuggestionStatuses.Confirmed)
+                throw new DomainException(40901, "只有已关联对象的建议可以重新添加");
+            if (entity.ConfirmRequestId == request.RequestId)
+                return await ReplayConfirmedAsync(owner, entity, request.RequestId, ct);
+            if (entity.Revision != request.ExpectedRevision)
+                throw new DomainException(40901, "建议关联已变化，请刷新后重新核对");
+            var state = await OriginalObjectStateAsync(owner, entity, ct);
+            if (state != OriginalObjectState.Deleted)
+                throw new DomainException(40901, state == OriginalObjectState.Missing
+                    ? "原对象不存在或不可读；无法确认其已删除，暂不能重新创建"
+                    : "原对象仍然有效；普通查看不会创建副本");
+            if (await db.Set<NoteTaskSuggestionEntity>().AnyAsync(x =>
+                    x.UserId == owner && x.ConfirmRequestId == request.RequestId && x.Id != id, ct))
+                throw new DomainException(40901, "重新添加请求标识已绑定另一条建议");
+
+            var previousTargetId = CurrentTargetId(entity)
+                ?? throw new DomainException(40901, "已关联建议缺少原对象标识");
+            var now = timeProvider.GetUtcNow();
+            var eventCalendarId = await ResolveFingerprintCalendarIdAsync(entity, ct);
+            var targetId = await CreateTargetAsync(owner, entity, eventCalendarId, ct);
+            entity.ConfirmRequestId = request.RequestId;
+            entity.Resolution = "Created";
+            entity.ConfirmedAt = now;
+            entity.UpdatedAt = now;
+            entity.Revision = Guid.NewGuid();
+            await ReplaceCurrentLinkAsync(
+                owner, entity, targetId, "Created", now, ct, previousTargetId);
+            await db.SaveChangesAsync(ct);
+            return (await MapDetailedAsync(owner, [entity], ct))[0];
+        }, ct);
+    }
+
+    private async Task<Guid> CreateTargetAsync(
+        Guid owner,
+        NoteTaskSuggestionEntity entity,
+        Guid? eventCalendarId,
+        CancellationToken ct)
+    {
+        if (entity.Kind == NoteTaskSuggestionKinds.Task)
+        {
+            var task = await calendar.CreateTaskAsync(new CreateTaskRequest(
+                entity.CalendarId,
+                entity.Title,
+                entity.Description,
+                entity.Priority,
+                null,
+                null,
+                entity.Due,
+                null,
+                null,
+                null,
+                entity.TaskBookId,
+                null), ct);
+            var storedTask = await db.Set<TaskEntity>()
+                .SingleAsync(x => x.Id == task.Id && x.UserId == owner, ct);
+            storedTask.Source = "note-task-suggestion";
+            storedTask.UpdatedAt = timeProvider.GetUtcNow();
+            entity.TaskId = task.Id;
+            entity.EventId = null;
+            return task.Id;
+        }
+
+        if (eventCalendarId is not { } calendarId || entity.StartAt is not { } start ||
+            entity.EndAt is not { } end)
+            throw new DomainException(40001, "日程建议缺少已核对的日历或起止时间");
+        var created = await calendar.CreateEventAsync(new CreateEventRequest(
+            calendarId,
+            entity.Title,
+            entity.Description,
+            null,
+            start,
+            end,
+            null,
+            IsAllDay: false,
+            TimeZoneId: entity.TimeZoneId), ct);
+        var storedEvent = await db.Set<EventEntity>()
+            .Include(x => x.Calendar)
+            .SingleAsync(x => x.Id == created.Id && x.Calendar.UserId == owner, ct);
+        storedEvent.Source = "note-suggestion";
+        storedEvent.UpdatedAt = timeProvider.GetUtcNow();
+        entity.EventId = created.Id;
+        entity.TaskId = null;
+        entity.CalendarId = created.CalendarId;
+        return created.Id;
+    }
+
+    private void AddLinkRecord(
+        Guid owner,
+        NoteTaskSuggestionEntity entity,
+        Guid targetId,
+        string resolution,
+        DateTimeOffset now) =>
+        db.Set<NoteTaskSuggestionLinkEntity>().Add(new()
+        {
+            UserId = owner,
+            NoteId = entity.NoteId,
+            Suggestion = entity,
+            Kind = entity.Kind,
+            TargetId = targetId,
+            Resolution = resolution,
+            IsCurrent = true,
+            LinkedAt = now
+        });
+
+    private async Task ReplaceCurrentLinkAsync(
+        Guid owner,
+        NoteTaskSuggestionEntity entity,
+        Guid targetId,
+        string resolution,
+        DateTimeOffset now,
+        CancellationToken ct,
+        Guid? previousTargetId = null)
+    {
+        var suggestionIds = await SuggestionIdsForStableItemAsync(owner, entity, ct);
+        var currentLinks = await db.Set<NoteTaskSuggestionLinkEntity>()
+            .Where(x => x.UserId == owner && suggestionIds.Contains(x.SuggestionId) && x.IsCurrent)
+            .ToListAsync(ct);
+        foreach (var link in currentLinks)
+        {
+            link.IsCurrent = false;
+            link.ReplacedAt = now;
+        }
+
+        if (currentLinks.Count == 0 && previousTargetId is { } previousId && previousId != targetId)
+        {
+            db.Set<NoteTaskSuggestionLinkEntity>().Add(new()
+            {
+                UserId = owner,
+                NoteId = entity.NoteId,
+                Suggestion = entity,
+                Kind = entity.Kind,
+                TargetId = previousId,
+                Resolution = entity.Resolution ?? "Created",
+                IsCurrent = false,
+                LinkedAt = entity.ConfirmedAt ?? entity.CreatedAt,
+                ReplacedAt = now
+            });
+        }
+
+        AddLinkRecord(owner, entity, targetId, resolution, now);
+    }
+
+    private async Task<Guid[]> SuggestionIdsForStableItemAsync(
+        Guid owner, NoteTaskSuggestionEntity entity, CancellationToken ct)
+    {
+        if (entity.StableItemKey is not { } stableItemKey)
+            return [entity.Id];
+
+        return await db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == entity.NoteId &&
+                x.StableItemKey == stableItemKey)
+            .Select(x => x.Id)
+            .ToArrayAsync(ct);
+    }
+
+    private static Guid? CurrentTargetId(NoteTaskSuggestionEntity entity) =>
+        entity.Kind == NoteTaskSuggestionKinds.Event ? entity.EventId : entity.TaskId;
 
     private async Task<NoteTaskSuggestionDto> ConfirmCoreAsync(
         Guid owner, Guid noteId, Guid id, ConfirmNoteTaskSuggestionRequest request, CancellationToken ct)
@@ -277,6 +725,18 @@ internal sealed class NoteTaskSuggestionService(
                 if (await db.Set<NoteTaskSuggestionEntity>().AnyAsync(x =>
                         x.UserId == owner && x.ConfirmRequestId == request.RequestId && x.Id != id, ct))
                     throw new DomainException(40901, "确认请求标识已绑定另一条任务建议，原结果保留");
+                if (!request.CreateSeparate)
+                {
+                    var possibleDuplicate = await FindPossibleDuplicateAsync(owner, entity, ct);
+                    if (possibleDuplicate is not null)
+                    {
+                        var possibleDuplicateTargetId = CurrentTargetId(possibleDuplicate);
+                        var label = entity.Kind == NoteTaskSuggestionKinds.Event ? "日程" : "任务";
+                        throw new DomainException(40901, possibleDuplicateTargetId is { } duplicateTarget
+                            ? $"发现可能重复的{label}，请先关联已有对象，或明确选择另建。候选对象 {duplicateTarget:D}"
+                            : "发现可能重复的建议，请先核对候选记录，或明确选择另建");
+                    }
+                }
 
                 if (entity.Kind == NoteTaskSuggestionKinds.Event)
                 {
@@ -292,63 +752,24 @@ internal sealed class NoteTaskSuggestionService(
                 var sameItem = await ListConfirmedSameItemAsync(
                     owner, entity, fingerprint, eventCalendarId, ct);
                 var duplicate = await FindActiveConfirmedDuplicateAsync(owner, sameItem, ct);
-                if (duplicate is not null)
+                if (duplicate is not null && !request.CreateSeparate)
                     throw DuplicateSuggestion(duplicate);
                 var confirmationFingerprint = ConfirmationFingerprint(fingerprint, sameItem.Count);
 
-                if (entity.Kind == NoteTaskSuggestionKinds.Task)
-                {
-                    var task = await calendar.CreateTaskAsync(new CreateTaskRequest(
-                        entity.CalendarId,
-                        entity.Title,
-                        entity.Description,
-                        entity.Priority,
-                        null,
-                        null,
-                        entity.Due,
-                        null,
-                        null,
-                        null,
-                        entity.TaskBookId,
-                        null), ct);
-
-                    var storedTask = await db.Set<TaskEntity>()
-                        .SingleAsync(x => x.Id == task.Id && x.UserId == owner, ct);
-                    storedTask.Source = "note-task-suggestion";
-                    storedTask.UpdatedAt = timeProvider.GetUtcNow();
-                    entity.TaskId = task.Id;
-                }
-                else
-                {
-                    var created = await calendar.CreateEventAsync(new CreateEventRequest(
-                        eventCalendarId!.Value,
-                        entity.Title,
-                        entity.Description,
-                        null,
-                        entity.StartAt!.Value,
-                        entity.EndAt!.Value,
-                        null,
-                        IsAllDay: false,
-                        TimeZoneId: entity.TimeZoneId), ct);
-
-                    var storedEvent = await db.Set<EventEntity>()
-                        .Include(x => x.Calendar)
-                        .SingleAsync(x => x.Id == created.Id && x.Calendar.UserId == owner, ct);
-                    storedEvent.Source = "note-suggestion";
-                    storedEvent.UpdatedAt = timeProvider.GetUtcNow();
-                    entity.EventId = created.Id;
-                    entity.CalendarId = created.CalendarId;
-                }
+                var targetId = await CreateTargetAsync(owner, entity, eventCalendarId, ct);
 
                 var now = timeProvider.GetUtcNow();
                 entity.Status = NoteTaskSuggestionStatuses.Confirmed;
                 entity.ConfirmRequestId = request.RequestId;
+                entity.Resolution = "Created";
                 entity.ItemFingerprint = confirmationFingerprint;
                 entity.ConfirmedAt = now;
                 entity.UpdatedAt = now;
                 entity.Revision = Guid.NewGuid();
+                await ReplaceCurrentLinkAsync(
+                    owner, entity, targetId, "Created", now, ct);
                 await db.SaveChangesAsync(ct);
-                return Map(entity);
+                return (await MapDetailedAsync(owner, [entity], ct))[0];
             }, ct);
         }
         catch (DbUpdateException)
@@ -363,7 +784,7 @@ internal sealed class NoteTaskSuggestionService(
             if (stored is { Status: NoteTaskSuggestionStatuses.Confirmed } &&
                 stored.ConfirmRequestId == request.RequestId)
                 return await ReplayConfirmedAsync(owner, stored, request.RequestId, ct);
-            if (stored is not null)
+            if (stored is not null && !request.CreateSeparate)
             {
                 var eventCalendarId = await ResolveFingerprintCalendarIdAsync(stored, ct);
                 var fingerprint = ItemFingerprint(stored, eventCalendarId);
@@ -377,7 +798,11 @@ internal sealed class NoteTaskSuggestionService(
         }
     }
 
-    internal static NoteTaskSuggestionDto Map(NoteTaskSuggestionEntity entity) =>
+    internal static NoteTaskSuggestionDto Map(
+        NoteTaskSuggestionEntity entity,
+        NoteTaskSuggestionLinkedObjectDto? linkedObject = null,
+        IReadOnlyList<NoteTaskSuggestionLinkDto>? linkHistory = null,
+        IReadOnlyList<NoteTaskSuggestionDuplicateCandidateDto>? possibleDuplicates = null) =>
         new(
             entity.Id,
             entity.ExtractionId,
@@ -406,7 +831,13 @@ internal sealed class NoteTaskSuggestionService(
             entity.CreatedAt,
             entity.UpdatedAt,
             entity.ConfirmedAt,
-            entity.DismissedAt);
+            entity.DismissedAt,
+            entity.StableItemKey,
+            entity.SourceReference,
+            entity.Resolution,
+            linkedObject,
+            linkHistory ?? [],
+            possibleDuplicates ?? []);
 
     internal static NoteTaskSuggestionExtractionDto Map(NoteTaskSuggestionExtractionEntity entity) =>
         new(
@@ -647,7 +1078,7 @@ internal sealed class NoteTaskSuggestionService(
         var targetId = isEvent ? entity.EventId : entity.TaskId;
         var state = await OriginalObjectStateAsync(owner, entity, ct);
         if (state == OriginalObjectState.Active)
-            return Map(entity);
+            return (await MapDetailedAsync(owner, [entity], ct))[0];
         if (state == OriginalObjectState.Deleted)
             throw new DomainException(40901,
                 $"原{label} {targetId:D} 已删除；普通回放不会重新创建。" +
@@ -703,11 +1134,27 @@ internal sealed class NoteTaskSuggestionService(
             .ThenBy(x => x.Id)
             .ToListAsync(ct);
         return confirmed
-            .Where(x => string.Equals(
-                ItemFingerprint(x, FingerprintCalendarId(x, eventCalendarId)),
-                fingerprint,
-                StringComparison.Ordinal))
+            .Where(x => (entity.StableItemKey is { } stableKey && x.StableItemKey == stableKey) ||
+                string.Equals(
+                    ItemFingerprint(x, FingerprintCalendarId(x, eventCalendarId)),
+                    fingerprint,
+                    StringComparison.Ordinal))
             .ToList();
+    }
+
+    private Task<NoteTaskSuggestionEntity?> FindPossibleDuplicateAsync(
+        Guid owner, NoteTaskSuggestionEntity entity, CancellationToken ct)
+    {
+        if (entity.StableItemKey is not { Length: > 0 } stableItemKey)
+            return Task.FromResult<NoteTaskSuggestionEntity?>(null);
+
+        return db.Set<NoteTaskSuggestionEntity>().AsNoTracking()
+            .Where(x => x.UserId == owner && x.NoteId == entity.NoteId &&
+                x.Kind == entity.Kind && x.Status == NoteTaskSuggestionStatuses.Confirmed &&
+                x.StableItemKey == stableItemKey)
+            .OrderByDescending(x => x.ConfirmedAt ?? x.CreatedAt)
+            .ThenBy(x => x.Id)
+            .FirstOrDefaultAsync(ct);
     }
 
     private async Task<ConfirmedDuplicate?> FindActiveConfirmedDuplicateAsync(
@@ -823,6 +1270,24 @@ internal sealed class NoteTaskSuggestionService(
         return Hash(payload);
     }
 
+    internal static string StableItemKeyFor(Guid noteId, string kind, string sourceIdentity)
+    {
+        var payload = string.Join('|',
+            "source-quote-v1",
+            FingerprintPart(noteId.ToString("D")),
+            FingerprintPart(kind),
+            FingerprintPart(sourceIdentity));
+        return Hash(payload);
+    }
+
+    internal static bool HasUniqueSourceReference(string source, string reference, out bool unique)
+    {
+        var first = source.IndexOf(reference, StringComparison.Ordinal);
+        unique = first >= 0 && source.IndexOf(reference, first + 1,
+            StringComparison.Ordinal) < 0;
+        return first >= 0;
+    }
+
     private static string UnixSeconds(DateTimeOffset? value) =>
         value?.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture) ?? "-";
 
@@ -837,7 +1302,9 @@ internal sealed class NoteTaskSuggestionService(
             throw new DomainException(40901, "只有待处理建议可以执行此操作");
     }
 
-    private static string Fingerprint(StartNoteTaskSuggestionExtractionRequest request) =>
+    private static string Fingerprint(
+        StartNoteTaskSuggestionExtractionRequest request,
+        string? promptVersion = null) =>
         Hash(JsonSerializer.Serialize(new
         {
             request.RequestId,
@@ -848,7 +1315,7 @@ internal sealed class NoteTaskSuggestionService(
             expectedContentSha256 = NormalizeHash(request.ExpectedContentSha256),
             request.Consent,
             request.AcknowledgePossibleCharge,
-            promptVersion = NoteTaskSuggestionPrompt.Version
+            promptVersion = promptVersion ?? NoteTaskSuggestionPrompt.Version
         }, Json));
 
     internal static string Hash(string value) =>

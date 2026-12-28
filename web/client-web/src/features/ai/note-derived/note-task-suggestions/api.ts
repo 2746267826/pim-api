@@ -5,10 +5,14 @@ export type NoteTaskSuggestion = components['schemas']['NoteTaskSuggestionDto']
 export type NoteTaskSuggestionExtraction = components['schemas']['NoteTaskSuggestionExtractionDto']
 export type NoteTaskSuggestionList = components['schemas']['NoteTaskSuggestionListDto']
 export type NoteTaskSuggestionStatus = components['schemas']['NoteTaskSuggestionStatusDto']
+export type NoteTaskSuggestionObjectState = components['schemas']['NoteTaskSuggestionObjectStateDto']
+export type NoteTaskSuggestionLinkedObject = components['schemas']['NoteTaskSuggestionLinkedObjectDto']
+export type NoteTaskSuggestionDuplicateCandidate = components['schemas']['NoteTaskSuggestionDuplicateCandidateDto']
 export type NoteTaskSuggestionExtractionStatus = components['schemas']['NoteTaskSuggestionExtractionStatusDto']
 export type StartNoteTaskSuggestionExtraction = components['schemas']['StartNoteTaskSuggestionExtractionRequest']
 export type UpdateNoteTaskSuggestion = components['schemas']['UpdateNoteTaskSuggestionRequest']
 export type ConfirmNoteTaskSuggestion = components['schemas']['ConfirmNoteTaskSuggestionRequest']
+export type LinkExistingNoteTaskSuggestion = components['schemas']['LinkExistingNoteTaskSuggestionRequest']
 export type DismissNoteTaskSuggestion = components['schemas']['DismissNoteTaskSuggestionRequest']
 
 const root = '/api/v1/native-notes/task-suggestions'
@@ -28,4 +32,10 @@ export const noteTaskSuggestionsApi = {
     apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/confirm`, body),
   dismiss: (id: string, body: DismissNoteTaskSuggestion) =>
     apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/dismiss`, body),
+  restore: (id: string, body: DismissNoteTaskSuggestion) =>
+    apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/restore`, body),
+  linkExisting: (id: string, body: LinkExistingNoteTaskSuggestion) =>
+    apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/link-existing`, body),
+  recreate: (id: string, body: ConfirmNoteTaskSuggestion) =>
+    apiPost<NoteTaskSuggestion>(`${root}/${encodeURIComponent(id)}/recreate`, body),
 }

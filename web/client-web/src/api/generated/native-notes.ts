@@ -8086,6 +8086,252 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/native-notes/task-suggestions/{id}/link-existing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["LinkExistingNoteTaskSuggestionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NoteTaskSuggestionDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/task-suggestions/{id}/recreate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ConfirmNoteTaskSuggestionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NoteTaskSuggestionDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/task-suggestions/{id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DismissNoteTaskSuggestionRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NoteTaskSuggestionDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/native-notes/upload-limits": {
         parameters: {
             query?: never;
@@ -10496,6 +10742,7 @@ export interface components {
             material: components["schemas"]["BeginNoteMaterialUploadRequest"];
         };
         ConfirmNoteTaskSuggestionRequest: {
+            createSeparate?: boolean;
             /** Format: uuid */
             expectedRevision: string;
             /** Format: uuid */
@@ -10531,6 +10778,14 @@ export interface components {
         };
         FailNoteMaterialUploadRequest: {
             reason?: string | null;
+        };
+        LinkExistingNoteTaskSuggestionRequest: {
+            /** Format: uuid */
+            expectedRevision: string;
+            /** Format: uuid */
+            requestId: string;
+            /** Format: uuid */
+            targetId: string;
         };
         MoveNativeNoteFolderRequest: {
             /** Format: uuid */
@@ -13206,12 +13461,16 @@ export interface components {
             /** Format: uuid */
             id: string;
             kind: components["schemas"]["NoteTaskSuggestionKindDto"];
+            linkHistory?: components["schemas"]["NoteTaskSuggestionLinkDto"][] | null;
+            linkedObject?: components["schemas"]["NoteTaskSuggestionLinkedObjectDto"];
             /** Format: uuid */
             noteId: string;
             /** Format: int32 */
             ordinal: number;
+            possibleDuplicates?: components["schemas"]["NoteTaskSuggestionDuplicateCandidateDto"][] | null;
             /** Format: int32 */
             priority: number;
+            resolution?: string | null;
             /** Format: uuid */
             revision: string;
             sourceContentSha256: string;
@@ -13219,6 +13478,8 @@ export interface components {
             sourceGenerationTaskId?: string | null;
             sourceInputSha256: string;
             sourceManifestSha256: string;
+            sourceReference?: string | null;
+            stableItemKey?: string | null;
             /** Format: date-time */
             start?: string | null;
             status: components["schemas"]["NoteTaskSuggestionStatusDto"];
@@ -13240,6 +13501,17 @@ export interface components {
             message: string;
             /** Format: date-time */
             timestamp: string;
+        };
+        NoteTaskSuggestionDuplicateCandidateDto: {
+            /** Format: date-time */
+            confirmedAt?: string | null;
+            kind: components["schemas"]["NoteTaskSuggestionKindDto"];
+            linkedObject: components["schemas"]["NoteTaskSuggestionLinkedObjectDto"];
+            resolution: string;
+            /** Format: uuid */
+            suggestionId: string;
+            /** Format: uuid */
+            targetId: string;
         };
         NoteTaskSuggestionExtractionDto: {
             /** Format: uuid */
@@ -13295,6 +13567,39 @@ export interface components {
         NoteTaskSuggestionExtractionStatusDto: "Queued" | "Running" | "Succeeded" | "Failed";
         /** @enum {string} */
         NoteTaskSuggestionKindDto: "Task" | "Event";
+        NoteTaskSuggestionLinkDto: {
+            isCurrent: boolean;
+            kind: components["schemas"]["NoteTaskSuggestionKindDto"];
+            /** Format: date-time */
+            linkedAt: string;
+            /** Format: date-time */
+            replacedAt?: string | null;
+            resolution: string;
+            /** Format: uuid */
+            targetId: string;
+        };
+        NoteTaskSuggestionLinkedObjectDto: {
+            /** Format: uuid */
+            calendarId?: string | null;
+            /** Format: date-time */
+            completedAt?: string | null;
+            description?: string | null;
+            /** Format: date-time */
+            due?: string | null;
+            /** Format: date-time */
+            end?: string | null;
+            isAllDay?: boolean | null;
+            location?: string | null;
+            /** Format: int32 */
+            priority?: number | null;
+            /** Format: date-time */
+            start?: string | null;
+            state: components["schemas"]["NoteTaskSuggestionObjectStateDto"];
+            /** Format: uuid */
+            taskBookId?: string | null;
+            timeZoneId?: string | null;
+            title?: string | null;
+        };
         NoteTaskSuggestionListDto: {
             items: components["schemas"]["NoteTaskSuggestionDto"][];
             /** Format: int32 */
@@ -13308,6 +13613,8 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        /** @enum {string} */
+        NoteTaskSuggestionObjectStateDto: "Active" | "Completed" | "Cancelled" | "Deleted" | "Missing";
         /** @enum {string} */
         NoteTaskSuggestionStatusDto: "Draft" | "Confirmed" | "Dismissed";
         NoteTitleDto: {
