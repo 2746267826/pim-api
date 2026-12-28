@@ -428,8 +428,20 @@ internal sealed class NoteTaskSuggestionExtractionJob(
     private static bool ImportantFieldsMatch(
         NoteTaskSuggestionEntity previous, NoteTaskSuggestionEntity current) =>
         previous.Kind == NoteTaskSuggestionKinds.Event
-            ? previous.StartAt == current.StartAt && previous.EndAt == current.EndAt
+            ? SamePostgresInstant(previous.StartAt, current.StartAt) &&
+                SamePostgresInstant(previous.EndAt, current.EndAt)
             : previous.Due == current.Due;
+
+    private static bool SamePostgresInstant(DateTimeOffset? left, DateTimeOffset? right) =>
+        TruncateToPostgresPrecision(left) == TruncateToPostgresPrecision(right);
+
+    private static DateTimeOffset? TruncateToPostgresPrecision(DateTimeOffset? value) =>
+        value is { } timestamp
+            ? new DateTimeOffset(
+                timestamp.UtcDateTime.Ticks / TimeSpan.TicksPerMicrosecond *
+                TimeSpan.TicksPerMicrosecond,
+                TimeSpan.Zero)
+            : null;
 
     private async Task<HashSet<Guid>> ActiveEventIdsAsync(
         Guid owner,
