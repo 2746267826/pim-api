@@ -68,8 +68,7 @@ public sealed class GitHubReleaseServiceTests
                 {
                   "version": "2026.10.810",
                   "assets": {
-                    "windows":      { "version": "2026.10.810", "url": "https://github.com/2746267826/pim-windows/releases/download/windows-v26.10.810/pim-windows-v2026.10.810.zip" },
-                    "shellWindows": { "version": "2026.10.810", "url": "https://github.com/2746267826/pim-windows/releases/download/windows-v26.10.810/pim-shell-windows-v2026.10.810.zip" }
+                    "windows": { "version": "2026.10.810", "url": "https://github.com/2746267826/pim-windows/releases/download/windows-v26.10.810/pim-windows-v2026.10.810.zip" }
                   }
                 }
                 """);
@@ -79,8 +78,7 @@ public sealed class GitHubReleaseServiceTests
             {
               "version": "2026.10.810",
               "assets": {
-                "android":      { "version": "2026.10.810", "url": "https://github.com/2746267826/pim-android/releases/download/android-v26.10.810/pim-android-v2026.10.810.apk" },
-                "shellAndroid": { "version": "2026.10.810", "url": "https://github.com/2746267826/pim-android/releases/download/android-v26.10.810/pim-shell-android-v2026.10.810.apk" }
+                "android": { "version": "2026.10.810", "url": "https://github.com/2746267826/pim-android/releases/download/android-v26.10.810/pim-android-v2026.10.810.apk" }
               }
             }
             """);
@@ -91,12 +89,8 @@ public sealed class GitHubReleaseServiceTests
 
         Assert.Equal("2026.10.810", r.WindowsVersion);
         Assert.Contains("pim-windows-v2026.10.810.zip", r.WindowsUrl);
-        Assert.Equal("2026.10.810", r.ShellWindowsVersion);
-        Assert.Contains("pim-shell-windows", r.ShellWindowsUrl);
         Assert.Equal("2026.10.810", r.AndroidVersion);
         Assert.Contains("pim-android-v2026.10.810.apk", r.AndroidUrl);
-        Assert.Equal("2026.10.810", r.ShellAndroidVersion);
-        Assert.Contains("pim-shell-android", r.ShellAndroidUrl);
         Assert.Null(r.Error);
         Assert.NotNull(r.CheckedAt);
     }
