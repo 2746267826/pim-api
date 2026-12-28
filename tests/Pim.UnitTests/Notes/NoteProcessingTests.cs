@@ -427,7 +427,8 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
                 await client.GetAsync("/api/v1/ai/models"));
             var organization = await SaveOrResetModelAsync(client, models,
                 "整理用途 note-processing", "https://organization.invalid/v1/",
-                "organization-text", [AiModelCapability.Text, AiModelCapability.Vision],
+                "organization-text", [AiModelCapability.Text, AiModelCapability.Vision,
+                    AiModelCapability.AudioUnderstanding],
                 4096, "synthetic-organization-key", null);
             await SetNoteOrganizationDefaultAsync(client, organization.Id);
 
@@ -458,7 +459,8 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
                 await client.GetAsync("/api/v1/ai/models"));
             _ = await SaveOrResetModelAsync(client, changedModels,
                 "整理用途 note-processing", "https://organization-changed.invalid/v1/",
-                "organization-text", [AiModelCapability.Text, AiModelCapability.Vision],
+                "organization-text", [AiModelCapability.Text, AiModelCapability.Vision,
+                    AiModelCapability.AudioUnderstanding],
                 4096, "synthetic-organization-key", null);
 
             var changed = await Data<NoteProcessingPreferencesDto>(
@@ -537,7 +539,7 @@ public sealed class NoteProcessingTests(NoteProcessingFixture host)
             Assert.Equal(0, host.Models.Calls);
 
             await SetOrganizationAvailabilityAsync(replacement.Id, enabled: true,
-                capabilities: AiModelCapabilityFlags.Text);
+                capabilities: AiModelCapabilityFlags.Text | AiModelCapabilityFlags.AudioUnderstanding);
             var incapable = await Data<NoteProcessingPreferencesDto>(
                 await client.GetAsync(Processing + "/preferences"));
             Assert.False(incapable.StandingAuthorizationValid);
