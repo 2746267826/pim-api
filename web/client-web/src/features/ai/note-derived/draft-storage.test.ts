@@ -94,7 +94,7 @@ describe('note-derived local draft storage', () => {
   })
 
   it('preserves a corrupt overview history record for explicit recovery', () => {
-    const key = `pim.noteDerivedHistoryIntent.v1/${[historyScope.ownerId, historyScope.serverBinding, historyScope.artifactId, historyScope.noteId].map(encodeURIComponent).join('/')}`
+    const key = `pim.noteDerivedHistoryIntent.v1/${[historyScope.ownerId, historyScope.serverBinding, historyScope.artifactId, historyScope.noteId!].map(encodeURIComponent).join('/')}`
     localStorage.setItem(key, '{invalid')
 
     expect(loadOverviewHistoryIntent(historyScope)).toEqual(expect.objectContaining({

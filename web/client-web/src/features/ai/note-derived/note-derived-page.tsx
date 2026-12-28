@@ -1200,7 +1200,8 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
   const loadedHistoryIntent = useMemo(() => loadOverviewHistoryIntent(historyIntentScope),
     [ownerId, serverBinding, artifact.artifactId, version.sourceVersionId, artifact.kind, artifact.noteId])
   const [stored, setStored] = useState(() => normalizedOverviewRecord(loaded.record, scope, version))
-  const [storageError, setStorageError] = useState(loaded.error ?? loadedHistoryIntent.error?.message ?? '')
+  const [storageError, setStorageError] = useState(loaded.error ??
+    (loadedHistoryIntent.ok ? '' : loadedHistoryIntent.error.message))
   const [pendingHistoryIntent, setPendingHistoryIntent] = useState<PendingOverviewHistoryIntent | null>(
     loadedHistoryIntent.ok ? loadedHistoryIntent.value : null)
   const [message, setMessage] = useState('')

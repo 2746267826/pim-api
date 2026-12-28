@@ -677,9 +677,10 @@ export function reserveOverviewHistoryIntent(
   }
   const persisted = loadOverviewHistoryIntent(scope, storage)
   if (!persisted.ok) return persisted
-  if (!persisted.value || persisted.value.intentId !== intentId || persisted.value.requestJson !== requestJson)
+  const value = persisted.value
+  if (!value || value.intentId !== intentId || value.requestJson !== requestJson)
     return { ok: false, error: { code: 'cross-tab-conflict', message: '另一页面已改变概览历史操作；服务器没有收到本次请求。' } }
-  return persisted
+  return { ok: true, value }
 }
 
 export function clearOverviewHistoryIntent(
