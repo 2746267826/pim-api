@@ -1537,6 +1537,122 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmingCompatibleCandidateKeepsCurrentAudioBlockAndRecordingFiles()
+    {
+        var baseVersion = Fixture.Create();
+        var recordingId = RecordingId(baseVersion);
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = AddAudioBlock(NextVersion(baseVersion, 1, 2, "当前正文"), recordingId);
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var audio = Assert.Single(input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "audio"));
+        Assert.Equal(recordingId, Guid.Parse(audio.GetProperty("recordingId").GetString()!));
+        Assert.Contains("当前正文", input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString()));
+        Assert.Single(input.RootElement.GetProperty("recordings").EnumerateArray());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var recordingFiles = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.TryGetProperty("recordingId", out var id) &&
+                id.GetString() == recordingId.ToString("D"))
+            .ToArray();
+        Assert.Equal(2, recordingFiles.Length);
+        var markdownFile = merged.Upload.Files.Single(file => file.Kind == "Markdown");
+        using var markdown = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, markdownFile.Index, markdown);
+        Assert.Contains($"<!-- audio-block:{audio.GetProperty("id").GetString()}:{recordingId:D} -->",
+            Encoding.UTF8.GetString(markdown.ToArray()));
+
+        foreach (var source in current.Upload.Files.Where(file =>
+                     file.Kind is "RecordingManifest" or "AudioChunk"))
+        {
+            var target = merged.Upload.Files.Single(file => file.Path == source.Path);
+            using var sourceBytes = new MemoryStream();
+            using var targetBytes = new MemoryStream();
+            await store.ReadFileAsync(_user, current.Request.VersionId, source.Index, sourceBytes);
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, target.Index, targetBytes);
+            Assert.Equal(sourceBytes.ToArray(), targetBytes.ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidateAddsNewAudioBlockRecordingManifestAndChunks()
+    {
+        var baseVersion = Fixture.Create(recordingSamples: Array.Empty<int>());
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var recordingId = Guid.NewGuid();
+        var candidate = AddRecordingAndAudioBlock(
+            NextVersion(baseVersion, 2, 2, "候选正文"), recordingId, 160);
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var audio = Assert.Single(input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "audio"));
+        Assert.Equal(recordingId, Guid.Parse(audio.GetProperty("recordingId").GetString()!));
+        var recordings = input.RootElement.GetProperty("recordings").EnumerateArray().ToArray();
+        Assert.Single(recordings);
+        Assert.Equal(recordingId.ToString("D"), recordings[0].GetProperty("id").GetString());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var recordingFiles = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.TryGetProperty("recordingId", out var id) &&
+                id.GetString() == recordingId.ToString("D"))
+            .ToArray();
+        Assert.Equal(2, recordingFiles.Length);
+        Assert.Equal(2, merged.Upload.Files.Count(file =>
+            file.Kind is "RecordingManifest" or "AudioChunk"));
+        var markdownFile = merged.Upload.Files.Single(file => file.Kind == "Markdown");
+        using var markdown = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, markdownFile.Index, markdown);
+        Assert.Contains($"<!-- audio-block:{audio.GetProperty("id").GetString()}:{recordingId:D} -->",
+            Encoding.UTF8.GetString(markdown.ToArray()));
+
+        foreach (var source in candidate.Upload.Files.Where(file =>
+                     file.Kind is "RecordingManifest" or "AudioChunk"))
+        {
+            var target = merged.Upload.Files.Single(file => file.Path == source.Path);
+            using var sourceBytes = new MemoryStream();
+            using var targetBytes = new MemoryStream();
+            await store.ReadFileAsync(_user, candidate.Request.VersionId, source.Index, sourceBytes);
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, target.Index, targetBytes);
+            Assert.Equal(sourceBytes.ToArray(), targetBytes.ToArray());
+        }
+    }
+
+    [Fact]
     public async Task RecycledNoteRejectsConflictConfirmationWithoutChangingCandidateCurrentVersionOrFiles()
     {
         var baseVersion = Fixture.Create();
@@ -3162,6 +3278,103 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             InputJson = inputJson,
             ManifestJson = manifest.ToJsonString(Json),
         }, content);
+    }
+
+    private static Guid RecordingId(Fixture fixture)
+    {
+        using var input = JsonDocument.Parse(fixture.Request.InputJson);
+        return Guid.Parse(input.RootElement.GetProperty("recordings")[0]
+            .GetProperty("id").GetString()!);
+    }
+
+    private static Fixture AddAudioBlock(Fixture fixture, Guid recordingId)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var blocks = input["note"]!["blocks"]!.AsArray();
+        var blockId = Guid.NewGuid();
+        blocks.Add(new JsonObject
+        {
+            ["id"] = blockId.ToString("D"),
+            ["kind"] = "audio",
+            ["recordingId"] = recordingId.ToString("D"),
+        });
+
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        var markdownBytes = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(fixture.Content[markdownIndex]) +
+            $"\n\n<!-- audio-block:{blockId:D}:{recordingId:D} -->");
+        files[markdownIndex]!["sha256"] = Hash(markdownBytes);
+        files[markdownIndex]!["sizeBytes"] = markdownBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[markdownIndex] = markdownBytes;
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture AddRecordingAndAudioBlock(Fixture fixture, Guid recordingId, int samples)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var recordingJson = JsonSerializer.Serialize(new
+        {
+            id = recordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1L,
+            noteId = fixture.Request.NoteId.ToString("D"), phase = "Completed", currentSegment = 1,
+            problem = (string?)null, chunks = new[] { new { segment = 1, index = 1, samples } },
+        }, Json);
+        input["recordings"]!.AsArray().Add(JsonNode.Parse(recordingJson));
+        var inputWithRecordingJson = input.ToJsonString(Json);
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var recordingManifestBytes = Encoding.UTF8.GetBytes(recordingJson);
+        var audioBytes = WavBytes(samples);
+        var prefix = $"recordings/{recordingId:D}";
+        files.Add(new JsonObject
+        {
+            ["path"] = $"{prefix}/manifest.json",
+            ["kind"] = "RecordingManifest",
+            ["sha256"] = Hash(recordingManifestBytes),
+            ["sizeBytes"] = recordingManifestBytes.LongLength,
+            ["recordingId"] = recordingId.ToString("D"),
+        });
+        files.Add(new JsonObject
+        {
+            ["path"] = $"{prefix}/s0001-c000001.wav",
+            ["kind"] = "AudioChunk",
+            ["sha256"] = Hash(audioBytes),
+            ["sizeBytes"] = audioBytes.LongLength,
+            ["recordingId"] = recordingId.ToString("D"),
+            ["segment"] = 1,
+            ["chunkIndex"] = 1,
+            ["samples"] = samples,
+        });
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputWithRecordingJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content.Add(recordingManifestBytes);
+        content.Add(audioBytes);
+        var withRecording = fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputWithRecordingJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+        return AddAudioBlock(withRecording, recordingId);
     }
 
     private static string OriginalPhotoPath(JsonElement photo)

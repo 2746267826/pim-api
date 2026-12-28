@@ -512,7 +512,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         currentRoot["schemaVersion"] = 1;
         currentRoot["id"] = newVersionId.ToString("D");
         currentRoot["createdAtMillis"] = nowMillis;
+        var mergedRecordings = SelectMergedRecordings(merged.Value.Note, baseRoot, currentRoot, candidateRoot);
         currentRoot["note"] = merged.Value.Note;
+        var recordings = new JsonArray();
+        foreach (var recording in mergedRecordings)
+            recordings.Add(recording.Value.DeepClone());
+        currentRoot["recordings"] = recordings;
         var inputJson = currentRoot.ToJsonString();
 
         var currentFiles = NoteMaterialManifestValidator.Validate(currentRequest, ReadLimits);
@@ -611,15 +616,20 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                     return null;
             }
         }
-        // Recordings are not editable blocks. The current version stays the audio authority.
-        foreach (var source in currentByPath.Values
-                     .Where(item => item.File.Kind is "RecordingManifest" or "AudioChunk"))
+        foreach (var recording in mergedRecordings)
         {
-            if (!expectedPaths.Add(source.File.Path)) continue;
-            manifestFiles.Add(new(source.File.Path, source.File.Kind, source.File.Sha256,
-                source.File.SizeBytes, source.File.BlockId, source.File.RecordingId,
-                source.File.Segment, source.File.ChunkIndex, source.File.Samples, null,
-                source.File, source.Index, currentVersionId.Value));
+            var sourceFiles = recording.FromCandidate ? candidateByPath : currentByPath;
+            var recordingId = recording.Id.ToString("D");
+            foreach (var source in sourceFiles.Values.Where(item =>
+                         item.File.RecordingId == recordingId &&
+                         item.File.Kind is "RecordingManifest" or "AudioChunk"))
+            {
+                if (!expectedPaths.Add(source.File.Path)) continue;
+                manifestFiles.Add(new(source.File.Path, source.File.Kind, source.File.Sha256,
+                    source.File.SizeBytes, source.File.BlockId, source.File.RecordingId,
+                    source.File.Segment, source.File.ChunkIndex, source.File.Samples, null,
+                    source.File, source.Index, recording.FromCandidate ? candidateVersionId : currentVersionId.Value));
+            }
         }
 
         var total = manifestFiles.Sum(file => file.SizeBytes);
@@ -810,9 +820,72 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                         "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
                 continue;
             }
+            if (kind == "audio")
+            {
+                var recordingId = Guid.Parse(StringAt(item, "recordingId"));
+                parts.Add($"<!-- audio-block:{blockId:D}:{recordingId:D} -->");
+                continue;
+            }
             throw new InvalidDataException("Invalid merged block kind");
         }
         return string.Join("\n\n", parts);
+    }
+
+    private static List<MergedRecording> SelectMergedRecordings(
+        JsonObject mergedNote, JsonObject baseRoot, JsonObject currentRoot, JsonObject candidateRoot)
+    {
+        var baseRecordings = RecordingsById(baseRoot["recordings"]);
+        var currentRecordings = RecordingsById(currentRoot["recordings"]);
+        var candidateRecordings = RecordingsById(candidateRoot["recordings"]);
+        var currentBlocks = BlocksById(currentRoot["note"]?.AsObject() ??
+            throw new InvalidDataException("Invalid current note metadata"));
+        var candidateBlocks = BlocksById(candidateRoot["note"]?.AsObject() ??
+            throw new InvalidDataException("Invalid candidate note metadata"));
+        var selected = new List<MergedRecording>();
+        var seen = new HashSet<Guid>();
+        foreach (var block in mergedNote["blocks"]!.AsArray())
+        {
+            var item = block?.AsObject() ?? throw new InvalidDataException("Invalid merged block");
+            if (StringAt(item, "kind") != "audio") continue;
+            var blockId = StringAt(item, "id");
+            var recordingId = Guid.Parse(StringAt(item, "recordingId"));
+            if (!seen.Add(recordingId)) continue;
+
+            currentBlocks.TryGetValue(blockId, out var currentBlock);
+            candidateBlocks.TryGetValue(blockId, out var candidateBlock);
+            currentRecordings.TryGetValue(recordingId, out var currentRecording);
+            candidateRecordings.TryGetValue(recordingId, out var candidateRecording);
+            baseRecordings.TryGetValue(recordingId, out var baseRecording);
+            var currentChanged = !JsonEquivalent(baseRecording, currentRecording);
+            var candidateChanged = !JsonEquivalent(baseRecording, candidateRecording);
+            var useCandidate = currentRecording is null && candidateRecording is not null ||
+                candidateChanged && !currentChanged;
+            var recording = useCandidate ? candidateRecording : currentRecording;
+            if (recording is null)
+            {
+                recording = candidateRecording;
+                useCandidate = true;
+            }
+            if (recording is null)
+                throw new InvalidDataException("Merged audio block references a missing recording");
+            if (currentBlock is null && candidateBlock is null)
+                throw new InvalidDataException("Merged audio block has no source version");
+            selected.Add(new(recordingId, recording, useCandidate));
+        }
+        return selected;
+    }
+
+    private static Dictionary<Guid, JsonObject> RecordingsById(JsonNode? node)
+    {
+        var recordings = new Dictionary<Guid, JsonObject>();
+        if (node is not JsonArray array) return recordings;
+        foreach (var item in array)
+        {
+            var recording = item?.AsObject() ?? throw new InvalidDataException("Invalid recording metadata");
+            var id = Guid.Parse(StringAt(recording, "id"));
+            recordings[id] = recording;
+        }
+        return recordings;
     }
 
     private static (JsonObject Note, long Revision)? MergeCompatibleNote(
@@ -979,6 +1052,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         string? BlockId, string? RecordingId, int? Segment, int? ChunkIndex, long? Samples,
         byte[]? Generated, NoteUploadedMaterial? SourceFile = null, int SourceIndex = 0,
         Guid SourceVersionId = default);
+
+    private sealed record MergedRecording(Guid Id, JsonObject Value, bool FromCandidate);
 
     public async Task<NoteMaterialVersionDto> GetCurrentAsync(Guid userId, Guid noteId, CancellationToken ct = default)
     {
@@ -1453,10 +1528,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, index, files[index], ct);
 
         var currentEntry = Find(ledger, current.Value);
-        var merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
-            currentEntry, entry, expectedCurrentVersionId, ct);
+        (Guid VersionId, StoredVersion Entry)? merged = null;
         try
         {
+            merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
+                currentEntry, entry, expectedCurrentVersionId, ct);
             if (merged is { } created)
             {
                 ledger.Versions[Key(created.VersionId)] = created.Entry;
