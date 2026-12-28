@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
@@ -349,6 +350,54 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var calls = _calls;
         await Run(task.TaskId);
         Assert.Equal(calls, _calls);
+    }
+
+    [Fact]
+    public async Task InheritedTextDefaultIsRejectedForAllowlistedAudioContextWithoutAudioUnderstanding()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var db = services.GetRequiredService<PimDbContext>();
+        var runtime = await db.AiModelRuntime.SingleAsync();
+        var profile = await db.AiModelProfiles.SingleAsync(x => x.Id == _generationModel.Id);
+        var originalCapabilities = profile.Capabilities;
+        var originalNoteOrganizationModelId = runtime.NoteOrganizationModelId;
+        try
+        {
+            Assert.Null(runtime.NoteOrganizationModelId);
+            Assert.Equal(_generationModel.Id, runtime.TextModelId);
+            profile.Capabilities = AiModelCapabilityFlags.Text;
+            await db.SaveChangesAsync();
+
+            var service = new NoteDerivedService(
+                services.GetRequiredService<NoteDerivedStore>(),
+                services.GetRequiredService<NoteDerivedJob>(),
+                materials,
+                services.GetRequiredService<NoteAsrTaskStore>(),
+                services.GetRequiredService<NoteDerivedSnapshotBuilder>(),
+                db,
+                services.GetRequiredService<ICurrentUserService>(),
+                services.GetRequiredService<ISecretProtector>(),
+                services.GetRequiredService<IConfiguration>(),
+                Options.Create(new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] }));
+            var version = await materials.GetAsync(_owner, material.VersionId, default);
+
+            var rejected = await Assert.ThrowsAsync<DomainException>(() =>
+                service.ResolveDefaultConsentForProcessingAsync(_owner, version, false, default));
+
+            Assert.Equal(40901, rejected.ErrorCode);
+            Assert.Contains("音频理解", rejected.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            profile.Capabilities = originalCapabilities;
+            runtime.NoteOrganizationModelId = originalNoteOrganizationModelId;
+            await db.SaveChangesAsync();
+        }
     }
 
     [Fact]
