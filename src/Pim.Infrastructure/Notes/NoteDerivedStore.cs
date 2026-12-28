@@ -540,6 +540,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             TitleSuggestion = draft.TitleSuggestion,
             Tags = draft.Tags.ToList(),
             OverviewModules = draft.OverviewModules.ToList(),
+            OverviewHeadline = draft.OverviewHeadline,
+            OverviewIntroduction = draft.OverviewIntroduction,
             Recommendations = draft.Recommendations?.ToList(),
             ContentSha256 = contentHash,
             InputSha256 = draft.InputSha256,
@@ -575,6 +577,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         if (request.ContentMarkdown is null ||
             request.ContentMarkdown.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
             throw new DomainException(41301, "人工修订正文超过允许长度，原稿保留");
+        if (request.EditSessionId == Guid.Empty)
+            throw Invalid("概览编辑会话标识无效");
 
         await using var lease = await LockAsync(owner, ct);
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
@@ -599,7 +603,41 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
         var matches = artifact.HeadRevision == request.ExpectedHeadRevision &&
             artifact.HeadVersionId == request.ExpectedHeadVersionId;
-        var contentHash = Hash(request.ContentMarkdown);
+        IReadOnlyList<NoteDerivedOverviewModuleDto> overviewModules;
+        try
+        {
+            overviewModules = request.OverviewModules is null
+                ? parent.OverviewModules?.ToList() ?? []
+                : NoteDerivedStructuredOutput.ValidateManualOverviewModules(request.OverviewModules);
+        }
+        catch (InvalidDataException error)
+        {
+            throw Invalid(error.Message);
+        }
+        var overviewHeadline = request.OverviewHeadline ?? parent.OverviewHeadline;
+        var overviewIntroduction = request.OverviewIntroduction ?? parent.OverviewIntroduction;
+        if (artifact.Kind != NoteDerivedArtifactKind.IndependentAnalysis &&
+            (request.OverviewModules is not null || request.OverviewHeadline is not null ||
+             request.OverviewIntroduction is not null || request.EditSessionId is not null))
+            throw Invalid("只有概览产物可以提交概览内容");
+        var contentMarkdown = request.ContentMarkdown;
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            (request.OverviewModules is not null || request.OverviewHeadline is not null ||
+             request.OverviewIntroduction is not null))
+        {
+            try
+            {
+                NoteDerivedStructuredOutput.ValidateManualOverviewText(overviewHeadline,
+                    overviewIntroduction);
+            }
+            catch (InvalidDataException error)
+            {
+                throw Invalid(error.Message);
+            }
+            contentMarkdown = NoteDerivedStructuredOutput.BuildManualOverviewMarkdown(
+                overviewHeadline!, overviewIntroduction!, overviewModules);
+        }
+        var contentHash = Hash(contentMarkdown);
         var version = new NoteDerivedVersionState
         {
             Owner = owner,
@@ -614,10 +652,12 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             SourceCompleteRecordVersionId = parent.SourceCompleteRecordVersionId,
             SourceVersionId = parent.SourceVersionId,
             GenerationTaskId = null,
-            ContentMarkdown = request.ContentMarkdown,
+            ContentMarkdown = contentMarkdown,
             TitleSuggestion = parent.TitleSuggestion,
             Tags = parent.Tags?.ToList() ?? [],
-            OverviewModules = parent.OverviewModules?.ToList() ?? [],
+            OverviewModules = overviewModules,
+            OverviewHeadline = overviewHeadline,
+            OverviewIntroduction = overviewIntroduction,
             Recommendations = parent.Recommendations?.ToList(),
             ContentSha256 = contentHash,
             InputSha256 = parent.InputSha256,
@@ -659,6 +699,25 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             artifact.UpdatedAt = _clock.GetUtcNow();
             await SaveArtifactAsync(artifact, ct);
         }
+        return await DescribeArtifactAsync(owner, artifact, ct);
+    }
+
+    internal async Task<NoteDerivedArtifactDto> SelectHeadForHistoryAsync(Guid owner,
+        Guid artifactId, Guid expectedHeadVersionId, Guid targetVersionId, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
+        if (artifact.HeadVersionId == targetVersionId)
+            return await DescribeArtifactAsync(owner, artifact, ct);
+        if (artifact.HeadVersionId != expectedHeadVersionId)
+            throw Conflict("概览当前版本已变化，请刷新后重新核对撤销或重做");
+        var version = await TryReadVersionAsync(owner, artifact, targetVersionId, ct)
+            ?? throw new DomainException(40401, "概览历史版本不存在");
+        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
+        artifact.HeadVersionId = version.VersionId;
+        artifact.HeadRevision = Guid.NewGuid();
+        artifact.UpdatedAt = _clock.GetUtcNow();
+        await SaveArtifactAsync(artifact, ct);
         return await DescribeArtifactAsync(owner, artifact, ct);
     }
 
@@ -1015,6 +1074,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         version.TitleSuggestion,
         version.Tags ?? [],
         version.OverviewModules ?? [],
+        version.OverviewHeadline,
+        version.OverviewIntroduction,
         version.Recommendations);
 
     private async Task<NoteDerivedTaskState?> TryReadTaskAsync(Guid owner, Guid taskId, CancellationToken ct)

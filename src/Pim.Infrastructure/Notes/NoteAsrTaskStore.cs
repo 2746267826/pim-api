@@ -832,6 +832,10 @@ internal sealed class NoteAsrTranscriptEditHistoryEntry
     public Guid LastOperationId { get; set; }
     public Guid? BeforeVersionId { get; set; }
     public Guid? AfterVersionId { get; set; }
+    // Derived overview edits share this note-wide sequence with transcript and material edits.
+    // The version IDs above remain the before/after state, while this identity selects the
+    // derived artifact that owns them.
+    public Guid? DerivedArtifactId { get; set; }
 }
 
 internal sealed class NoteAsrTranscriptEditHistoryPending

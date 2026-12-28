@@ -1531,6 +1531,8 @@ public sealed class NoteDerivedJob(
         string? titleSuggestion = null;
         IReadOnlyList<string> tags = [];
         IReadOnlyList<NoteDerivedOverviewModuleDto> overviewModules = [];
+        string? overviewHeadline = null;
+        string? overviewIntroduction = null;
         IReadOnlyList<NoteDerivedTaskSuggestionDraft>? recommendations = null;
         if (state.Plan.Input.StructuredOutput && kind == NoteDerivedArtifactKind.CompleteRecord)
         {
@@ -1546,6 +1548,8 @@ public sealed class NoteDerivedJob(
                 NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
             contentMarkdown = overview.Markdown;
             overviewModules = overview.Modules;
+            overviewHeadline = overview.Headline;
+            overviewIntroduction = overview.Introduction;
             recommendations = overview.Recommendations;
         }
         else if (kind == NoteDerivedArtifactKind.CompleteRecord)
@@ -1586,6 +1590,8 @@ public sealed class NoteDerivedJob(
             TitleSuggestion = titleSuggestion,
             Tags = tags,
             OverviewModules = overviewModules,
+            OverviewHeadline = overviewHeadline,
+            OverviewIntroduction = overviewIntroduction,
             Recommendations = recommendations
         };
         // The caller already holds the owner lease, so the final validation and this candidate

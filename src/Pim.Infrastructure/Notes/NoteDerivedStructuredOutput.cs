@@ -13,6 +13,8 @@ internal sealed record NoteDerivedStructuredRecord(
     IReadOnlyList<NoteDerivedTaskSuggestionDraft> Recommendations);
 
 internal sealed record NoteDerivedStructuredOverview(
+    string Headline,
+    string Introduction,
     string Markdown,
     IReadOnlyList<NoteDerivedOverviewModuleDto> Modules,
     IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations);
@@ -78,14 +80,9 @@ internal static class NoteDerivedStructuredOutput
             var item = RequireObject(element, "概览模块");
             RequireProperties(item, "概览模块", "kind", "title", "contentMarkdown");
             var kind = RequiredString(item, "kind", "概览模块类型").Trim();
-            if (!ModuleKinds.Contains(kind))
-                throw new InvalidDataException("概览模块类型不受支持");
             var title = RequiredString(item, "title", "概览模块标题").Trim();
             var body = RequiredString(item, "contentMarkdown", "概览模块正文").Trim();
-            if (title.Length is < 1 or > 200 || body.Length is < 1 or > MaxBodyCharacters ||
-                title.Any(char.IsControl) || body.Contains('\0'))
-                throw new InvalidDataException("概览模块标题或正文为空、过长或包含无效字符");
-            if (kind == "comparison") ValidateComparisonTable(body);
+            ValidateOverviewModule(kind, title, body, allowEmptyBody: false);
             modules.Add(new($"overview-{++index:D4}", kind, title, body));
         }
 
@@ -104,7 +101,69 @@ internal static class NoteDerivedStructuredOutput
         if (content.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
             throw new InvalidDataException("概览正文超过派生产物长度上限");
         var recommendations = requireRecommendations ? ReadSuggestions(root) : null;
-        return new(content, modules, recommendations);
+        return new(headline, introduction, content, modules, recommendations);
+    }
+
+    internal static IReadOnlyList<NoteDerivedOverviewModuleDto> ValidateManualOverviewModules(
+        IReadOnlyList<NoteDerivedOverviewModuleDto> modules)
+    {
+        if (modules.Count > MaxModules)
+            throw new InvalidDataException($"概览模块数量不能超过 {MaxModules} 条");
+
+        var result = new List<NoteDerivedOverviewModuleDto>(modules.Count);
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var module in modules)
+        {
+            if (module is null || module.Key is null || module.Kind is null || module.Title is null ||
+                module.ContentMarkdown is null)
+                throw new InvalidDataException("概览模块缺少必需字段");
+            var key = module.Key.Trim();
+            var kind = module.Kind.Trim();
+            var title = module.Title.Trim();
+            var body = module.ContentMarkdown.Trim();
+            if (key.Length is < 1 or > 100 || key.Any(char.IsControl) || !keys.Add(key))
+                throw new InvalidDataException("概览模块标识必须唯一且在 1-100 字之间");
+            ValidateOverviewModule(kind, title, body, allowEmptyBody: true);
+            result.Add(new(key, kind, title, body));
+        }
+
+        return result;
+    }
+
+    internal static string BuildManualOverviewMarkdown(string headline, string introduction,
+        IReadOnlyList<NoteDerivedOverviewModuleDto> modules)
+    {
+        var markdown = new StringBuilder();
+        markdown.AppendLine($"# {headline}");
+        markdown.AppendLine();
+        markdown.AppendLine(introduction);
+        foreach (var module in modules)
+        {
+            markdown.AppendLine();
+            markdown.AppendLine($"## {module.Title}");
+            markdown.AppendLine();
+            markdown.AppendLine(module.ContentMarkdown);
+        }
+        return markdown.ToString().TrimEnd();
+    }
+
+    internal static void ValidateManualOverviewText(string? headline, string? introduction)
+    {
+        if (headline is null || introduction is null || headline.Length is < 1 or > 200 ||
+            introduction.Length is < 1 or > 4_000 || headline.Any(char.IsControl) ||
+            introduction.Contains('\0'))
+            throw new InvalidDataException("概览结论或说明为空、过长或包含无效字符");
+    }
+
+    private static void ValidateOverviewModule(string kind, string title, string body,
+        bool allowEmptyBody)
+    {
+        if (!ModuleKinds.Contains(kind))
+            throw new InvalidDataException("概览模块类型不受支持");
+        if (title.Length is < 1 or > 200 || title.Any(char.IsControl) || body.Contains('\0') ||
+            !allowEmptyBody && body.Length < 1 || body.Length > MaxBodyCharacters)
+            throw new InvalidDataException("概览模块标题或正文为空、过长或包含无效字符");
+        if (kind == "comparison" && body.Length > 0) ValidateComparisonTable(body);
     }
 
     private static JsonDocument ParseDocument(string response, string name)
