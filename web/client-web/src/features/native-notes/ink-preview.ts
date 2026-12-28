@@ -11,9 +11,9 @@ export async function renderInkPreview(ink: InkDocument): Promise<Uint8Array> {
   canvas.height = Math.ceil(ink.height * scale)
   const context = canvas.getContext('2d')
   if (!context) throw new Error('浏览器无法创建手写预览画布')
-  if (scale !== 1) context.scale(scale, scale)
   context.fillStyle = '#fff'
-  context.fillRect(0, 0, ink.width, ink.height)
+  context.fillRect(0, 0, canvas.width, canvas.height)
+  if (scale !== 1) context.scale(scale, scale)
   context.lineCap = 'round'
   context.lineJoin = 'round'
   for (const stroke of ink.strokes) {
