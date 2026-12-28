@@ -2026,6 +2026,30 @@ public sealed class NativeNoteMcpRealDbTests
         foreach (var (versionId, totalFiles) in materialFileTotals)
             Assert.Equal(totalFiles, materialFileIndexes[versionId].Count);
 
+        var pastEndPage = await host.CallAsync(host.McpARead,
+            "get_native_note_versions", new
+            {
+                noteId,
+                limit = 1,
+                conflictLimit = 1,
+                materialFileOffset = 10_000,
+                materialFileLimit = 1,
+            });
+        Assert.False(pastEndPage.IsError, pastEndPage.Payload.GetRawText());
+        var pastEndData = pastEndPage.Payload.GetProperty("data");
+        var pastEndVersions = new List<JsonElement> { pastEndData.GetProperty("current") };
+        pastEndVersions.AddRange(pastEndData.GetProperty("versions").EnumerateArray());
+        pastEndVersions.AddRange(pastEndData.GetProperty("conflictCandidates").EnumerateArray());
+        foreach (var version in pastEndVersions)
+        {
+            if (version.ValueKind != JsonValueKind.Object) continue;
+            Assert.Equal(version.GetProperty("totalFiles").GetInt32(),
+                version.GetProperty("filesOffset").GetInt32());
+            Assert.Empty(version.GetProperty("files").EnumerateArray());
+            Assert.False(version.GetProperty("filesHaveMore").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, version.GetProperty("nextFilesOffset").ValueKind);
+        }
+
         void CaptureMaterialFiles(JsonElement version, List<int> nextMaterialOffsets)
         {
             if (version.ValueKind != JsonValueKind.Object) return;

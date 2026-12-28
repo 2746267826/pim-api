@@ -2589,7 +2589,7 @@
   },
   {
     "name": "get_native_note_versions",
-    "description": "Get independent continuation pages of material versions and conflict candidates for one native note. The response includes total/versionOffset/versionLimit/versionHasMore/versionNextOffset and conflictTotal/conflictOffset/conflictLimit/conflictHasMore/conflictNextOffset, plus the revision required for CAS writes. Current is returned separately so version paging never hides the CAS target. Material file metadata is bounded by the shared materialFileOffset/materialFileLimit. Each returned version has its own filesOffset/totalFiles/nextFilesOffset. To drain all files without losing metadata, keep offset and conflictOffset fixed, repeat from the smallest non-null nextFilesOffset while any item has filesHaveMore, and deduplicate by (versionId, fileIndex).",
+    "description": "Get independent continuation pages of material versions and conflict candidates for one native note. The response includes total/versionOffset/versionLimit/versionHasMore/versionNextOffset and conflictTotal/conflictOffset/conflictLimit/conflictHasMore/conflictNextOffset, plus the revision required for CAS writes. Current is returned separately so version paging never hides the CAS target. Material file metadata is bounded by the shared materialFileOffset/materialFileLimit. Each returned version has its own filesOffset/totalFiles/nextFilesOffset. To drain all files without losing metadata, keep offset and conflictOffset fixed, repeat from the smallest non-null nextFilesOffset while any item has filesHaveMore, and deduplicate by (versionId, fileIndex). When advancing either the version or conflict page, reset materialFileOffset to 0.",
     "inputSchema": {
       "properties": {
         "noteId": {

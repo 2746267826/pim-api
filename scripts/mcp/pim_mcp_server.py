@@ -3630,7 +3630,8 @@ async def get_native_note_versions(
     materialFileOffset is shared by all returned version groups. Keep offset and
     conflictOffset fixed while draining files, use the smallest non-null
     nextFilesOffset among groups with filesHaveMore, and deduplicate files by
-    (versionId, fileIndex).
+    (versionId, fileIndex). Reset materialFileOffset to 0 when advancing either
+    the version or conflict page.
     """
     return await _call_api("GET", f"/api/v1/native-notes/mcp/notes/{noteId}/versions",
                            params=_clean_params(

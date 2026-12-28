@@ -64,7 +64,7 @@ public sealed class McpClientServiceTests : IDisposable
         Assert.True(stored.Permissions["read"]["get_tasks"]);
         Assert.True(stored.Permissions["read"]["get_events"]);
         Assert.True(stored.Permissions["read"]["get_quick_notes"]);
-        Assert.All(McpToolCatalog.ReadTools.Where(tool => tool.Group == "native-notes"),
+        Assert.All(McpToolCatalog.ReadTools.Where(tool => tool.Group == "notes"),
             tool => Assert.False(stored.Permissions["read"][tool.Name], tool.Name));
         Assert.True(stored.Permissions["write"].Values.All(v => !v));
         Assert.Equal(112, stored.Permissions["read"].Count);
@@ -119,7 +119,7 @@ public sealed class McpClientServiceTests : IDisposable
         var stored = _db.Set<Pim.Module.Mcp.Entities.McpClientEntity>()
             .Single(e => e.Id == created.Client.Id);
         foreach (var nativeTool in McpToolCatalog.ReadTools.Where(tool =>
-                     tool.Group == "native-notes"))
+                     tool.Group == "notes"))
             stored.Permissions["read"].Remove(nativeTool.Name);
         await _db.SaveChangesAsync();
 

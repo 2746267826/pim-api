@@ -1469,9 +1469,10 @@ public sealed partial class NativeNoteMcpService(
         var totalFiles = upload.Files.Count;
         if (fileOffset < 0 || fileLimit < 1)
             throw new DomainException(40001, "材料文件分页范围无效");
-        var files = upload.Files.Skip(fileOffset).Take(fileLimit).ToArray();
-        int? nextFilesOffset = fileOffset + files.Length < totalFiles
-            ? fileOffset + files.Length : null;
+        var effectiveFileOffset = Math.Min(fileOffset, totalFiles);
+        var files = upload.Files.Skip(effectiveFileOffset).Take(fileLimit).ToArray();
+        int? nextFilesOffset = effectiveFileOffset + files.Length < totalFiles
+            ? effectiveFileOffset + files.Length : null;
         return new(
             upload.VersionId,
             upload.NoteId,
@@ -1493,7 +1494,7 @@ public sealed partial class NativeNoteMcpService(
                 file.SizeBytes,
                 NoteMaterialUploadStore.ContentType(file.Path),
                 MaterialReadTool)).ToArray(),
-            fileOffset,
+            effectiveFileOffset,
             totalFiles,
             nextFilesOffset.HasValue,
             nextFilesOffset,

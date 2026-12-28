@@ -331,6 +331,8 @@ public sealed class McpToolContractTests
             StringComparison.Ordinal);
         Assert.Contains("deduplicate by (versionId, fileIndex)", versions.Description,
             StringComparison.Ordinal);
+        Assert.Contains("reset materialFileOffset to 0", versions.Description,
+            StringComparison.Ordinal);
     }
 
     [Fact]
