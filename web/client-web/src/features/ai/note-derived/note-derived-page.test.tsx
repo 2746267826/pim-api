@@ -853,8 +853,8 @@ it('keeps version history and internal processing identifiers out of the ordinar
 
   page(); await chooseSource()
   expect(await screen.findByRole('combobox', { name: '选择笔记内容' })).toBeTruthy()
-  expect(await screen.findByText('从笔记提取任务与日程建议')).toBeTruthy()
-  expect(screen.getByText(/只从当前内容的正文提取/)).toBeTruthy()
+  expect(await screen.findByText('总结中的任务与日程建议')).toBeTruthy()
+  expect(screen.getByText(/直接导入当前固定派生版本已保存的结构化推荐/)).toBeTruthy()
   await userEvent.click(screen.getByRole('combobox', { name: '选择笔记内容' }))
   expect(screen.queryByRole('option', { name: /历史材料不应出现/ })).toBeNull()
   expect(screen.getByRole('option', { name: /零录音材料/ })).toBeTruthy()
@@ -1213,7 +1213,7 @@ it('mounts task suggestions only for the selected owned artifact version', async
   derived.artifacts.mockResolvedValue([artifact])
   page(); await chooseSource()
 
-  expect(await screen.findByText('从笔记提取任务与日程建议')).toBeTruthy()
+  expect(await screen.findByText('总结中的任务与日程建议')).toBeTruthy()
   await waitFor(() => expect(taskSuggestions.list).toHaveBeenCalledWith(noteId, expect.any(AbortSignal)))
   expect(derived.version).toHaveBeenCalledWith(artifactId, versionId, expect.any(AbortSignal))
 })

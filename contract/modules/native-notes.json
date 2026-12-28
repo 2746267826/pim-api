@@ -238,6 +238,45 @@
         },
         "type": "object"
       },
+      "ImportNoteDerivedRecommendationsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "artifactId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedContentSha256": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifactId",
+          "expectedContentSha256",
+          "expectedUserId",
+          "noteId",
+          "requestId",
+          "versionId"
+        ],
+        "type": "object"
+      },
       "LinkExistingNoteTaskSuggestionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -7647,6 +7686,10 @@
       "NoteDerivedTaskSuggestionDraft": {
         "additionalProperties": false,
         "properties": {
+          "actionReference": {
+            "nullable": true,
+            "type": "string"
+          },
           "description": {
             "nullable": true,
             "type": "string"
@@ -7667,6 +7710,7 @@
             "type": "integer"
           },
           "sourceReference": {
+            "nullable": true,
             "type": "string"
           },
           "start": {
@@ -7684,7 +7728,6 @@
         "required": [
           "kind",
           "priority",
-          "sourceReference",
           "title"
         ],
         "type": "object"
@@ -9027,6 +9070,10 @@
       "NoteTaskSuggestionDto": {
         "additionalProperties": false,
         "properties": {
+          "actionReference": {
+            "nullable": true,
+            "type": "string"
+          },
           "artifactId": {
             "format": "uuid",
             "type": "string"
@@ -9297,14 +9344,17 @@
             "type": "string"
           },
           "modelEndpoint": {
+            "nullable": true,
             "type": "string"
           },
           "modelProfileId": {
             "format": "uuid",
+            "nullable": true,
             "type": "string"
           },
           "modelRevision": {
             "format": "uuid",
+            "nullable": true,
             "type": "string"
           },
           "noteId": {
@@ -9332,6 +9382,9 @@
           },
           "sourceInputSha256": {
             "type": "string"
+          },
+          "sourceKind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionSourceKindDto"
           },
           "sourceManifestSha256": {
             "type": "string"
@@ -9362,9 +9415,6 @@
           "attemptCount",
           "createdAt",
           "id",
-          "modelEndpoint",
-          "modelProfileId",
-          "modelRevision",
           "noteId",
           "promptVersion",
           "requestId",
@@ -9419,6 +9469,67 @@
           "Event"
         ],
         "type": "string"
+      },
+      "NoteTaskSuggestionLinkCandidateDto": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionKindDto"
+          },
+          "linkedObject": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionLinkedObjectDto"
+          },
+          "targetId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "linkedObject",
+          "targetId"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionLinkCandidateListDto": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NoteTaskSuggestionLinkCandidateDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionLinkCandidateListDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionLinkCandidateListDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
       },
       "NoteTaskSuggestionLinkDto": {
         "additionalProperties": false,
@@ -9577,6 +9688,13 @@
         ],
         "type": "string"
       },
+      "NoteTaskSuggestionSourceKindDto": {
+        "enum": [
+          "TextModel",
+          "DerivedRecommendations"
+        ],
+        "type": "string"
+      },
       "NoteTaskSuggestionStatusDto": {
         "enum": [
           "Draft",
@@ -9694,6 +9812,29 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "RecreateNoteTaskSuggestionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedPreviousTargetId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedPreviousTargetId",
+          "expectedRevision",
+          "requestId"
+        ],
         "type": "object"
       },
       "RegisterNoteAsrNodeRequest": {
@@ -17545,6 +17686,106 @@
         ]
       }
     },
+    "/api/v1/native-notes/task-suggestions/derived-recommendations/import": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportNoteDerivedRecommendationsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionExtractionDtoApiResponse"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
     "/api/v1/native-notes/task-suggestions/extractions": {
       "post": {
         "requestBody": {
@@ -18028,6 +18269,95 @@
         ]
       }
     },
+    "/api/v1/native-notes/task-suggestions/{id}/link-candidates": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionLinkCandidateListDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
     "/api/v1/native-notes/task-suggestions/{id}/link-existing": {
       "post": {
         "parameters": [
@@ -18136,7 +18466,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConfirmNoteTaskSuggestionRequest"
+                "$ref": "#/components/schemas/RecreateNoteTaskSuggestionRequest"
               }
             }
           },
