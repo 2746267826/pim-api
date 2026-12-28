@@ -729,6 +729,7 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         builder.Services.AddScoped<NativeNoteMcpService>();
         builder.Services.AddScoped<NoteTaskSuggestionService>();
         builder.Services.AddScoped<NoteMaterialUploadStore>();
+        builder.Services.AddScoped<NoteAsrService>();
         builder.Services.AddScoped<NativeNoteRecycleService>();
         builder.Services.AddScoped<NoteMcpOperationStore>();
         builder.Services.AddScoped<ICurrentUserService>(_ =>

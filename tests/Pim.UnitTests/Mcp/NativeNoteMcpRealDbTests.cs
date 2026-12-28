@@ -2177,6 +2177,7 @@ public sealed class NativeNoteMcpRealDbTests
             artifactId = Guid.NewGuid().ToString("D"),
             versionId = Guid.NewGuid().ToString("D"),
             expectedHeadRevision = Guid.NewGuid().ToString("D"),
+            expectedContentSha256 = new string('0', 64),
         });
         Assert.True(adopt.IsError);
         Assert.Contains(adopt.Payload.GetProperty("code").GetInt32(), new[] { 404, 409 });
@@ -2342,6 +2343,7 @@ public sealed class NativeNoteMcpRealDbTests
                 artifactId = artifact.ArtifactId.ToString("D"),
                 versionId = Guid.NewGuid().ToString("D"),
                 expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
+                expectedContentSha256 = adoptArgs.expectedContentSha256,
             });
         Assert.True(adoptConflict.IsError);
         Assert.Equal(409, adoptConflict.Payload.GetProperty("code").GetInt32());
