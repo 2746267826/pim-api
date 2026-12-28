@@ -196,6 +196,13 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
         var overBoundary = await setup.Rest.GetAsync(
             "/api/v1/calendar/events?start=2026-01-01T00:00:00Z&end=2027-01-02T00:00:01Z");
         Assert.Equal(HttpStatusCode.BadRequest, overBoundary.StatusCode);
+        var minSentinel = Uri.EscapeDataString(DateTimeOffset.MinValue.ToString("O"));
+        var maxSentinel = Uri.EscapeDataString(DateTimeOffset.MaxValue.ToString("O"));
+        using var sentinelWindow = await setup.Rest.GetAsync(
+            $"/api/v1/calendar/events?start={minSentinel}&end={maxSentinel}");
+        Assert.Equal(HttpStatusCode.BadRequest, sentinelWindow.StatusCode);
+        var sentinelBody = await AuthRegistrationTestHost.ReadJsonAsync(sentinelWindow);
+        Assert.Equal(02009, sentinelBody.GetProperty("code").GetInt32());
         var invalidPage = await setup.Rest.GetAsync(
             $"/api/v1/calendar/events?start={args.start}&end={args.end}&page=0");
         Assert.Equal(HttpStatusCode.BadRequest, invalidPage.StatusCode);
