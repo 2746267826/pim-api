@@ -12,6 +12,18 @@ import urllib.request
 
 from openapi_modules import ContractError, key_of, load, module_file, restore
 
+APPROVED_RESPONSE_FIELD_REMOVALS = {
+    ("get", "/api/client/shell/latest"): frozenset({
+        "shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion",
+    }),
+    ("get", "/api/v1/client/shell/latest"): frozenset({
+        "shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion",
+    }),
+    ("get", "/api/version"): frozenset({
+        "shellAndroidVersion", "shellWindowsVersion",
+    }),
+}
+
 
 def read_source(client, relative, fixtures, missing_ok=False):
     name = client["repo"]
@@ -223,6 +235,15 @@ def load_approved_response_field_removals(policy):
         key = (method.lower(), path)
         if key in approved:
             raise ContractError(f"Duplicate approved response field removal operation {method.upper()} {path}")
+        allowed_fields = APPROVED_RESPONSE_FIELD_REMOVALS.get(key)
+        if allowed_fields is None:
+            raise ContractError(f"Unapproved response field removal operation {method.upper()} {path}")
+        unapproved_fields = set(fields) - allowed_fields
+        if unapproved_fields:
+            raise ContractError(
+                f"Unapproved response field removal fields for {method.upper()} {path}: "
+                f"{sorted(unapproved_fields)}"
+            )
         approved[key] = set(fields)
     return approved
 
