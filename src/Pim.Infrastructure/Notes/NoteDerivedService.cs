@@ -77,8 +77,10 @@ public sealed class NoteDerivedService(
         }
 
         var hasImages = version.Upload.Files.Any(x => x.Kind is "Photo" or "InkPreview");
-        await ValidateDestinationAsync(request.Consent, hasImages, ct);
-        var allowAudioContext = await AudioContextAllowedAsync(request.Consent, ct);
+        var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
+        var allowAudioContext = hasRecordings &&
+            await AudioContextAllowedAsync(request.Consent, ct);
+        await ValidateDestinationAsync(request.Consent, hasImages, allowAudioContext, ct);
         var built = await snapshots.BuildAsync(owner, version, inputSha, manifestSha,
             request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext,
             request.Organization);
@@ -139,14 +141,18 @@ public sealed class NoteDerivedService(
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == selectedModelId, ct)
             ?? throw Conflict("笔记整理默认模型不存在，无法整理笔记");
-        if (!AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text) ||
-            hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision))
-            throw Conflict(hasImages
-                ? "笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型"
-                : "笔记整理默认模型未声明文本能力，请管理员调整用途默认模型");
+        var hasText = AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text);
+        var hasAudioUnderstanding =
+            AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding);
+        if (!hasText || !hasAudioUnderstanding)
+            throw Conflict("笔记整理默认模型必须同时声明文本和音频理解能力，请管理员替换或清除用途默认模型");
+        if (hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision))
+            throw Conflict("笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
             profile.BaseUrl, confirmed);
-        await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);
+        var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
+        var allowAudioContext = hasRecordings && await AudioContextAllowedAsync(consent, ct);
+        await ValidateDestinationAsync(consent, hasImages, allowAudioContext, ct, requireConfirmed: false);
         return consent;
     }
 
@@ -280,7 +286,8 @@ public sealed class NoteDerivedService(
             throw Conflict("当前任务存在输入级阻断，不能按步骤重试");
         if (request.Consent != before.Request.Consent)
             throw Conflict("重试目标与固定任务不一致，请新建任务");
-        await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0, ct);
+        await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0,
+            before.Plan.Input.Audio.Count > 0, ct);
 
         var updated = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
             before.Request.VersionId, state =>
@@ -693,6 +700,7 @@ public sealed class NoteDerivedService(
     }
 
     private async Task ValidateDestinationAsync(NoteDerivedGenerationConsent? consent, bool hasImages,
+        bool hasAudioContext,
         CancellationToken ct, bool requireConfirmed = true)
     {
         if (consent is null || (requireConfirmed && !consent.Confirmed))
@@ -701,6 +709,7 @@ public sealed class NoteDerivedService(
         if (profile is null || !profile.Enabled ||
             !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text) ||
             hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision) ||
+            hasAudioContext && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding) ||
             !await db.AiModelRuntime.AsNoTracking().AnyAsync(x => x.Enabled, ct))
             throw Conflict("派生模型未启用、能力不足，或 SDK 当前不可用");
         if (consent.ModelRevision != profile.Revision ||
@@ -710,14 +719,17 @@ public sealed class NoteDerivedService(
             throw Conflict("派生模型凭据当前不可用，请管理员重新保存");
     }
 
-    private async Task<bool> AudioContextAllowedAsync(NoteDerivedGenerationConsent consent,
+    private async Task<bool> AudioContextAllowedAsync(NoteDerivedGenerationConsent? consent,
         CancellationToken ct)
     {
         var configured = audioContext.Value;
-        if (configured.ModelIds.Length == 0 && configured.ModelNames.Length == 0) return false;
+        if (consent is null || configured.ModelIds.Length == 0 && configured.ModelNames.Length == 0) return false;
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == consent.ModelId, ct);
-        return profile is not null && configured.IsAllowed(profile.Id, profile.Model, profile.Name);
+        if (profile is null || !configured.IsAllowed(profile.Id, profile.Model, profile.Name)) return false;
+        if (!AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding))
+            throw Conflict("笔记整理配置允许发送原始录音，但模型未声明音频理解能力；请更新模型能力后重试");
+        return true;
     }
 
     private NoteDerivedDestinationDto? TryDescribeDestination(Pim.Infrastructure.Data.Entities.AiModelProfileEntity profile)

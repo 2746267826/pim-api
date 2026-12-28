@@ -106,7 +106,7 @@ public sealed class AiModelEndpointsE2ETests(AiModelEndpointFixture host) : ICla
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory, "ai-admin-" + Guid.NewGuid().ToString("N"), "admin");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         var model = await Data<AiModelDto>(await client.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("HTTP模型" + Guid.NewGuid(), "http://provider.fixture/v1", "http-model", true,
+            new SaveAiModelRequest("HTTP模型" + Guid.NewGuid(), "https://provider.fixture/v1", "http-model", true,
                 [AiModelCapability.Text, AiModelCapability.Vision], ApiKey: "fake-api-credential")));
         Assert.True(model.HasApiKey);
         Assert.Contains(model.Id, (await Data<List<AiModelDto>>(await client.GetAsync("/api/v1/ai/models"))).Select(x => x.Id));
@@ -140,7 +140,7 @@ public sealed class AiModelEndpointsE2ETests(AiModelEndpointFixture host) : ICla
             "ai-connection-" + Guid.NewGuid().ToString("N"), "admin");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         var model = await Data<AiModelDto>(await client.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("连接测试模型" + Guid.NewGuid(), "http://provider.fixture/v1",
+            new SaveAiModelRequest("连接测试模型" + Guid.NewGuid(), "https://provider.fixture/v1",
                 "http-model", true, [AiModelCapability.Text], 5, 64, "connection-e2e-credential")));
         var settings = await Data<AiModelSettingsDto>(await client.GetAsync("/api/v1/ai/model-settings"));
         await Data<AiModelSettingsDto>(await client.PutAsJsonAsync("/api/v1/ai/model-settings",
@@ -186,7 +186,7 @@ public sealed class AiModelEndpointsE2ETests(AiModelEndpointFixture host) : ICla
             "ai-connection-revision-" + Guid.NewGuid().ToString("N"), "admin");
         using var admin = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         var model = await Data<AiModelDto>(await admin.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("连接版本模型" + Guid.NewGuid(), "http://provider.fixture/v1",
+            new SaveAiModelRequest("连接版本模型" + Guid.NewGuid(), "https://provider.fixture/v1",
                 "http-model", true, [AiModelCapability.Text], 5, 64, "revision-e2e-credential")));
         var settings = await Data<AiModelSettingsDto>(await admin.GetAsync("/api/v1/ai/model-settings"));
         await Data<AiModelSettingsDto>(await admin.PutAsJsonAsync("/api/v1/ai/model-settings",
@@ -215,14 +215,14 @@ public sealed class AiModelEndpointsE2ETests(AiModelEndpointFixture host) : ICla
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory, "ai-revision-" + Guid.NewGuid().ToString("N"), "admin");
         using var client = AuthRegistrationTestHost.Authed(host.Factory, owner.AccessToken);
         var model = await Data<AiModelDto>(await client.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("版本模型" + Guid.NewGuid(), "http://provider.fixture/v1", "http-model", true,
+            new SaveAiModelRequest("版本模型" + Guid.NewGuid(), "https://provider.fixture/v1", "http-model", true,
                 [AiModelCapability.Text], ApiKey: "fake-revision-key")));
         var changed = new SaveAiModelRequest(model.Name, model.BaseUrl, "new-model", true, model.Capabilities,
             ExpectedRevision: model.Revision);
         var renamed = await Data<AiModelDto>(await client.PutAsJsonAsync($"/api/v1/ai/models/{model.Id}", changed));
         Assert.Equal(model.BaseUrl, renamed.BaseUrl); Assert.Equal("new-model", renamed.Model); Assert.True(renamed.HasApiKey);
 
-        var changedEndpoint = new SaveAiModelRequest(renamed.Name, "http://other-provider.fixture/v1", renamed.Model,
+        var changedEndpoint = new SaveAiModelRequest(renamed.Name, "https://other-provider.fixture/v1", renamed.Model,
             true, renamed.Capabilities, ExpectedRevision: renamed.Revision);
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
             $"/api/v1/ai/models/{model.Id}", changedEndpoint)).StatusCode);
@@ -232,7 +232,7 @@ public sealed class AiModelEndpointsE2ETests(AiModelEndpointFixture host) : ICla
 
         var moved = await Data<AiModelDto>(await client.PutAsJsonAsync($"/api/v1/ai/models/{model.Id}",
             changedEndpoint with { ApiKey = "new-endpoint-key" }));
-        Assert.Equal("http://other-provider.fixture/v1/", moved.BaseUrl); Assert.True(moved.HasApiKey);
+        Assert.Equal("https://other-provider.fixture/v1/", moved.BaseUrl); Assert.True(moved.HasApiKey);
         Assert.Equal(HttpStatusCode.Conflict, (await client.PutAsJsonAsync($"/api/v1/ai/models/{model.Id}", changed)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/v1/ai/text-calls",
             new AiTextCallRequest(Guid.NewGuid(), Guid.NewGuid(), "会话已变"))).StatusCode);

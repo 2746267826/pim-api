@@ -137,14 +137,29 @@ public sealed class AiAsrEndpointsE2ETests(AiAsrEndpointFixture host) : IClassFi
     }
 
     [Fact]
-    public async Task AsrAndOriginalAudioRoutesRequireAdministrator()
+    public async Task AsrRoutesRequireAdministratorAndOriginalAudioRequiresAuthenticatedOwner()
     {
-        using var anonymous=host.Factory.CreateClient(); Assert.Equal(HttpStatusCode.Unauthorized,(await anonymous.GetAsync("/api/v1/ai/asr-presets")).StatusCode);
-        var ordinary=await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory,"asr-user-"+Guid.NewGuid().ToString("N"));
-        using var client=AuthRegistrationTestHost.Authed(host.Factory,ordinary.AccessToken);
-        foreach(var path in new[]{"/api/v1/ai/asr-presets",$"/api/v1/ai/asr-calls/{Guid.NewGuid()}",$"/api/v1/ai/requests/{Guid.NewGuid()}/audio",$"/api/v1/ai/requests/{Guid.NewGuid()}/audio/content"})
-            Assert.Equal(HttpStatusCode.Forbidden,(await client.GetAsync(path)).StatusCode);
-        Assert.Equal(HttpStatusCode.Forbidden,(await client.PostAsJsonAsync("/api/v1/ai/asr-calls",new{})).StatusCode);
+        using var anonymous = host.Factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync("/api/v1/ai/asr-presets")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/audio")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await anonymous.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/audio/content")).StatusCode);
+
+        var ordinary = await AuthRegistrationTestHost.SeedAndLoginAsync(
+            host.Factory, "asr-user-" + Guid.NewGuid().ToString("N"));
+        using var client = AuthRegistrationTestHost.Authed(host.Factory, ordinary.AccessToken);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.GetAsync("/api/v1/ai/asr-presets")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.GetAsync($"/api/v1/ai/asr-calls/{Guid.NewGuid()}")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await client.PostAsJsonAsync("/api/v1/ai/asr-calls", new { })).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await client.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/audio")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await client.GetAsync($"/api/v1/ai/requests/{Guid.NewGuid()}/audio/content")).StatusCode);
     }
     private static async Task<T> Data<T>(HttpResponseMessage response)
     { Assert.Equal(HttpStatusCode.OK,response.StatusCode); return (await response.Content.ReadFromJsonAsync<ApiResponse<T>>())!.Data!; }

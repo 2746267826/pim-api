@@ -9,6 +9,7 @@ export const NOTIFICATION_CATEGORY_KEYS = {
   uploadsAttentionDigest: 'uploads.attention_digest',
   calendarReminderDue: 'calendar.reminder_due',
   calendarTaskCompleted: 'calendar.task_completed',
+  aiUsageLimitReminder: 'ai.usage.limit_reminder',
 } as const
 
 export type NotificationCategoryKey =
@@ -21,6 +22,7 @@ const EVENT_TYPE_CATEGORY: Record<string, NotificationCategoryKey> = {
   'upload.attention_digest': NOTIFICATION_CATEGORY_KEYS.uploadsAttentionDigest,
   'calendar.reminder.due': NOTIFICATION_CATEGORY_KEYS.calendarReminderDue,
   'calendar.task.completed': NOTIFICATION_CATEGORY_KEYS.calendarTaskCompleted,
+  'ai.usage.limit_reminder': NOTIFICATION_CATEGORY_KEYS.aiUsageLimitReminder,
 }
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -35,6 +37,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   [NOTIFICATION_CATEGORY_KEYS.uploadsAttentionDigest]: '上传需关注',
   [NOTIFICATION_CATEGORY_KEYS.calendarReminderDue]: '日历提醒',
   [NOTIFICATION_CATEGORY_KEYS.calendarTaskCompleted]: '任务完成',
+  [NOTIFICATION_CATEGORY_KEYS.aiUsageLimitReminder]: 'AI 用量提醒',
 }
 
 /** eventType → 稳定分类键；没有 Q06 别名的类别沿用 eventType。 */

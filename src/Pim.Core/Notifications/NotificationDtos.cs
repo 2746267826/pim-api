@@ -11,6 +11,8 @@ public static class NotificationEventTypes
     public const string Test = "notification.test";
     /// <summary>Q06 upload attention digest emitted when a note material upload fails.</summary>
     public const string UploadAttentionDigest = "upload.attention_digest";
+    /// <summary>J09 connection-level AI usage limit reminder.</summary>
+    public const string AiUsageLimitReminder = "ai.usage.limit_reminder";
 
     public static readonly string[] All =
     [
@@ -20,7 +22,8 @@ public static class NotificationEventTypes
         NoteDerivedCompleted,
         NoteDerivedAttention,
         Test,
-        UploadAttentionDigest
+        UploadAttentionDigest,
+        AiUsageLimitReminder
     ];
 }
 
@@ -36,6 +39,7 @@ public static class NotificationCategoryKeys
     public const string UploadsAttentionDigest = "uploads.attention_digest";
     public const string CalendarTaskCompleted = "calendar.task_completed";
     public const string CalendarReminderDue = "calendar.reminder_due";
+    public const string AiUsageLimitReminder = "ai.usage.limit_reminder";
 
     public static readonly string[] Required =
     [
@@ -44,7 +48,8 @@ public static class NotificationCategoryKeys
         NotesOrganizingReview,
         UploadsAttentionDigest,
         CalendarTaskCompleted,
-        CalendarReminderDue
+        CalendarReminderDue,
+        AiUsageLimitReminder
     ];
 }
 
@@ -70,7 +75,9 @@ public static class NotificationCategories
             [NotificationEventTypes.CalendarReminderDue] =
                 NotificationCategoryKeys.CalendarReminderDue,
             [NotificationEventTypes.UploadAttentionDigest] =
-                NotificationCategoryKeys.UploadsAttentionDigest
+                NotificationCategoryKeys.UploadsAttentionDigest,
+            [NotificationEventTypes.AiUsageLimitReminder] =
+                NotificationCategoryKeys.AiUsageLimitReminder
         };
 
     public static string ForEventType(string eventType) =>

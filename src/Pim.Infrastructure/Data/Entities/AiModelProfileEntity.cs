@@ -38,4 +38,5 @@ public sealed class AiModelRuntimeEntity
     [Column("note_organization_model_id")] public Guid? NoteOrganizationModelId { get; set; }
     [Column("note_todo_model_id")] public Guid? NoteTodoModelId { get; set; }
     [Column("calendar_planning_model_id")] public Guid? CalendarPlanningModelId { get; set; }
+    [Column("call_content_retention_days")] public int CallContentRetentionDays { get; set; } = 30;
 }
