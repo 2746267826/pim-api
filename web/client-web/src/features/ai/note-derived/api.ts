@@ -16,9 +16,7 @@ export type RetryNoteDerived = components['schemas']['RetryNoteDerivedTaskReques
 export type SaveNoteDerivedManual = components['schemas']['SaveNoteDerivedManualRevisionRequest']
 export type SelectNoteDerivedVersion = components['schemas']['SelectNoteDerivedVersionRequest']
 export type NoteDerivedPurpose = components['schemas']['AiPurpose']
-export type NoteDerivedEditHistory = components['schemas']['NoteAsrTranscriptHistoryDto'] & {
-  confirmedOperationId?: string | null
-}
+export type NoteDerivedEditHistory = components['schemas']['NoteAsrTranscriptHistoryDto']
 export type NoteDerivedEditHistoryOperation = components['schemas']['NoteAsrTranscriptHistoryOperationRequest']
 
 export type NoteOrganizationMode = 'Auto' | 'Class' | 'Meeting' | 'General'

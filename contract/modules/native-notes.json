@@ -6374,6 +6374,11 @@
           "canUndo": {
             "type": "boolean"
           },
+          "confirmedOperationId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "revision": {
             "format": "uuid",
             "type": "string"
@@ -19046,6 +19051,14 @@
             "in": "path",
             "name": "noteId",
             "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operationId",
             "schema": {
               "format": "uuid",
               "type": "string"

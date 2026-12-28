@@ -9165,7 +9165,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    operationId?: string;
+                };
                 header?: never;
                 path: {
                     noteId: string;
@@ -12417,6 +12419,8 @@ export interface components {
         NoteAsrTranscriptHistoryDto: {
             canRedo: boolean;
             canUndo: boolean;
+            /** Format: uuid */
+            confirmedOperationId?: string | null;
             /** Format: uuid */
             revision: string;
         };
