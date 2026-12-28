@@ -145,6 +145,37 @@ describe('continuous native-note material editor', () => {
 
     expect(undo).toHaveBeenCalledTimes(1)
     expect(redo).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses server history after save even when local body and media history remains', async () => {
+    const undo = vi.fn()
+    const redo = vi.fn()
+    const view = render(<Harness onSharedHistoryUndo={undo} onSharedHistoryRedo={redo} />)
+    const body = await screen.findByLabelText('笔记正文')
+
+    insertTextAtEndOfProseMirrorEditor(body, '已保存正文修改')
+    const photo = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 6])], 'history.png', { type: 'image/png' })
+    await userEvent.upload(screen.getByLabelText('添加照片'), photo)
+    await waitFor(() => expect(body.querySelectorAll('[data-pim-material-kind="photo"]')).toHaveLength(2))
+    await userEvent.click(screen.getByRole('button', { name: '撤销' }))
+    await waitFor(() => expect(body.querySelectorAll('[data-pim-material-kind="photo"]')).toHaveLength(1))
+    expect(body.textContent).toContain('已保存正文修改')
+
+    view.rerender(<Harness
+      sharedHistoryEnabled
+      sharedHistoryCanUndo
+      sharedHistoryCanRedo
+      onSharedHistoryUndo={undo}
+      onSharedHistoryRedo={redo}
+    />)
+    await userEvent.click(screen.getByRole('button', { name: '撤销' }))
+    await userEvent.click(screen.getByRole('button', { name: '重做' }))
+
+    expect(undo).toHaveBeenCalledOnce()
+    expect(redo).toHaveBeenCalledOnce()
+    expect(body.querySelectorAll('[data-pim-material-kind="photo"]')).toHaveLength(1)
+    expect(body.textContent).toContain('已保存正文修改')
+  })
   it.each([
     ['front matter', '---\ntitle: retained\n---\n\n正文'],
     ['raw HTML', '正文<div data-source="kept">HTML</div>'],

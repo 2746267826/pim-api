@@ -1070,26 +1070,32 @@ export const ContinuousMaterialEditor = forwardRef<
   historyActionRef.current = {
     undo: () => {
       if (!bodyEditable || !editor) return false
-      if (editor.can().undo()) {
-        editor.chain().focus().undo().run()
+      if (sharedHistoryEnabled) {
+        if (sharedHistoryBusy) return true
+        if (sharedHistoryCanUndo) {
+          onSharedHistoryUndo?.()
+          return true
+        }
         return true
       }
-      if (sharedHistoryEnabled) {
-        if (sharedHistoryBusy || !sharedHistoryCanUndo) return true
-        onSharedHistoryUndo?.()
+      if (editor.can().undo()) {
+        editor.chain().focus().undo().run()
         return true
       }
       return false
     },
     redo: () => {
       if (!bodyEditable || !editor) return false
-      if (editor.can().redo()) {
-        editor.chain().focus().redo().run()
+      if (sharedHistoryEnabled) {
+        if (sharedHistoryBusy) return true
+        if (sharedHistoryCanRedo) {
+          onSharedHistoryRedo?.()
+          return true
+        }
         return true
       }
-      if (sharedHistoryEnabled) {
-        if (sharedHistoryBusy || !sharedHistoryCanRedo) return true
-        onSharedHistoryRedo?.()
+      if (editor.can().redo()) {
+        editor.chain().focus().redo().run()
         return true
       }
       return false
@@ -1380,8 +1386,8 @@ export const ContinuousMaterialEditor = forwardRef<
       <Button size="sm" variant="ghost" aria-label="引用" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleBlockquote().run()}>
         <Quote className="size-4" aria-hidden />
       </Button>
-      <Button size="sm" variant="ghost" aria-label="撤销" disabled={!bodyEditable ||
-        (!editor?.can().undo() && (!sharedHistoryEnabled || sharedHistoryBusy || !sharedHistoryCanUndo))}
+      <Button size="sm" variant="ghost" aria-label="撤销" disabled={!bodyEditable || sharedHistoryBusy ||
+        (sharedHistoryEnabled ? !sharedHistoryCanUndo : !editor?.can().undo())}
         onClick={() => historyActionRef.current.undo()}>
         <Undo2 className="size-4" aria-hidden />
       </Button>
@@ -1391,8 +1397,8 @@ export const ContinuousMaterialEditor = forwardRef<
       <Button size="sm" variant="ghost" aria-label="插入表格" disabled={!bodyEditable} onClick={() => editor?.chain().focus().insertTable({ rows: 2, cols: 2, withHeaderRow: true }).run()}>
         <Table2 className="size-4" aria-hidden />
       </Button>
-      <Button size="sm" variant="ghost" aria-label="重做" disabled={!bodyEditable ||
-        (!editor?.can().redo() && (!sharedHistoryEnabled || sharedHistoryBusy || !sharedHistoryCanRedo))}
+      <Button size="sm" variant="ghost" aria-label="重做" disabled={!bodyEditable || sharedHistoryBusy ||
+        (sharedHistoryEnabled ? !sharedHistoryCanRedo : !editor?.can().redo())}
         onClick={() => historyActionRef.current.redo()}>
         <Redo2 className="size-4" aria-hidden />
       </Button>
