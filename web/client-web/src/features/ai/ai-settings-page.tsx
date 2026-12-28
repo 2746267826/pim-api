@@ -220,10 +220,19 @@ function Workspace({ userId }: { userId: string }) {
               <div className="grid gap-3 md:grid-cols-3">
                 {purposeFields.map((field) => {
                   const chosen = settings.data![field.key]
-                  const options = models.data!.filter((m) => field.requiredCapabilities.every((capability: Capability) => m.capabilities.includes(capability)) && (m.enabled || m.id === chosen))
+                  const options = models.data!.filter((m) => {
+                    const meetsRequirements = field.requiredCapabilities.every((capability: Capability) => m.capabilities.includes(capability))
+                    return m.id === chosen || meetsRequirements && m.enabled
+                  })
                   return <div key={field.key}><Label htmlFor={`ai-purpose-${field.key}`}>{field.label}</Label>
                     <Select id={`ai-purpose-${field.key}`} ariaLabel={field.label} value={chosen ?? ''} disabled={busy}
-                      options={[{ value: '', label: '沿用类型默认' }, ...options.map((m) => ({ value: m.id, label: m.name + (m.enabled ? '' : '（已停用）') }))]}
+                      options={[{ value: '', label: '沿用类型默认' }, ...options.map((m) => {
+                        const meetsRequirements = field.requiredCapabilities.every((capability: Capability) => m.capabilities.includes(capability))
+                        const suffix = m.id === chosen && !meetsRequirements
+                          ? '（当前配置不满足用途能力，请更换）'
+                          : m.enabled ? '' : '（已停用）'
+                        return { value: m.id, label: m.name + suffix }
+                      })]}
                       onValueChange={(value) => void patchSettings({ [field.key]: value || null })} /></div>
                 })}
               </div>
