@@ -221,7 +221,7 @@ public sealed class NotificationEventScanner(
     {
         try
         {
-            return await materials.GetTitleAsync(owner, versionId, ct);
+            return await materials.GetVersionTitleAsync(owner, versionId, ct);
         }
         catch (DomainException error) when (error.ErrorCode == 40401)
         {
