@@ -124,7 +124,7 @@ it('registers the complete route table from the mainline baseline', () => {
     ])
   }
   expect(paths(router.routes).sort()).toEqual([
-    '/setup', '/login', '/first-admin', '/', '<index>',
+    '/login', '/first-admin', '/', '<index>',
     'today', 'search', 'calendar', 'calendar-styles',
     'workbench', 'tasks', 'confirmations', 'pc-tracker',
     'pc-tracker/browser', 'mobile-records', 'location-history', 'quick-notes',

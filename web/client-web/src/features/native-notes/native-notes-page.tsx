@@ -145,7 +145,7 @@ function isUsableDirectoryFocusTarget(element: HTMLElement | null): element is H
 type NoteListPageKey = { offset: number; cursor: string | null }
 
 export function NativeNotesPage() {
-  const { user, browserSession, hostChannel } = useAuth()
+  const { user, browserSession } = useAuth()
   const [serverBinding, setServerBinding] = useState(currentBinding)
   useEffect(() => {
     const update = () => setServerBinding(currentBinding())
@@ -158,7 +158,7 @@ export function NativeNotesPage() {
     role={user?.role}
     serverBinding={serverBinding}
     browserSession={browserSession}
-    requireConfirmedSession={hostChannel === 'browser'}
+    requireConfirmedSession={true}
   />
 }
 

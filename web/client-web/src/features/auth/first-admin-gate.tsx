@@ -4,7 +4,6 @@ import { ApiError, formatRetryAfter, getAccessToken } from '@/api/client'
 import { setupApi } from '@/api/setup'
 import { LazyOutlet } from '@/app/lazy-outlet'
 import { Button, EmptyState, Spinner } from '@/components/ui'
-import { useAuth } from './auth-context'
 
 type SetupPhase = 'checking' | 'needs-setup' | 'ready' | 'error'
 
@@ -23,10 +22,8 @@ const FirstAdminGateContext = createContext<FirstAdminGateValue | null>(null)
  * - needsSetup=true：除初始化页外的所有 Web 路由都强制跳转 `/first-admin`；
  * - needsSetup=false：已有库直接进入登录/主界面，初始化页不再可达；
  * - 5xx/网络失败：展示可重试错误页，**不得**当成 needsSetup=true；
- * - host 通道（Windows/Android 嵌入页）不提供建号入口，状态判断交给宿主客户端。
  */
 export function FirstAdminGate() {
-  const { hostChannel } = useAuth()
   const location = useLocation()
   const [phase, setPhase] = useState<SetupPhase>('checking')
   const [attempt, setAttempt] = useState(0)
@@ -35,11 +32,6 @@ export function FirstAdminGate() {
   const markConfigured = useCallback(() => setPhase('ready'), [])
 
   useEffect(() => {
-    if (hostChannel === 'host') {
-      setPhase('ready')
-      return
-    }
-
     const controller = new AbortController()
     setPhase('checking')
     void setupApi.status(controller.signal).then(
@@ -55,14 +47,9 @@ export function FirstAdminGate() {
       },
     )
     return () => controller.abort()
-  }, [attempt, hostChannel])
+  }, [attempt])
 
   const value = useMemo(() => ({ markConfigured, retry }), [markConfigured, retry])
-
-  if (hostChannel === 'host') {
-    if (location.pathname === '/first-admin') return <Navigate to="/login" replace />
-    return <LazyOutlet />
-  }
 
   if (phase === 'checking') {
     return (

@@ -65,7 +65,6 @@ const quickApi = vi.hoisted(() => ({
 const authState = vi.hoisted(() => ({
   userId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   role: 'admin' as 'admin' | 'user',
-  hostChannel: 'browser' as 'browser' | 'host',
   browserSession: null as null | {
     server: string
     isCurrent: () => boolean
@@ -85,7 +84,6 @@ vi.mock('@/features/auth/auth-context', () => ({
       displayName: '合成用户',
       role: authState.role,
     },
-    hostChannel: authState.hostChannel,
     browserSession: authState.browserSession,
   }),
 }))
@@ -403,7 +401,6 @@ beforeEach(() => {
   }
   authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   authState.role = 'admin'
-  authState.hostChannel = 'browser'
   authState.browserSession = null
   bindNativeNotesApiMock.mockReturnValue(nativeApi)
   Object.defineProperties(URL, {
