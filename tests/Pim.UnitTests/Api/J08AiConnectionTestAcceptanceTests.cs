@@ -228,12 +228,14 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.OK, mismatchResult.StatusCode);
         Assert.NotNull(mismatchResult.Result);
         Assert.Equal(AiConnectionTestStatus.Failed, mismatchResult.Result!.Status);
+        await AssertProviderDispatchAsync(admin, host.Provider, "asr-mismatch", mismatchResult.Result);
         Assert.Equal("asr_probe_mismatch", mismatchResult.Result.ErrorCode);
-        Assert.Equal("asr-speech-mp3", mismatchResult.Result.Probe);
-        Assert.True(mismatchResult.Result.ProviderAttempted);
-        Assert.Equal(1, host.Provider.Calls("asr-mismatch"));
+        Assert.Equal("asr-speech-adaptive", mismatchResult.Result.Probe);
         Assert.Contains("input_audio", host.Provider.Body("asr-mismatch"), StringComparison.Ordinal);
-        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"));
+        var mismatchLog = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{mismatchResult.Result!.LogId}"));
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-mismatch"), mismatchLog.RequestMessagesJson,
+            mismatchLog.MetadataJson);
 
         var matching = await CreateModelAsync(admin, host.Provider, "asr-match",
             "j08-asr-match-secret-" + Guid.NewGuid().ToString("N"),
@@ -258,7 +260,10 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal("asr_probe_mismatch", emptyResult.Result.ErrorCode);
         Assert.True(emptyResult.Result.ProviderAttempted);
         Assert.Equal(1, host.Provider.Calls("asr-empty"));
-        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"));
+        var emptyLog = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{emptyResult.Result!.LogId}"));
+        AssertBuiltInAudioWireBody(host.Provider.Body("asr-empty"), emptyLog.RequestMessagesJson,
+            emptyLog.MetadataJson);
     }
 
     [SkippableFact]
@@ -281,6 +286,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.True(result.Result.ProviderAttempted);
         Assert.Equal(1, host.Provider.Calls("vision"));
         Assert.Equal("Bearer " + secret, host.Provider.Authorization("vision"));
+        Assert.Equal("A red square.", result.Result.ResponsePreview);
 
         using var body = JsonDocument.Parse(host.Provider.Body("vision"));
         var imageUrl = body.RootElement.GetProperty("messages").EnumerateArray()
@@ -295,7 +301,149 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
         Assert.Equal(expected, png);
         Assert.Equal(32u, BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(16, 4)));
         Assert.Equal(32u, BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20, 4)));
+        var prompt = body.RootElement.GetProperty("messages")[0].GetProperty("content")
+            .EnumerateArray().Single(part =>
+                part.TryGetProperty("type", out var type) && type.GetString() == "text")
+            .GetProperty("text").GetString();
+        Assert.DoesNotContain("red", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("square", prompt, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(secret, host.Provider.Body("vision"), StringComparison.Ordinal);
+    }
+
+    [SkippableFact]
+    public async Task VisionProbeFailsWhenTheProviderIgnoresTheImage()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-vision-ignored-admin");
+        var model = await CreateModelAsync(admin, host.Provider, "vision-ignored",
+            "j08-vision-ignored-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Vision]);
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.Vision);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Failed, result.Result!.Status);
+        Assert.Equal("vision_probe_mismatch", result.Result.ErrorCode);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("vision-ignored"));
+    }
+
+    [SkippableFact]
+    public async Task TextAndAudioProbesRejectNonNormalFinishReasons()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-incomplete-admin");
+        await EnableRuntimeAsync(admin);
+
+        var truncated = await CreateModelAsync(admin, host.Provider, "text-truncated",
+            "j08-text-truncated-secret-" + Guid.NewGuid().ToString("N"));
+        var truncatedResult = await PostTestAsync(admin, truncated.Id, Guid.NewGuid(),
+            truncated.Revision, AiModelCapability.Text);
+        Assert.Equal(AiConnectionTestStatus.Failed, truncatedResult.Result!.Status);
+        Assert.Equal("incomplete_response", truncatedResult.Result.ErrorCode);
+
+        var filtered = await CreateModelAsync(admin, host.Provider, "text-filtered",
+            "j08-text-filtered-secret-" + Guid.NewGuid().ToString("N"));
+        var filteredResult = await PostTestAsync(admin, filtered.Id, Guid.NewGuid(),
+            filtered.Revision, AiModelCapability.Text);
+        Assert.Equal(AiConnectionTestStatus.Failed, filteredResult.Result!.Status);
+        Assert.Equal("incomplete_response", filteredResult.Result.ErrorCode);
+
+        var transcription = await CreateModelAsync(admin, host.Provider, "asr-truncated",
+            "j08-asr-truncated-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Transcription], model: "mimo-v2.5-asr",
+            asrPresetId: "mimo-asr");
+        var transcriptionResult = await PostTestAsync(admin, transcription.Id, Guid.NewGuid(),
+            transcription.Revision, AiModelCapability.Transcription);
+        Assert.Equal(AiConnectionTestStatus.Failed, transcriptionResult.Result!.Status);
+        await AssertProviderDispatchAsync(admin, host.Provider, "asr-truncated", transcriptionResult.Result);
+        Assert.Equal("incomplete_response", transcriptionResult.Result.ErrorCode);
+
+        var audioUnderstanding = await CreateModelAsync(admin, host.Provider,
+            "audio-understanding-truncated",
+            "j08-audio-truncated-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        var audioResult = await PostTestAsync(admin, audioUnderstanding.Id, Guid.NewGuid(),
+            audioUnderstanding.Revision, AiModelCapability.AudioUnderstanding);
+        Assert.Equal(AiConnectionTestStatus.Failed, audioResult.Result!.Status);
+        Assert.Equal("incomplete_response", audioResult.Result.ErrorCode);
+    }
+
+    [SkippableFact]
+    public async Task AudioUnderstandingProbeSendsThreeSecondSpeechAndChecksItsMeaning()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-audio-admin");
+        var secret = "j08-audio-understanding-secret-" + Guid.NewGuid().ToString("N");
+        var model = await CreateModelAsync(admin, host.Provider, "audio-understanding-match",
+            secret,
+            capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.AudioUnderstanding);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Succeeded, result.Result!.Status);
+        Assert.Equal("audio-understanding-ogg", result.Result.Probe);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("audio-understanding-match"));
+        Assert.Equal("Bearer " + secret, host.Provider.Authorization("audio-understanding-match"));
+        Assert.DoesNotContain(secret, result.Body, StringComparison.Ordinal);
+
+        using var body = JsonDocument.Parse(host.Provider.Body("audio-understanding-match"));
+        var content = body.RootElement.GetProperty("messages")[0].GetProperty("content");
+        var question = content.EnumerateArray()
+            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "text")
+            .GetProperty("text").GetString();
+        Assert.Contains("Which two objects", question, StringComparison.Ordinal);
+        Assert.DoesNotContain("red", question, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("blue", question, StringComparison.OrdinalIgnoreCase);
+        var audio = content.EnumerateArray()
+            .Single(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
+            .GetProperty("input_audio");
+        Assert.Equal("ogg", audio.GetProperty("format").GetString());
+        var encoded = audio.GetProperty("data").GetString();
+        Assert.StartsWith("data:audio/ogg;base64,", encoded, StringComparison.Ordinal);
+        var bytes = Convert.FromBase64String(encoded!["data:audio/ogg;base64,".Length..]);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioUnderstanding, bytes);
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioUnderstandingSha256,
+            Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+        Assert.InRange(ReadOggOpusSeconds(bytes), 2.5, 4.0);
+
+        var detail = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{result.Result.LogId}"));
+        Assert.Contains("pim-ai-audio:00001", detail.RequestMessagesJson, StringComparison.Ordinal);
+        Assert.DoesNotContain(encoded!["data:audio/ogg;base64,".Length..], detail.RequestMessagesJson,
+            StringComparison.Ordinal);
+        using var metadata = JsonDocument.Parse(detail.MetadataJson);
+        Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+    }
+
+    [SkippableFact]
+    public async Task AudioUnderstandingProbeFailsWhenResponseDoesNotDescribeTheSample()
+    {
+        var host = await HostAsync();
+        var admin = await SeedAdminAsync(host, "j08-audio-mismatch-admin");
+        var model = await CreateModelAsync(admin, host.Provider, "audio-understanding-mismatch",
+            "j08-audio-understanding-mismatch-secret-" + Guid.NewGuid().ToString("N"),
+            capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        await EnableRuntimeAsync(admin);
+
+        var result = await PostTestAsync(admin, model.Id, Guid.NewGuid(), model.Revision,
+            AiModelCapability.AudioUnderstanding);
+
+        Assert.Equal(HttpStatusCode.OK, result.StatusCode);
+        Assert.NotNull(result.Result);
+        Assert.Equal(AiConnectionTestStatus.Failed, result.Result!.Status);
+        Assert.Equal("audio_understanding_probe_mismatch", result.Result.ErrorCode);
+        Assert.True(result.Result.ProviderAttempted);
+        Assert.Equal(1, host.Provider.Calls("audio-understanding-mismatch"));
     }
 
     private async Task<J08AcceptanceHost> HostAsync()
@@ -317,12 +465,16 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
 
     private static async Task<HttpClient> SeedAdminAsync(J08AcceptanceHost host, string prefix)
     {
+        const int maximumUsernameLength = 50;
+        var suffix = Guid.NewGuid().ToString("N");
+        var prefixLength = Math.Min(prefix.Length, maximumUsernameLength - suffix.Length - 1);
+        var safePrefix = prefix[..prefixLength];
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(host.Factory,
-            prefix + "-" + Guid.NewGuid().ToString("N"), "admin");
+            safePrefix + "-" + suffix, "admin");
         return AuthRegistrationTestHost.Authed(host.Factory, session.AccessToken);
     }
 
-    private static void AssertBuiltInAudioWireBody(string body)
+    private static void AssertBuiltInAudioWireBody(string body, string requestMessagesJson, string metadataJson)
     {
         using var document = JsonDocument.Parse(body);
         var data = document.RootElement.GetProperty("messages").EnumerateArray()
@@ -330,16 +482,93 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
             .Where(part => part.TryGetProperty("type", out var type) && type.GetString() == "input_audio")
             .Select(part => part.GetProperty("input_audio"))
             .Single();
-        Assert.Equal("mp3", data.GetProperty("format").GetString());
+        Assert.Equal("wav", data.GetProperty("format").GetString());
         var encoded = data.GetProperty("data").GetString();
         Assert.NotNull(encoded);
         var payload = encoded!.Contains(',')
             ? encoded[(encoded.IndexOf(',') + 1)..]
             : encoded;
         var bytes = Convert.FromBase64String(payload);
-        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.Audio, bytes);
-        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.AudioSha256,
-            Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+        Assert.Equal("RIFF", Encoding.ASCII.GetString(bytes, 0, 4));
+        Assert.Equal("WAVE", Encoding.ASCII.GetString(bytes, 8, 4));
+
+        using var request = JsonDocument.Parse(requestMessagesJson);
+        var message = Assert.Single(request.RootElement.EnumerateArray().ToArray());
+        var content = message.GetProperty("content").EnumerateArray().ToArray();
+        var audioPart = Assert.Single(content);
+        Assert.Equal("input_audio", audioPart.GetProperty("type").GetString());
+        var requestAudio = audioPart.GetProperty("input_audio");
+        Assert.Equal("wav", requestAudio.GetProperty("format").GetString());
+
+        using var metadata = JsonDocument.Parse(metadataJson);
+        var root = metadata.RootElement.GetProperty("connectionTestAudio");
+        var source = root.GetProperty("source");
+        Assert.Equal("j08-connection-test-speech.ogg", source.GetProperty("name").GetString());
+        Assert.Equal("ogg", source.GetProperty("format").GetString());
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.SpeechSampleSha256,
+            source.GetProperty("sha256").GetString());
+        Assert.Equal(AiConnectionTestService.ConnectionTestMedia.SpeechSample.Length,
+            source.GetProperty("bytes").GetInt32());
+
+        var provider = root.GetProperty("provider");
+        Assert.Equal("wav", provider.GetProperty("format").GetString());
+        Assert.Equal(bytes.LongLength, provider.GetProperty("bytes").GetInt64());
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(),
+            provider.GetProperty("sha256").GetString());
+        var audioId = provider.GetProperty("audioId").GetGuid();
+        Assert.Equal($"pim-ai-audio:{audioId:D}", provider.GetProperty("data").GetString());
+        Assert.Equal(provider.GetProperty("data").GetString(), requestAudio.GetProperty("data").GetString());
+    }
+
+    private static async Task AssertProviderDispatchAsync(HttpClient admin, J08LoopbackProvider provider,
+        string scenario, AiConnectionTestResultDto result)
+    {
+        var detail = await ReadDataAsync<AiRequestLogDetailDto>(
+            await admin.GetAsync($"/api/v1/ai/requests/{result.LogId}"));
+        using var metadata = JsonDocument.Parse(detail.MetadataJson);
+        var requestCaptured = metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean();
+        Assert.True(result.ProviderAttempted,
+            $"ASR probe did not reach dispatch: scenario={scenario}, calls={provider.Calls(scenario)}, " +
+            $"errorCode={result.ErrorCode}, errorMessage={result.ErrorMessage}, requestCaptured={requestCaptured}");
+        Assert.Equal(1, provider.Calls(scenario));
+    }
+
+    private static double ReadOggOpusSeconds(byte[] bytes)
+    {
+        Assert.True(bytes.Length >= 27);
+        ushort? preSkip = null;
+        ulong? finalGranule = null;
+        var offset = 0;
+        while (offset + 27 <= bytes.Length)
+        {
+            Assert.Equal("OggS", Encoding.ASCII.GetString(bytes, offset, 4));
+            var flags = bytes[offset + 5];
+            var granule = BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(offset + 6, 8));
+            var segmentCount = bytes[offset + 26];
+            var segmentTableOffset = offset + 27;
+            var bodyOffset = segmentTableOffset + segmentCount;
+            Assert.True(bodyOffset <= bytes.Length);
+            var bodyLength = 0;
+            for (var index = 0; index < segmentCount; index++)
+                bodyLength += bytes[segmentTableOffset + index];
+            var pageEnd = bodyOffset + bodyLength;
+            Assert.True(pageEnd <= bytes.Length);
+
+            if (preSkip is null)
+            {
+                Assert.True(bodyLength >= 12);
+                Assert.Equal("OpusHead", Encoding.ASCII.GetString(bytes, bodyOffset, 8));
+                preSkip = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(bodyOffset + 10, 2));
+            }
+            if ((flags & 0x04) != 0) finalGranule = granule;
+            offset = pageEnd;
+        }
+
+        Assert.Equal(bytes.Length, offset);
+        Assert.NotNull(preSkip);
+        Assert.NotNull(finalGranule);
+        Assert.True(finalGranule.Value >= preSkip.Value);
+        return (finalGranule.Value - preSkip.Value) / 48_000d;
     }
 
     private static async Task<AiModelDto> CreateModelAsync(HttpClient admin, J08LoopbackProvider provider,
@@ -520,16 +749,31 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
                     return Results.Json(Completion("Connection test."));
                 case "asr-empty":
                     return Results.Json(Completion(""));
+                case "asr-truncated":
+                    return Results.Json(Completion("Connection test.", "length"));
+                case "text-truncated":
+                    return Results.Json(Completion("OK", "length"));
+                case "text-filtered":
+                    return Results.Json(Completion("OK", "content_filter"));
+                case "audio-understanding-match":
+                    return Results.Json(Completion("A red kite is beside a blue cup."));
+                case "audio-understanding-truncated":
+                    return Results.Json(Completion("A red kite is beside a blue cup.", "length"));
+                case "audio-understanding-mismatch":
+                    return Results.Json(Completion("The audio has been received."));
                 case "revision":
                 case "text-main":
+                    return Results.Json(Completion("OK"));
                 case "vision":
+                    return Results.Json(Completion("A red square."));
+                case "vision-ignored":
                     return Results.Json(Completion("OK"));
                 default:
                     return Results.Json(Completion("OK"));
             }
         }
 
-        private static object Completion(string text) => new
+        private static object Completion(string text, string finishReason = "stop") => new
         {
             id = "chatcmpl-j08-" + Guid.NewGuid().ToString("N"),
             @object = "chat.completion",
@@ -540,7 +784,7 @@ public sealed class J08AiConnectionTestAcceptanceTests : IAsyncLifetime
                 new
                 {
                     index = 0,
-                    finish_reason = "stop",
+                    finish_reason = finishReason,
                     message = new { role = "assistant", content = text }
                 }
             },

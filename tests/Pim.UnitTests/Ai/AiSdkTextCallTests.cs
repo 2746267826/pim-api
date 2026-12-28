@@ -104,7 +104,7 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task PurposeDefaultsPreserveOmittedFieldsAndClearOnEmptyGuid()
     {
-        var model = await Model();
+        var model = await Model(capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
         var config = await Settings.GetSettingsAsync(default);
         config = await Settings.SaveSettingsAsync(new(config.Revision, true, model.Id, null, null)
         {
@@ -131,6 +131,64 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Null(cleared.NoteOrganizationModelId);
         Assert.Null(cleared.NoteTodoModelId);
         Assert.Null(cleared.CalendarPlanningModelId);
+    }
+
+    [Fact]
+    public async Task NoteOrganizationDefaultRequiresTextAndAudioUnderstanding()
+    {
+        var textOnly = await Model();
+        var config = await Settings.GetSettingsAsync(default);
+
+        var rejected = await Assert.ThrowsAsync<DomainException>(() => Settings.SaveSettingsAsync(
+            new(config.Revision, true, textOnly.Id, null, null)
+            { NoteOrganizationModelId = textOnly.Id }, default));
+
+        Assert.Equal(40001, rejected.ErrorCode);
+        var audioUnderstanding = await Model(capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        config = await Settings.GetSettingsAsync(default);
+        var saved = await Settings.SaveSettingsAsync(
+            new(config.Revision, true, textOnly.Id, null, null)
+            { NoteOrganizationModelId = audioUnderstanding.Id }, default);
+
+        Assert.Equal(audioUnderstanding.Id, saved.NoteOrganizationModelId);
+    }
+
+    [Fact]
+    public async Task EditingNoteOrganizationDefaultCannotRemoveAudioUnderstanding()
+    {
+        var model = await Model(capabilities: [AiModelCapability.Text, AiModelCapability.AudioUnderstanding]);
+        var config = await Settings.GetSettingsAsync(default);
+        await Settings.SaveSettingsAsync(new(config.Revision, true, model.Id, null, null)
+        { NoteOrganizationModelId = model.Id }, default);
+
+        var current = await _db.AiModelProfiles.AsNoTracking().SingleAsync(x => x.Id == model.Id);
+        var rejected = await Assert.ThrowsAsync<DomainException>(() => Settings.SaveAsync(model.Id,
+            new(model.Name, model.BaseUrl, model.Model, true, [AiModelCapability.Text], model.TimeoutSeconds,
+                model.MaxOutputTokens, null, current.Revision), default));
+
+        Assert.Equal(40001, rejected.ErrorCode);
+    }
+
+    [Fact]
+    public async Task LegacyNoteOrganizationDefaultCanBeReadAndClearedWhileUnrelatedSettingsRemainEditable()
+    {
+        var textOnly = await Model();
+        var config = await Settings.GetSettingsAsync(default);
+        config = await Settings.SaveSettingsAsync(new(config.Revision, true, textOnly.Id, null, null), default);
+        var runtime = await _db.AiModelRuntime.SingleAsync();
+        runtime.NoteOrganizationModelId = textOnly.Id;
+        await _db.SaveChangesAsync();
+
+        var legacy = await Settings.GetSettingsAsync(default);
+        Assert.Equal(textOnly.Id, legacy.NoteOrganizationModelId);
+
+        var unrelatedSave = await Settings.SaveSettingsAsync(
+            new(legacy.Revision, true, textOnly.Id, null, null), default);
+        Assert.Equal(textOnly.Id, unrelatedSave.NoteOrganizationModelId);
+
+        var cleared = await Settings.SaveSettingsAsync(new(unrelatedSave.Revision, true, textOnly.Id, null, null)
+        { NoteOrganizationModelId = Guid.Empty }, default);
+        Assert.Null(cleared.NoteOrganizationModelId);
     }
 
     [Theory]
@@ -247,6 +305,12 @@ public sealed class AiSdkTextCallTests : IDisposable
         var tooLarge = await Caller.CallAsync(Request(), default);
         var stored = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == tooLarge.LogId);
         Assert.Equal(AiRequestStatus.Failed, tooLarge.Status); Assert.Equal("response_too_large", stored.ErrorCode);
+        using var partial = JsonDocument.Parse(stored.ResponseRawJson);
+        Assert.Equal(AiTextResponseLimitHandler.MaxBytes,
+            partial.RootElement.GetProperty("body").GetString()!.Length);
+        using var metadata = JsonDocument.Parse(stored.MetadataJson);
+        Assert.False(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("responseTooLarge").GetBoolean());
     }
 
     [Fact]

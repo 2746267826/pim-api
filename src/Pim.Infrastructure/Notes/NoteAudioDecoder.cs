@@ -22,10 +22,24 @@ internal sealed class NoteAudioDecoder(NoteMaterialUploadOptions options)
     internal async Task DecodeOpusFileAsync(string sourcePath, Stream output, long samples,
         CancellationToken ct)
     {
+        _ = await DecodeOpusFileCoreAsync(sourcePath, output, checked(samples * 2),
+            expectedBytes: checked(samples * 2), ct);
+    }
+
+    internal Task<long> DecodeOpusFileToPcmAsync(string sourcePath, Stream output, long maxSamples,
+        CancellationToken ct)
+    {
+        if (maxSamples <= 0) throw new ArgumentOutOfRangeException(nameof(maxSamples));
+        return DecodeOpusFileCoreAsync(sourcePath, output, checked(maxSamples * 2),
+            expectedBytes: null, ct);
+    }
+
+    private async Task<long> DecodeOpusFileCoreAsync(string sourcePath, Stream output, long maxBytes,
+        long? expectedBytes, CancellationToken ct)
+    {
         ct.ThrowIfCancellationRequested();
         var executable = DecoderPath();
         var decodeTimeout = DecodeTimeout();
-        var expectedBytes = checked(samples * 2);
         var start = BuildStartInfo(executable, sourcePath);
         await _concurrency.WaitAsync(ct);
         try
@@ -49,12 +63,13 @@ internal sealed class NoteAudioDecoder(NoteMaterialUploadOptions options)
                 var stderr = DrainAsync(process.StandardError.BaseStream, timeout.Token);
                 try
                 {
-                    await CopyBoundedAsync(process.StandardOutput.BaseStream, output, expectedBytes,
-                        timeout.Token);
+                    var bytesWritten = await CopyBoundedAsync(process.StandardOutput.BaseStream, output,
+                        maxBytes, expectedBytes, timeout.Token);
                     await process.WaitForExitAsync(timeout.Token);
                     if (process.ExitCode != 0)
                         throw new DomainException(40001,
                             "Ogg Opus 录音无法安全解码，未发送至转写服务；请确认录音完整后重试");
+                    return bytesWritten;
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
@@ -126,8 +141,8 @@ internal sealed class NoteAudioDecoder(NoteMaterialUploadOptions options)
         return start;
     }
 
-    private static async Task CopyBoundedAsync(Stream source, Stream output, long expectedBytes,
-        CancellationToken ct)
+    private static async Task<long> CopyBoundedAsync(Stream source, Stream output, long maxBytes,
+        long? expectedBytes, CancellationToken ct)
     {
         var buffer = new byte[64 * 1024];
         long total = 0;
@@ -136,14 +151,17 @@ internal sealed class NoteAudioDecoder(NoteMaterialUploadOptions options)
             var read = await source.ReadAsync(buffer, ct);
             if (read == 0) break;
             total += read;
-            if (total > expectedBytes)
+            if (total > maxBytes)
                 throw new DomainException(40001,
                     "Ogg Opus 录音解码后的样本数与固定材料不一致，未发送至转写服务");
             await output.WriteAsync(buffer.AsMemory(0, read), ct);
         }
-        if (total != expectedBytes)
+        if (expectedBytes is { } exactBytes && total != exactBytes)
             throw new DomainException(40001,
                 "Ogg Opus 录音解码后的样本数与固定材料不一致，未发送至转写服务");
+        if (total == 0 || total % 2 != 0)
+            throw new DomainException(40001, "Ogg Opus 录音解码结果无效，未发送至转写服务");
+        return total;
     }
 
     private static async Task DrainAsync(Stream source, CancellationToken ct)

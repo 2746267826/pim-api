@@ -659,8 +659,10 @@ public class CalendarModule : IModule
             CancellationToken ct) =>
         {
             var (rangeStart, rangeEnd) = EventQueryContract.ParseQueryRange(start, end);
+            var (requestedPage, requestedPageSize) =
+                EventQueryContract.ValidatePagination(page, pageSize);
             var result = await svc.GetEventsPagedAsync(
-                search, calendarId, rangeStart, rangeEnd, page ?? 1, pageSize ?? 20, ct);
+                search, calendarId, rangeStart, rangeEnd, requestedPage, requestedPageSize, ct);
             return Results.Ok(ApiResponse<PagedResult<EventResponse>>.Ok(result));
         })
         .Produces<ApiResponse<PagedResult<EventResponse>>>(200)

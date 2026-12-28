@@ -1,83 +1,80 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, RefreshCw } from 'lucide-react'
-import { useSearchParams } from 'react-router'
+import { useLocation, useNavigate, useSearchParams } from 'react-router'
 import { useAuth } from '@/features/auth/auth-context'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { formatTime } from '@/lib/datetime'
 import { Button, Card, Chip, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Input, Label, PageHeader, Segmented, Select, Skeleton, StatusBadge, Switch, Textarea } from '@/components/ui'
-import { aiApi, type AsrPreset, type CallRequest, type CallResult, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings } from './api'
+import { aiApi, type AiProviderConnection, type AsrPreset, type CallRequest, type CallResult, type Capability, type ConnectionTestSummary, type Model, type ModelSettings, type SaveSettings, type UsageGroup } from './api'
 import { createAiRequestId } from './request-id'
-import { capabilities, capabilityNames, ModelEditor } from './model-editor'
+import { capabilityNames, ModelEditor } from './model-editor'
 import { ModelPricingButton } from './model-pricing'
 import { VisionCall } from './vision-call'
 import { AsrCall } from './asr-call'
 import { NoteAsrTasks } from './note-asr-tasks'
 import { isMimoPro } from './asr-model-guidance'
-import { CallRecordContent } from './call-record-content'
 import { NoteAsrRoutingView } from './note-asr-routing-view'
 import { AiUsageLimits, UsageReminderHistory } from './ai-usage-limits'
 import { ConnectionTestDialog, connectionTestStatusNames } from './connection-test'
 
-const states = { Queued: '排队中', Cancelling: '取消中', Succeeded: '成功', Failed: '失败', Blocked: '未执行', TimedOut: '超时', FailedValidation: '结构不符', Running: '进行中', Cancelled: '已取消', Incomplete: '未完整/未确认' }
+const states = { Preparing: '准备中', Queued: '排队中', Cancelling: '取消中', Succeeded: '成功', Failed: '失败', Blocked: '未执行', TimedOut: '超时', FailedValidation: '结构不符', Running: '进行中', Cancelled: '已取消', Incomplete: '未完整/未确认' }
 const pageTabs = ['models', 'asr', 'history', 'usage'] as const
 type PageTab = typeof pageTabs[number]
+const defaultCapabilities = ['Text', 'Vision', 'Transcription'] as const
+const usageCostBasisNames: Record<string, string> = {
+  configured_estimate: '按配置费率估算',
+  provider_actual: '服务商实际费用',
+  provider_estimate: '服务商估算费用',
+}
 const purposeFields = [
-  { key: 'noteOrganizationModelId' as const, label: '笔记整理默认模型' },
-  { key: 'noteTodoModelId' as const, label: '提取待办默认模型' },
-  { key: 'calendarPlanningModelId' as const, label: '日历排程默认模型' },
+  { key: 'noteOrganizationModelId' as const, label: '笔记整理默认模型', requiredCapabilities: ['Text', 'AudioUnderstanding'] as const },
+  { key: 'noteTodoModelId' as const, label: '提取待办默认模型', requiredCapabilities: ['Text'] as const },
+  { key: 'calendarPlanningModelId' as const, label: '日历排程默认模型', requiredCapabilities: ['Text'] as const },
 ]
 function pageTab(value: string | null): PageTab {
   return pageTabs.includes(value as PageTab) ? value as PageTab : 'models'
 }
+type UsageRange = 'today' | 'last7days' | 'month' | 'all' | 'custom'
+type UsageFilters = {
+  from: string
+  to: string
+  range: UsageRange
+  connectionId: string
+  modelProfileId: string
+  purpose: string
+}
+function parseUsageRange(value: string | null): UsageRange {
+  return value === 'today' || value === 'last7days' || value === 'month' || value === 'all' || value === 'custom'
+    ? value : 'today'
+}
+function localDateValue(date: Date) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return year + '-' + month + '-' + day
+}
+function currentLocalDate() {
+  return localDateValue(new Date())
+}
+function shiftLocalDate(value: string, days: number) {
+  const [year, month, day] = value.split('-').map(Number)
+  return localDateValue(new Date(year, month - 1, day + days))
+}
+function dateRange(range: UsageRange, current = currentLocalDate()) {
+  if (range === 'today') return { from: current, to: current }
+  if (range === 'last7days') return { from: shiftLocalDate(current, -6), to: current }
+  if (range === 'month') {
+    const [year, month] = current.split('-').map(Number)
+    return { from: localDateValue(new Date(year, month - 1, 1)), to: current }
+  }
+  if (range === 'all') return { from: '', to: '' }
+  return { from: current, to: current }
+}
 function State({ value }: { value: string }) {
-  return <StatusBadge dot={false} tone={value === 'Succeeded' ? 'ok' : ['Running', 'Queued', 'Cancelling'].includes(value) ? 'info' : ['Blocked', 'Cancelled', 'Incomplete', 'TimedOut'].includes(value) ? 'warn' : 'crit'}>{states[value as keyof typeof states] ?? value}</StatusBadge>
+  return <StatusBadge dot={false} tone={value === 'Succeeded' ? 'ok' : ['Preparing', 'Running', 'Queued', 'Cancelling'].includes(value) ? 'info' : ['Blocked', 'Cancelled', 'Incomplete', 'TimedOut'].includes(value) ? 'warn' : 'crit'}>{states[value as keyof typeof states] ?? value}</StatusBadge>
 }
 const errorText = (error: unknown) => error instanceof Error ? error.message : '请求失败，请稍后重试'
-const publicDiagnosticReasons = new Set([
-  'AI 服务拒绝了本次调用。',
-  'AI 服务未找到本次调用所需的资源。',
-  'AI 服务响应超时，请稍后重试。',
-  'AI 服务当前限流，请稍后重试。',
-  'AI 服务暂时不可用，请稍后重试。',
-  'AI 服务未能处理本次调用。',
-  'AI 调用未成功，请稍后重试。',
-  'AI 调用超时，结果可能未确认。',
-  'AI 服务未能返回完整结果。',
-  'AI 模型配置当前不可用。',
-  'AI 服务繁忙，请稍后重试。',
-  'AI 服务暂时熔断，请稍后重试。',
-  '已达到 AI 用量限制。',
-  '调用已取消。',
-  'AI 调用结果未确认。',
-  'AI 调用被阻止。',
-  'AI 返回内容未通过校验。',
-])
-const publicDiagnosticReason = (value: string | null | undefined) =>
-  value && publicDiagnosticReasons.has(value) ? value : null
-// Cross-account error codes: only the server-confirmed public set may show.
-// Keep this in step with AiUsageService.PublicDiagnosticErrorCode: the
-// named public codes plus the upstream_http_<3-digit status> family. Any
-// other code (older server, unknown upstream or historical internal code)
-// is dropped entirely so it is never rendered for another account.
-const publicDiagnosticCodes = new Set([
-  'provider_timeout', 'provider_timeout_unknown', 'provider_timeout_outcome_unknown',
-  'worker_timeout', 'worker_timeout_before_send', 'url_preflight_timeout', 'timeout',
-  'provider_error', 'provider_incomplete', 'incomplete_output', 'output_limit_reached',
-  'response_too_large', 'asr_request_mismatch', 'audio_manifest_mismatch', 'image_manifest_mismatch',
-  'configuration_unavailable', 'busy', 'circuit_open',
-  'usage_limit_blocked', 'usage_limit_reached', 'usage_limit_unknown', 'usage_limit_busy',
-  'user_cancelled', 'user_cancelled_before_send', 'user_cancel_requested',
-  'user_cancel_outcome_unknown', 'user_cancel_late', 'caller_disconnect',
-  'outcome_unknown', 'preparation_interrupted', 'worker_lost_outcome_unknown',
-])
-const publicDiagnosticCode = (value: string | null | undefined) => {
-  if (!value) return null
-  const code = value.trim().toLowerCase()
-  if (/^upstream_http_\d{3}$/.test(code)) return code
-  return publicDiagnosticCodes.has(code) ? code : null
-}
-
 function ConnectionTestBadge({ model, tests }: { model: Model; tests: ConnectionTestSummary[] }) {
   const latest = tests.filter((test) => test.modelId === model.id)
     .sort((left, right) => right.testedAt.localeCompare(left.testedAt))[0]
@@ -99,6 +96,8 @@ export function AiSettingsPage() {
 
 function Workspace({ userId }: { userId: string }) {
   const qc = useQueryClient()
+  const navigate = useNavigate()
+  const location = useLocation()
   const prefix = ['ai', userId]
   const [searchParams, setSearchParams] = useSearchParams()
   const tab = pageTab(searchParams.get('tab'))
@@ -107,8 +106,56 @@ function Workspace({ userId }: { userId: string }) {
   const setTab = (nextTab: PageTab) => {
     const next = new URLSearchParams(searchParams)
     for (const key of usageKeys) next.delete(key)
+    if (nextTab !== 'history') next.delete('historySource')
     next.set('tab', nextTab)
     setSearchParams(next, { replace: true })
+  }
+  const defaultToday = currentLocalDate()
+  const storedRange = searchParams.get('usageRange')
+  const usageRange = parseUsageRange(storedRange)
+  const fallbackDates = dateRange(usageRange, defaultToday)
+  const savedUsageFilters = {
+    from: storedRange === null ? fallbackDates.from : searchParams.get('usageFrom') ?? fallbackDates.from,
+    to: storedRange === null ? fallbackDates.to : searchParams.get('usageTo') ?? fallbackDates.to,
+    range: usageRange,
+    connectionId: searchParams.get('usageConnectionId') ?? '',
+    modelProfileId: searchParams.get('usageModelProfileId') ?? '',
+    purpose: searchParams.get('usagePurpose') ?? '',
+  }
+  const updateUsageFilters = (filters: UsageFilters) => {
+    const next = new URLSearchParams(searchParams)
+    next.set('usageRange', filters.range)
+    for (const [key, value] of [
+      ['usageFrom', filters.from], ['usageTo', filters.to],
+      ['usageConnectionId', filters.connectionId], ['usageModelProfileId', filters.modelProfileId],
+      ['usagePurpose', filters.purpose],
+    ] as const) {
+      if (value) next.set(key, value)
+      else next.delete(key)
+    }
+    setSearchParams(next, { replace: true })
+  }
+  const openUsageHistory = (filters: { from?: string; to?: string; connectionId?: string; modelProfileId?: string; purpose?: string; model?: string }) => {
+    const next = new URLSearchParams(searchParams)
+    next.set('tab', 'history')
+    next.set('historySource', 'usage')
+    for (const key of ['historyFrom', 'historyTo', 'historyConnectionId', 'historyModelProfileId', 'historyPurpose', 'historyModel']) next.delete(key)
+    if (filters.from) next.set('historyFrom', usageBoundary(filters.from, false))
+    if (filters.to) next.set('historyTo', usageBoundary(filters.to, true))
+    if (filters.connectionId) next.set('historyConnectionId', filters.connectionId)
+    if (filters.modelProfileId) next.set('historyModelProfileId', filters.modelProfileId)
+    if (filters.purpose) next.set('historyPurpose', filters.purpose)
+    if (filters.model) next.set('historyModel', filters.model)
+    setSearchParams(next)
+  }
+  const hasUsageHistoryContext = searchParams.get('historySource') === 'usage' ||
+    ['historyFrom', 'historyTo', 'historyConnectionId', 'historyModelProfileId', 'historyPurpose', 'historyModel']
+      .some((key) => searchParams.has(key))
+  const returnToUsage = () => {
+    const next = new URLSearchParams(searchParams)
+    next.set('tab', 'usage')
+    next.delete('historySource')
+    setSearchParams(next)
   }
   const [callMode, setCallMode] = useState<'text' | 'vision' | 'asr' | 'note-asr'>('text')
   const [noteAsrOpened, setNoteAsrOpened] = useState(false)
@@ -118,13 +165,15 @@ function Workspace({ userId }: { userId: string }) {
   const [testing, setTesting] = useState<Model | null>(null)
   const [deleting, setDeleting] = useState<Model | null>(null)
   const [busy, setBusy] = useState(false)
-  const [detailId, setDetailId] = useState<string | null>(null)
   const models = useQuery({ queryKey: [...prefix, 'models'], queryFn: ({ signal }) => aiApi.models(signal) })
   const settings = useQuery({ queryKey: [...prefix, 'settings'], queryFn: ({ signal }) => aiApi.settings(signal) })
   const connections = useQuery({ queryKey: [...prefix, 'connections'], queryFn: ({ signal }) => aiApi.connections(signal) })
   const connectionTests = useQuery({ queryKey: [...prefix, 'connection-tests'], queryFn: ({ signal }) => aiApi.connectionTests(signal), enabled: tab === 'models' })
   const presets = useQuery({ queryKey: ['ai-asr-presets'], queryFn: ({ signal }) => aiApi.asrPresets(signal), enabled: tab === 'asr' })
   const refresh = () => qc.invalidateQueries({ queryKey: prefix })
+  const showDetail = (id: string) => navigate('/settings/ai/requests/' + encodeURIComponent(id), {
+    state: { returnTo: location.pathname + location.search },
+  })
   useEffect(() => () => {
     void qc.cancelQueries({ queryKey: ['ai', userId] }).then(() => qc.removeQueries({ queryKey: ['ai', userId] }))
   }, [qc, userId])
@@ -132,11 +181,21 @@ function Workspace({ userId }: { userId: string }) {
     if (!settings.data) return
     setBusy(true)
     try {
+      const currentNoteOrganizationModel = models.data?.find((model) => model.id === settings.data!.noteOrganizationModelId)
+      const currentNoteOrganizationIsValid = settings.data.noteOrganizationModelId == null ||
+        currentNoteOrganizationModel?.capabilities.includes('Text') === true &&
+        currentNoteOrganizationModel?.capabilities.includes('AudioUnderstanding') === true
+      const noteOrganizationPatch = Object.prototype.hasOwnProperty.call(patch, 'noteOrganizationModelId')
+        ? { noteOrganizationModelId: patch.noteOrganizationModelId }
+        : currentNoteOrganizationIsValid
+          ? { noteOrganizationModelId: settings.data.noteOrganizationModelId ?? null }
+          : {}
       const saved = await aiApi.saveSettings({ enabled: settings.data.enabled, textModelId: settings.data.textModelId,
         visionModelId: settings.data.visionModelId, transcriptionModelId: settings.data.transcriptionModelId,
-        noteOrganizationModelId: settings.data.noteOrganizationModelId ?? null,
         noteTodoModelId: settings.data.noteTodoModelId ?? null,
         calendarPlanningModelId: settings.data.calendarPlanningModelId ?? null,
+        callContentRetentionDays: settings.data.callContentRetentionDays ?? 30,
+        ...noteOrganizationPatch,
         expectedRevision: settings.data.revision, ...patch })
       qc.setQueryData([...prefix, 'settings'], saved); notifySuccess('模型设置已保存')
     } catch (error) { notifyError(errorText(error)); void refresh() }
@@ -156,7 +215,7 @@ function Workspace({ userId }: { userId: string }) {
           <Card className="space-y-4 p-5">
             <div className="flex items-center justify-between gap-4"><div><h2 className="text-sm font-semibold text-text-1">SDK 直连</h2><p className="mt-1 text-xs text-text-3">此开关控制所有 AI/ASR 调用；不存在旧网关回退路径。</p></div>
               <div className="flex items-center gap-2"><Label htmlFor="ai-sdk-enabled">启用 SDK 直连</Label><Switch id="ai-sdk-enabled" checked={settings.data.enabled} disabled={busy} onCheckedChange={(enabled) => void patchSettings({ enabled })} /></div></div>
-            <div className="grid gap-3 md:grid-cols-3">{capabilities.map((cap) => {
+            <div className="grid gap-3 md:grid-cols-3">{defaultCapabilities.map((cap) => {
               const field = cap === 'Text' ? 'textModelId' : cap === 'Vision' ? 'visionModelId' : 'transcriptionModelId'
               const chosen = settings.data![field]
               const options = models.data!.filter((m) => m.capabilities.includes(cap) && (m.enabled || m.id === chosen))
@@ -166,17 +225,37 @@ function Workspace({ userId }: { userId: string }) {
             })}</div>
             <div className="space-y-2 rounded-ctl border border-border p-3">
               <div><p className="text-sm font-medium text-text-1">按用途默认模型</p>
-                <p className="mt-1 text-xs leading-5 text-text-3">用途未选择时沿用上方文本/视觉默认；选择后不会再静默改用其他模型。笔记整理需要声明的能力覆盖本次材料（含图片时必须有视觉）。</p></div>
+                <p className="mt-1 text-xs leading-5 text-text-3">用途未选择时沿用上方文本/视觉默认；选择后不会再静默改用其他模型。笔记整理需要声明的能力覆盖本次材料（含图片时必须有视觉，含录音时必须有音频理解）。旧配置若不满足能力会标记为待更换，其他设置仍可保存。</p></div>
               <div className="grid gap-3 md:grid-cols-3">
                 {purposeFields.map((field) => {
                   const chosen = settings.data![field.key]
-                  const options = models.data!.filter((m) => m.capabilities.includes('Text') && (m.enabled || m.id === chosen))
+                  const options = models.data!.filter((m) => {
+                    const meetsRequirements = field.requiredCapabilities.every((capability: Capability) => m.capabilities.includes(capability))
+                    return m.id === chosen || meetsRequirements && m.enabled
+                  })
                   return <div key={field.key}><Label htmlFor={`ai-purpose-${field.key}`}>{field.label}</Label>
                     <Select id={`ai-purpose-${field.key}`} ariaLabel={field.label} value={chosen ?? ''} disabled={busy}
-                      options={[{ value: '', label: '沿用类型默认' }, ...options.map((m) => ({ value: m.id, label: m.name + (m.enabled ? '' : '（已停用）') }))]}
+                      options={[{ value: '', label: '沿用类型默认' }, ...options.map((m) => {
+                        const meetsRequirements = field.requiredCapabilities.every((capability: Capability) => m.capabilities.includes(capability))
+                        const suffix = m.id === chosen && !meetsRequirements
+                          ? '（当前配置不满足用途能力，请更换）'
+                          : m.enabled ? '' : '（已停用）'
+                        return { value: m.id, label: m.name + suffix }
+                      })]}
                       onValueChange={(value) => void patchSettings({ [field.key]: value || null })} /></div>
                 })}
               </div>
+            </div>
+            <div className="grid gap-2 sm:grid-cols-[minmax(12rem,1fr)_minmax(12rem,16rem)] sm:items-end">
+              <div>
+                <Label htmlFor="ai-call-content-retention">调用内容保留期限</Label>
+                <p className="mt-1 text-xs leading-5 text-text-3">按调用结束时间清理请求、回复及调用材料。本人也可提前清理已结束调用的内容。</p>
+              </div>
+              <Select id="ai-call-content-retention" ariaLabel="调用内容保留期限"
+                value={String(settings.data.callContentRetentionDays ?? 30)} disabled={busy}
+                options={[{ value: '7', label: '7 天' }, { value: '30', label: '30 天' },
+                  { value: '90', label: '90 天' }, { value: '0', label: '仅手动清理' }]}
+                onValueChange={(value) => void patchSettings({ callContentRetentionDays: Number(value) })} />
             </div>
             <p className="text-xs text-text-3">已开始的调用使用固定配置。文本与图片直接调用，ASR通过接入预设使用独立模型与凭据。</p>
           </Card>
@@ -200,20 +279,25 @@ function Workspace({ userId }: { userId: string }) {
               </div>)}</div>}
           </Card>
           <Segmented className="flex-wrap rounded-2xl" value={callMode} onValueChange={(value) => { setCallMode(value); if (value === 'asr') setAsrOpened(true); if (value === 'note-asr') setNoteAsrOpened(true) }} options={[{ value: 'text', label: '文字调用' }, { value: 'vision', label: '图片与正文' }, { value: 'asr', label: '音频转写' }, { value: 'note-asr', label: '笔记录音任务' }]} />
-          <div hidden={callMode !== 'text'}><TextCall userId={userId} models={models.data} settings={settings.data} changed={() => void refresh()} showDetail={setDetailId} /></div>
-          <div hidden={callMode !== 'vision'}><VisionCall userId={userId} models={models.data} settings={settings.data} changed={() => void refresh()} showDetail={setDetailId} renderStatus={(status) => <State value={status} />} /></div>
-          {asrOpened && <div hidden={callMode !== 'asr'}><AsrCall userId={userId} models={models.data} settings={settings.data} changed={() => void refresh()} showDetail={setDetailId} renderStatus={(status) => <State value={status} />} /></div>}
-          {noteAsrOpened && <div hidden={callMode !== 'note-asr'}><NoteAsrTasks userId={userId} models={models.data} settings={settings.data} showDetail={setDetailId} /></div>}
+          <div hidden={callMode !== 'text'}><TextCall userId={userId} models={models.data} settings={settings.data} changed={() => void refresh()} showDetail={showDetail} /></div>
+          <div hidden={callMode !== 'vision'}><VisionCall userId={userId} models={models.data} settings={settings.data} changed={() => void refresh()} showDetail={showDetail} renderStatus={(status) => <State value={status} />} /></div>
+          {asrOpened && <div hidden={callMode !== 'asr'}><AsrCall userId={userId} models={models.data} settings={settings.data} changed={() => void refresh()} showDetail={showDetail} renderStatus={(status) => <State value={status} />} /></div>}
+          {noteAsrOpened && <div hidden={callMode !== 'note-asr'}><NoteAsrTasks userId={userId} models={models.data} settings={settings.data} showDetail={showDetail} /></div>}
         </>}
     </div>
     {tab === 'history' && (scopedHistory
       ? <UsageReminderHistory userId={userId} params={searchParams} clear={() => setTab('history')} />
-      : <History prefix={prefix} showDetail={setDetailId} />)}
-    {tab === 'usage' && <div className="space-y-4"><AiUsageLimits userId={userId} /><Statistics prefix={prefix} /></div>}
+      : <History prefix={prefix} showDetail={showDetail}
+        initialFilters={{ from: searchParams.get('historyFrom') ?? '', to: searchParams.get('historyTo') ?? '',
+          connectionId: searchParams.get('historyConnectionId') ?? '', modelProfileId: searchParams.get('historyModelProfileId') ?? '',
+          purpose: searchParams.get('historyPurpose') ?? '', model: searchParams.get('historyModel') ?? '' }}
+        returnToUsage={hasUsageHistoryContext ? returnToUsage : undefined} />)}
+    {tab === 'usage' && <div className="space-y-4"><AiUsageLimits userId={userId} /><Statistics prefix={prefix} connections={connections.data ?? []} models={models.data ?? []}
+      initialFilters={savedUsageFilters} onFiltersChange={updateUsageFilters} openHistory={openUsageHistory} /></div>}
     {editing !== undefined && <ModelEditor key={editing?.id ?? (creatingAsr ? 'new-asr' : 'new')} model={editing}
       connections={connections.data ?? []} connectionsLoading={connections.isLoading}
       initialAsr={creatingAsr && editing === null} close={() => setEditing(undefined)} save={async (body) => { const result = await aiApi.saveModel(editing?.id, body); await refresh(); notifySuccess('模型已保存'); return result }} />}
-    {testing && <ConnectionTestDialog model={testing} close={() => { setTesting(null); void refresh() }} onShowLog={setDetailId} />}
+    {testing && <ConnectionTestDialog model={testing} close={() => { setTesting(null); void refresh() }} onShowLog={showDetail} />}
     <Dialog open={deleting != null} onOpenChange={(open) => { if (!open && !busy) setDeleting(null) }}><DialogContent showClose={!busy}>
       <DialogHeader title="删除模型配置" description="已有调用记录保留；默认模型需先切换或清空。" /><DialogBody><p className="text-sm text-text-2">确认删除“{deleting?.name}”？</p></DialogBody>
       <DialogFooter><Button variant="secondary" disabled={busy} onClick={() => setDeleting(null)}>取消</Button><Button variant="primary" loading={busy} onClick={() => {
@@ -221,7 +305,6 @@ function Workspace({ userId }: { userId: string }) {
         setBusy(true); void aiApi.removeModel(deleting).then(async () => { setDeleting(null); await refresh(); notifySuccess('模型配置已删除，调用记录保留') }).catch((e: unknown) => notifyError(errorText(e))).finally(() => setBusy(false))
       }}>删除配置</Button></DialogFooter>
     </DialogContent></Dialog>
-    {detailId && <Detail id={detailId} prefix={prefix} close={() => setDetailId(null)} />}
   </div>
 }
 
@@ -333,109 +416,146 @@ function TextCall({ userId, models, settings, changed, showDetail }: { userId: s
   </Card>
 }
 
-function History({ prefix, showDetail }: { prefix: string[]; showDetail: (id: string) => void }) {
-  const [page, setPage] = useState(1); const [status, setStatus] = useState(''); const [model, setModel] = useState(''); const [filter, setFilter] = useState('')
-  const rows = useQuery({ queryKey: [...prefix, 'history', page, status, filter], queryFn: ({ signal }) => aiApi.history(page, status, filter, signal),
+function History({ prefix, showDetail, initialFilters, returnToUsage }: {
+  prefix: string[]
+  showDetail: (id: string) => void
+  initialFilters?: { from: string; to: string; connectionId: string; modelProfileId: string; purpose: string; model: string }
+  returnToUsage?: () => void
+}) {
+  const filters = initialFilters ?? { from: '', to: '', connectionId: '', modelProfileId: '', purpose: '', model: '' }
+  const [page, setPage] = useState(1)
+  const [status, setStatus] = useState('')
+  const [model, setModel] = useState(filters.model)
+  const [modelFilter, setModelFilter] = useState(filters.model)
+  const rows = useQuery({ queryKey: [...prefix, 'history', page, status, modelFilter, filters.from, filters.to, filters.connectionId, filters.modelProfileId, filters.purpose], queryFn: ({ signal }) => aiApi.history(page, status, modelFilter, signal, filters),
     refetchInterval: (query) => query.state.data?.items.some((r) => r.status === 'Running') ? 3000 : false })
-  return <Card className="space-y-4 p-5"><div><h2 className="text-sm font-semibold text-text-1">调用记录</h2><p className="mt-1 text-xs text-text-3">SDK 直连与旧链路记录统一查询；点击记录查看实际消息、回复和配置快照。</p></div>
+  return <Card className="space-y-4 p-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-semibold text-text-1">调用记录</h2><p className="mt-1 text-xs text-text-3">SDK 直连与旧链路记录统一查询；点击记录查看实际消息、回复和配置快照。</p></div>{returnToUsage && <Button variant="secondary" size="sm" onClick={returnToUsage}>返回统计</Button>}</div>
     <div className="flex flex-wrap items-end gap-3"><div className="w-44"><Label htmlFor="ai-log-status">状态</Label><Select id="ai-log-status" ariaLabel="记录状态" value={status} options={[{ value: '', label: '全部状态' }, ...Object.entries(states).map(([value, label]) => ({ value, label }))]} onValueChange={(v) => { setStatus(v); setPage(1) }} /></div>
-      <form className="flex min-w-0 flex-1 gap-2" onSubmit={(e) => { e.preventDefault(); setFilter(model); setPage(1) }}><Input aria-label="按模型标识筛选" value={model} onChange={(e) => setModel(e.target.value)} placeholder="模型标识（精确匹配）" /><Button type="submit" variant="secondary">筛选</Button></form></div>
-    {rows.isLoading ? <Skeleton className="h-40" /> : rows.isError ? <EmptyState title="记录读取失败" description={errorText(rows.error)} action={<Button onClick={() => void rows.refetch()}>重试</Button>} /> : !rows.data?.items.length ? <EmptyState title="暂无调用记录" description="完成一次文字调用后，会在这里显示实际请求与回复。" />
+      <form className="flex min-w-0 flex-1 items-end gap-2" onSubmit={(event) => { event.preventDefault(); setModelFilter(model.trim()); setPage(1) }}><div className="min-w-0 flex-1"><Label htmlFor="ai-log-model">模型标识</Label><Input id="ai-log-model" aria-label="按模型标识筛选" value={model} onChange={(event) => setModel(event.target.value)} placeholder="模型标识（精确匹配）" /></div><Button type="submit" variant="secondary">筛选</Button></form></div>
+    {(filters.from || filters.to || filters.connectionId || filters.modelProfileId || filters.purpose || modelFilter) && <p className="break-words text-xs text-text-3">已保留统计筛选 · 时间 {filters.from || '最早'} 至 {filters.to || '最新'} · 连接 {filters.connectionId || '全部'} · 模型配置 {filters.modelProfileId || '全部'} · 用途 {filters.purpose || '全部'} · 模型 {modelFilter || '全部'}</p>}
+    {rows.isError && !rows.data && <EmptyState title="记录读取失败" description={errorText(rows.error)} action={<Button onClick={() => void rows.refetch()}>重试</Button>} />}
+    {rows.isError && rows.data && <p role="alert" className="text-sm text-text-2">刷新失败，保留了当前筛选条件下上次成功读取的记录。{errorText(rows.error)}</p>}
+    {rows.isLoading ? <Skeleton className="h-40" /> : !rows.data?.items.length ? <EmptyState title="暂无调用记录" description="没有匹配当前筛选条件的调用记录。" />
       : <div className="space-y-2">{rows.data.items.map((row) => <button key={row.id} type="button" className="flex w-full flex-wrap items-center justify-between gap-3 rounded-ctl border border-border p-3 text-left hover:bg-surface" onClick={() => showDetail(row.id)}>
         <div className="min-w-0"><p className="truncate text-sm font-medium text-text-1">{row.modelProfileName ?? row.model}</p><p className="mt-1 text-xs text-text-3">{formatTime(row.startedAt)} · {row.purpose === 'ai.asr-call' || row.purpose === 'ai.asr-job' ? 'ASR 转写' : row.purpose === 'ai.vision-call' ? 'SDK 视觉' : row.purpose === 'ai.text-call' ? 'SDK 直连' : row.module + ' / ' + row.purpose}</p></div>
         <div className="flex flex-wrap items-center gap-3 text-xs text-text-3"><State value={row.status} /><span>{row.totalTokens == null ? 'Token 未上报' : `${row.totalTokens} token`}</span><span>{row.durationMs == null ? '—' : `${row.durationMs}ms`}</span></div>
       </button>)}</div>}
-    <div className="flex items-center justify-between gap-3 text-xs text-text-3"><span>{rows.data?.totalCount ?? 0} 条记录</span><div className="flex items-center gap-2"><Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((v) => v - 1)}>上一页</Button><span>{page} / {Math.max(1, rows.data?.totalPages ?? 1)}</span><Button size="sm" variant="secondary" disabled={page >= (rows.data?.totalPages ?? 1)} onClick={() => setPage((v) => v + 1)}>下一页</Button></div></div>
+    {rows.data && <div className="flex items-center justify-between gap-3 text-xs text-text-3"><span>{rows.data.totalCount} 条记录</span><div className="flex items-center gap-2"><Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((v) => v - 1)}>上一页</Button><span>{page} / {Math.max(1, rows.data.totalPages)}</span><Button size="sm" variant="secondary" disabled={page >= rows.data.totalPages} onClick={() => setPage((v) => v + 1)}>下一页</Button></div></div>}
   </Card>
 }
 
 function usageBoundary(date: string, endOfDay: boolean) {
   const [year, month, day] = date.split('-').map(Number)
-  const iso = new Date(year, month - 1, day, endOfDay ? 23 : 0, endOfDay ? 59 : 0, endOfDay ? 59 : 0, endOfDay ? 999 : 0).toISOString()
-  return endOfDay ? iso.replace('.999Z', '.999999Z') : iso
+  return new Date(year, month - 1, day + (endOfDay ? 1 : 0), 0, 0, 0, 0).toISOString()
 }
 
-export function Statistics({ prefix }: { prefix: string[] }) {
-  const [draftFrom, setDraftFrom] = useState('')
-  const [draftTo, setDraftTo] = useState('')
-  const [range, setRange] = useState({ from: '', to: '' })
-  const invalidRange = draftFrom !== '' && draftTo !== '' && draftFrom > draftTo
-  const usage = useQuery({ queryKey: [...prefix, 'usage', range.from, range.to], queryFn: ({ signal }) => aiApi.usage({
-    from: range.from ? usageBoundary(range.from, false) : undefined,
-    to: range.to ? usageBoundary(range.to, true) : undefined,
+function UsageGroupList({ title, groups, onOpen }: {
+  title: string
+  groups: UsageGroup[]
+  onOpen: (group: UsageGroup) => void
+}) {
+  return <Card className="space-y-3 p-5"><h2 className="text-sm font-semibold text-text-1">{title}</h2>
+    {groups.length === 0 ? <EmptyState title="暂无统计" /> : groups.map((group, index) => {
+      const unknownPrompt = group.unknownPromptTokenUsageCount ?? group.unknownTokenUsageCount ?? 0
+      const unknownCompletion = group.unknownCompletionTokenUsageCount ?? group.unknownTokenUsageCount ?? 0
+      const unknownTotal = group.unknownTotalTokenUsageCount ?? group.unknownTokenUsageCount ?? 0
+      return <div key={group.groupKey + '-' + index} className="flex flex-wrap items-center justify-between gap-3 border-b border-divider py-2 text-sm">
+      <div className="min-w-0"><p className="break-all text-text-1">{group.groupKey}</p><p className="mt-1 text-xs text-text-3">已提交 {group.requestCount} · 成功 {group.successCount} · 确认失败 {group.failureCount} · 待处理 {group.pendingCount ?? group.runningCount ?? 0} · 结果未确认 {group.resultUnknownCount ?? 0} · 已取消 {group.cancelledCount ?? 0}</p><p className="mt-1 text-xs text-text-3">输入 {reportedTokenValue(group.promptTokens, group.requestCount, unknownPrompt)} · 输出 {reportedTokenValue(group.completionTokens, group.requestCount, unknownCompletion)} · 总量 {reportedTokenValue(group.totalTokens, group.requestCount, unknownTotal)}</p><p className="mt-1 text-xs text-text-3">各字段未上报 · 输入 {unknownPrompt} · 输出 {unknownCompletion} · 总量 {unknownTotal}</p></div>
+      <Button size="sm" variant="secondary" onClick={() => onOpen(group)}>查看记录</Button>
+    </div>
+    })}
+  </Card>
+}
+
+function reportedTokenValue(value: number, submitted: number, unknown: number) {
+  return submitted - unknown > 0 ? value : '—'
+}
+
+export function Statistics({ prefix, connections, models, initialFilters, onFiltersChange, openHistory }: {
+  prefix: string[]
+  connections: AiProviderConnection[]
+  models: Model[]
+  initialFilters: UsageFilters
+  onFiltersChange: (filters: UsageFilters) => void
+  openHistory?: (filters: { from?: string; to?: string; connectionId?: string; modelProfileId?: string; purpose?: string; model?: string }) => void
+}) {
+  const [draft, setDraft] = useState(initialFilters)
+  const [applied, setApplied] = useState(initialFilters)
+  const invalidRange = draft.from !== '' && draft.to !== '' && draft.from > draft.to
+  const dirty = Object.keys(draft).some((key) => draft[key as keyof UsageFilters] !== applied[key as keyof UsageFilters])
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || '浏览器本地时区'
+  const usage = useQuery({ queryKey: [...prefix, 'usage', applied.from, applied.to, applied.connectionId, applied.modelProfileId, applied.purpose], queryFn: ({ signal }) => aiApi.usage({
+    from: applied.from ? usageBoundary(applied.from, false) : undefined,
+    to: applied.to ? usageBoundary(applied.to, true) : undefined,
+    connectionId: applied.connectionId || undefined,
+    modelProfileId: applied.modelProfileId || undefined,
+    purpose: applied.purpose.trim() || undefined,
   }, signal),
-    refetchInterval: (query) => (query.state.data?.runningCount ?? 0) > 0 ? 3000 : false })
+    refetchInterval: (query) => (query.state.data?.pendingCount ?? query.state.data?.runningCount ?? 0) > 0 ? 3000 : false })
   const u = usage.data
-  const finished = u ? u.requestCount - (u.runningCount ?? 0) : 0
+  const confirmed = u?.confirmedRequestCount ?? ((u?.successCount ?? 0) + (u?.failureCount ?? 0))
+  const costTotals = u?.costTotals ?? []
+  const selectedConnection = connections.find((connection) => connection.id === applied.connectionId)
+  const availableModels = models.filter((model) => !draft.connectionId || model.providerConnectionId === draft.connectionId)
+  const selectRange = (range: UsageRange) => {
+    const dates = dateRange(range)
+    setDraft((current) => ({ ...current, range, from: dates.from, to: dates.to }))
+  }
+  const updateDraft = (patch: Partial<UsageFilters>) => setDraft((current) => ({ ...current, ...patch }))
+  const applyFilters = () => {
+    if (invalidRange) return
+    setApplied(draft)
+    onFiltersChange(draft)
+  }
+  const clearFilters = () => {
+    const cleared: UsageFilters = { from: '', to: '', range: 'all', connectionId: '', modelProfileId: '', purpose: '' }
+    setDraft(cleared)
+    setApplied(cleared)
+    onFiltersChange(cleared)
+  }
+  const historyFilters = (overrides: Partial<UsageFilters> & { model?: string } = {}) => ({
+    from: applied.from || undefined,
+    to: applied.to || undefined,
+    connectionId: applied.connectionId || undefined,
+    modelProfileId: applied.modelProfileId || undefined,
+    purpose: applied.purpose.trim() || undefined,
+    ...overrides,
+  })
+  const canClear = applied.range !== 'all' || draft.range !== 'all' || draft.connectionId !== '' || draft.modelProfileId !== '' || draft.purpose !== ''
   return <div className="space-y-4">
     <Card className="space-y-3 p-5">
-      <div><h2 className="text-sm font-semibold text-text-1">时间范围</h2><p className="mt-1 text-xs text-text-3">按当前浏览器本地日期对应的调用开始时间筛选统计，留空查看全部历史。</p></div>
+      <div><h2 className="text-sm font-semibold text-text-1">统计筛选</h2><p className="mt-1 text-xs text-text-3">按发起时间统计，日期范围包含结束日期。时区：{timeZone}。</p></div>
       <div className="flex flex-wrap items-end gap-3">
-        <div className="w-44"><Label htmlFor="ai-usage-from">开始日期</Label><Input id="ai-usage-from" type="date" value={draftFrom} onChange={(event) => setDraftFrom(event.target.value)} /></div>
-        <div className="w-44"><Label htmlFor="ai-usage-to">结束日期</Label><Input id="ai-usage-to" type="date" value={draftTo} onChange={(event) => setDraftTo(event.target.value)} /></div>
-        <Button variant="secondary" disabled={invalidRange || (draftFrom === range.from && draftTo === range.to)} onClick={() => setRange({ from: draftFrom, to: draftTo })}>应用筛选</Button>
-        <Button variant="ghost" disabled={draftFrom === '' && draftTo === '' && range.from === '' && range.to === ''} onClick={() => { setDraftFrom(''); setDraftTo(''); setRange({ from: '', to: '' }) }}>清除日期</Button>
+        <div className="w-44"><Label htmlFor="ai-usage-range">统计范围</Label><Select id="ai-usage-range" ariaLabel="统计范围" value={draft.range} options={[{ value: 'today', label: '今天' }, { value: 'last7days', label: '近 7 天' }, { value: 'month', label: '本月' }, { value: 'all', label: '全部时间' }, { value: 'custom', label: '自定义日期' }]} onValueChange={(value) => selectRange(value as UsageRange)} /></div>
+        {draft.range === 'custom' && <><div className="w-40"><Label htmlFor="ai-usage-from">开始日期</Label><Input id="ai-usage-from" type="date" value={draft.from} onChange={(event) => updateDraft({ from: event.target.value })} /></div>
+          <div className="w-40"><Label htmlFor="ai-usage-to">结束日期</Label><Input id="ai-usage-to" type="date" value={draft.to} onChange={(event) => updateDraft({ to: event.target.value })} /></div></>}
+        <div className="w-56"><Label htmlFor="ai-usage-connection">服务连接</Label><Select id="ai-usage-connection" ariaLabel="服务连接" value={draft.connectionId} options={[{ value: '', label: '全部连接' }, ...connections.map((connection) => ({ value: connection.id, label: connection.name }))]} onValueChange={(value) => updateDraft({ connectionId: value, modelProfileId: '' })} /></div>
+        <div className="w-56"><Label htmlFor="ai-usage-model-profile">模型配置</Label><Select id="ai-usage-model-profile" ariaLabel="模型配置" value={draft.modelProfileId} options={[{ value: '', label: '全部模型配置' }, ...availableModels.map((model) => ({ value: model.id, label: model.name }))]} onValueChange={(value) => updateDraft({ modelProfileId: value })} /></div>
+        <div className="w-56"><Label htmlFor="ai-usage-purpose">用途</Label><Input id="ai-usage-purpose" value={draft.purpose} onChange={(event) => updateDraft({ purpose: event.target.value })} placeholder="用途精确匹配" /></div>
+        <Button variant="secondary" disabled={invalidRange || !dirty} onClick={applyFilters}>应用筛选</Button>
+        <Button variant="ghost" disabled={!canClear} onClick={clearFilters}>清除筛选</Button>
       </div>
       {invalidRange && <p role="alert" className="text-sm text-text-2">结束日期不能早于开始日期。</p>}
-      <p className="text-xs text-text-3">当前范围：{range.from || range.to ? (range.from || '最早') + ' 至 ' + (range.to || '最新') : '全部历史'}</p>
+      <p className="text-xs text-text-3">当前范围：{applied.from || applied.to ? (applied.from || '最早') + ' 至 ' + (applied.to || '最新') : '全部历史'} · {selectedConnection?.name ?? '全部连接'} · {applied.modelProfileId ? models.find((model) => model.id === applied.modelProfileId)?.name ?? '指定模型配置' : '全部模型配置'} · {applied.purpose.trim() || '全部用途'}</p>
     </Card>
-    {usage.isLoading ? <Skeleton className="h-48" /> : usage.isError || !u ? <EmptyState title="统计读取失败" description={errorText(usage.error)} action={<Button onClick={() => void usage.refetch()}>重试</Button>} /> : <>
+    {usage.isLoading && !u ? <Skeleton className="h-48" /> : usage.isError && !u ? <EmptyState title="统计读取失败" description={errorText(usage.error)} action={<Button onClick={() => void usage.refetch()}>重试</Button>} /> : u && <>
+      {usage.isError && <p role="alert" className="text-sm text-text-2">刷新失败，保留了当前筛选条件下上次成功读取的统计。{errorText(usage.error)} <Button size="sm" variant="ghost" onClick={() => void usage.refetch()}>重试</Button></p>}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
-        {[['记录数', u.requestCount], ['记录成功率（已结束）', finished > 0 ? (u.successCount / finished * 100).toFixed(1) + '%' : '—'], ['输入 Token（已上报）', u.promptTokens], ['输出 Token（已上报）', u.completionTokens], ['总 Token（已上报）', u.totalTokens], ['平均耗时', u.averageDurationMs == null ? '—' : Math.round(u.averageDurationMs) + 'ms']].map(([label, value]) => <Card key={String(label)} className="p-4"><p className="text-xs text-text-3">{label}</p><p className="mt-2 text-xl font-semibold text-text-1">{value}</p></Card>)}
-      </div><p className="text-xs text-text-3">进行中 {u.runningCount ?? 0} 条，已结束未成功 {u.failureCount} 条。Token 汇总仅含服务商上报数据，{u.unknownTokenUsageCount ?? 0} 条未完整上报；费用{(u.knownCostRequestCount ?? 0) === 0 ? '未提供，不能按零费用解释' : '按每条记录的币种查看，不跨币种合计'}。</p>
-      <Card className="space-y-3 p-5"><h2 className="text-sm font-semibold text-text-1">按模型标识</h2>{u.byModel.length === 0 ? <EmptyState title="暂无统计" /> : u.byModel.map((group) => <div key={group.groupKey} className="flex flex-wrap justify-between gap-2 border-b border-divider py-2 text-sm"><span className="break-all text-text-1">{group.groupKey}</span><span className="text-text-3">{group.requestCount} 条 · 成功 {group.successCount} · 进行中 {group.runningCount ?? 0} · {group.totalTokens} 已上报 token</span></div>)}</Card>
+        {[['已提交请求', u.submittedCount], ['确认成功率', confirmed > 0 ? (u.successCount / confirmed * 100).toFixed(1) + '%' : '—'],
+          ['输入 Token（已上报）', reportedTokenValue(u.promptTokens, u.submittedCount ?? u.requestCount, u.unknownPromptTokenUsageCount ?? u.unknownTokenUsageCount ?? 0)],
+          ['输出 Token（已上报）', reportedTokenValue(u.completionTokens, u.submittedCount ?? u.requestCount, u.unknownCompletionTokenUsageCount ?? u.unknownTokenUsageCount ?? 0)],
+          ['总 Token（已上报）', reportedTokenValue(u.totalTokens, u.submittedCount ?? u.requestCount, u.unknownTotalTokenUsageCount ?? u.unknownTokenUsageCount ?? 0)],
+          ['普通调用平均服务商耗时', u.averageProviderDurationMs == null ? '—' : Math.round(u.averageProviderDurationMs) + 'ms'],
+          ['Batch 平均等待时间', u.averageBatchWaitMs == null ? '—' : Math.round(u.averageBatchWaitMs) + 'ms']]
+          .map(([label, value]) => <Card key={String(label)} className="p-4"><p className="text-xs text-text-3">{label}</p><p className="mt-2 text-xl font-semibold text-text-1">{value}</p></Card>)}
+      </div>
+      <Card className="space-y-2 p-4"><h2 className="text-sm font-semibold text-text-1">调用状态</h2><p className="text-sm text-text-3">已提交 {u.submittedCount ?? 0} · 待处理 {u.pendingCount ?? u.runningCount ?? 0} · 未发起 {u.notSubmittedCount ?? 0} · 提交未确认 {u.submissionUnknownCount ?? 0} · 结果未确认 {u.resultUnknownCount ?? 0} · 已取消 {u.cancelledCount ?? 0} · 确认成功 {u.successCount} · 确认失败 {u.confirmedFailureCount ?? u.failureCount}</p><p className="text-xs text-text-3">Token 仅累计服务商已上报字段，{u.unknownPromptTokenUsageCount ?? u.unknownTokenUsageCount ?? 0} 条输入未上报，{u.unknownCompletionTokenUsageCount ?? u.unknownTokenUsageCount ?? 0} 条输出未上报，{u.unknownTotalTokenUsageCount ?? u.unknownTokenUsageCount ?? 0} 条总量未上报。</p>{costTotals.length > 0 ? <div className="space-y-1 text-sm"><p className="text-xs text-text-3">费用按计价依据与币种分别累计。</p>{costTotals.map((cost) => <p key={cost.basis + '-' + cost.currency} className="flex flex-wrap justify-between gap-2"><span>{usageCostBasisNames[cost.basis] ?? cost.basis} · {cost.currency}</span><span>{cost.amount} · 完整 {cost.completeRequestCount} · 部分 {cost.partialRequestCount}</span></p>)}</div> : <p className="text-xs text-text-3">暂无可确认的费用。</p>}</Card>
+      {openHistory && <div className="space-y-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold text-text-1">查看构成记录</h2><Button size="sm" variant="secondary" onClick={() => openHistory(historyFilters())}>查看当前筛选下全部记录</Button></div>
+        <UsageGroupList title="按模型配置" groups={u.byModelProfile ?? []} onOpen={(group) => openHistory(historyFilters({ connectionId: group.providerConnectionId ?? undefined, modelProfileId: group.modelProfileId ?? undefined }))} />
+        <UsageGroupList title="按服务连接" groups={u.byConnection ?? []} onOpen={(group) => openHistory(historyFilters({ connectionId: group.providerConnectionId ?? undefined }))} />
+        <UsageGroupList title="按用途" groups={u.byPurpose ?? []} onOpen={(group) => openHistory(historyFilters({ purpose: group.groupKey }))} />
+        <UsageGroupList title="按模型标识" groups={u.byModel ?? []} onOpen={(group) => openHistory(historyFilters({ connectionId: group.providerConnectionId ?? undefined, modelProfileId: group.modelProfileId ?? undefined, model: group.groupKey }))} />
+      </div>}
     </>}
   </div>
-}
-
-function Detail({ id, prefix, close }: { id: string; prefix: string[]; close: () => void }) {
-  const viewer = prefix[1]!
-  const data = useQuery({
-    queryKey: [...prefix, 'detail', id],
-    queryFn: async ({ signal }) => {
-      const row = await aiApi.detail(id, signal)
-      if (row.id !== id) throw new Error('返回的调用标识与所选记录不符。')
-      const owned = row.userId === viewer
-      // Cross-account data is already server-projected. Keep the local allowlist and
-      // reject unknown free text so an older or misconfigured server cannot leak it.
-      return { id: row.id, model: owned ? row.modelProfileName ?? row.model : row.model,
-        status: row.status, startedAt: row.startedAt, durationMs: row.durationMs, usage: row.usage,
-        purpose: row.purpose, userId: row.userId, initiatedAt: row.initiatedAt, finishedAt: row.finishedAt,
-        errorCode: owned ? row.errorCode : publicDiagnosticCode(row.errorCode),
-        errorMessage: owned ? row.errorMessage : publicDiagnosticReason(row.errorMessage),
-        content: owned ? row : null, owned }
-    },
-    refetchInterval: q => q.state.data?.status === 'Running' ? 3000 : false,
-  })
-  const row = data.data
-  return <Dialog open onOpenChange={open => { if (!open) close() }}>
-    <DialogContent className="max-w-[760px]">
-      <DialogHeader title="调用详情" description={row ? `${row.model} · ${formatTime(row.startedAt)}` : '读取调用记录'} />
-      <DialogBody className="space-y-4">
-        {data.isLoading ? <Skeleton className="h-40" /> : data.isError || !row ? <EmptyState title="详情读取失败"
-          description={errorText(data.error)} action={<Button onClick={() => void data.refetch()}>重试</Button>} /> : <>
-          <div className="flex flex-wrap items-center gap-3"><State value={row.status} />
-            <span className="break-all text-xs text-text-3">调用标识：{row.id}</span></div>
-          <p className="text-xs text-text-3">输入 Token {row.usage?.promptTokens ?? '未上报'} · 输出 Token {row.usage?.completionTokens ?? '未上报'} · 总 Token {row.usage?.totalTokens ?? '未上报'} · 耗时 {row.durationMs == null ? '未记录' : `${row.durationMs}ms`} · 费用 {row.usage?.estimatedCost == null ? '未知' : `${row.usage.estimatedCost} ${row.usage.currency ?? '（币种未提供）'}（估算）`}</p>
-          <p className="break-all text-xs text-text-3">用途 {row.purpose} · 模型 {row.model} · 归属 {row.userId ?? '—'}</p>
-          <p className="break-all text-xs text-text-3">发起 {row.initiatedAt ? formatTime(row.initiatedAt) : '—'} · 完成 {row.finishedAt ? formatTime(row.finishedAt) : '—'} · 耗时 {row.durationMs == null ? '—' : `${row.durationMs}ms`}</p>
-          {row.errorCode && <p className="break-all text-xs text-text-3">错误代码：{row.errorCode}</p>}
-          {row.content ? <CallRecordContent row={row.content} viewer={viewer} /> : <section aria-label="仅显示排障信息" className="space-y-3 rounded-ctl border border-border p-4">
-            <p className="text-sm font-medium text-text-1">仅显示排障信息</p>
-            <p className="text-xs leading-5 text-text-3">当前账号不是该调用的归属账号，仅展示公开排障字段；本人内容与材料不会读取。</p>
-            {row.errorMessage && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{row.errorMessage}</p>}
-            <dl className="grid gap-2 text-xs text-text-3 sm:grid-cols-2">
-              <div><dt>提示词与材料</dt><dd>—</dd></div>
-              <div><dt>模型回复</dt><dd>—</dd></div>
-              <div><dt>请求与回复快照</dt><dd>—</dd></div>
-              <div><dt>解析结果、Schema 与元数据</dt><dd>—</dd></div>
-              <div><dt>来源对象</dt><dd>—</dd></div>
-              <div><dt>材料请求</dt><dd>未发起</dd></div>
-            </dl>
-          </section>}
-        </>}
-      </DialogBody>
-      <DialogFooter><Button variant="secondary" onClick={close}>关闭</Button></DialogFooter>
-    </DialogContent>
-  </Dialog>
 }

@@ -415,6 +415,7 @@ public class PimDbContext : DbContext
         modelBuilder.Entity<AiModelRuntimeEntity>(e =>
         {
             e.Property(a => a.Revision).IsConcurrencyToken();
+            e.Property(a => a.CallContentRetentionDays).HasDefaultValue(30);
             e.HasOne<AiModelProfileEntity>().WithMany().HasForeignKey(a => a.TextModelId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<AiModelProfileEntity>().WithMany().HasForeignKey(a => a.VisionModelId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<AiModelProfileEntity>().WithMany().HasForeignKey(a => a.TranscriptionModelId).OnDelete(DeleteBehavior.Restrict);

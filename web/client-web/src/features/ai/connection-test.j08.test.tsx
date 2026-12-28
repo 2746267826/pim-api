@@ -50,6 +50,7 @@ function result(overrides: Partial<ConnectionTestResult> = {}): ConnectionTestRe
     modelId,
     modelRevision: revision,
     capability: 'Text',
+    executionMode: 'Normal',
     status: 'Succeeded',
     probe: 'text-minimal',
     responsePreview: 'OK',
@@ -116,13 +117,13 @@ describe('J08 连接测试对话框', () => {
     open()
 
     await waitFor(() => expect(fixture.api.connectionTestLatest)
-      .toHaveBeenCalledWith(modelId, revision, 'Text'))
+      .toHaveBeenCalledWith(modelId, revision, 'Text', undefined, 'Normal'))
     await waitFor(() => expect(screen.queryByText(/正在读取当前修订/)).toBeNull())
     await userEvent.click(screen.getByRole('combobox', { name: '测试能力' }))
     await userEvent.click(await screen.findByRole('option', { name: '视觉' }))
 
     await waitFor(() => expect(fixture.api.connectionTestLatest)
-      .toHaveBeenCalledWith(modelId, revision, 'Vision'))
+      .toHaveBeenCalledWith(modelId, revision, 'Vision', undefined, 'Normal'))
     expect(fixture.api.connectionTestLatest.mock.calls
       .every(([id, rev]) => id === modelId && rev === revision)).toBe(true)
   })
@@ -142,9 +143,10 @@ describe('J08 连接测试对话框', () => {
     expect(await screen.findByText('连接成功')).toBeTruthy()
     expect(fixture.api.testConnection).toHaveBeenCalledTimes(1)
     const body = fixture.api.testConnection.mock.calls[0]?.[1] as Record<string, unknown>
-    expect(Object.keys(body).sort()).toEqual(['capability', 'clientRequestId', 'expectedRevision'])
+    expect(Object.keys(body).sort()).toEqual(['capability', 'clientRequestId', 'executionMode', 'expectedRevision'])
     expect(body.expectedRevision).toBe(revision)
     expect(body.capability).toBe('Text')
+    expect(body.executionMode).toBe('Normal')
     expect(String(body.clientRequestId)).toMatch(/^[0-9a-f-]{36}$/)
     expect(JSON.stringify(body)).not.toContain(secret)
     expect(await screen.findByText('服务商请求已实际发出。')).toBeTruthy()
@@ -176,7 +178,7 @@ describe('J08 连接测试对话框', () => {
     await userEvent.click(screen.getByRole('button', { name: '用同一标识核对' }))
     expect(await screen.findByText(/核对结果与本次请求标识不一致/)).toBeTruthy()
     expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(
-      modelId, revision, 'Text', currentRequestId)
+      modelId, revision, 'Text', currentRequestId, 'Normal')
     expect(screen.queryByText('连接成功')).toBeNull()
 
     fixture.api.connectionTestLatest.mockResolvedValueOnce(result({
@@ -208,7 +210,7 @@ describe('J08 连接测试对话框', () => {
     await userEvent.click(await screen.findByRole('button', { name: '测试连接 连接测试模型' }))
     let dialog = screen.getByRole('dialog')
     await waitFor(() => expect(fixture.api.connectionTestLatest)
-      .toHaveBeenCalledWith(modelId, revision, 'Text'))
+      .toHaveBeenCalledWith(modelId, revision, 'Text', undefined, 'Normal'))
     await userEvent.click(within(dialog).getByRole('checkbox', {
       name: /我已核对模型、地址与能力/,
     }))
@@ -242,7 +244,7 @@ describe('J08 连接测试对话框', () => {
     }))
     await userEvent.click(within(dialog).getByRole('button', { name: '用同一标识核对' }))
     expect(fixture.api.connectionTestLatest).toHaveBeenLastCalledWith(
-      modelId, revision, 'Text', currentRequestId)
+      modelId, revision, 'Text', currentRequestId, 'Normal')
     expect(await within(dialog).findByText('测试进行中')).toBeTruthy()
     expect(fixture.api.testConnection).toHaveBeenCalledTimes(1)
   })
@@ -303,7 +305,7 @@ describe('J08 连接测试对话框', () => {
 
     const body = fixture.api.testConnection.mock.calls[0]?.[1] as Record<string, unknown>
     expect(JSON.stringify(body)).not.toContain(secret)
-    expect(Object.keys(body).sort()).toEqual(['capability', 'clientRequestId', 'expectedRevision'])
+    expect(Object.keys(body).sort()).toEqual(['capability', 'clientRequestId', 'executionMode', 'expectedRevision'])
     expect(document.body.textContent).not.toContain(secret)
   })
 

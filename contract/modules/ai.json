@@ -751,6 +751,13 @@
         ],
         "type": "object"
       },
+      "AiConnectionTestExecutionMode": {
+        "enum": [
+          "Normal",
+          "Batch"
+        ],
+        "type": "string"
+      },
       "AiConnectionTestRequest": {
         "additionalProperties": false,
         "properties": {
@@ -760,6 +767,9 @@
           "clientRequestId": {
             "format": "uuid",
             "type": "string"
+          },
+          "executionMode": {
+            "$ref": "#/components/schemas/AiConnectionTestExecutionMode"
           },
           "expectedRevision": {
             "format": "uuid",
@@ -794,6 +804,9 @@
           "errorMessage": {
             "nullable": true,
             "type": "string"
+          },
+          "executionMode": {
+            "$ref": "#/components/schemas/AiConnectionTestExecutionMode"
           },
           "logId": {
             "format": "uuid",
@@ -887,6 +900,9 @@
           "capability": {
             "$ref": "#/components/schemas/AiModelCapability"
           },
+          "executionMode": {
+            "$ref": "#/components/schemas/AiConnectionTestExecutionMode"
+          },
           "logId": {
             "format": "uuid",
             "type": "string"
@@ -954,7 +970,8 @@
         "enum": [
           "Text",
           "Vision",
-          "Transcription"
+          "Transcription",
+          "AudioUnderstanding"
         ],
         "type": "string"
       },
@@ -1154,6 +1171,10 @@
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "callContentRetentionDays": {
+            "format": "int32",
+            "type": "integer"
           },
           "enabled": {
             "type": "boolean"
@@ -1562,6 +1583,93 @@
         ],
         "type": "object"
       },
+      "AiRequestLogDiagnosticDto": {
+        "additionalProperties": false,
+        "properties": {
+          "durationMs": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "errorCode": {
+            "nullable": true,
+            "type": "string"
+          },
+          "errorMessage": {
+            "nullable": true,
+            "type": "string"
+          },
+          "finishedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "initiatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "startedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/AiRequestStatus"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/AiTokenUsage"
+          },
+          "userId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "model",
+          "purpose",
+          "startedAt",
+          "status",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "AiRequestLogDiagnosticDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/AiRequestLogDiagnosticDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "AiRequestLogListItemDto": {
         "additionalProperties": false,
         "properties": {
@@ -1589,6 +1697,11 @@
           },
           "id": {
             "format": "uuid",
+            "type": "string"
+          },
+          "initiatedAt": {
+            "format": "date-time",
+            "nullable": true,
             "type": "string"
           },
           "model": {
@@ -1709,7 +1822,10 @@
           "FailedValidation",
           "Running",
           "Cancelled",
-          "Incomplete"
+          "Incomplete",
+          "Preparing",
+          "Queued",
+          "Cancelling"
         ],
         "type": "string"
       },
@@ -1887,12 +2003,24 @@
             "nullable": true,
             "type": "number"
           },
-          "completionTokens": {
+          "cancelledCount": {
             "format": "int32",
             "type": "integer"
           },
+          "completionTokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "costTotals": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsageCostTotalDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "estimatedCost": {
             "format": "double",
+            "nullable": true,
             "type": "number"
           },
           "failureCount": {
@@ -1906,15 +2034,37 @@
             "format": "int32",
             "type": "integer"
           },
-          "promptTokens": {
+          "modelProfileId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "pendingCount": {
             "format": "int32",
             "type": "integer"
+          },
+          "promptTokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "providerConnectionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
           },
           "requestCount": {
             "format": "int32",
             "type": "integer"
           },
+          "resultUnknownCount": {
+            "format": "int32",
+            "type": "integer"
+          },
           "runningCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "submissionUnknownCount": {
             "format": "int32",
             "type": "integer"
           },
@@ -1923,7 +2073,7 @@
             "type": "integer"
           },
           "totalTokens": {
-            "format": "int32",
+            "format": "int64",
             "type": "integer"
           },
           "unknownTokenUsageCount": {
@@ -1933,7 +2083,6 @@
         },
         "required": [
           "completionTokens",
-          "estimatedCost",
           "failureCount",
           "groupKey",
           "promptTokens",
@@ -2595,15 +2744,39 @@
       "AiUsageSummaryDto": {
         "additionalProperties": false,
         "properties": {
+          "averageBatchWaitMs": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
           "averageDurationMs": {
             "format": "double",
             "nullable": true,
             "type": "number"
           },
+          "averageProviderDurationMs": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "byConnection": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsageGroupDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "byModel": {
             "items": {
               "$ref": "#/components/schemas/AiUsageGroupDto"
             },
+            "type": "array"
+          },
+          "byModelProfile": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsageGroupDto"
+            },
+            "nullable": true,
             "type": "array"
           },
           "byModule": {
@@ -2624,12 +2797,32 @@
             },
             "type": "array"
           },
-          "completionTokens": {
+          "cancelledCount": {
             "format": "int32",
             "type": "integer"
           },
+          "completionTokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "confirmedFailureCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "confirmedRequestCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "costTotals": {
+            "items": {
+              "$ref": "#/components/schemas/AiUsageCostTotalDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "estimatedCost": {
             "format": "double",
+            "nullable": true,
             "type": "number"
           },
           "failureCount": {
@@ -2640,15 +2833,35 @@
             "format": "int32",
             "type": "integer"
           },
-          "promptTokens": {
+          "notSubmittedCount": {
             "format": "int32",
+            "type": "integer"
+          },
+          "pendingCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "promptTokens": {
+            "format": "int64",
             "type": "integer"
           },
           "requestCount": {
             "format": "int32",
             "type": "integer"
           },
+          "resultUnknownCount": {
+            "format": "int32",
+            "type": "integer"
+          },
           "runningCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "submissionUnknownCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "submittedCount": {
             "format": "int32",
             "type": "integer"
           },
@@ -2657,10 +2870,22 @@
             "type": "integer"
           },
           "totalTokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unknownCompletionTokenUsageCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "unknownPromptTokenUsageCount": {
             "format": "int32",
             "type": "integer"
           },
           "unknownTokenUsageCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "unknownTotalTokenUsageCount": {
             "format": "int32",
             "type": "integer"
           }
@@ -2671,7 +2896,6 @@
           "byPurpose",
           "byStatus",
           "completionTokens",
-          "estimatedCost",
           "failureCount",
           "promptTokens",
           "requestCount",
@@ -2894,6 +3118,11 @@
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "callContentRetentionDays": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
           },
           "enabled": {
             "type": "boolean"
@@ -4301,6 +4530,13 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "executionMode",
+            "schema": {
+              "$ref": "#/components/schemas/AiConnectionTestExecutionMode"
+            }
           }
         ],
         "responses": {
@@ -4458,6 +4694,252 @@
         ]
       }
     },
+    "/api/v1/ai/my/requests": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "from",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "module",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "purpose",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sourceObjectType",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sourceObjectId",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageSize",
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRequestLogListItemDtoPagedResultApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/ai/my/requests/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AiRequestLogDetailDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/ai/my/requests/{logId}/content": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "logId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/BooleanApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
     "/api/v1/ai/requests": {
       "get": {
         "parameters": [
@@ -4522,6 +5004,22 @@
           {
             "in": "query",
             "name": "userId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "connectionId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "modelProfileId",
             "schema": {
               "format": "uuid",
               "type": "string"
@@ -4613,7 +5111,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/AiRequestLogDetailDtoApiResponse"
+                  "$ref": "#/components/schemas/AiRequestLogDiagnosticDtoApiResponse"
                 }
               }
             },
@@ -4737,6 +5235,59 @@
           },
           "426": {
             "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/ai/requests/{logId}/content": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "logId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/BooleanApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "description": "Service Unavailable"
           }
         },
         "security": [
@@ -5074,6 +5625,29 @@
             "name": "to",
             "schema": {
               "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "connectionId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "modelProfileId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "purpose",
+            "schema": {
               "type": "string"
             }
           }
