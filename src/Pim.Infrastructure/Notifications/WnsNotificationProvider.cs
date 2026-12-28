@@ -64,6 +64,8 @@ public sealed class WnsNotificationProvider : INotificationPushTransport
             request.Headers.TryAddWithoutValidation("X-WNS-TTL", "2419200");
             request.Headers.TryAddWithoutValidation("X-WNS-Tag", message.NotificationId.ToString("N")[..16]);
             request.Headers.TryAddWithoutValidation("X-WNS-Group", "pim-notifications");
+            if (message.SilentUpdate)
+                request.Headers.TryAddWithoutValidation("X-WNS-SuppressPopup", "true");
             request.Content = new StringContent(xml, Encoding.UTF8, "text/xml");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.TimeoutSeconds)));

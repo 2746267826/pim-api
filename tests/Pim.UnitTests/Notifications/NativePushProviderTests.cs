@@ -100,15 +100,30 @@ public sealed class NativePushProviderTests
                 notificationId,
                 NotificationEventTypes.NoteDerivedCompleted),
             CancellationToken.None);
+        var silentResult = await provider.SendAsync(
+            new PushSubscriptionSecret("https://notify.windows.com/?token=test-channel", [], []),
+            new PushNotificationMessage(
+                "标题 & 状态",
+                "整理结果和语音转写均已完成。",
+                "/native-notes/processing?noteId=00000000-0000-0000-0000-000000000001",
+                notificationId,
+                NotificationEventTypes.NoteDerivedCompleted,
+                SilentUpdate: true),
+            CancellationToken.None);
 
         Assert.Equal(PushSendOutcome.Delivered, result.Outcome);
-        Assert.Equal(2, recorder.Requests.Count);
+        Assert.Equal(PushSendOutcome.Delivered, silentResult.Outcome);
+        Assert.Equal(3, recorder.Requests.Count);
         Assert.Equal("Bearer test-wns-token", recorder.Requests[1].Authorization);
         Assert.Equal(notificationId.ToString("N")[..16], recorder.Requests[1].Headers["X-WNS-Tag"]);
         Assert.Equal("wns/toast", recorder.Requests[1].Headers["X-WNS-Type"]);
         Assert.Contains("标题 &amp; 状态", recorder.Requests[1].Body, StringComparison.Ordinal);
         Assert.Contains("notificationId=00000000-0000-0000-0000-000000000002", recorder.Requests[1].Body, StringComparison.Ordinal);
         Assert.DoesNotContain("test-channel", recorder.Requests[1].Body, StringComparison.Ordinal);
+        Assert.False(recorder.Requests[1].Headers.ContainsKey("X-WNS-SuppressPopup"));
+        Assert.Equal("true", recorder.Requests[2].Headers["X-WNS-SuppressPopup"]);
+        Assert.Equal(recorder.Requests[1].Headers["X-WNS-Tag"],
+            recorder.Requests[2].Headers["X-WNS-Tag"]);
     }
 
     [Fact]
