@@ -1818,7 +1818,7 @@ public sealed class NativeNoteMcpRealDbTests
             noteId,
             offset = 1,
             limit = 1,
-            conflictOffset = 1,
+            conflictOffset = 0,
             conflictLimit = 1,
             materialFileLimit = 1,
         });
@@ -1839,11 +1839,119 @@ public sealed class NativeNoteMcpRealDbTests
         Assert.Single(data.GetProperty("versions")[0].GetProperty("files").EnumerateArray());
         Assert.Equal(2, data.GetProperty("conflictTotal").GetInt32());
         Assert.Single(data.GetProperty("conflictCandidates").EnumerateArray());
-        Assert.Equal(1, data.GetProperty("conflictOffset").GetInt32());
+        Assert.Equal(0, data.GetProperty("conflictOffset").GetInt32());
         Assert.Equal(1, data.GetProperty("conflictLimit").GetInt32());
-        Assert.False(data.GetProperty("conflictHasMore").GetBoolean());
-        Assert.Equal(JsonValueKind.Null, data.GetProperty("conflictNextOffset").ValueKind);
+        Assert.True(data.GetProperty("conflictHasMore").GetBoolean());
+        Assert.Equal(1, data.GetProperty("conflictNextOffset").GetInt32());
         Assert.Equal(JsonValueKind.Object, data.GetProperty("current").ValueKind);
+
+        var lastPage = await host.CallAsync(host.McpARead, "get_native_note_versions", new
+        {
+            noteId,
+            offset = data.GetProperty("versionNextOffset").GetInt32(),
+            limit = data.GetProperty("versionLimit").GetInt32(),
+            conflictOffset = data.GetProperty("conflictNextOffset").GetInt32(),
+            conflictLimit = data.GetProperty("conflictLimit").GetInt32(),
+            materialFileLimit = 1,
+        });
+
+        Assert.False(lastPage.IsError, lastPage.Payload.GetRawText());
+        var lastData = lastPage.Payload.GetProperty("data");
+        Assert.False(lastData.GetProperty("versionHasMore").GetBoolean());
+        Assert.False(lastData.GetProperty("conflictHasMore").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, lastData.GetProperty("versionNextOffset").ValueKind);
+        Assert.Equal(JsonValueKind.Null, lastData.GetProperty("conflictNextOffset").ValueKind);
+
+        var materialFileIndexes = new Dictionary<Guid, HashSet<int>>();
+        var materialFileTotals = new Dictionary<Guid, int>();
+        var materialFileOffset = 0;
+        JsonElement materialPageData = data;
+        while (true)
+        {
+            var nextMaterialOffsets = new List<int>();
+            CaptureMaterialFiles(materialPageData.GetProperty("current"),
+                nextMaterialOffsets);
+            foreach (var version in materialPageData.GetProperty("versions").EnumerateArray())
+                CaptureMaterialFiles(version, nextMaterialOffsets);
+            foreach (var conflict in materialPageData.GetProperty("conflictCandidates").EnumerateArray())
+                CaptureMaterialFiles(conflict, nextMaterialOffsets);
+
+            if (nextMaterialOffsets.Count == 0) break;
+            var nextMaterialFileOffset = nextMaterialOffsets.Min();
+            Assert.True(nextMaterialFileOffset > materialFileOffset);
+            materialFileOffset = nextMaterialFileOffset;
+            var materialPage = await host.CallAsync(host.McpARead,
+                "get_native_note_versions", new
+                {
+                    noteId,
+                    offset = 1,
+                    limit = 1,
+                    conflictOffset = 0,
+                    conflictLimit = 1,
+                    materialFileOffset,
+                    materialFileLimit = 1,
+                });
+            Assert.False(materialPage.IsError, materialPage.Payload.GetRawText());
+            materialPageData = materialPage.Payload.GetProperty("data");
+        }
+
+        Assert.NotEmpty(materialFileTotals);
+        foreach (var (versionId, totalFiles) in materialFileTotals)
+            Assert.Equal(totalFiles, materialFileIndexes[versionId].Count);
+
+        void CaptureMaterialFiles(JsonElement version, List<int> nextMaterialOffsets)
+        {
+            if (version.ValueKind != JsonValueKind.Object) return;
+            var versionId = version.GetProperty("versionId").GetGuid();
+            var totalFiles = version.GetProperty("totalFiles").GetInt32();
+            materialFileTotals[versionId] = totalFiles;
+            if (!materialFileIndexes.TryGetValue(versionId, out var indexes))
+            {
+                indexes = [];
+                materialFileIndexes.Add(versionId, indexes);
+            }
+            foreach (var file in version.GetProperty("files").EnumerateArray())
+                indexes.Add(file.GetProperty("index").GetInt32());
+            if (version.GetProperty("filesHaveMore").GetBoolean())
+                nextMaterialOffsets.Add(version.GetProperty("nextFilesOffset").GetInt32());
+        }
+    }
+
+    [SkippableFact]
+    public async Task TagContinuationCanReadRemainingTagsInNoteScopedTagsOnlyMode()
+    {
+        await using var host = await McpHost.CreateAsync();
+        var fixture = await host.SeedNoteAsync(host.UserA);
+        await host.Store.SetNoteTagsAsync(host.UserA, fixture.Request.NoteId,
+            new SetNativeNoteTagsRequest(["alpha", "zeta"]));
+
+        var first = await host.CallAsync(host.McpARead, "get_note", new
+        {
+            noteId = fixture.Request.NoteId,
+            tagsOnly = true,
+            tagLimit = 1,
+        });
+        Assert.False(first.IsError, first.Payload.GetRawText());
+        var firstData = first.Payload.GetProperty("data");
+        Assert.Equal(fixture.Request.NoteId, firstData.GetProperty("noteId").GetGuid());
+        Assert.Equal(2, firstData.GetProperty("tagTotal").GetInt32());
+        Assert.True(firstData.GetProperty("tagHasMore").GetBoolean());
+        Assert.Equal(1, firstData.GetProperty("tagNextOffset").GetInt32());
+        Assert.True(firstData.GetProperty("tagReadTagsOnly").GetBoolean());
+
+        var second = await host.CallAsync(host.McpARead, "get_note", new
+        {
+            noteId = fixture.Request.NoteId,
+            tagsOnly = true,
+            tagOffset = firstData.GetProperty("tagNextOffset").GetInt32(),
+            tagLimit = firstData.GetProperty("tagLimit").GetInt32(),
+        });
+        Assert.False(second.IsError, second.Payload.GetRawText());
+        var secondData = second.Payload.GetProperty("data");
+        Assert.Equal(fixture.Request.NoteId, secondData.GetProperty("noteId").GetGuid());
+        Assert.False(secondData.GetProperty("tagHasMore").GetBoolean());
+        Assert.Equal("zeta", secondData.GetProperty("tags")[0]
+            .GetProperty("name").GetString());
     }
 
     [SkippableFact]

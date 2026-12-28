@@ -272,14 +272,14 @@ public sealed class McpToolContractTests
         var aggregateProperties = aggregate.InputSchema.GetProperty("properties");
         foreach (var name in new[]
                  {
-                     "versionOffset", "conflictOffset", "conflictLimit",
+                     "tagsOnly", "versionOffset", "conflictOffset", "conflictLimit",
                      "materialFileOffset", "materialFileLimit"
                  })
             Assert.True(aggregateProperties.TryGetProperty(name, out _), name);
         Assert.Equal(
             new[]
             {
-                "includeResults", "versionLimit", "versionOffset", "conflictOffset",
+                "includeResults", "tagsOnly", "versionLimit", "versionOffset", "conflictOffset",
                 "conflictLimit", "materialFileOffset", "materialFileLimit", "markdownOffset",
                 "markdownLimit", "blocksOffset", "blocksLimit", "blockTextOffset",
                 "blockTextLimit", "recordingsOffset", "recordingsLimit", "recordingMaterialOffset",
@@ -318,7 +318,13 @@ public sealed class McpToolContractTests
             .GetProperty("maximum").GetInt32());
         Assert.Contains("continuation", aggregate.Description, StringComparison.Ordinal);
         Assert.Contains("continuation", versions.Description, StringComparison.Ordinal);
+        Assert.Contains("versionNextOffset", aggregate.Description, StringComparison.Ordinal);
+        Assert.Contains("conflictCandidateNextOffset", aggregate.Description,
+            StringComparison.Ordinal);
+        Assert.Contains("versionNextOffset", versions.Description, StringComparison.Ordinal);
+        Assert.Contains("conflictNextOffset", versions.Description, StringComparison.Ordinal);
         Assert.Contains("tagOffset/tagLimit", aggregate.Description, StringComparison.Ordinal);
+        Assert.Contains("tagsOnly=true", aggregate.Description, StringComparison.Ordinal);
         Assert.Contains("smallest non-null nextFilesOffset", aggregate.Description,
             StringComparison.Ordinal);
         Assert.Contains("deduplicate by (versionId, fileIndex)", versions.Description,

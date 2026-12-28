@@ -3551,6 +3551,7 @@ async def get_native_notes(status: Optional[str] = None, offset: int = 0, limit:
 async def get_note(
     noteId: str,
     includeResults: bool = True,
+    tagsOnly: bool = False,
     versionLimit: int = 20,
     markdownOffset: int = 0,
     markdownLimit: int = 4000,
@@ -3588,11 +3589,12 @@ async def get_note(
     versions with filesHaveMore, and merge by (versionId, fileIndex). Keep doing
     so until every returned version reports filesHaveMore=false. If the response
     reports another continuation, repeat this note-scoped tool with its returned
-    offset and limit. Tag continuation stays on get_note so it cannot lose the
-    note association.
+    offset and limit. If tagReadTagsOnly is true, repeat with tagsOnly=true, the
+    same noteId, and the returned tagOffset/tagLimit. The narrow response mode
+    keeps the tag page reachable when the aggregate budget removed a tag.
     """
     params = _clean_params(
-        includeResults=includeResults, versionLimit=versionLimit,
+        includeResults=includeResults, tagsOnly=tagsOnly, versionLimit=versionLimit,
         versionOffset=versionOffset, conflictOffset=conflictOffset,
         conflictLimit=conflictLimit, materialFileOffset=materialFileOffset,
         materialFileLimit=materialFileLimit,
@@ -3623,7 +3625,7 @@ async def get_native_note_versions(
     materialFileOffset: int = 0,
     materialFileLimit: int = 50,
 ) -> Any:
-    """Read paged versions and conflict candidates with bounded file metadata.
+    """Read independent version and conflict pages with total and continuation fields.
 
     materialFileOffset is shared by all returned version groups. Keep offset and
     conflictOffset fixed while draining files, use the smallest non-null

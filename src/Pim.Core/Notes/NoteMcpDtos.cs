@@ -183,7 +183,8 @@ public sealed record NativeNoteMcpToolDetailDto(
     int ConflictCandidateLimit = 0,
     bool ConflictCandidateHasMore = false,
     int? ConflictCandidateNextOffset = null,
-    bool ResponseTruncated = false);
+    bool ResponseTruncated = false,
+    bool TagReadTagsOnly = false);
 
 public sealed record NativeNoteMcpContentDto(
     string Markdown,

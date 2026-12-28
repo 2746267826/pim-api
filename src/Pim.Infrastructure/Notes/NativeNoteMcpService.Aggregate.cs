@@ -359,6 +359,7 @@ public sealed partial class NativeNoteMcpService
                     TagHasMore = true,
                     TagNextOffset = detail.TagOffset + kept.Count,
                     TagReadTool = "get_note",
+                    TagReadTagsOnly = true,
                     ResponseTruncated = true,
                 };
                 continue;
@@ -421,6 +422,7 @@ public sealed partial class NativeNoteMcpService
                     TagHasMore = true,
                     TagNextOffset = detail.TagOffset,
                     TagReadTool = "get_note",
+                    TagReadTagsOnly = true,
                     ResponseTruncated = true,
                 };
                 continue;

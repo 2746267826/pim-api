@@ -131,10 +131,13 @@ public sealed class NativeNoteMcpResultContentPagingTests
         Assert.True(fitted.Current!.Files.Count < 128);
         Assert.Equal(fitted.Current.Files.Count, fitted.Current.FilesLimit);
         Assert.True(fitted.Current.FilesHaveMore);
+        Assert.Equal(128, fitted.Current.TotalFiles);
         Assert.True(fitted.Current.NextFilesOffset > 0);
         Assert.True(fitted.Versions[0].FilesHaveMore);
+        Assert.Equal(128, fitted.Versions[0].TotalFiles);
         Assert.True(fitted.ConflictCandidates[0].Files.Count < 128);
         Assert.True(fitted.ConflictCandidates[0].FilesHaveMore);
+        Assert.Equal(128, fitted.ConflictCandidates[0].TotalFiles);
         Assert.InRange(bytes.Length, 1, 44 * 1024);
     }
 
@@ -170,8 +173,9 @@ public sealed class NativeNoteMcpResultContentPagingTests
     [Fact]
     public void NativeNoteAggregateTagFallbackKeepsNoteScopedContinuation()
     {
+        var noteId = Guid.NewGuid();
         var detail = new NativeNoteMcpToolDetailDto(
-            Guid.NewGuid(), "Note", "Active", Guid.NewGuid(), null, false, 0,
+            noteId, "Note", "Active", Guid.NewGuid(), null, false, 0,
             DateTimeOffset.UnixEpoch, null, [], [], null, [],
             new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
                 Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
@@ -187,6 +191,39 @@ public sealed class NativeNoteMcpResultContentPagingTests
         Assert.Equal(3, fitted.TagNextOffset);
         Assert.Equal(1, fitted.TagLimit);
         Assert.Equal("get_note", fitted.TagReadTool);
+        Assert.Equal(noteId, fitted.NoteId);
+        Assert.True(fitted.TagReadTagsOnly);
+    }
+
+    [Fact]
+    public void NativeNoteAggregateTagBudgetContinuationKeepsNoteAndAdvancesOffset()
+    {
+        var noteId = Guid.NewGuid();
+        var detail = new NativeNoteMcpToolDetailDto(
+            noteId, "Note", "Active", Guid.NewGuid(), null, false, 0,
+            DateTimeOffset.UnixEpoch, null, [], [], null, [],
+            new NativeNoteMcpReceiptDto("operation", "get_note", Guid.NewGuid(),
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            Tags: Enumerable.Range(0, 4)
+                .Select(index => new NativeNoteTagSummaryDto(
+                    Guid.NewGuid(), $"{index}-{new string('t', 30_000)}"))
+                .ToArray(),
+            TagTotal: 10,
+            TagOffset: 3,
+            TagLimit: 4);
+
+        var fitted = NativeNoteMcpService.FitToolDetailResponse(detail);
+
+        Assert.Equal(noteId, fitted.NoteId);
+        Assert.Equal(3, fitted.TagOffset);
+        Assert.Equal(1, fitted.TagLimit);
+        Assert.True(fitted.TagHasMore);
+        Assert.Equal(4, fitted.TagNextOffset);
+        Assert.Equal("get_note", fitted.TagReadTool);
+        Assert.True(fitted.TagReadTagsOnly);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(fitted,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.InRange(bytes.Length, 1, 44 * 1024);
     }
 
     [Fact]

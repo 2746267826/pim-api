@@ -90,9 +90,11 @@ public sealed partial class NativeNoteMcpService(
 
     public async Task<NativeNoteMcpToolDetailDto> GetToolDetailAsync(Guid noteId,
         bool includeResults, int versionLimit, NativeNoteMcpDetailPageRequest page,
+        bool tagsOnly,
         CancellationToken ct)
     {
         ValidateDetailPage(page);
+        if (tagsOnly) return await GetTagsOnlyDetailAsync(noteId, page, ct);
         var detail = await GetAsync(noteId, includeResults, versionLimit, page, ct);
         IReadOnlyList<NativeNoteMcpTranscriptDto> transcripts = [];
         var transcriptTotal = 0;
@@ -203,6 +205,31 @@ public sealed partial class NativeNoteMcpService(
             ConflictCandidateHasMore: detail.ConflictHasMore,
             ConflictCandidateNextOffset: detail.ConflictNextOffset,
             ResponseTruncated: resultContentsTruncated);
+    }
+
+    private async Task<NativeNoteMcpToolDetailDto> GetTagsOnlyDetailAsync(Guid noteId,
+        NativeNoteMcpDetailPageRequest page, CancellationToken ct)
+    {
+        var snapshot = await materials.GetMcpSnapshotAsync(Owner, noteId, 0, 1, 0, 1, ct);
+        var assignment = await materials.GetNoteTagsAsync(Owner, noteId, ct);
+        var tags = assignment.Tags;
+        if (page.TagOffset > tags.Count)
+            throw new DomainException(40001, "标签分页偏移超过总数");
+        var tagPage = tags.Skip(page.TagOffset).Take(page.TagLimit).ToArray();
+        var hasMore = page.TagOffset + tagPage.Length < tags.Count;
+        return new NativeNoteMcpToolDetailDto(
+            snapshot.NoteId, snapshot.Title, snapshot.Status, snapshot.Revision,
+            snapshot.CurrentVersionId, snapshot.HasConflict, snapshot.TotalVersions,
+            snapshot.UpdatedAt, null, [], [], null, [],
+            ReadReceipt("get_note", noteId, snapshot.Revision, "已读取笔记标签"),
+            Tags: tagPage,
+            TagTotal: tags.Count,
+            TagOffset: page.TagOffset,
+            TagLimit: page.TagLimit,
+            TagHasMore: hasMore,
+            TagNextOffset: hasMore ? page.TagOffset + tagPage.Length : null,
+            TagReadTool: hasMore ? "get_note" : null,
+            TagReadTagsOnly: true);
     }
 
     private static void ValidateDetailPage(NativeNoteMcpDetailPageRequest page)
