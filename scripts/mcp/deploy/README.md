@@ -18,7 +18,7 @@
 - 自检（部署前必跑）：
   ```bash
   python3 scripts/mcp/pim_mcp_server.py --check
-  # 期望输出: OK tools read=98 write=49 total=147
+  # 期望输出: OK tools read=111 write=74 total=185
   ```
 
 ## 独立包的工具参数

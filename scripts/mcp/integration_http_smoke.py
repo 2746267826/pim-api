@@ -44,6 +44,7 @@ DATA_CENTER = f"{CALENDAR}/data-center/query"
 SYNTHETIC_LINK = f"https://files.example.invalid/{OBJECT_ID}"
 SYNTHETIC_TEXT = "text from the selected file"
 SELECTED_OBJECT = {"id": OBJECT_ID}
+EXPECTED_TOOL_COUNT = 185
 READ_FIXTURES = {
     # tool: (REST method, REST path, query fields, fixture response data)
     "get_report": ("GET", f"{CALENDAR}/reports/{OBJECT_ID}", {}, SELECTED_OBJECT),
@@ -288,9 +289,9 @@ async def _run_http_smoke():
                 await session.initialize()
                 tools = await session.list_tools()
                 names = {t.name for t in tools.tools}
-                # WO-PC-BACKEND-20261001 REQ-6（#379）：get_pc_aw_heatmap 随遗留端点下线，149 → 148；
-                # J05：移除 get_ai_status（GET /ai/status），148 → 147。
-                require(len(names) == 147, "MCP HTTP tool count", count=len(names))
+                # NativeNotes contributes 13 read tools and 25 write tools to the
+                # historical Python inventory, for 185 public tools in total.
+                require(len(names) == EXPECTED_TOOL_COUNT, "MCP HTTP tool count", count=len(names))
                 print(f"tools listed: {len(names)}")
                 await _check_parameter_corrections(session, tools.tools)
 
@@ -326,8 +327,8 @@ async def _run_stdio_smoke():
             async with StdioSession(read, write) as session:
                 await session.initialize()
                 tools = await session.list_tools()
-                # WO-PC-BACKEND-20261001 REQ-6（#379）+ J05：同上，stdio 侧 149 → 148 → 147。
-                require(len(tools.tools) == 147, "MCP stdio tool count",
+                # Keep stdio and HTTP inventory checks aligned.
+                require(len(tools.tools) == EXPECTED_TOOL_COUNT, "MCP stdio tool count",
                         count=len(tools.tools))
                 print(f"stdio tools listed: {len(tools.tools)}")
                 before = len(REST_CALLS)

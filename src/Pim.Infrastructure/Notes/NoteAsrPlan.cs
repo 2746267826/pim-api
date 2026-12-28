@@ -224,9 +224,9 @@ internal static class NoteAsrPlan
         {
             state.Request.Language,
             state.Request.Consent,
-            state.Request.Route,
+            RequestRoute = state.Request.Route,
             state.SamplesPerCall,
-            state.Route,
+            ResolvedRoute = state.Route,
             state.RouteConfigRevision,
             state.RouteConsentVersion,
             state.ExecutionMode

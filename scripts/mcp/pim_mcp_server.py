@@ -13,8 +13,7 @@ DEPRECATED (2026-09-01): MCP Server 已集成进 Pim.Api（.NET 8）进程内（
 
 Exposes 185 tools: 111 read-only (Calendar / PcTracker / Mobile / QuickNotes / Files / Core/Infra / NativeNotes)
 plus 74 write tools (Calendar 30 + QuickNotes 8 + Files 5 + PcTracker 4 + Mobile 2 + NativeNotes 25).
-（WO-PC-BACKEND-20261001 REQ-6：get_pc_aw_heatmap 随遗留端点 pc/aw/heatmap 下线，149 → 148 / 100 → 99；
-  J05：移除旧 LiteLLM 网关 get_ai_status，148 → 147 / 99 → 98。）
+The inventory includes the NativeNotes read/write tools and the previously retired PC heatmap and AI status tools remain absent.
 
 Transports:
 - stdio (default, v2-compatible): Bearer pass-through. Client obtains JWT via
