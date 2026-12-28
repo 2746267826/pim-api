@@ -27,6 +27,27 @@ class ClientCompatibilityTests(unittest.TestCase):
         self.assertEqual([], open_reader.problems)
         self.assertTrue(closed_reader.problems)
 
+    def test_approved_response_field_removal_is_limited_to_named_fields(self):
+        old = document(obj(["id", "shellVersion", "unexpected"], ["id"]), obj(["id"], ["id"]))
+        new = document(obj(["id"], ["id"]), obj(["id"], ["id"]))
+        check = Compatibility(
+            old, new, True,
+            {("get", "/example"): {"shellVersion"}},
+        )
+        check.compare({"path": "/example", "method": "GET"})
+        expected = ["GET /example response 200 application/json: fields removed ['unexpected']"]
+        self.assertEqual(expected, check.problems)
+
+    def test_approved_response_field_removal_does_not_cover_other_operations(self):
+        old = document(obj(["id", "shellVersion"], ["id"]), obj(["id"], ["id"]))
+        new = document(obj(["id"], ["id"]), obj(["id"], ["id"]))
+        check = Compatibility(
+            old, new, True,
+            {("get", "/another-operation"): {"shellVersion"}},
+        )
+        check.compare({"path": "/example", "method": "GET"})
+        self.assertTrue(any("fields removed ['shellVersion']" in problem for problem in check.problems))
+
     def test_omitted_response_field_or_required_request_field_fails(self):
         old = document(obj(["id"], ["id"]), obj(["id"], ["id"]))
         new = document(obj([], []), obj(["id", "phase"], ["id", "phase"]))
