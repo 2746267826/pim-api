@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
+using Pim.Core.Exceptions;
 using Pim.Module.Calendar.Entities;
 using Pim.Module.Calendar.Services;
 using Xunit;
@@ -249,7 +250,7 @@ public class RecurrenceGeneratorTests
     }
 
     [Fact]
-    public void UnboundedWindow_InfiniteDaily_CappedToMaxOccurrences()
+    public void UnboundedWindow_InfiniteDaily_IsRejectedInsteadOfSilentlyTruncated()
     {
         var start = new DateTimeOffset(2026, 1, 1, 9, 0, 0, TimeSpan.Zero);
         // No COUNT/UNTIL => infinite daily
@@ -257,26 +258,23 @@ public class RecurrenceGeneratorTests
         var rangeStart = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var rangeEnd = DateTimeOffset.MaxValue;
 
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        var result = Expand(master, rangeStart, rangeEnd);
-        sw.Stop();
+        var exception = Assert.Throws<DomainException>(() => Expand(master, rangeStart, rangeEnd));
 
-        // Should not hang and be capped
-        Assert.True(sw.ElapsedMilliseconds < 5000, $"Unbounded expansion took too long: {sw.ElapsedMilliseconds}ms");
-        Assert.True(result.Count > 0 && result.Count <= 500, $"Expected capped count <=500, got {result.Count}");
-        // With 730-day cap, daily => ~730 but also capped to 500, so expect 500
-        Assert.Equal(500, result.Count);
-        Assert.Equal(start, result[0].OccurrenceStart);
+        Assert.Equal(02009, exception.ErrorCode);
+        Assert.Contains("有界", exception.Message);
     }
 
     [Fact]
-    public void UnboundedWindow_InfiniteDaily_MaxValue_WithMinStart_Capped()
+    public void UnboundedWindow_WithMinStart_IsRejectedInsteadOfSilentlyTruncated()
     {
         var start = new DateTimeOffset(2026, 1, 1, 9, 0, 0, TimeSpan.Zero);
         var master = Master("FREQ=DAILY", start, start.AddHours(1));
-        // Simulate GetEventsPaged with no range => MinValue to MaxValue
-        var result = Service.ExpandEventsV2(new[] { master }, DateTimeOffset.MinValue, DateTimeOffset.MaxValue);
-        Assert.True(result.Count > 0 && result.Count <= 500);
+        // Legacy callers that supplied an unbounded sentinel must fail explicitly.
+        var exception = Assert.Throws<DomainException>(() =>
+            Service.ExpandEventsV2(new[] { master }, DateTimeOffset.MinValue, DateTimeOffset.MaxValue));
+
+        Assert.Equal(02009, exception.ErrorCode);
+        Assert.Contains("有界", exception.Message);
     }
 
     [Fact]
@@ -287,8 +285,8 @@ public class RecurrenceGeneratorTests
         var rangeStart = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         var rangeEnd = rangeStart.AddDays(2000); // >730
         var result = Expand(master, rangeStart, rangeEnd);
-        // Finite windows are not capped to the 730-day safety window; R02 only
-        // caps unbounded history and enforces the per-series expansion budget.
+        // Finite windows are not capped to an arbitrary historical window. R02
+        // requires a bounded query and enforces only the per-series expansion budget.
         Assert.Equal(2000, result.Count);
         Assert.Equal(rangeStart.AddDays(1999).AddHours(9), result.Last().OccurrenceStart);
     }

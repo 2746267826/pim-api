@@ -121,13 +121,14 @@ public sealed class CalendarCoverageTests
         var page=await svc.GetEventsPagedAsync("Alpha",cal.Id,D(2026,6,1,0),D(2026,6,10,0),1,10,CancellationToken.None);
         Assert.Single(page.Items); Assert.Equal("Alpha",page.Items[0].Title);
     }
-    [Fact] public async Task Events_GetEventsPaged_NoWindow_ReturnsAll()
+    [Fact] public async Task Events_GetEventsPaged_BoundedWindow_ReturnsAll()
     {
         await using var db=ServiceTestBase.CreateDb();
         var svc=ServiceTestBase.CreateCalendarService(db);
         var cal=SeedCal(db); await db.SaveChangesAsync();
         await svc.CreateEventAsync(new CreateEventRequest(cal.Id,"E1",null,null,D(2026,7,1,9),D(2026,7,1,10),null),CancellationToken.None);
-        var paged=await svc.GetEventsPagedAsync(null,null,null,null,1,10,CancellationToken.None);
+        var paged=await svc.GetEventsPagedAsync(
+            null, null, D(2026,7,1,0), D(2026,7,2,0), 1, 10, CancellationToken.None);
         Assert.Single(paged.Items);
     }
     [Fact] public async Task Events_GetEventEntities_Range()
