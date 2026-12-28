@@ -3399,7 +3399,7 @@ describe('NativeNotesPage', () => {
       noteId,
     }
     view.unmount()
-    expect(loadNoteDraft(ownerAScope)).toMatchObject({ status: 'ok', draft: { title: '只属于账号 A' } })
+    expect(loadNoteDraft(ownerAScope)).toMatchObject({ status: 'ok', draft: { title: '课堂笔记只属于账号 A' } })
 
     authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
     page(`/native-notes?note=${noteId}`)
