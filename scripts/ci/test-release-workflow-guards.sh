@@ -75,7 +75,7 @@ step_block() { # <file> <job-name> <step-name>
   block="$(job_block "$1" "$2")"
   awk -v step="$3" '
     $0 == "      - name: " step { inside=1; next }
-    inside && /^      - (name:|uses:)/ { exit }
+    inside && /^      - / { exit }
     inside { print }
   ' <<<"$block"
 }
@@ -197,9 +197,9 @@ check_in_job "apply 作业在锁内校验来源" .github/workflows/release.yml a
 check_in_job "apply 作业在锁内提升" .github/workflows/release.yml apply 'Promote to formal release'
 check_in_workflow "手动发版使用独立排队组" .github/workflows/release.yml 'group: release-promote'
 check_in_workflow "手动发版队列不取消运行中任务" .github/workflows/release.yml 'cancel-in-progress: false'
-check_in_job "prepare 作业等待 master 构建" .github/workflows/release.yml prepare 'Wait for the master build'
+check_in_job "prepare 作业等待 master 构建" .github/workflows/release.yml prepare 'Wait for the master build of the merge commit'
 check_in_step "promote_tag 恢复路径跳过版本 bump" .github/workflows/release.yml prepare 'Bump VERSION and merge the PR' 'if: inputs.promote_tag == '
-check_in_step "promote_tag 恢复路径跳过构建等待" .github/workflows/release.yml prepare 'Wait for the master build' 'if: inputs.promote_tag == '
+check_in_step "promote_tag 恢复路径跳过构建等待" .github/workflows/release.yml prepare 'Wait for the master build of the merge commit' 'if: inputs.promote_tag == '
 check_in_step "promote_tag 恢复路径选择调用方 tag" .github/workflows/release.yml prepare 'Select promote tag' 'TAG="$PROMOTE_TAG"'
 check_in_job "apply 校验使用 prepare 选定的 tag" .github/workflows/release.yml apply 'TAG: ${{ needs.prepare.outputs.tag }}'
 check "bump PR 说明 build-docker 只在合并后 master 跑" .github/workflows/release.yml '在合并后的 master 构建中执行'
