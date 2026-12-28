@@ -28,7 +28,7 @@ public sealed class NativePushProviderTests
             "oauth2.googleapis.com" => new HttpResponseMessage(HttpStatusCode.OK)
             { Content = new StringContent("{\"access_token\":\"test-access-token\",\"expires_in\":3600}") },
             "fcm.googleapis.com" => new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new StringContent("{}") },
+            { Content = new StringContent("{\"name\":\"projects/pim-test-project/messages/0:1234567890%abcdef\"}") },
             _ => new HttpResponseMessage(HttpStatusCode.BadGateway)
         });
         using var http = new HttpClient(recorder) { Timeout = Timeout.InfiniteTimeSpan };
@@ -53,6 +53,9 @@ public sealed class NativePushProviderTests
             CancellationToken.None);
 
         Assert.Equal(PushSendOutcome.Delivered, result.Outcome);
+        Assert.Equal(
+            "projects/pim-test-project/messages/0:1234567890%abcdef",
+            result.ProviderMessageId);
         Assert.Equal(2, recorder.Requests.Count);
         Assert.Equal("https://oauth2.googleapis.com/token", recorder.Requests[0].Uri);
         Assert.Contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer", recorder.Requests[0].Body);
@@ -77,7 +80,7 @@ public sealed class NativePushProviderTests
         {
             "login.live.com" => new HttpResponseMessage(HttpStatusCode.OK)
             { Content = new StringContent("{\"access_token\":\"test-wns-token\",\"expires_in\":3600}") },
-            "notify.windows.com" => new HttpResponseMessage(HttpStatusCode.OK),
+            "notify.windows.com" => WnsAcceptedResponse(),
             _ => new HttpResponseMessage(HttpStatusCode.BadGateway)
         });
         using var http = new HttpClient(recorder) { Timeout = Timeout.InfiniteTimeSpan };
@@ -113,6 +116,7 @@ public sealed class NativePushProviderTests
 
         Assert.Equal(PushSendOutcome.Delivered, result.Outcome);
         Assert.Equal(PushSendOutcome.Delivered, silentResult.Outcome);
+        Assert.Equal("wns-message-1", result.ProviderMessageId);
         Assert.Equal(3, recorder.Requests.Count);
         Assert.Equal("Bearer test-wns-token", recorder.Requests[1].Authorization);
         Assert.Equal(notificationId.ToString("N")[..16], recorder.Requests[1].Headers["X-WNS-Tag"]);
@@ -124,6 +128,13 @@ public sealed class NativePushProviderTests
         Assert.Equal("true", recorder.Requests[2].Headers["X-WNS-SuppressPopup"]);
         Assert.Equal(recorder.Requests[1].Headers["X-WNS-Tag"],
             recorder.Requests[2].Headers["X-WNS-Tag"]);
+
+        static HttpResponseMessage WnsAcceptedResponse()
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK);
+            response.Headers.TryAddWithoutValidation("X-WNS-NotificationId", "wns-message-1");
+            return response;
+        }
     }
 
     [Fact]

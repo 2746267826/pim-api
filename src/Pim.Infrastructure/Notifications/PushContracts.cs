@@ -48,10 +48,15 @@ public enum PushSendOutcome
 public sealed record PushSendResult(
     PushSendOutcome Outcome,
     string ErrorCode,
-    string SafeMessage)
+    string SafeMessage,
+    string? ProviderMessageId = null)
 {
-    public static PushSendResult Delivered() =>
-        new(PushSendOutcome.Delivered, string.Empty, string.Empty);
+    public static PushSendResult Delivered(string? providerMessageId = null) =>
+        new(
+            PushSendOutcome.Delivered,
+            string.Empty,
+            string.Empty,
+            NormalizeProviderMessageId(providerMessageId));
 
     public static PushSendResult Retryable(string code) =>
         new(PushSendOutcome.RetryableFailure, code, "推送服务暂时不可用，稍后自动重试");
@@ -61,6 +66,15 @@ public sealed record PushSendResult(
 
     public static PushSendResult Permanent(string code) =>
         new(PushSendOutcome.PermanentFailure, code, "推送服务拒绝了该条通知");
+
+    private static string? NormalizeProviderMessageId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var normalized = value.Trim();
+        return normalized.Length <= 512 && !normalized.Any(char.IsControl)
+            ? normalized
+            : null;
+    }
 }
 
 public interface INotificationPushTransport

@@ -3245,6 +3245,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(300)")
                         .HasColumnName("last_error_message");
 
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("provider_message_id");
+
                     b.Property<string>("LockedBy")
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")

@@ -74,7 +74,7 @@ public sealed class NotificationDeliveryRealDbTests
         await using var _ = temp;
         fake.Results.Enqueue(PushSendResult.Retryable("test_retry"));
         fake.Results.Enqueue(PushSendResult.Retryable("test_retry"));
-        fake.Results.Enqueue(PushSendResult.Delivered());
+        fake.Results.Enqueue(PushSendResult.Delivered("provider-message-42"));
         var deliveryId = await PrepareOneDeliveryAsync(temp, clock, user, fake);
 
         await using var db = NotificationTestSupport.NewDbContext(temp.ConnectionString);
@@ -95,6 +95,7 @@ public sealed class NotificationDeliveryRealDbTests
         await worker.DeliverOnceAsync(CancellationToken.None);
         var final = await NotificationTestSupport.ReadDeliveryAsync(temp.ConnectionString, deliveryId);
         Assert.Equal(NotificationDeliveryStatuses.Delivered, final.Status);
+        Assert.Equal("provider-message-42", final.ProviderMessageId);
         Assert.Equal(3, final.AttemptCount);
         Assert.Equal(3, fake.Calls);
 

@@ -71,7 +71,13 @@ public sealed class WnsNotificationProvider : INotificationPushTransport
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.TimeoutSeconds)));
             using var response = await _http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            if (response.IsSuccessStatusCode) return PushSendResult.Delivered();
+            if (response.IsSuccessStatusCode)
+            {
+                var messageId = response.Headers.TryGetValues("X-WNS-NotificationId", out var values)
+                    ? values.FirstOrDefault()
+                    : null;
+                return PushSendResult.Delivered(messageId);
+            }
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                 return PushSendResult.Gone("wns_channel_gone");
             if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable ||

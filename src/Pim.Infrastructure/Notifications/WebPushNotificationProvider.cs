@@ -96,7 +96,7 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
             using var response = await _http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (response.IsSuccessStatusCode)
-                return PushSendResult.Delivered();
+                return PushSendResult.Delivered(response.Headers.Location?.ToString());
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                 return PushSendResult.Gone();
             if (response.StatusCode == HttpStatusCode.TooManyRequests)

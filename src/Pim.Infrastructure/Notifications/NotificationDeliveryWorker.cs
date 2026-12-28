@@ -436,6 +436,7 @@ public sealed class NotificationDeliveryWorker(
                 case PushSendOutcome.Delivered:
                     delivery.Status = NotificationDeliveryStatuses.Delivered;
                     delivery.DeliveredAt = now;
+                    delivery.ProviderMessageId = result.ProviderMessageId;
                     delivery.LastErrorCode = null;
                     delivery.LastErrorMessage = null;
                     delivery.LockedUntil = null;

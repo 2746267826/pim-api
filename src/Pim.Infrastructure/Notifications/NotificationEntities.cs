@@ -142,6 +142,7 @@ public sealed class NotificationDeliveryEntity : IUserOwnedEntity
     [Column("locked_by")][MaxLength(64)] public string? LockedBy { get; set; }
     [Column("last_error_code")][MaxLength(80)] public string? LastErrorCode { get; set; }
     [Column("last_error_message")][MaxLength(300)] public string? LastErrorMessage { get; set; }
+    [Column("provider_message_id")][MaxLength(512)] public string? ProviderMessageId { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("delivered_at")] public DateTimeOffset? DeliveredAt { get; set; }

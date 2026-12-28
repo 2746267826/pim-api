@@ -104,7 +104,8 @@ public sealed class FcmNotificationProvider : INotificationPushTransport
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.TimeoutSeconds)));
             using var response = await _http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            if (response.IsSuccessStatusCode) return PushSendResult.Delivered();
+            if (response.IsSuccessStatusCode)
+                return PushSendResult.Delivered(await ReadProviderMessageIdAsync(response, ct));
             if ((int)response.StatusCode == 404 && await HasUnregisteredTokenAsync(response, ct))
                 return PushSendResult.Gone("fcm_unregistered");
             if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable ||
@@ -191,6 +192,25 @@ public sealed class FcmNotificationProvider : INotificationPushTransport
         finally
         {
             _tokenLock.Release();
+        }
+    }
+
+    private static async Task<string?> ReadProviderMessageIdAsync(
+        HttpResponseMessage response,
+        CancellationToken ct)
+    {
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            return document.RootElement.TryGetProperty("name", out var name) &&
+                   name.ValueKind == JsonValueKind.String
+                ? name.GetString()
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
         }
     }
 
