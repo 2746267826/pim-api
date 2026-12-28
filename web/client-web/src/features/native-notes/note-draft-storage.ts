@@ -25,6 +25,11 @@ type SavedPhotoDraftBlock = {
   readonly kind: 'photo'
   readonly id: string
   readonly saved: true
+  readonly displayWidth?: number
+  readonly originalAssetId?: string
+  readonly originalMimeType?: SupportedPhotoMime
+  readonly originalSha256?: string
+  readonly originalFileIndex?: number
 }
 
 type NewPhotoDraftBlock = {
@@ -34,6 +39,15 @@ type NewPhotoDraftBlock = {
   readonly assetId: string
   readonly mimeType: SupportedPhotoMime
   readonly placement?: PhotoPlacement
+  readonly displayWidth?: number
+  readonly sha256?: string
+  readonly fileIndex?: number
+  readonly originalAssetId?: string
+  readonly originalMimeType?: SupportedPhotoMime
+  readonly originalSha256?: string
+  readonly originalFileIndex?: number
+  readonly originalBytesBase64?: string
+  readonly source?: Record<string, unknown>
   readonly bytesBase64: string
 }
 
@@ -41,6 +55,16 @@ type SavedInkDraftBlock = {
   readonly kind: 'ink'
   readonly id: string
   readonly saved: true
+  readonly sha256?: string
+  readonly fileIndex?: number
+  readonly path?: string
+  readonly previewSha256?: string
+  readonly rawInkJson?: string
+  readonly recoveryError?: string
+  readonly recoveryStage?: 'original' | 'preview'
+  readonly recoveryReadOnly?: boolean
+  readonly previewNeedsSync?: boolean
+  readonly source?: Record<string, unknown>
 }
 
 type AudioDraftBlock = {
@@ -55,6 +79,16 @@ type NewInkDraftBlock = {
   readonly saved: false
   readonly ink: Record<string, unknown>
   readonly bytesBase64: string
+  readonly sha256?: string
+  readonly fileIndex?: number
+  readonly path?: string
+  readonly previewSha256?: string
+  readonly rawInkJson?: string
+  readonly recoveryError?: string
+  readonly recoveryStage?: 'original' | 'preview'
+  readonly recoveryReadOnly?: boolean
+  readonly previewNeedsSync?: boolean
+  readonly source?: Record<string, unknown>
 }
 
 export type StoredNoteDraftBlock =
@@ -203,6 +237,22 @@ function isBase64(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value)
 }
 
+function isOptionalFiniteNumber(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function isOptionalRecord(value: unknown): boolean {
+  return value === undefined || isRecord(value)
+}
+
+function isRecoveryStage(value: unknown): value is 'original' | 'preview' | undefined {
+  return value === undefined || value === 'original' || value === 'preview'
+}
+
+function isValidDraftInkBytes(value: unknown, source: unknown): value is string {
+  return isBase64(value) || (value === '' && isRecord(source) && source.previewUnavailable === true)
+}
+
 function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id) return false
   if (value.kind === 'markdown') return typeof value.text === 'string'
@@ -212,12 +262,33 @@ function isStoredBlock(value: unknown): value is StoredNoteDraftBlock {
     return typeof value.assetId === 'string' && value.assetId.length > 0 &&
       (value.mimeType === 'image/jpeg' || value.mimeType === 'image/png' || value.mimeType === 'image/webp') &&
       (value.placement === undefined || value.placement === 'inline' || value.placement === 'materialOnly') &&
+      isOptionalFiniteNumber(value.displayWidth) &&
+      (value.sha256 === undefined || typeof value.sha256 === 'string') &&
+      isOptionalFiniteNumber(value.fileIndex) &&
+      (value.originalAssetId === undefined || typeof value.originalAssetId === 'string') &&
+      (value.originalMimeType === undefined || value.originalMimeType === 'image/jpeg' ||
+        value.originalMimeType === 'image/png' || value.originalMimeType === 'image/webp') &&
+      (value.originalSha256 === undefined || typeof value.originalSha256 === 'string') &&
+      isOptionalFiniteNumber(value.originalFileIndex) &&
+      (value.originalBytesBase64 === undefined || isBase64(value.originalBytesBase64)) &&
+      isOptionalRecord(value.source) &&
       isBase64(value.bytesBase64)
   }
   if (value.kind === 'ink') {
     if (typeof value.saved !== 'boolean') return false
     if (value.saved) return true
-    return isRecord(value.ink) && isBase64(value.bytesBase64)
+    return isRecord(value.ink) &&
+      isValidDraftInkBytes(value.bytesBase64, value.source) &&
+      (value.sha256 === undefined || typeof value.sha256 === 'string') &&
+      isOptionalFiniteNumber(value.fileIndex) &&
+      (value.path === undefined || typeof value.path === 'string') &&
+      (value.previewSha256 === undefined || typeof value.previewSha256 === 'string') &&
+      (value.rawInkJson === undefined || typeof value.rawInkJson === 'string') &&
+      (value.recoveryError === undefined || typeof value.recoveryError === 'string') &&
+      isRecoveryStage(value.recoveryStage) &&
+      (value.recoveryReadOnly === undefined || typeof value.recoveryReadOnly === 'boolean') &&
+      (value.previewNeedsSync === undefined || typeof value.previewNeedsSync === 'boolean') &&
+      isOptionalRecord(value.source)
   }
   if (value.kind === 'audio') return typeof value.recordingId === 'string' && value.recordingId.length > 0
   return false
@@ -413,6 +484,78 @@ function serializeBlock(
   if (block.kind === 'audio') {
     return { kind: 'audio', id: block.id, recordingId: block.recordingId }
   }
+  if (block.kind === 'photo') {
+    const hasOriginal = Boolean(block.originalAssetId && block.originalMimeType && block.originalBytes?.length)
+    const preserveInline = !('sha256' in block) || block.displayWidth !== undefined || hasOriginal
+    if (preserveInline) {
+      if (omitNewAttachments) {
+        if (!('sha256' in block)) return null
+        return {
+          kind: 'photo',
+          id: block.id,
+          saved: true,
+          ...(block.displayWidth === undefined ? {} : { displayWidth: block.displayWidth }),
+          ...(block.originalAssetId === undefined ? {} : { originalAssetId: block.originalAssetId }),
+          ...(block.originalMimeType === undefined ? {} : { originalMimeType: block.originalMimeType }),
+          ...(block.originalSha256 === undefined ? {} : { originalSha256: block.originalSha256 }),
+          ...(block.originalFileIndex === undefined ? {} : { originalFileIndex: block.originalFileIndex }),
+        }
+      }
+      return {
+        kind: 'photo',
+        id: block.id,
+        saved: false,
+        assetId: block.assetId,
+        mimeType: block.mimeType,
+        placement: block.placement ?? 'inline',
+        ...(block.displayWidth === undefined ? {} : { displayWidth: block.displayWidth }),
+        ...('sha256' in block ? { sha256: block.sha256, fileIndex: block.fileIndex } : {}),
+        ...(block.originalAssetId === undefined ? {} : { originalAssetId: block.originalAssetId }),
+        ...(block.originalMimeType === undefined ? {} : { originalMimeType: block.originalMimeType }),
+        ...(block.originalSha256 === undefined ? {} : { originalSha256: block.originalSha256 }),
+        ...(block.originalFileIndex === undefined ? {} : { originalFileIndex: block.originalFileIndex }),
+        ...(block.originalBytes === undefined ? {} : { originalBytesBase64: bytesToBase64(block.originalBytes) }),
+        ...(block.source === undefined ? {} : { source: block.source }),
+        bytesBase64: bytesToBase64(block.bytes),
+      }
+    }
+  }
+  if (block.kind === 'ink' && 'sha256' in block && block.source?.previewUnavailable === true) {
+    if (omitNewAttachments) {
+      return {
+        kind: 'ink',
+        id: block.id,
+        saved: true,
+        ...(block.sha256 === undefined ? {} : { sha256: block.sha256 }),
+        ...(block.fileIndex === undefined ? {} : { fileIndex: block.fileIndex }),
+        ...(block.path === undefined ? {} : { path: block.path }),
+        ...(block.previewSha256 === undefined ? {} : { previewSha256: block.previewSha256 }),
+        ...(block.rawInkJson === undefined ? {} : { rawInkJson: block.rawInkJson }),
+        ...(block.recoveryError === undefined ? {} : { recoveryError: block.recoveryError }),
+        ...(block.recoveryStage === undefined ? {} : { recoveryStage: block.recoveryStage }),
+        ...(block.recoveryReadOnly === undefined ? {} : { recoveryReadOnly: block.recoveryReadOnly }),
+        ...(block.previewNeedsSync === undefined ? {} : { previewNeedsSync: block.previewNeedsSync }),
+        ...(block.source === undefined ? {} : { source: block.source }),
+      }
+    }
+    return {
+      kind: 'ink',
+      id: block.id,
+      saved: false,
+      ink: block.ink,
+      ...(block.sha256 === undefined ? {} : { sha256: block.sha256 }),
+      ...(block.fileIndex === undefined ? {} : { fileIndex: block.fileIndex }),
+      ...(block.path === undefined ? {} : { path: block.path }),
+      ...(block.previewSha256 === undefined ? {} : { previewSha256: block.previewSha256 }),
+      ...(block.rawInkJson === undefined ? {} : { rawInkJson: block.rawInkJson }),
+      ...(block.recoveryError === undefined ? {} : { recoveryError: block.recoveryError }),
+      ...(block.recoveryStage === undefined ? {} : { recoveryStage: block.recoveryStage }),
+      ...(block.recoveryReadOnly === undefined ? {} : { recoveryReadOnly: block.recoveryReadOnly }),
+      ...(block.previewNeedsSync === undefined ? {} : { previewNeedsSync: block.previewNeedsSync }),
+      ...(block.source === undefined ? {} : { source: block.source }),
+      bytesBase64: bytesToBase64(block.bytes),
+    }
+  }
   if ('sha256' in block) {
     return { kind: block.kind, id: block.id, saved: true }
   }
@@ -456,8 +599,11 @@ function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftS
       draft.folderId !== (snapshot.folderId ?? null)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
-  return serialized.omittedAttachmentCount === omittedAttachmentCount &&
-    JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)
+  if (serialized.omittedAttachmentCount === omittedAttachmentCount &&
+      JSON.stringify(serialized.blocks) === JSON.stringify(draft.blocks)) return true
+  if (omittedAttachmentCount > 0) return false
+  const fallback = serializeSnapshot(snapshot, true)
+  return fallback.omittedAttachmentCount === 0 && JSON.stringify(fallback.blocks) === JSON.stringify(draft.blocks)
 }
 
 function recoveryKey(key: string, now: Date): string {
@@ -705,6 +851,14 @@ export function restoreStoredBlocks(
         assetId: stored.assetId,
         mimeType: stored.mimeType,
         placement: stored.placement ?? 'inline',
+        ...(stored.displayWidth === undefined ? {} : { displayWidth: stored.displayWidth }),
+        ...(stored.sha256 === undefined ? {} : { sha256: stored.sha256, fileIndex: stored.fileIndex ?? -1 }),
+        ...(stored.originalAssetId === undefined ? {} : { originalAssetId: stored.originalAssetId }),
+        ...(stored.originalMimeType === undefined ? {} : { originalMimeType: stored.originalMimeType }),
+        ...(stored.originalSha256 === undefined ? {} : { originalSha256: stored.originalSha256 }),
+        ...(stored.originalFileIndex === undefined ? {} : { originalFileIndex: stored.originalFileIndex }),
+        ...(stored.originalBytesBase64 === undefined ? {} : { originalBytes: base64ToBytes(stored.originalBytesBase64) }),
+        ...(stored.source === undefined ? {} : { source: stored.source }),
         bytes: base64ToBytes(stored.bytesBase64),
       })
     } else {
@@ -713,6 +867,15 @@ export function restoreStoredBlocks(
         id: stored.id,
         ink: stored.ink,
         bytes: base64ToBytes(stored.bytesBase64),
+        ...(stored.sha256 === undefined ? {} : { sha256: stored.sha256, fileIndex: stored.fileIndex ?? -1 }),
+        ...(stored.path === undefined ? {} : { path: stored.path }),
+        ...(stored.previewSha256 === undefined ? {} : { previewSha256: stored.previewSha256 }),
+        ...(stored.rawInkJson === undefined ? {} : { rawInkJson: stored.rawInkJson }),
+        ...(stored.recoveryError === undefined ? {} : { recoveryError: stored.recoveryError }),
+        ...(stored.recoveryStage === undefined ? {} : { recoveryStage: stored.recoveryStage }),
+        ...(stored.recoveryReadOnly === undefined ? {} : { recoveryReadOnly: stored.recoveryReadOnly }),
+        ...(stored.previewNeedsSync === undefined ? {} : { previewNeedsSync: stored.previewNeedsSync }),
+        ...(stored.source === undefined ? {} : { source: stored.source }),
       })
     }
   }

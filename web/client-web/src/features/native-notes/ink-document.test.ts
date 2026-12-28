@@ -37,16 +37,28 @@ function styleDocument(): InkDocument {
 }
 
 describe('D04 ink document', () => {
-  it('rejects canvas dimensions outside schema-v1 limits', () => {
+  it('accepts API-valid canvas dimensions beyond the legacy Web bounds', () => {
+    const parsed = parseInkDocument({
+      width: 4096,
+      height: 8192,
+      strokes: [{ points: [{ x: 4095, y: 8191 }] }],
+    })
+
+    expect(parsed.width).toBe(4096)
+    expect(parsed.height).toBe(8192)
+    expect(parsed.strokes[0]?.points[0]).toMatchObject({ x: 4095, y: 8191 })
+  })
+
+  it('rejects canvas dimensions below the schema-v1 minimum', () => {
     expect(() => parseInkDocument({
-      width: 2049,
+      width: 79,
       height: 240,
-      strokes: [{ points: [{ x: 2048, y: 120 }] }],
+      strokes: [{ points: [{ x: 20, y: 120 }] }],
     })).toThrow('画布尺寸超出 schema-v1 范围')
     expect(() => parseInkDocument({
       width: 320,
-      height: 4097,
-      strokes: [{ points: [{ x: 160, y: 4096 }] }],
+      height: 79,
+      strokes: [{ points: [{ x: 160, y: 20 }] }],
     })).toThrow('画布尺寸超出 schema-v1 范围')
   })
 

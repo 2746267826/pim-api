@@ -44,6 +44,37 @@ const newInk: MaterialDraftBlock = {
   ink: { width: 320, height: 240, strokes: [] },
   bytes: new Uint8Array([4, 5, 6]),
 }
+const editedPhotoWithOriginal: MaterialDraftBlock = {
+  kind: 'photo',
+  id: 'photo-edited',
+  assetId: 'asset-derived',
+  mimeType: 'image/png',
+  sha256: 'b'.repeat(64),
+  fileIndex: 4,
+  bytes: new Uint8Array([10, 11, 12]),
+  placement: 'inline',
+  displayWidth: 120,
+  originalAssetId: 'asset-original',
+  originalMimeType: 'image/webp',
+  originalSha256: 'c'.repeat(64),
+  originalFileIndex: 5,
+  originalBytes: new Uint8Array([20, 21, 22]),
+  source: { originalExtension: 'webp' },
+}
+const importedPreviewUnavailableInk: MaterialDraftBlock = {
+  kind: 'ink',
+  id: 'ink-recovery',
+  ink: { width: 4096, height: 8192, strokes: [] },
+  sha256: 'd'.repeat(64),
+  fileIndex: -1,
+  bytes: new Uint8Array(),
+  path: 'assets/ink-recovery-d.png',
+  rawInkJson: '{"width":4096.0,"height":8192.0,"strokes":[]}',
+  recoveryError: '手写预览暂不可用',
+  recoveryStage: 'preview',
+  recoveryReadOnly: false,
+  source: { previewUnavailable: true },
+}
 
 function snapshot(title = '标题', blocks: MaterialDraftBlock[] = [markdown]) {
   return { title, blocks, baseVersionId: 'version-1' as string | null }
@@ -96,6 +127,87 @@ describe('原生笔记页面内暂存', () => {
       id: 'ink-new',
       ink: { width: 320, height: 240, strokes: [] },
       bytes: new Uint8Array([4, 5, 6]),
+    })
+  })
+
+  it('页面暂存保留编辑后照片的派生图、显示宽度和 PhotoOriginal 原图', () => {
+    const saved = saveNoteDraft(
+      scope,
+      snapshot('照片编辑草稿', [editedPhotoWithOriginal]),
+      undefined,
+      now,
+    )
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+
+    expect(saved.draft.blocks[0]).toMatchObject({
+      kind: 'photo',
+      saved: false,
+      displayWidth: 120,
+      originalAssetId: 'asset-original',
+      originalMimeType: 'image/webp',
+      originalSha256: 'c'.repeat(64),
+    })
+
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+    const restored = restoreStoredBlocks(loaded.draft, [])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks[0]).toMatchObject({
+      kind: 'photo',
+      id: 'photo-edited',
+      assetId: 'asset-derived',
+      sha256: 'b'.repeat(64),
+      fileIndex: 4,
+      displayWidth: 120,
+      originalAssetId: 'asset-original',
+      originalMimeType: 'image/webp',
+      originalSha256: 'c'.repeat(64),
+      originalFileIndex: 5,
+      bytes: new Uint8Array([10, 11, 12]),
+      originalBytes: new Uint8Array([20, 21, 22]),
+    })
+  })
+
+  it('新笔记暂存保留 previewUnavailable 手写原稿和恢复状态，无服务器块时也不丢失', () => {
+    const saved = saveNoteDraft(
+      scope,
+      { ...snapshot('手写恢复草稿', [importedPreviewUnavailableInk]), baseVersionId: null },
+      undefined,
+      now,
+    )
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+
+    expect(saved.draft.blocks[0]).toMatchObject({
+      kind: 'ink',
+      saved: false,
+      bytesBase64: '',
+      sha256: 'd'.repeat(64),
+      fileIndex: -1,
+      recoveryStage: 'preview',
+      recoveryReadOnly: false,
+      source: { previewUnavailable: true },
+    })
+
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+    const restored = restoreStoredBlocks(loaded.draft, [])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks[0]).toMatchObject({
+      kind: 'ink',
+      id: 'ink-recovery',
+      ink: { width: 4096, height: 8192, strokes: [] },
+      sha256: 'd'.repeat(64),
+      fileIndex: -1,
+      bytes: new Uint8Array(),
+      rawInkJson: '{"width":4096.0,"height":8192.0,"strokes":[]}',
+      recoveryError: '手写预览暂不可用',
+      recoveryStage: 'preview',
+      recoveryReadOnly: false,
+      source: { previewUnavailable: true },
     })
   })
 

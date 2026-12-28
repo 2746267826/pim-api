@@ -650,8 +650,8 @@ function safeInkPreview(value: Record<string, unknown>): InkDocument | null {
 function safeInkDimensions(value: Record<string, unknown>): { width: number; height: number } | null {
   const width = value.width
   const height = value.height
-  if (typeof width !== 'number' || !Number.isFinite(width) || width < 80 || width > 2048 ||
-      typeof height !== 'number' || !Number.isFinite(height) || height < 80 || height > 4096) return null
+  if (typeof width !== 'number' || !Number.isFinite(width) || width < 80 ||
+      typeof height !== 'number' || !Number.isFinite(height) || height < 80) return null
   return { width, height }
 }
 

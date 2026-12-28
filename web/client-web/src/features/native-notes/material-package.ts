@@ -126,6 +126,11 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
         throw new Error('照片块 placement 无效')
       }
       const placement: PhotoPlacement = placementValue
+      const displayWidth = raw.displayWidth === undefined ? undefined : raw.displayWidth
+      if (displayWidth !== undefined &&
+          (typeof displayWidth !== 'number' || !Number.isFinite(displayWidth) || displayWidth < 80 || displayWidth > 2048)) {
+        throw new Error('照片显示宽度超出范围')
+      }
       const path = `assets/${raw.assetId}.${photoExtension(raw.mimeType)}`
       const bytes = requireEntry(entryMap, path)
       if (!bytes.length || bytes.length > MAX_PHOTO_BYTES || await sha256Hex(bytes) !== raw.sha256) {
@@ -160,7 +165,16 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
           originalBytes,
         }
       }
-      const photo = { id: raw.id, kind: 'photo' as const, assetId: raw.assetId, mimeType: raw.mimeType, bytes, placement, ...original }
+      const photo = {
+        id: raw.id,
+        kind: 'photo' as const,
+        assetId: raw.assetId,
+        mimeType: raw.mimeType,
+        bytes,
+        placement,
+        ...(displayWidth === undefined ? {} : { displayWidth }),
+        ...original,
+      }
       blocks.push(photo)
       if (placement === 'inline') rendered.push(`![照片](${path})`)
       continue

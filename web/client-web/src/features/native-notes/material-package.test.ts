@@ -214,6 +214,7 @@ describe('Android schema-v1 note package', () => {
           assetId,
           mimeType: 'image/png',
           bytes: displayBytes,
+          displayWidth: 120,
           originalAssetId,
           originalMimeType: 'image/webp',
           originalBytes,
@@ -230,6 +231,7 @@ describe('Android schema-v1 note package', () => {
       kind: 'photo',
       id: photoBlockId,
       assetId,
+      displayWidth: 120,
       originalAssetId,
       originalMimeType: 'image/webp',
     })
