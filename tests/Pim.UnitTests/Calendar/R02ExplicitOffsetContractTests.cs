@@ -198,6 +198,23 @@ public sealed class R02ExplicitOffsetContractTests
     }
 
     [Fact]
+    public void QueryRange_RejectsUnboundedSentinels()
+    {
+        var normalStart = new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero);
+        var normalEnd = normalStart.AddHours(1);
+
+        var minStart = Assert.Throws<DomainException>(() =>
+            EventQueryContract.Validate(DateTimeOffset.MinValue, normalEnd));
+        var maxEnd = Assert.Throws<DomainException>(() =>
+            EventQueryContract.Validate(normalStart, DateTimeOffset.MaxValue));
+
+        Assert.Equal(02009, minStart.ErrorCode);
+        Assert.Contains("有界", minStart.Message);
+        Assert.Equal(02009, maxEnd.ErrorCode);
+        Assert.Contains("有界", maxEnd.Message);
+    }
+
+    [Fact]
     public void QueryPagination_UsesStableDefaultsAndRejectsOutOfRangeValues()
     {
         Assert.Equal(

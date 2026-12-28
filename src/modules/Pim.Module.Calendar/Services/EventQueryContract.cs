@@ -85,6 +85,9 @@ public static class EventQueryContract
         if (!start.HasValue || !end.HasValue)
             throw new DomainException(02009, "start/end 必填：日程查询必须提供明确时间范围，最长 366 天。");
 
+        if (start.Value == DateTimeOffset.MinValue || end.Value == DateTimeOffset.MaxValue)
+            throw new DomainException(02009, "查询范围必须有界：start/end 不能使用无界 sentinel。");
+
         if (end.Value < start.Value)
             throw new DomainException(02009, "查询范围无效：start 必须早于或等于 end。");
 
