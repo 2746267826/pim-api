@@ -414,8 +414,8 @@ export const calendarExtraKeys = {
 }
 
 function useReminderSession() {
-  const { user, hostChannel, browserSession } = useAuth()
-  const enabled = user != null && (hostChannel === 'host' || browserSession != null)
+  const { user, browserSession } = useAuth()
+  const enabled = user != null && browserSession != null
   return {
     ownerId: enabled ? user.id : '',
     server: browserSession?.server ?? '',

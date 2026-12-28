@@ -2,9 +2,8 @@ import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { ApiError, apiPost, getRefreshToken } from '@/api/client'
 import type { components } from '@/api/generated/auth'
-import { useAuth } from '@/features/auth/auth-context'
 import { notifyError, notifySuccess } from '@/lib/notify'
-import { Button, Card, EmptyState, InlineAlert, Input, Label, PageHeader } from '@/components/ui'
+import { Button, Card, InlineAlert, Input, Label, PageHeader } from '@/components/ui'
 
 /*
  * REQ-14：设置中心「账号安全」—— 修改登录密码。
@@ -23,30 +22,12 @@ const MSG_MISMATCH = '两次输入的新密码不一致'
 const MSG_SAME_AS_CURRENT = '新密码不能与当前密码相同'
 
 export function AccountSecurityPage() {
-  const { hostChannel } = useAuth()
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
   const [localError, setLocalError] = useState<string | null>(null)
   const [serverError, setServerError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
-
-  /*
-   * host 通道（桌面壳嵌入）下页面不持有令牌（client.ts：host 通道不读 storage、
-   * 不带 Authorization），因此按 AC-14.6 / AC-5.8 明确提示走桌面客户端，
-   * 而不是提交一个空的 refreshToken 去换 40065。
-   */
-  if (hostChannel === 'host') {
-    return (
-      <div>
-        <PageHeader title="账号安全" subtitle="修改登录密码" />
-        <EmptyState
-          title="请在桌面客户端修改密码"
-          description="嵌入页面不持有登录令牌，修改密码请在桌面客户端完成。"
-        />
-      </div>
-    )
-  }
 
   /** 本地校验：命中即就地提示并**不发出请求** */
   function validate(): string | null {

@@ -121,7 +121,7 @@ export interface NativeNotesRequestContext {
    * credentials or a new API base.
    */
   getBrowserSession?: () => BrowserRequestSession | null | undefined
-  /** Browser channel requests must carry a confirmed session; host uses its own fence. */
+  /** Browser requests must carry a confirmed session when the caller enables this fence. */
   requireBrowserSession?: boolean
 }
 

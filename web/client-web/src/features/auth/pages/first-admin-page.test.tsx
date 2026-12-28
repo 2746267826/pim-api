@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { ApiError } from '@/api/client'
 
-const { statusMock, initializeMock, notifyMock, authState } = vi.hoisted(() => ({
+const { statusMock, initializeMock, notifyMock } = vi.hoisted(() => ({
   statusMock: vi.fn<() => Promise<{ needsSetup: boolean }>>(),
   initializeMock: vi.fn<(input: {
     token: string
@@ -13,7 +13,6 @@ const { statusMock, initializeMock, notifyMock, authState } = vi.hoisted(() => (
     password: string
   }) => Promise<string>>(),
   notifyMock: { success: vi.fn(), info: vi.fn() },
-  authState: { hostChannel: 'browser' as 'browser' | 'host' },
 }))
 
 vi.mock('@/api/setup', () => ({
@@ -24,7 +23,7 @@ vi.mock('@/api/setup', () => ({
 }))
 
 vi.mock('@/features/auth/auth-context', () => ({
-  useAuth: () => authState,
+  useAuth: () => ({}),
 }))
 
 vi.mock('@/lib/notify', () => ({
@@ -56,7 +55,6 @@ async function fillAndSubmit(password = 'first-admin-pass') {
 }
 
 beforeEach(() => {
-  authState.hostChannel = 'browser'
   statusMock.mockReset()
   initializeMock.mockReset()
   notifyMock.success.mockReset()

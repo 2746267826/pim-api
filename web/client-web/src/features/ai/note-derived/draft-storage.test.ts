@@ -166,15 +166,6 @@ describe('note-derived local draft storage', () => {
     expect(canonicalServerBinding('http://document.example')).toBe('http://document.example')
   })
 
-  it('uses the document origin, not configured apiBase, in host channel', () => {
-    ;(globalThis as { __PIM_HOST_CHANNEL__?: unknown }).__PIM_HOST_CHANNEL__ = {
-      v: 1,
-      product: 'pim-host-windows',
-    }
-    localStorage.setItem('pim.apiBase', 'https://ignored.example/custom-base')
-    expect(canonicalServerBinding('https://document.example')).toBe('https://document.example')
-  })
-
   it('only adopts a selected server version when the local draft is clean, unblocked and based on it', () => {
     const clean = createStoredDraft(scope, '服务端原文', 'version-a')
     const edited = editStoredDraft(clean, '本机修改')

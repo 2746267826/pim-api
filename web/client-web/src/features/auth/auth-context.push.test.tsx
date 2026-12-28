@@ -39,8 +39,6 @@ vi.mock('@/api/client', () => {
 vi.mock('@/api/auth', () => ({
   authApi: { me: fixture.me, login: fixture.login },
 }))
-vi.mock('@/lib/host-channel', () => ({ detectHostChannel: () => 'browser' }))
-vi.mock('@/lib/host-session', () => ({ getHostSession: () => null }))
 vi.mock('@/lib/notify', () => ({ notifyError: fixture.notifyError }))
 vi.mock('@/features/notifications/api', () => ({
   notificationApi: { revokeCurrent: fixture.revokeCurrent },
