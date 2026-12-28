@@ -216,6 +216,17 @@ else
   bad "重入输出缺少 is_latest=true：$(cat "$TMP/out-formal")"
 fi
 
+# A tag-name match alone does not prove that the API's latest pointer resolves
+# to the release being promoted. A deleted and recreated release can reuse the
+# same tag while carrying a different numeric release id.
+write_latest "$TMP/latest-same-tag-different-id.json" 499 api-v26.11.42 \
+  "PIM API v1.1.0 (api-v26.11.42)" "$SHA_GOOD"
+run_case "latest tag 相同但 release id 不同 → 拒绝伪重入" "不比当前 latest" \
+  "$TMP/out-same-tag-different-id" \
+  FAKE_SHA="$SHA_GOOD" FAKE_IS_PRE=true FAKE_RELEASE_ID=500 \
+  FAKE_ASSETS="$ASSETS" FAKE_RUN_NUMBER=42 FAKE_RUN_ID=999 FAKE_LEDGER_VERSION=1.1.0 \
+  FAKE_LATEST_MODE=json FAKE_LATEST_JSON="$TMP/latest-same-tag-different-id.json"
+
 write_latest "$TMP/latest-older.json" 400 api-v26.11.40 \
   "PIM API v1.1.0 (api-v26.11.40)" "$SHA_GOOD"
 run_case "同显示版本的更新 CalVer → 允许前进" pass "$TMP/out-newer" \
