@@ -2038,6 +2038,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = confirmRequestId.ToString("D"),
             suggestionId = confirmTarget.SuggestionId.ToString("D"),
             expectedRevision = confirmTarget.Revision.ToString("D"),
+            createSeparate = true,
         };
         var confirmed = await host.CallAsync(host.McpAWrite,
             "confirm_native_note_suggestion", confirmArgs);
@@ -2052,6 +2053,17 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("replayed").GetBoolean());
         Assert.Equal(taskId, confirmedReplay.Payload.GetProperty("data")
             .GetProperty("result").GetProperty("taskId").GetGuid());
+        var changedConfirmChoice = await host.CallAsync(host.McpAWrite,
+            "confirm_native_note_suggestion", new
+            {
+                noteId,
+                requestId = confirmRequestId.ToString("D"),
+                suggestionId = confirmTarget.SuggestionId.ToString("D"),
+                expectedRevision = confirmTarget.Revision.ToString("D"),
+                createSeparate = false,
+            });
+        Assert.True(changedConfirmChoice.IsError);
+        Assert.Equal(409, changedConfirmChoice.Payload.GetProperty("code").GetInt32());
 
         var ownerBCannotConfirm = await host.CallAsync(host.McpBWrite,
             "confirm_native_note_suggestion", new

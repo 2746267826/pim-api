@@ -538,13 +538,18 @@ public sealed class NoteTaskSuggestionTests
         await using var harness = await Harness.CreateAsync("test_note_suggestion_recycle_adoption");
         var unrelated = await harness.CreateSuggestionAsync("其他笔记的建议");
         var noteId = await harness.UploadNoteAsync();
+        harness.Source.SourceReferenceCorpus =
+            "下周完成已采用任务。12月3日举行已采用日程。补充待处理建议。";
         var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
         harness.Wire.Reply = """
             {"suggestions":[
-              {"kind":"Task","title":"已采用任务","priority":5},
+              {"kind":"Task","title":"已采用任务","priority":5,
+               "sourceReference":"下周完成已采用任务。","actionReference":"完成已采用任务"},
               {"kind":"Event","title":"已采用日程","priority":5,"start":"2026-12-03T09:00:00Z",
-               "end":"2026-12-03T10:00:00Z","timeZoneId":"UTC"},
-              {"kind":"Task","title":"待处理建议","priority":5}
+               "end":"2026-12-03T10:00:00Z","timeZoneId":"UTC",
+               "sourceReference":"12月3日举行已采用日程。","actionReference":"举行已采用日程"},
+              {"kind":"Task","title":"待处理建议","priority":5,
+               "sourceReference":"补充待处理建议。","actionReference":"补充待处理建议"}
             ]}
             """;
         await harness.Job.RunAsync(harness.Owner, extraction.Id, default);
@@ -708,11 +713,13 @@ public sealed class NoteTaskSuggestionTests
 
         var start = DateTimeOffset.Parse("2026-12-03T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-12-03T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "12月3日举行非默认最早日历日程。";
         harness.Wire.Reply = """
             {"suggestions":[{"kind":"Event","title":"非默认最早日历日程","description":null,
              "priority":5,"due":null,"start":"2026-12-03T09:00:00Z",
              "end":"2026-12-03T10:00:00Z","timeZoneId":"UTC",
-             "sourceReference":"周五下午召开评审会","actionReference":"召开评审会"}]}
+             "sourceReference":"12月3日举行非默认最早日历日程。",
+             "actionReference":"举行非默认最早日历日程"}]}
             """;
         var explicitExtraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
         await harness.Job.RunAsync(harness.Owner, explicitExtraction.Id, default);
@@ -772,11 +779,17 @@ public sealed class NoteTaskSuggestionTests
         await harness.AdminDb.SaveChangesAsync();
         var start = DateTimeOffset.Parse("2026-12-04T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-12-04T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "12月4日举行非默认日历重放日程A。";
         var first = await harness.CreateSuggestionAsync(
-            "非默认日历重放日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "非默认日历重放日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "12月4日举行非默认日历重放日程A。",
+            actionReference: "举行非默认日历重放日程A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "12月4日举行非默认日历重放日程B。";
         var second = await harness.CreateSuggestionAsync(
-            "非默认日历重放日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "非默认日历重放日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "12月4日举行非默认日历重放日程B。",
+            actionReference: "举行非默认日历重放日程B");
 
         var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), first.Revision);
         var confirmed = await harness.Service.ConfirmAsync(first.Id, confirm, default);
@@ -798,15 +811,18 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_note_lock_race");
         var start = DateTimeOffset.Parse("2026-12-05T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-12-05T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "12月5日安排竞态日程。";
         var first = await harness.CreateSuggestionAsync(
-            "竞态日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "竞态日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "12月5日安排竞态日程。",
+            actionReference: "安排竞态日程");
         var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), first.Revision);
         harness.Wire.Delay = TimeSpan.FromSeconds(5);
         harness.Wire.Reply = """
             {"suggestions":[{"kind":"Event","title":"竞态日程","description":"覆盖真实 PostgreSQL",
              "priority":9,"due":null,"start":"2026-12-05T09:00:00Z",
              "end":"2026-12-05T10:00:00Z","timeZoneId":"UTC",
-             "sourceReference":"周五下午召开评审会","actionReference":"召开评审会"}]}
+             "sourceReference":"12月5日安排竞态日程。","actionReference":"安排竞态日程"}]}
             """;
         var replay = await harness.Service.StartExtractionAsync(harness.Request(), default);
         await using var jobDb = harness.NewContext();
@@ -837,8 +853,11 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_deleted_reextract");
         var start = DateTimeOffset.Parse("2026-12-07T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-12-07T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "12月7日举行删除后重加日程。";
         var first = await harness.CreateSuggestionAsync(
-            "删除后重加日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "删除后重加日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "12月7日举行删除后重加日程。",
+            actionReference: "举行删除后重加日程");
         var firstConfirmed = await harness.Service.ConfirmAsync(
             first.Id, new(Guid.NewGuid(), first.Revision), default);
         await harness.DeleteEventAsync(firstConfirmed.EventId!.Value);
@@ -902,7 +921,11 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync(
             "test_note_task_suggestion_same_version_confirmed_dedupe");
-        var first = await harness.CreateSuggestionAsync("已确认事项不再生成新草稿");
+        harness.Source.SourceReferenceCorpus = "已确认事项不再生成新草稿。";
+        var first = await harness.CreateSuggestionAsync(
+            "已确认事项不再生成新草稿",
+            sourceReference: "已确认事项不再生成新草稿。",
+            actionReference: "不再生成新草稿");
         await harness.Service.ConfirmAsync(
             first.Id, new(Guid.NewGuid(), first.Revision), default);
         var replay = await harness.Service.StartExtractionAsync(harness.Request(), default);
@@ -1272,7 +1295,8 @@ public sealed class NoteTaskSuggestionTests
     public async Task LinkingExistingCreatesNoObjectAndExplicitSeparateCreateBypassesDuplicateGuard()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_existing");
-        var originalSuggestion = await harness.CreateSuggestionAsync();
+        var originalSuggestion = await harness.CreateSuggestionAsync(
+            sourceReference: "明天先补测试。", actionReference: "先补测试");
         var existing = await harness.Service.ConfirmAsync(
             originalSuggestion.Id,
             new(Guid.NewGuid(), originalSuggestion.Revision), default);
@@ -1432,11 +1456,14 @@ public sealed class NoteTaskSuggestionTests
     public async Task RepeatedExtractionOfTheSameFixedVersionDoesNotDuplicateAStableSuggestion()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_same_version_dedup");
-        var first = await harness.ExtractSuggestionAsync("先写测试", "明天先补测试");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
+        var first = await harness.ExtractSuggestionAsync(
+            "先写测试", "明天先补测试。", actionReference: "先补测试");
         var extraction = await harness.Service.StartExtractionAsync(harness.Request(), default);
         harness.Wire.Reply = """
             {"suggestions":[{"kind":"Task","title":"措辞变化后的测试任务","description":null,
-             "priority":5,"due":"2026-11-02T01:00:00Z","sourceReference":"明天先补测试"}]}
+             "priority":5,"due":"2026-11-02T01:00:00Z","sourceReference":"明天先补测试。",
+             "actionReference":"先补测试"}]}
             """;
 
         await harness.Job.RunAsync(harness.Owner, extraction.Id, default);
@@ -1544,7 +1571,8 @@ public sealed class NoteTaskSuggestionTests
     public async Task RecreatingDeletedLinkedObjectKeepsItsHistoricalAssociation()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_recreate");
-        var suggestion = await harness.CreateSuggestionAsync();
+        var suggestion = await harness.CreateSuggestionAsync(
+            sourceReference: "明天先补测试。", actionReference: "先补测试");
         var original = await harness.Service.ConfirmAsync(
             suggestion.Id, new(Guid.NewGuid(), suggestion.Revision), default);
         await harness.DeleteTaskAsync(original.TaskId!.Value);
@@ -1641,7 +1669,8 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConfirmCreatesExistingTaskAndReplaysSameRequestIdempotently()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm");
-        var suggestion = await harness.CreateSuggestionAsync();
+        var suggestion = await harness.CreateSuggestionAsync(
+            sourceReference: "明天先补测试。", actionReference: "先补测试");
         var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), suggestion.Revision);
 
         var first = await harness.Service.ConfirmAsync(suggestion.Id, confirm, default);
@@ -1670,8 +1699,11 @@ public sealed class NoteTaskSuggestionTests
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_event_confirm");
         var start = DateTimeOffset.Parse("2026-11-21T19:00:00+08:00");
         var end = DateTimeOffset.Parse("2026-11-21T20:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月21日安排机器学习答疑。";
         var suggestion = await harness.CreateSuggestionAsync(
-            "机器学习答疑", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "机器学习答疑", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月21日安排机器学习答疑。",
+            actionReference: "安排机器学习答疑");
         var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), suggestion.Revision);
 
         Assert.Equal(NoteTaskSuggestionKindDto.Event, suggestion.Kind);
@@ -1706,8 +1738,11 @@ public sealed class NoteTaskSuggestionTests
     public async Task EventDraftRequiresCompleteRangeBeforeItCanBeConfirmed()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_event_range");
+        harness.Source.SourceReferenceCorpus = "11月22日安排待补时间日程。";
         var suggestion = await harness.CreateSuggestionAsync(
-            "待补时间日程", NoteTaskSuggestionKindDto.Event);
+            "待补时间日程", NoteTaskSuggestionKindDto.Event,
+            sourceReference: "11月22日安排待补时间日程。",
+            actionReference: "安排待补时间日程");
 
         var missing = await Assert.ThrowsAsync<DomainException>(() => harness.Service.ConfirmAsync(
             suggestion.Id, new(Guid.NewGuid(), suggestion.Revision), default));
@@ -1905,8 +1940,11 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync(
             "test_note_task_suggestion_event_offset_without_zone");
+        harness.Source.SourceReferenceCorpus = "11月21日安排显式偏移无时区日程。";
         var suggestion = await harness.CreateSuggestionAsync(
-            "显式偏移无时区", NoteTaskSuggestionKindDto.Event);
+            "显式偏移无时区", NoteTaskSuggestionKindDto.Event,
+            sourceReference: "11月21日安排显式偏移无时区日程。",
+            actionReference: "安排显式偏移无时区日程");
 
         var updated = await harness.Service.UpdateAsync(
             suggestion.Id,
@@ -1951,8 +1989,11 @@ public sealed class NoteTaskSuggestionTests
 
         var start = DateTimeOffset.Parse("2026-11-24T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-11-24T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "11月24日提醒不能写入任务本。";
         var suggestion = await harness.CreateSuggestionAsync(
-            "不能写入任务本", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "不能写入任务本", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月24日提醒不能写入任务本。",
+            actionReference: "不能写入任务本");
 
         var updateError = await Assert.ThrowsAsync<DomainException>(() =>
             harness.Service.UpdateAsync(
@@ -1987,10 +2028,15 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_confirm_timezone");
         var start = DateTimeOffset.Parse("2026-11-24T11:00:00Z");
         var end = DateTimeOffset.Parse("2026-11-24T12:00:00Z");
+        harness.Source.SourceReferenceCorpus = "11月24日安排确认时校验时区。任务不应携带时区。";
         var eventSuggestion = await harness.CreateSuggestionAsync(
-            "确认时校验时区", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "确认时校验时区", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月24日安排确认时校验时区。",
+            actionReference: "安排确认时校验时区");
         var taskSuggestion = await harness.CreateSuggestionAsync(
-            "任务不能带时区", NoteTaskSuggestionKindDto.Task);
+            "任务不能带时区", NoteTaskSuggestionKindDto.Task,
+            sourceReference: "任务不应携带时区。",
+            actionReference: "不应携带时区");
 
         harness.AdminDb.ChangeTracker.Clear();
         var storedEvent = await harness.AdminDb.Set<NoteTaskSuggestionEntity>()
@@ -2046,8 +2092,11 @@ public sealed class NoteTaskSuggestionTests
 
         var start = DateTimeOffset.Parse("2026-11-23T09:00:00+08:00");
         var end = DateTimeOffset.Parse("2026-11-23T10:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月23日不直接写入Outlook日历。";
         var suggestion = await harness.CreateSuggestionAsync(
-            "Outlook 禁止直写", NoteTaskSuggestionKindDto.Event, null, start, end);
+            "Outlook 禁止直写", NoteTaskSuggestionKindDto.Event, null, start, end,
+            sourceReference: "11月23日不直接写入Outlook日历。",
+            actionReference: "不直接写入Outlook日历");
         var updated = await harness.Service.UpdateAsync(suggestion.Id,
             new(suggestion.Revision, suggestion.Title, null, 5, null, null, calendar.Id,
                 start, end, null), default);
@@ -2070,11 +2119,17 @@ public sealed class NoteTaskSuggestionTests
         await using var harness = await Harness.CreateAsync(
             "test_note_task_suggestion_cross_batch_task");
         var due = DateTimeOffset.Parse("2026-11-20T09:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月20日安排跨批次任务A。";
         var first = await harness.CreateSuggestionAsync(
-            "跨批次任务", NoteTaskSuggestionKindDto.Task, due);
+            "跨批次任务", NoteTaskSuggestionKindDto.Task, due,
+            sourceReference: "11月20日安排跨批次任务A。",
+            actionReference: "安排跨批次任务A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月20日安排跨批次任务B。";
         var second = await harness.CreateSuggestionAsync(
-            "跨批次任务", NoteTaskSuggestionKindDto.Task, due);
+            "跨批次任务", NoteTaskSuggestionKindDto.Task, due,
+            sourceReference: "11月20日安排跨批次任务B。",
+            actionReference: "安排跨批次任务B");
 
         await harness.Service.ConfirmAsync(
             first.Id, new(Guid.NewGuid(), first.Revision), default);
@@ -2096,11 +2151,17 @@ public sealed class NoteTaskSuggestionTests
         await using var harness = await Harness.CreateAsync(
             "test_note_task_suggestion_cross_batch_task_race");
         var due = DateTimeOffset.Parse("2026-11-20T09:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月20日安排并发跨批次任务。";
         var first = await harness.CreateSuggestionAsync(
-            "并发跨批次任务", NoteTaskSuggestionKindDto.Task, due);
+            "并发跨批次任务", NoteTaskSuggestionKindDto.Task, due,
+            sourceReference: "11月20日安排并发跨批次任务。",
+            actionReference: "安排并发跨批次任务");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月20日安排并发跨批次任务。";
         var second = await harness.CreateSuggestionAsync(
-            "并发跨批次任务", NoteTaskSuggestionKindDto.Task, due);
+            "并发跨批次任务", NoteTaskSuggestionKindDto.Task, due,
+            sourceReference: "11月20日安排并发跨批次任务。",
+            actionReference: "安排并发跨批次任务");
         await using var secondDb = harness.NewContext();
         var secondService = harness.NewService(secondDb);
 
@@ -2137,11 +2198,17 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_cross_batch_event");
         var start = DateTimeOffset.Parse("2026-11-20T09:00:00+08:00");
         var end = DateTimeOffset.Parse("2026-11-20T10:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月20日安排跨批次日程A。";
         var first = await harness.CreateSuggestionAsync(
-            "跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月20日安排跨批次日程A。",
+            actionReference: "安排跨批次日程A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月20日安排跨批次日程B。";
         var second = await harness.CreateSuggestionAsync(
-            "跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月20日安排跨批次日程B。",
+            actionReference: "安排跨批次日程B");
 
         await harness.Service.ConfirmAsync(
             first.Id, new(Guid.NewGuid(), first.Revision), default);
@@ -2165,11 +2232,17 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_cross_batch_event_race");
         var start = DateTimeOffset.Parse("2026-11-20T11:00:00+08:00");
         var end = DateTimeOffset.Parse("2026-11-20T12:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月20日安排并发跨批次日程A。";
         var first = await harness.CreateSuggestionAsync(
-            "并发跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "并发跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月20日安排并发跨批次日程A。",
+            actionReference: "安排并发跨批次日程A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月20日安排并发跨批次日程B。";
         var second = await harness.CreateSuggestionAsync(
-            "并发跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "并发跨批次日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月20日安排并发跨批次日程B。",
+            actionReference: "安排并发跨批次日程B");
         await using var secondDb = harness.NewContext();
         var secondService = harness.NewService(secondDb);
 
@@ -2216,11 +2289,17 @@ public sealed class NoteTaskSuggestionTests
 
         var start = DateTimeOffset.Parse("2026-11-25T09:00:00+08:00");
         var end = DateTimeOffset.Parse("2026-11-25T10:00:00+08:00");
+        harness.Source.SourceReferenceCorpus = "11月25日安排默认日历日程A。";
         var first = await harness.CreateSuggestionAsync(
-            "默认日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "默认日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月25日安排默认日历日程A。",
+            actionReference: "安排默认日历日程A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月25日安排默认日历日程B。";
         var second = await harness.CreateSuggestionAsync(
-            "默认日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "默认日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月25日安排默认日历日程B。",
+            actionReference: "安排默认日历日程B");
         second = await harness.Service.UpdateAsync(
             second.Id,
             new(second.Revision, second.Title, second.Description, second.Priority,
@@ -2245,11 +2324,17 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_event_core_identity");
         var start = DateTimeOffset.Parse("2026-11-26T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-11-26T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "11月26日安排核心身份日程A。";
         var first = await harness.CreateSuggestionAsync(
-            "核心身份日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "核心身份日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月26日安排核心身份日程A。",
+            actionReference: "安排核心身份日程A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月26日安排核心身份日程B。";
         var second = await harness.CreateSuggestionAsync(
-            "核心身份日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai");
+            "核心身份日程", NoteTaskSuggestionKindDto.Event, null, start, end, "Asia/Shanghai",
+            sourceReference: "11月26日安排核心身份日程B。",
+            actionReference: "安排核心身份日程B");
         second = await harness.Service.UpdateAsync(
             second.Id,
             new(second.Revision, second.Title, "不同说明不应绕过幂等", 1, null, null, null,
@@ -2289,11 +2374,17 @@ public sealed class NoteTaskSuggestionTests
 
         var start = DateTimeOffset.Parse("2026-11-27T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-11-27T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "11月27日安排不同日历日程A。";
         var defaultEvent = await harness.CreateSuggestionAsync(
-            "不同日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "不同日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月27日安排不同日历日程A。",
+            actionReference: "安排不同日历日程A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月27日安排不同日历日程B。";
         var explicitEvent = await harness.CreateSuggestionAsync(
-            "不同日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "不同日历日程", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月27日安排不同日历日程B。",
+            actionReference: "安排不同日历日程B");
         explicitEvent = await harness.Service.UpdateAsync(
             explicitEvent.Id,
             new(explicitEvent.Revision, explicitEvent.Title, null, 5, null, null, calendar.Id,
@@ -2327,11 +2418,17 @@ public sealed class NoteTaskSuggestionTests
 
         var start = DateTimeOffset.Parse("2026-11-28T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-11-28T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "11月28日安排显式默认并发生成A。";
         var implicitDefault = await harness.CreateSuggestionAsync(
-            "显式默认并发生成", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "显式默认并发生成", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月28日安排显式默认并发生成A。",
+            actionReference: "安排显式默认并发生成A");
         harness.AdvanceSourceVersion();
+        harness.Source.SourceReferenceCorpus = "11月28日安排显式默认并发生成B。";
         var explicitDefault = await harness.CreateSuggestionAsync(
-            "显式默认并发生成", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "显式默认并发生成", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月28日安排显式默认并发生成B。",
+            actionReference: "安排显式默认并发生成B");
         explicitDefault = await harness.Service.UpdateAsync(
             explicitDefault.Id,
             new(explicitDefault.Revision, explicitDefault.Title, null, 5, null, null,
@@ -2373,13 +2470,19 @@ public sealed class NoteTaskSuggestionTests
             "test_note_task_suggestion_default_calendar_race");
         var start = DateTimeOffset.Parse("2026-11-30T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-11-30T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "11月30日安排第一篇笔记的默认日程。";
         var first = await harness.CreateSuggestionAsync(
-            "默认日历并发生成 A", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "默认日历并发生成 A", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "11月30日安排第一篇笔记的默认日程。",
+            actionReference: "安排第一篇笔记的默认日程");
 
         harness.Source.NoteId = Guid.NewGuid();
+        harness.Source.SourceReferenceCorpus = "11月30日安排第二篇笔记的默认日程。";
         var second = await harness.CreateSuggestionAsync(
             "默认日历并发生成 B", NoteTaskSuggestionKindDto.Event, null,
-            start.AddHours(1), end.AddHours(1), "UTC");
+            start.AddHours(1), end.AddHours(1), "UTC",
+            sourceReference: "11月30日安排第二篇笔记的默认日程。",
+            actionReference: "安排第二篇笔记的默认日程");
         await using var secondDb = harness.NewContext();
         var secondService = harness.NewService(secondDb);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -2448,20 +2551,34 @@ public sealed class NoteTaskSuggestionTests
         var secondStart = DateTimeOffset.Parse("2026-11-24T11:00:00+08:00");
         var secondEnd = DateTimeOffset.Parse("2026-11-24T12:00:00+08:00");
         var due = DateTimeOffset.Parse("2026-11-24T09:00:00+08:00");
+        harness.Source.SourceReferenceCorpus =
+            "先写同名任务。上午举行第一场同名日程。中午举行第二场同名日程。上午补开重叠时段同名日程。";
         var task = await harness.CreateSuggestionAsync(
-            "同名事项", NoteTaskSuggestionKindDto.Task, due);
+            "同名事项", NoteTaskSuggestionKindDto.Task, due,
+            sourceReference: "先写同名任务。", actionReference: "写同名任务");
         var firstEvent = await harness.CreateSuggestionAsync(
-            "同名事项", NoteTaskSuggestionKindDto.Event, null, firstStart, firstEnd);
+            "同名事项", NoteTaskSuggestionKindDto.Event, null, firstStart, firstEnd,
+            sourceReference: "上午举行第一场同名日程。",
+            actionReference: "举行第一场同名日程");
         var secondEvent = await harness.CreateSuggestionAsync(
             "同名事项", NoteTaskSuggestionKindDto.Event, null, secondStart, secondEnd,
-            sourceReference: "周六下午参加复盘会", actionReference: "参加复盘会");
+            sourceReference: "中午举行第二场同名日程。",
+            actionReference: "举行第二场同名日程");
+        var overlappingEvent = await harness.CreateSuggestionAsync(
+            "同名事项", NoteTaskSuggestionKindDto.Event, null,
+            firstStart.AddMinutes(30), firstEnd.AddMinutes(30),
+            sourceReference: "上午补开重叠时段同名日程。",
+            actionReference: "补开重叠时段同名日程");
 
         await harness.Service.ConfirmAsync(task.Id, new(Guid.NewGuid(), task.Revision), default);
         await harness.Service.ConfirmAsync(
             firstEvent.Id, new(Guid.NewGuid(), firstEvent.Revision), default);
         await harness.Service.ConfirmAsync(
             secondEvent.Id, new(Guid.NewGuid(), secondEvent.Revision), default);
+        var duplicate = await Assert.ThrowsAsync<DomainException>(() => harness.Service.ConfirmAsync(
+            overlappingEvent.Id, new(Guid.NewGuid(), overlappingEvent.Revision), default));
 
+        Assert.Equal(40901, duplicate.ErrorCode);
         Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
         Assert.Equal(2, await harness.AdminDb.Set<EventEntity>().CountAsync());
     }
@@ -2470,7 +2587,8 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConcurrentSameConfirmCreatesOneTask()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_race");
-        var suggestion = await harness.CreateSuggestionAsync();
+        var suggestion = await harness.CreateSuggestionAsync(
+            sourceReference: "明天先补测试。", actionReference: "先补测试");
         var request = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), suggestion.Revision);
 
         await using var secondDb = harness.NewContext();
@@ -2491,9 +2609,11 @@ public sealed class NoteTaskSuggestionTests
     public async Task SameConfirmRequestCannotLinkTwoSuggestions()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_link");
-        var first = await harness.CreateSuggestionAsync("第一条");
-        var second = await harness.CreateSuggestionAsync("第二条",
-            sourceReference: "再完成实现", actionReference: "完成实现");
+        harness.Source.SourceReferenceCorpus = "先完成第一条。再完成第二条。";
+        var first = await harness.CreateSuggestionAsync(
+            "第一条", sourceReference: "先完成第一条。", actionReference: "完成第一条");
+        var second = await harness.CreateSuggestionAsync(
+            "第二条", sourceReference: "再完成第二条。", actionReference: "完成第二条");
         var requestId = Guid.NewGuid();
 
         await harness.Service.ConfirmAsync(first.Id,
@@ -2513,9 +2633,13 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConcurrentSameConfirmRequestAcrossSuggestionsCreatesOneTask()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_link_race");
-        var first = await harness.CreateSuggestionAsync("并发第一条");
-        var second = await harness.CreateSuggestionAsync("并发第二条",
-            sourceReference: "再完成实现", actionReference: "完成实现");
+        harness.Source.SourceReferenceCorpus = "先并发创建第一条。再并发创建第二条。";
+        var first = await harness.CreateSuggestionAsync(
+            "并发第一条", sourceReference: "先并发创建第一条。",
+            actionReference: "并发创建第一条");
+        var second = await harness.CreateSuggestionAsync(
+            "并发第二条", sourceReference: "再并发创建第二条。",
+            actionReference: "并发创建第二条");
         var requestId = Guid.NewGuid();
         await using var secondDb = harness.NewContext();
         var secondService = harness.NewService(secondDb);
@@ -2550,7 +2674,8 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConfirmFailureRollsBackTaskAndSuggestionState()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_rollback");
-        var suggestion = await harness.CreateSuggestionAsync();
+        var suggestion = await harness.CreateSuggestionAsync(
+            sourceReference: "明天先补测试。", actionReference: "先补测试");
         var stored = await harness.AdminDb.Set<NoteTaskSuggestionEntity>().SingleAsync(x => x.Id == suggestion.Id);
         stored.TaskBookId = Guid.NewGuid();
         await harness.AdminDb.SaveChangesAsync();
@@ -2582,8 +2707,11 @@ public sealed class NoteTaskSuggestionTests
         await harness.AdminDb.SaveChangesAsync();
         var start = DateTimeOffset.Parse("2026-12-06T09:00:00Z");
         var end = DateTimeOffset.Parse("2026-12-06T10:00:00Z");
+        harness.Source.SourceReferenceCorpus = "12月6日安排入库后失败回滚日程。";
         var suggestion = await harness.CreateSuggestionAsync(
-            "入库后失败回滚", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC");
+            "入库后失败回滚", NoteTaskSuggestionKindDto.Event, null, start, end, "UTC",
+            sourceReference: "12月6日安排入库后失败回滚日程。",
+            actionReference: "安排入库后失败回滚日程");
         suggestion = await harness.Service.UpdateAsync(
             suggestion.Id,
             new(suggestion.Revision, suggestion.Title, null, 5, null, null, calendar.Id,

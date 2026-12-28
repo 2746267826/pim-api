@@ -1497,9 +1497,12 @@ internal sealed class NoteTaskSuggestionService(
                 .Select(x => (Guid?)x.Id)
                 .FirstOrDefaultAsync(ct);
 
+        if (entity.StartAt is not { } start || entity.EndAt is not { } end)
+            return null;
+
         return await db.Set<EventEntity>().IgnoreQueryFilters().AsNoTracking()
             .Where(x => x.Calendar.UserId == owner && x.DeletedAt == null &&
-                x.Title.Trim().ToLower() == title)
+                x.Title.Trim().ToLower() == title && x.DtStart < end && x.DtEnd > start)
             .OrderBy(x => x.Id)
             .Select(x => (Guid?)x.Id)
             .FirstOrDefaultAsync(ct);

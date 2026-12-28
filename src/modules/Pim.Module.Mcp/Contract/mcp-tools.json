@@ -5583,6 +5583,11 @@
         "expectedRevision": {
           "title": "Expected Revision",
           "type": "string"
+        },
+        "createSeparate": {
+          "title": "Create Separate",
+          "type": "boolean",
+          "default": false
         }
       },
       "title": "confirm_native_note_suggestionArguments",
