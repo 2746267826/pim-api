@@ -1,13 +1,9 @@
-using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Pim.Infrastructure.Data;
 
 #nullable disable
 
 namespace Pim.Infrastructure.Data.Migrations;
 
-[DbContext(typeof(PimDbContext))]
 [Migration("20261228152000_AddNotificationProviderMessageId")]
 public partial class AddNotificationProviderMessageId : Migration
 {
