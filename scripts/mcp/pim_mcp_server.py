@@ -11,8 +11,8 @@ DEPRECATED (2026-09-01): MCP Server 已集成进 Pim.Api（.NET 8）进程内（
 - 本脚本中 create_category 同步修正为调用 POST /api/v1/pc/app-category-rules，彻底避免废弃脚本
   误调时向树形分类入口写入脏数据。
 
-Exposes 147 tools: 98 read-only (Calendar / PcTracker / Mobile / QuickNotes / Files / Core/Infra)
-plus 49 write tools (Calendar 30 + QuickNotes 8 + Files 5 + PcTracker 4 + Mobile 2).
+Exposes 185 tools: 111 read-only (Calendar / PcTracker / Mobile / QuickNotes / Files / Core/Infra / NativeNotes)
+plus 74 write tools (Calendar 30 + QuickNotes 8 + Files 5 + PcTracker 4 + Mobile 2 + NativeNotes 25).
 （WO-PC-BACKEND-20261001 REQ-6：get_pc_aw_heatmap 随遗留端点 pc/aw/heatmap 下线，149 → 148 / 100 → 99；
   J05：移除旧 LiteLLM 网关 get_ai_status，148 → 147 / 99 → 98。）
 
@@ -1011,6 +1011,8 @@ async def _call_api(
                 resp = await client.post(url, params=clean_params, json=json_body, headers=headers)
             elif method.upper() == "PUT":
                 resp = await client.put(url, params=clean_params, json=json_body, headers=headers)
+            elif method.upper() == "PATCH":
+                resp = await client.patch(url, params=clean_params, json=json_body, headers=headers)
             elif method.upper() == "DELETE":
                 resp = await client.delete(url, params=clean_params, headers=headers)
             else:
@@ -1079,6 +1081,126 @@ async def _call_api(
         return {"error": f"request timeout: {e}", "code": 504}
     except Exception as e:
         return {"error": f"request failed: {e}", "details": str(e), "code": 500}
+
+
+async def _call_api_binary(
+    path: str,
+    params: Optional[Dict[str, Any]],
+    offset: int,
+    max_bytes: int,
+    _retry_on_401: bool = True,
+) -> Any:
+    """Read one bounded binary range without decoding a native-note ZIP as text."""
+    if offset < 0:
+        return {"error": "offset must be >=0", "code": 400}
+    if max_bytes < 1 or max_bytes > 16 * 1024 * 1024:
+        return {"error": "maxBytes must be between 1 and 16777216", "code": 400}
+    token = _get_token()
+    if not token:
+        return {
+            "error": "missing bearer token: call MCP with Authorization: Bearer <PIM JWT>",
+            "code": 401,
+        }
+    if not path.startswith("/"):
+        path = "/" + path
+    if not path.startswith("/api/"):
+        path = "/api" + path if path.startswith("/v1/") else "/api/v1" + path
+    clean_params = {k: v for k, v in (params or {}).items() if v is not None} or None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Range": f"bytes={offset}-{offset + max_bytes - 1}",
+        "Accept": "application/zip",
+    }
+    url = f"{PIM_API_URL}{path}"
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.get(url, params=clean_params, headers=headers)
+            if resp.status_code == 401 and _retry_on_401:
+                async with _refresh_lock:
+                    current = _get_token()
+                    if current and current != token and not _is_token_expired(current):
+                        return await _call_api_binary(path, clean_params, offset, max_bytes, False)
+                    refresh_tok = _get_refresh_token()
+                    if refresh_tok:
+                        refreshed = await _refresh_access_token(refresh_tok)
+                        if refreshed:
+                            _persist_refreshed_tokens(*refreshed)
+                            return await _call_api_binary(path, clean_params, offset, max_bytes, False)
+            if resp.status_code >= 400:
+                if resp.status_code == 416:
+                    return {"error": "offset is outside the native-note package", "code": 400}
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and "error" in data:
+                    data.setdefault("code", resp.status_code)
+                    return data
+                return {
+                    "error": f"HTTP {resp.status_code}: {resp.text[:800]}",
+                    "details": data,
+                    "code": resp.status_code,
+                }
+            total_length: Optional[int] = None
+            content_range = resp.headers.get("content-range", "")
+            range_match = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+)", content_range)
+            if range_match:
+                range_start, range_end, total = (int(value) for value in range_match.groups())
+                total_length = total
+                if range_start != offset:
+                    return {"error": "server returned a different native-note package byte range", "code": 502}
+            else:
+                range_start = offset
+                range_end = offset - 1
+            if total_length is None:
+                header_length = resp.headers.get("x-pim-package-byte-length")
+                if header_length and header_length.isdigit():
+                    total_length = int(header_length)
+            if total_length is None or total_length < 1 or total_length > 64 * 1024 * 1024:
+                return {"error": "native-note package metadata is missing or exceeds 64 MB", "code": 413}
+            if resp.status_code == 200 and offset != 0:
+                return {"error": "server ignored the native-note package byte range", "code": 502}
+            content = resp.content
+            if len(content) > max_bytes:
+                return {"error": "native-note package range exceeded maxBytes", "code": 413}
+            if range_match and range_end != offset + len(content) - 1:
+                return {"error": "server returned a different native-note package byte range", "code": 502}
+            if offset >= total_length:
+                return {"error": f"offset must be >=0 and < {total_length}", "code": 400}
+            package_sha = resp.headers.get("x-pim-package-sha256")
+            if not package_sha:
+                return {"error": "native-note package digest header is missing", "code": 502}
+            disposition = resp.headers.get("content-disposition", "")
+            file_match = re.search(r"filename\*=UTF-8''([^;]+)", disposition, re.IGNORECASE)
+            if file_match:
+                from urllib.parse import unquote
+                file_name = unquote(file_match.group(1))
+            else:
+                file_match = re.search(r'filename="?([^";]+)', disposition, re.IGNORECASE)
+                file_name = file_match.group(1) if file_match else "note.pimnote.zip"
+            next_offset = offset + len(content) if offset + len(content) < total_length else None
+            chunk_sha = hashlib.sha256(content).hexdigest()
+            return {
+                "code": 0,
+                "data": {
+                    "fileName": file_name,
+                    "contentType": resp.headers.get("content-type", "application/zip"),
+                    "contentSha256": package_sha,
+                    "packageSha256": package_sha,
+                    "byteLength": total_length,
+                    "totalByteLength": total_length,
+                    "chunkSha256": chunk_sha,
+                    "chunkByteLength": len(content),
+                    "offset": offset,
+                    "nextOffset": next_offset,
+                    "hasMore": next_offset is not None,
+                    "contentBase64": base64.b64encode(content).decode("ascii"),
+                },
+            }
+    except httpx.TimeoutException as error:
+        return {"error": f"request timeout: {error}", "code": 504}
+    except Exception as error:
+        return {"error": f"request failed: {error}", "details": str(error), "code": 500}
 
 
 async def _call_api_multipart(
@@ -3417,6 +3539,609 @@ async def restore_file(fileId: str) -> Any:
     return await _call_api("POST", f"/api/v1/files/items/{fileId}/restore")
 
 
+# ===================== NativeNotes reads (13) =====================
+
+@mcp.tool()
+async def get_native_notes(status: Optional[str] = None, offset: int = 0, limit: int = 20) -> Any:
+    """List the current user's native notes with recycle-bin status and conflict metadata."""
+    return await _call_api("GET", "/api/v1/native-notes/mcp/notes",
+                           params=_clean_params(status=status, offset=offset, limit=limit))
+
+
+@mcp.tool()
+async def get_note(
+    noteId: str,
+    includeResults: bool = True,
+    versionLimit: int = 20,
+    markdownOffset: int = 0,
+    markdownLimit: int = 4000,
+    blocksOffset: int = 0,
+    blocksLimit: int = 20,
+    blockTextOffset: int = 0,
+    blockTextLimit: int = 1000,
+    recordingsOffset: int = 0,
+    recordingsLimit: int = 20,
+    recordingMaterialOffset: int = 0,
+    recordingMaterialLimit: int = 10,
+    transcriptOffset: int = 0,
+    transcriptLimit: int = 10,
+    transcriptTextOffset: int = 0,
+    transcriptTextLimit: int = 1000,
+    suggestionOffset: int = 0,
+    suggestionLimit: int = 10,
+    suggestionDescriptionOffset: int = 0,
+    suggestionDescriptionLimit: int = 1000,
+    extractionOffset: int = 0,
+    extractionLimit: int = 10,
+    tagOffset: int = 0,
+    tagLimit: int = 50,
+) -> Any:
+    """Read a bounded aggregate of one owner-scoped native note."""
+    params = _clean_params(
+        includeResults=includeResults, versionLimit=versionLimit,
+        markdownOffset=markdownOffset, markdownLimit=markdownLimit,
+        blocksOffset=blocksOffset, blocksLimit=blocksLimit,
+        blockTextOffset=blockTextOffset, blockTextLimit=blockTextLimit,
+        recordingsOffset=recordingsOffset, recordingsLimit=recordingsLimit,
+        recordingMaterialOffset=recordingMaterialOffset,
+        recordingMaterialLimit=recordingMaterialLimit,
+        transcriptOffset=transcriptOffset, transcriptLimit=transcriptLimit,
+        transcriptTextOffset=transcriptTextOffset, transcriptTextLimit=transcriptTextLimit,
+        suggestionOffset=suggestionOffset, suggestionLimit=suggestionLimit,
+        suggestionDescriptionOffset=suggestionDescriptionOffset,
+        suggestionDescriptionLimit=suggestionDescriptionLimit,
+        extractionOffset=extractionOffset, extractionLimit=extractionLimit,
+        tagOffset=tagOffset, tagLimit=tagLimit,
+    )
+    return await _call_api("GET", f"/api/v1/native-notes/mcp/tool/notes/{noteId}", params=params)
+
+
+@mcp.tool()
+async def get_native_note_versions(noteId: str, limit: int = 50) -> Any:
+    """Read the current version, conflict candidates and the note revision used for CAS writes."""
+    return await _call_api("GET", f"/api/v1/native-notes/mcp/notes/{noteId}/versions",
+                           params={"limit": limit})
+
+
+@mcp.tool()
+async def get_note_result(
+    noteId: str,
+    artifactId: Optional[str] = None,
+    versionId: Optional[str] = None,
+    contentOffset: int = 0,
+    contentLimit: int = 2000,
+) -> Any:
+    """Read native-note result summaries or one bounded result-content page."""
+    return await _call_api(
+        "GET", f"/api/v1/native-notes/mcp/tool/notes/{noteId}/results",
+        params=_clean_params(artifactId=artifactId, versionId=versionId,
+                             contentOffset=contentOffset, contentLimit=contentLimit),
+    )
+
+
+@mcp.tool()
+async def get_note_processing(
+    noteId: str,
+    versionId: Optional[str] = None,
+    suggestionOffset: int = 0,
+    suggestionLimit: int = 25,
+    suggestionDescriptionOffset: int = 0,
+    suggestionDescriptionLimit: int = 1000,
+) -> Any:
+    """Read processing and recommendation status for one native-note version."""
+    return await _call_api(
+        "GET", f"/api/v1/native-notes/mcp/tool/notes/{noteId}/processing",
+        params=_clean_params(
+            versionId=versionId, suggestionOffset=suggestionOffset,
+            suggestionLimit=suggestionLimit,
+            suggestionDescriptionOffset=suggestionDescriptionOffset,
+            suggestionDescriptionLimit=suggestionDescriptionLimit,
+        ),
+    )
+
+
+@mcp.tool()
+async def get_native_note_operation(noteId: str, requestId: str) -> Any:
+    """Look up a native-note MCP operation receipt by requestId."""
+    return await _call_api(
+        "GET", f"/api/v1/native-notes/mcp/notes/{noteId}/operations/{requestId}"
+    )
+
+
+@mcp.tool()
+async def get_native_note_package(
+    noteId: str,
+    versionId: Optional[str] = None,
+    offset: int = 0,
+    maxBytes: int = 16 * 1024 * 1024,
+) -> Any:
+    """Read one base64-encoded ZIP range with whole-package and chunk digests."""
+    return await _call_api_binary(
+        f"/api/v1/native-notes/mcp/notes/{noteId}/package",
+        _clean_params(versionId=versionId), offset, maxBytes,
+    )
+
+
+@mcp.tool()
+async def list_note_suggestions(
+    noteId: str,
+    status: Optional[str] = None,
+    offset: int = 0,
+    limit: int = 50,
+    suggestionDescriptionOffset: int = 0,
+    suggestionDescriptionLimit: int = 1000,
+) -> Any:
+    """List task and calendar suggestions extracted from one native note."""
+    return await _call_api(
+        "GET", f"/api/v1/native-notes/mcp/tool/notes/{noteId}/suggestions",
+        params=_clean_params(
+            status=status, offset=offset, limit=limit,
+            suggestionDescriptionOffset=suggestionDescriptionOffset,
+            suggestionDescriptionLimit=suggestionDescriptionLimit,
+        ),
+    )
+
+
+@mcp.tool()
+async def get_native_note_folders() -> Any:
+    """List the current user's native-note folders and delete previews."""
+    return await _call_api("GET", "/api/v1/native-notes/mcp/folders")
+
+
+@mcp.tool()
+async def get_native_note_tags() -> Any:
+    """List the current user's active native-note tags."""
+    return await _call_api("GET", "/api/v1/native-notes/mcp/tags")
+
+
+@mcp.tool()
+async def get_native_note_organization_recycle() -> Any:
+    """List deleted native-note folders and tags with their restore previews."""
+    return await _call_api("GET", "/api/v1/native-notes/mcp/organization-recycle")
+
+
+@mcp.tool()
+async def get_native_note_tag_rename_preview(tagId: str, name: str) -> Any:
+    """Preview a native-note tag rename or merge."""
+    return await _call_api(
+        "GET", f"/api/v1/native-notes/mcp/tags/{tagId}/rename-preview",
+        params={"name": name},
+    )
+
+
+@mcp.tool()
+async def get_native_note_permanent_delete_preview(noteId: str) -> Any:
+    """Preview retained data before permanently deleting a native note."""
+    return await _call_api(
+        "GET", f"/api/v1/native-notes/mcp/notes/{noteId}/permanent-delete-preview"
+    )
+
+
+# ===================== NativeNotes writes (25) =====================
+
+@mcp.tool()
+async def upload_note_bundle(
+    noteId: str,
+    requestId: str,
+    packageBase64: str,
+    expectedCurrentVersionId: Optional[str] = None,
+    expectedRevision: Optional[str] = None,
+) -> Any:
+    """Upload a complete native-note material ZIP as one idempotent operation."""
+    body = _clean_params(
+        requestId=requestId, packageBase64=packageBase64,
+        expectedCurrentVersionId=expectedCurrentVersionId,
+        expectedRevision=expectedRevision,
+    )
+    return await _call_api("POST", f"/api/v1/native-notes/mcp/notes/{noteId}/package",
+                           json_body=body)
+
+
+@mcp.tool()
+async def promote_note_version(
+    noteId: str,
+    requestId: str,
+    versionId: str,
+    expectedCurrentVersionId: Optional[str] = None,
+    expectedRevision: Optional[str] = None,
+) -> Any:
+    """Promote a verified native-note material version with CAS."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/promote",
+        json_body=_clean_params(
+            requestId=requestId, versionId=versionId,
+            expectedCurrentVersionId=expectedCurrentVersionId,
+            expectedRevision=expectedRevision,
+        ),
+    )
+
+
+@mcp.tool()
+async def cancel_native_note_upload(
+    noteId: str,
+    requestId: str,
+    versionId: str,
+    expectedRevision: Optional[str] = None,
+) -> Any:
+    """Cancel one unfinished native-note material upload."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/cancel-upload",
+        json_body=_clean_params(requestId=requestId, versionId=versionId,
+                                expectedRevision=expectedRevision),
+    )
+
+
+@mcp.tool()
+async def restore_note(noteId: str, requestId: str, expectedRevision: str) -> Any:
+    """Restore a recycled native note."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/restore",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision},
+    )
+
+
+@mcp.tool()
+async def delete_note(noteId: str, requestId: str, expectedRevision: str) -> Any:
+    """Move a native note to the recycle bin."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/recycle",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision},
+    )
+
+
+@mcp.tool()
+async def process_note(
+    noteId: str,
+    requestId: str,
+    versionId: Optional[str] = None,
+    expectedRevision: Optional[str] = None,
+    recordingScope: str = "new_recordings",
+    domains: Optional[List[str]] = None,
+    asrModelId: Optional[str] = None,
+    asrModelRevision: Optional[str] = None,
+    asrRoute: Optional[str] = None,
+    asrRouteConfigRevision: Optional[str] = None,
+    asrRouteConsentVersion: Optional[str] = None,
+    asrExecutionMode: Optional[str] = None,
+    asrBatchScopeConfirmed: Optional[bool] = None,
+    organizationModelId: Optional[str] = None,
+    organizationModelRevision: Optional[str] = None,
+    organizationMode: Optional[str] = None,
+    organizationInstruction: Optional[str] = None,
+) -> Any:
+    """Start processing with optional server-validated per-call model and route overrides."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/start",
+        json_body=_clean_params(
+            requestId=requestId, versionId=versionId, expectedRevision=expectedRevision,
+            recordingScope=recordingScope, domains=domains,
+            asrModelId=asrModelId, asrModelRevision=asrModelRevision,
+            asrRoute=asrRoute, asrRouteConfigRevision=asrRouteConfigRevision,
+            asrRouteConsentVersion=asrRouteConsentVersion,
+            asrExecutionMode=asrExecutionMode,
+            asrBatchScopeConfirmed=asrBatchScopeConfirmed,
+            organizationModelId=organizationModelId,
+            organizationModelRevision=organizationModelRevision,
+            organizationMode=organizationMode,
+            organizationInstruction=organizationInstruction,
+        ),
+    )
+
+
+@mcp.tool()
+async def retry_note_processing(
+    noteId: str,
+    requestId: str,
+    expectedRevision: str,
+    versionId: Optional[str] = None,
+    stepKeys: Optional[List[str]] = None,
+    consent: Optional[Dict[str, Any]] = None,
+    acknowledgePossibleDuplicateCharge: bool = False,
+    domains: Optional[List[str]] = None,
+    segmentIndexes: Optional[List[int]] = None,
+    asrConsent: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Retry selected native-note processing domains with explicit consent."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/tool/notes/{noteId}/processing/retry",
+        json_body=_clean_params(
+            requestId=requestId, versionId=versionId, expectedRevision=expectedRevision,
+            stepKeys=stepKeys, consent=consent,
+            acknowledgePossibleDuplicateCharge=acknowledgePossibleDuplicateCharge,
+            domains=domains, segmentIndexes=segmentIndexes, asrConsent=asrConsent,
+        ),
+    )
+
+
+@mcp.tool()
+async def adopt_note_result(
+    noteId: str,
+    requestId: str,
+    artifactId: str,
+    versionId: str,
+    expectedHeadRevision: str,
+    expectedContentSha256: str,
+) -> Any:
+    """Adopt one verified native-note result version."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/tool/notes/{noteId}/results/{artifactId}/adopt",
+        json_body={"requestId": requestId, "versionId": versionId,
+                   "expectedHeadRevision": expectedHeadRevision,
+                   "expectedContentSha256": expectedContentSha256},
+    )
+
+
+@mcp.tool()
+async def generate_note_suggestions(
+    noteId: str,
+    requestId: str,
+    artifactId: str,
+    versionId: str,
+    expectedContentSha256: str,
+    consent: Dict[str, Any],
+    acknowledgePossibleCharge: bool = False,
+) -> Any:
+    """Generate task and calendar suggestions from one adopted result version."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/suggestions/extractions",
+        json_body=_clean_params(
+            requestId=requestId, artifactId=artifactId, versionId=versionId,
+            expectedContentSha256=expectedContentSha256, consent=consent,
+            acknowledgePossibleCharge=acknowledgePossibleCharge,
+        ),
+    )
+
+
+@mcp.tool()
+async def confirm_note_suggestion(
+    noteId: str, requestId: str, suggestionId: str, expectedRevision: str
+) -> Any:
+    """Confirm one native-note task or calendar suggestion."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}/confirm",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision},
+    )
+
+
+@mcp.tool()
+async def dismiss_note_suggestion(
+    noteId: str, requestId: str, suggestionId: str, expectedRevision: str
+) -> Any:
+    """Dismiss one native-note task or calendar suggestion."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}/dismiss",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision},
+    )
+
+
+@mcp.tool()
+async def create_note(
+    requestId: str,
+    title: str,
+    markdown: str,
+    folderId: Optional[str] = None,
+    tags: Optional[List[str]] = None,
+) -> Any:
+    """Create a native note from logical content."""
+    return await _call_api(
+        "POST", "/api/v1/native-notes/mcp/notes",
+        json_body=_clean_params(requestId=requestId, title=title, markdown=markdown,
+                                folderId=folderId, tags=tags),
+    )
+
+
+@mcp.tool()
+async def update_note(
+    noteId: str,
+    requestId: str,
+    expectedCurrentVersionId: str,
+    expectedRevision: str,
+    title: Optional[str] = None,
+    markdown: Optional[str] = None,
+    folderId: Optional[str] = None,
+    clearFolder: bool = False,
+    tags: Optional[List[str]] = None,
+) -> Any:
+    """Patch native-note content while preserving omitted fields and media."""
+    return await _call_api(
+        "PATCH", f"/api/v1/native-notes/mcp/notes/{noteId}/content",
+        json_body=_clean_params(
+            requestId=requestId, expectedCurrentVersionId=expectedCurrentVersionId,
+            expectedRevision=expectedRevision, title=title, markdown=markdown,
+            folderId=folderId, clearFolder=clearFolder, tags=tags,
+        ),
+    )
+
+
+@mcp.tool()
+async def discard_note_version(
+    noteId: str,
+    versionId: str,
+    requestId: str,
+    expectedRevision: str,
+    expectedCurrentVersionId: str,
+) -> Any:
+    """Discard one non-current native-note version with CAS."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/versions/{versionId}/discard",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision,
+                   "expectedCurrentVersionId": expectedCurrentVersionId},
+    )
+
+
+@mcp.tool()
+async def permanently_delete_note(
+    noteId: str,
+    requestId: str,
+    expectedRevision: str,
+    expectedDeletedAt: str,
+    confirm: bool,
+) -> Any:
+    """Permanently delete a recycled native note after a matching preview."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/notes/{noteId}/purge",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision,
+                   "expectedDeletedAt": expectedDeletedAt, "confirm": confirm},
+    )
+
+
+@mcp.tool()
+async def create_native_note_folder(
+    requestId: str, name: str, parentFolderId: Optional[str] = None
+) -> Any:
+    """Create a native-note folder."""
+    return await _call_api(
+        "POST", "/api/v1/native-notes/mcp/folders",
+        json_body=_clean_params(requestId=requestId, name=name,
+                                parentFolderId=parentFolderId),
+    )
+
+
+@mcp.tool()
+async def rename_native_note_folder(
+    folderId: str, requestId: str, name: str, expectedUpdatedAt: str
+) -> Any:
+    """Rename a native-note folder with updatedAt CAS."""
+    return await _call_api(
+        "PATCH", f"/api/v1/native-notes/mcp/folders/{folderId}",
+        json_body={"requestId": requestId, "name": name,
+                   "expectedUpdatedAt": expectedUpdatedAt},
+    )
+
+
+@mcp.tool()
+async def move_native_note_folder(
+    folderId: str, requestId: str, expectedUpdatedAt: str,
+    parentFolderId: Optional[str] = None,
+) -> Any:
+    """Move a native-note folder with updatedAt CAS."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/folders/{folderId}/move",
+        json_body=_clean_params(requestId=requestId, parentFolderId=parentFolderId,
+                                expectedUpdatedAt=expectedUpdatedAt),
+    )
+
+
+@mcp.tool()
+async def delete_native_note_folder(
+    folderId: str, requestId: str, expectedPreviewToken: str
+) -> Any:
+    """Move a native-note folder to the recycle bin using its impact preview token."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/folders/{folderId}/recycle",
+        json_body={"requestId": requestId, "expectedPreviewToken": expectedPreviewToken},
+    )
+
+
+@mcp.tool()
+async def restore_native_note_folder(
+    folderId: str, requestId: str, expectedDeletedAt: str,
+    confirmRootFallback: bool = False, expectedRestoredName: Optional[str] = None,
+) -> Any:
+    """Restore a native-note folder from its recycle preview."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/folders/{folderId}/restore",
+        json_body=_clean_params(
+            requestId=requestId, expectedDeletedAt=expectedDeletedAt,
+            confirmRootFallback=confirmRootFallback,
+            expectedRestoredName=expectedRestoredName,
+        ),
+    )
+
+
+@mcp.tool()
+async def set_native_note_tags(
+    noteId: str, requestId: str, expectedRevision: str, names: List[str]
+) -> Any:
+    """Replace a native note's tags with an owner-scoped CAS update."""
+    return await _call_api(
+        "PUT", f"/api/v1/native-notes/mcp/notes/{noteId}/tags",
+        json_body={"requestId": requestId, "expectedRevision": expectedRevision,
+                   "names": names},
+    )
+
+
+@mcp.tool()
+async def rename_native_note_tag(
+    tagId: str, requestId: str, name: str, expectedUpdatedAt: str,
+    mergeExisting: bool = False, expectedTargetTagId: Optional[str] = None,
+    expectedPreviewToken: Optional[str] = None,
+) -> Any:
+    """Rename or merge a native-note tag after its preview."""
+    return await _call_api(
+        "PATCH", f"/api/v1/native-notes/mcp/tags/{tagId}",
+        json_body=_clean_params(
+            requestId=requestId, name=name, expectedUpdatedAt=expectedUpdatedAt,
+            mergeExisting=mergeExisting, expectedTargetTagId=expectedTargetTagId,
+            expectedPreviewToken=expectedPreviewToken,
+        ),
+    )
+
+
+@mcp.tool()
+async def delete_native_note_tag(
+    tagId: str, requestId: str, expectedUpdatedAt: str
+) -> Any:
+    """Move a native-note tag to the recycle bin."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/tags/{tagId}/recycle",
+        json_body={"requestId": requestId, "expectedUpdatedAt": expectedUpdatedAt},
+    )
+
+
+@mcp.tool()
+async def restore_native_note_tag(
+    tagId: str, requestId: str, expectedDeletedAt: str,
+    confirmExistingTag: bool = False, expectedTargetTagId: Optional[str] = None,
+) -> Any:
+    """Restore a native-note tag from its recycle preview."""
+    return await _call_api(
+        "POST", f"/api/v1/native-notes/mcp/tags/{tagId}/restore",
+        json_body=_clean_params(
+            requestId=requestId, expectedDeletedAt=expectedDeletedAt,
+            confirmExistingTag=confirmExistingTag,
+            expectedTargetTagId=expectedTargetTagId,
+        ),
+    )
+
+
+@mcp.tool()
+async def update_note_suggestion(
+    noteId: str,
+    suggestionId: str,
+    requestId: str,
+    expectedRevision: str,
+    title: str,
+    priority: int,
+    allDay: bool,
+    isReminderOn: bool,
+    description: Optional[str] = None,
+    due: Optional[str] = None,
+    taskBookId: Optional[str] = None,
+    calendarId: Optional[str] = None,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    timeZoneId: Optional[str] = None,
+    allDayStartDate: Optional[str] = None,
+    allDayEndDateExclusive: Optional[str] = None,
+    reminderMinutesBeforeStart: Optional[int] = None,
+) -> Any:
+    """Update a native-note task or calendar suggestion with revision CAS."""
+    return await _call_api(
+        "PATCH", f"/api/v1/native-notes/mcp/notes/{noteId}/suggestions/{suggestionId}",
+        json_body=_clean_params(
+            requestId=requestId, expectedRevision=expectedRevision, title=title,
+            description=description, priority=priority, due=due,
+            taskBookId=taskBookId, calendarId=calendarId, start=start, end=end,
+            timeZoneId=timeZoneId, allDay=allDay,
+            allDayStartDate=allDayStartDate,
+            allDayEndDateExclusive=allDayEndDateExclusive,
+            isReminderOn=isReminderOn,
+            reminderMinutesBeforeStart=reminderMinutesBeforeStart,
+        ),
+    )
+
+
 # ===================== PcTracker Writes (4) =====================
 
 @mcp.tool()
@@ -3513,6 +4238,14 @@ _register_write_tool_names(
     "upload_file", "move_file", "rename_file", "delete_file", "restore_file",
     "create_category", "update_categories_order", "delete_category", "seed_categories",
     "create_mobile_goal", "delete_mobile_goal",
+    "upload_note_bundle", "promote_note_version", "cancel_native_note_upload",
+    "restore_note", "delete_note", "process_note", "retry_note_processing",
+    "adopt_note_result", "generate_note_suggestions", "confirm_note_suggestion",
+    "dismiss_note_suggestion", "create_note", "update_note", "discard_note_version",
+    "permanently_delete_note", "create_native_note_folder", "rename_native_note_folder",
+    "move_native_note_folder", "delete_native_note_folder", "restore_native_note_folder",
+    "set_native_note_tags", "rename_native_note_tag", "delete_native_note_tag",
+    "restore_native_note_tag", "update_note_suggestion",
 )
 
 
@@ -3583,7 +4316,7 @@ def _filter_sdk_session_logs(record: logging.LogRecord) -> bool:
 
 
 def _run_check() -> None:
-    """Self-check: verify tool inventory (98 read + 49 write) without starting a server."""
+    """Self-check: verify tool inventory (111 read + 74 write) without starting a server."""
     tools = _list_tools_meta()
     read = [t for t in tools if t["group"] == "read"]
     write = [t for t in tools if t["group"] == "write"]

@@ -2915,9 +2915,9 @@ public sealed class NativeNoteMcpRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
@@ -2968,9 +2968,9 @@ public sealed class NativeNoteMcpRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
@@ -3033,9 +3033,9 @@ public sealed class NativeNoteMcpRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
@@ -3099,9 +3099,9 @@ public sealed class NativeNoteMcpRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)

@@ -43,8 +43,8 @@ def test_strip_bearer():
     assert s._strip_bearer("  Bearer xyz  ") == "xyz"
 
 
-def test_write_tool_names_total_is_49():
-    assert len(s._WRITE_TOOL_NAMES) == 49
+def test_write_tool_names_total_is_74():
+    assert len(s._WRITE_TOOL_NAMES) == 74
 
 
 def test_all_write_tools_are_registered():
@@ -58,11 +58,11 @@ def test_tool_inventory_counts():
     read = [t for t in tools if t["group"] == "read"]
     write = [t for t in tools if t["group"] == "write"]
     # WO-PC-BACKEND-20261001 REQ-6（#379）：get_pc_aw_heatmap 随遗留端点 pc/aw/heatmap 下线，
-    # 149 → 148 工具 / 读 100 → 99。
-    # J05：移除旧 LiteLLM 网关 `get_ai_status`（GET /ai/status），148 → 147 工具 / 读 99 → 98。
-    assert len(tools) == 147
-    assert len(read) == 98
-    assert len(write) == 49
+    # NativeNotes adds 13 read tools and 25 write tools to the historical Python inventory.
+    # J05：移除旧 LiteLLM 网关 get_ai_status，再加上 NativeNotes。
+    assert len(tools) == 185
+    assert len(read) == 111
+    assert len(write) == 74
 
 
 def test_public_parameters_are_camel_case():

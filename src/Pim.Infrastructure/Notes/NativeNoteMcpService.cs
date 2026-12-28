@@ -671,6 +671,12 @@ public sealed partial class NativeNoteMcpService(
             .Select(domain => (domain ?? string.Empty).Trim().ToLowerInvariant())
             .OrderBy(domain => domain, StringComparer.Ordinal)
             .ToArray();
+        var targetOverrides = new NoteProcessingTargetOverrides(
+            request.AsrModelId, request.AsrModelRevision, request.AsrRoute,
+            request.AsrRouteConfigRevision, request.AsrRouteConsentVersion,
+            request.AsrExecutionMode, request.AsrBatchScopeConfirmed,
+            request.OrganizationModelId, request.OrganizationModelRevision,
+            request.OrganizationMode, request.OrganizationInstruction);
         return operations.RunAsync(
             owner,
             request.RequestId,
@@ -683,6 +689,7 @@ public sealed partial class NativeNoteMcpService(
                 ExpectedRevision = request.ExpectedRevision,
                 recordingScope,
                 domains,
+                targetOverrides,
             },
             async lockedCt =>
             {
@@ -695,6 +702,12 @@ public sealed partial class NativeNoteMcpService(
                     domains.Any(domain => domain is not ("asr" or "organization")) ||
                     domains.Distinct(StringComparer.Ordinal).Count() != domains.Length)
                     throw new DomainException(40001, "处理领域无效，请选择 asr、organization 或两者");
+                if (targetOverrides.HasAsrOverride && !domains.Contains("asr",
+                        StringComparer.Ordinal))
+                    throw new DomainException(40001, "ASR 配置覆盖只能用于 asr 处理领域");
+                if (targetOverrides.HasOrganizationOverride && !domains.Contains("organization",
+                        StringComparer.Ordinal))
+                    throw new DomainException(40001, "整理配置覆盖只能用于 organization 处理领域");
                 var versionId = request.VersionId ?? snapshot.CurrentVersionId
                     ?? throw new DomainException(40401, "当前完整笔记不存在，无法发起处理");
                 var version = await materials.GetAsync(owner, versionId, lockedCt);
@@ -705,7 +718,8 @@ public sealed partial class NativeNoteMcpService(
                 var status = await processing.StartWithStandingAuthorizationAsync(
                     noteId, versionId, lockedCt, recordingScope,
                     domains.Contains("asr", StringComparer.Ordinal),
-                    domains.Contains("organization", StringComparer.Ordinal));
+                    domains.Contains("organization", StringComparer.Ordinal),
+                    targetOverrides);
                 return new NativeNoteMcpOperationResultDto<NativeNoteMcpToolProcessingDto>(
                     new NativeNoteMcpReceiptDto(
                         NoteMcpOperationStore.BuildOperationId(owner,

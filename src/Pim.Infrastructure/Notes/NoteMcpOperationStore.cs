@@ -140,7 +140,8 @@ public sealed class NoteMcpOperationStore
         {
             completion = purgeNoteResponses
                 ? await _ledger.CompleteAndPurgeNoteAsync(owner, requestId, noteId,
-                    result.Receipt.Status, completedAt, ct)
+                    result.Receipt.Status, result.Receipt.Revision,
+                    Truncate(result.Receipt.Message, 500), completedAt, ct)
                 : await _ledger.CompleteAsync(owner, requestId,
                     JsonSerializer.Serialize(result, Json), result.Receipt.Status,
                     result.Receipt.Revision, Truncate(result.Receipt.Message, 500),
@@ -337,8 +338,20 @@ public sealed class NoteMcpOperationStore
             throw new NativeNoteMcpOperationException(40901, message, expiredReceipt);
         }
 
-        var replayed = JsonSerializer.Deserialize<NativeNoteMcpOperationResultDto<T>>(
-            existing.ResponseJson!, Json)
+        using var responseDocument = JsonDocument.Parse(existing.ResponseJson!);
+        if (!responseDocument.RootElement.TryGetProperty("result", out _))
+        {
+            var receiptOnly = responseDocument.RootElement.GetProperty("receipt")
+                .Deserialize<NativeNoteMcpReceiptDto>(Json)
+                ?? throw new InvalidDataException("MCP operation receipt is invalid");
+            return new NativeNoteMcpOperationResultDto<T>(receiptOnly with
+            {
+                OperationId = requestedOperationId,
+                Replayed = true,
+                Message = receiptOnly.Message + "（已幂等重放，未再次执行）",
+            }, default!);
+        }
+        var replayed = responseDocument.RootElement.Deserialize<NativeNoteMcpOperationResultDto<T>>(Json)
             ?? throw new InvalidDataException("MCP operation replay payload is invalid");
         return replayed with
         {

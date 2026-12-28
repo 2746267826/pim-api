@@ -702,15 +702,24 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         Assert.Equal(404, suggestionsAfterPurge.Payload.GetProperty("code").GetInt32());
         var purgeReplay = await host.CallAsync(host.McpAWrite, "permanently_delete_note",
             purgeRequest);
-        Assert.True(purgeReplay.IsError, purgeReplay.Payload.GetRawText());
-        Assert.Equal(409, purgeReplay.Payload.GetProperty("code").GetInt32());
+        Assert.False(purgeReplay.IsError, purgeReplay.Payload.GetRawText());
+        var purgeReplayData = purgeReplay.Payload.GetProperty("data");
+        var purgeReplayReceipt = purgeReplayData.GetProperty("receipt");
+        Assert.True(purgeReplayReceipt.GetProperty("replayed").GetBoolean());
+        Assert.Equal("applied", purgeReplayReceipt.GetProperty("status").GetString());
+        Assert.True(!purgeReplayData.TryGetProperty("result", out var replayResult) ||
+            replayResult.ValueKind == JsonValueKind.Null);
         var operationStatus = await host.CallAsync(host.McpARead, "get_native_note_operation", new
         {
             noteId,
             requestId = purgeRequest.requestId,
         });
-        Assert.True(operationStatus.IsError, operationStatus.Payload.GetRawText());
-        Assert.Equal(404, operationStatus.Payload.GetProperty("code").GetInt32());
+        Assert.False(operationStatus.IsError, operationStatus.Payload.GetRawText());
+        var operationData = operationStatus.Payload.GetProperty("data");
+        Assert.Equal("succeeded", operationData.GetProperty("state").GetString());
+        Assert.Equal(noteId, operationData.GetProperty("noteId").GetGuid());
+        Assert.Equal("applied", operationData.GetProperty("receipt")
+            .GetProperty("status").GetString());
     }
 
     private static HashSet<(string Method, string Route)> RegisteredNativeNoteMcpRoutes()

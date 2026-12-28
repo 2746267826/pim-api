@@ -1,5 +1,7 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 
@@ -131,12 +133,12 @@ internal interface INoteMcpOperationLedger
         CancellationToken ct);
 
     /// <summary>
-    /// Completes a permanent-delete operation without retaining its response, then removes
-    /// every other note-associated response and error while preserving request identities.
+    /// Completes a permanent-delete operation with a receipt-only response, then removes every
+    /// other note-associated response and error while preserving request identities.
     /// </summary>
     Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(Guid owner,
         Guid requestId, Guid noteId, string receiptStatus,
-        DateTimeOffset completedAt, CancellationToken ct);
+        Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct);
 
     Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner, Guid noteId,
         Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct);
@@ -322,7 +324,7 @@ internal sealed class PostgresNoteMcpOperationLedger(
 
     public async Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
         Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-        DateTimeOffset completedAt, CancellationToken ct)
+        Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
     {
         await using var db = new PimDbContext(options);
         var strategy = db.Database.CreateExecutionStrategy();
@@ -359,20 +361,31 @@ internal sealed class PostgresNoteMcpOperationLedger(
                             ? completedAt
                             : row.CompletedAt), ct);
 
-            var completed = await db.NoteMcpOperations
-                .Where(row => row.OwnerId == owner && row.RequestId == requestId &&
-                              row.NoteId == noteId && row.State == NoteMcpOperationStates.Pending)
-                .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(row => row.NoteId, Guid.Empty)
-                    .SetProperty(row => row.State, NoteMcpOperationStates.Completed)
-                    .SetProperty(row => row.ResponseJson, (string?)null)
-                    .SetProperty(row => row.ResponsePurgedAt, completedAt)
-                    .SetProperty(row => row.ReceiptStatus, receiptStatus)
-                    .SetProperty(row => row.Revision, (Guid?)null)
-                    .SetProperty(row => row.Message, (string?)null)
-                    .SetProperty(row => row.ErrorCode, (int?)null)
-                    .SetProperty(row => row.ErrorMessage, (string?)null)
-                    .SetProperty(row => row.CompletedAt, completedAt), ct);
+            var operation = await db.NoteMcpOperations.SingleOrDefaultAsync(row =>
+                row.OwnerId == owner && row.RequestId == requestId && row.NoteId == noteId &&
+                row.State == NoteMcpOperationStates.Pending, ct);
+            var completed = 0;
+            if (operation is not null)
+            {
+                // Permanent deletion is the one mutation whose response must survive the
+                // deletion it reports. Keep only a receipt envelope so replay/query can recover
+                // success without retaining counts or any deleted note data.
+                var receipt = new NativeNoteMcpReceiptDto(operation.OperationId,
+                    operation.Operation, noteId, revision, receiptStatus, false, completedAt,
+                    message);
+                operation.State = NoteMcpOperationStates.Completed;
+                operation.ResponseJson = JsonSerializer.Serialize(new { receipt },
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                operation.ResponsePurgedAt = null;
+                operation.ReceiptStatus = receiptStatus;
+                operation.Revision = revision;
+                operation.Message = message;
+                operation.ErrorCode = null;
+                operation.ErrorMessage = null;
+                operation.CompletedAt = completedAt;
+                completed = 1;
+                await db.SaveChangesAsync(ct);
+            }
 
             var after = await CountRetainedResponsesAsync(db, owner, ct);
             if (after < before)

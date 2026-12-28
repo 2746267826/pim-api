@@ -106,11 +106,20 @@ public sealed class NoteDerivedService(
         {
         }
 
-        var preferences = await materials.GetOrganizationPreferencesAsync(owner, noteId, ct);
-        return ValidateOrganization(request with
+        return request with
         {
-            Organization = new(preferences.Mode, preferences.Instruction)
-        });
+            Organization = await ResolveOrganizationForProcessingAsync(owner, noteId, null, null, ct)
+        };
+    }
+
+    internal async Task<NoteDerivedOrganizationConfiguration> ResolveOrganizationForProcessingAsync(
+        Guid owner, Guid noteId, NoteOrganizationMode? mode, string? instruction,
+        CancellationToken ct)
+    {
+        var preferences = await materials.GetOrganizationPreferencesAsync(owner, noteId, ct);
+        var configuration = new NoteDerivedOrganizationConfiguration(
+            mode ?? preferences.Mode, instruction ?? preferences.Instruction);
+        return ValidateOrganizationConfiguration(configuration);
     }
 
     private static StartNoteDerivedTaskRequest ValidateOrganization(
@@ -118,12 +127,18 @@ public sealed class NoteDerivedService(
     {
         var organization = request.Organization
             ?? throw new InvalidOperationException("Organization should already be resolved");
+        return request with { Organization = ValidateOrganizationConfiguration(organization) };
+    }
+
+    private static NoteDerivedOrganizationConfiguration ValidateOrganizationConfiguration(
+        NoteDerivedOrganizationConfiguration organization)
+    {
         if (!Enum.IsDefined(organization.Mode) || organization.Instruction is null ||
             organization.Instruction.Length > 20000 ||
             organization.Instruction.Any(value => char.IsControl(value) &&
                 value != (char)13 && value != (char)10 && value != (char)9))
             throw Invalid("本篇整理方式或补充要求无效");
-        return request;
+        return organization;
     }
 
     internal async Task<NoteDerivedGenerationConsent> ResolveDefaultConsentForProcessingAsync(
@@ -144,6 +159,32 @@ public sealed class NoteDerivedService(
             throw Conflict(hasImages
                 ? "笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型"
                 : "笔记整理默认模型未声明文本能力，请管理员调整用途默认模型");
+        var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
+            profile.BaseUrl, confirmed);
+        await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);
+        return consent;
+    }
+
+    internal async Task<NoteDerivedGenerationConsent> ResolveConsentForProcessingAsync(
+        Guid owner, NoteMaterialVersionDto version, Guid? modelId, Guid? modelRevision,
+        bool confirmed, CancellationToken ct)
+    {
+        if (modelId is null)
+        {
+            if (modelRevision is not null)
+                throw Invalid("整理模型 revision 需要同时提供模型标识");
+            return await ResolveDefaultConsentForProcessingAsync(owner, version, confirmed, ct);
+        }
+        if (modelId == Guid.Empty) throw Invalid("整理模型标识无效");
+        var runtime = await db.AiModelRuntime.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (runtime is null || !runtime.Enabled)
+            throw Conflict("AI 服务未启用，无法使用指定模型整理笔记");
+        var profile = await db.AiModelProfiles.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == modelId, ct)
+            ?? throw Conflict("指定的笔记整理模型不存在");
+        if (modelRevision is { } expectedRevision && expectedRevision != profile.Revision)
+            throw Conflict("笔记整理模型 revision 已变化，请刷新后重新确认");
+        var hasImages = version.Upload.Files.Any(x => x.Kind is "Photo" or "InkPreview");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
             profile.BaseUrl, confirmed);
         await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);

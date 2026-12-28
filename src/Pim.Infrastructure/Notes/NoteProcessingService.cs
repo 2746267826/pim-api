@@ -65,7 +65,8 @@ public sealed class NoteProcessingService(
     internal async Task<NoteProcessingStatusDto> StartWithStandingAuthorizationAsync(
         Guid noteId, Guid versionId, CancellationToken ct,
         string asrRecordingScope = "all_recordings",
-        bool asrRequested = true, bool organizationRequested = true)
+        bool asrRequested = true, bool organizationRequested = true,
+        NoteProcessingTargetOverrides? targetOverrides = null)
     {
         if (!asrRequested && !organizationRequested)
             throw new DomainException(40001, "至少选择一个处理领域");
@@ -73,7 +74,8 @@ public sealed class NoteProcessingService(
         return await StartForOwnerAsync(owner, new(noteId, versionId, null!),
             automatic: false, ct, useStandingAuthorization: true,
             allowIncompleteAsr: true, asrRecordingScope: asrRecordingScope,
-            asrRequested: asrRequested, organizationRequested: organizationRequested)
+            asrRequested: asrRequested, organizationRequested: organizationRequested,
+            targetOverrides: targetOverrides)
             ?? throw new DomainException(40901, "该材料版本当前不能发起处理");
     }
 
@@ -299,7 +301,8 @@ public sealed class NoteProcessingService(
         StartNoteProcessingRequest request, bool automatic, CancellationToken ct,
         bool useStandingAuthorization = false, bool allowIncompleteAsr = false,
         string asrRecordingScope = "all_recordings", bool asrRequested = true,
-        bool organizationRequested = true)
+        bool organizationRequested = true,
+        NoteProcessingTargetOverrides? targetOverrides = null)
     {
         if (request.NoteId == Guid.Empty || request.VersionId == Guid.Empty)
             throw new DomainException(40001, "笔记或材料版本标识无效");
@@ -479,7 +482,7 @@ public sealed class NoteProcessingService(
             {
                 if (BeforePlanResolutionForTests is { } barrier) await barrier(lockedCt);
                 plan = await ResolvePlanAsync(owner, version, preferences, lockedCt,
-                    asrRequested, organizationRequested);
+                    asrRequested, organizationRequested, targetOverrides);
             }
             catch (DomainException error)
             {
@@ -516,7 +519,7 @@ public sealed class NoteProcessingService(
                 return await BuildStatusAsync(owner, version, state, autoEnabled, lockedCt);
             }
 
-            var targetMismatch = TargetMismatch(plan, asrState, derivedState, hasAudio,
+            var targetMismatch = TargetMismatch(plan, state, asrState, derivedState, hasAudio,
                 owner, request.VersionId, asrRequested, organizationRequested);
             if (targetMismatch is not null)
             {
@@ -551,6 +554,14 @@ public sealed class NoteProcessingService(
                 authorization = Snapshot(plan,
                     request.Consent?.StandingAuthorizationRevision,
                     NoteProcessingAuthorizationSource.Manual);
+            }
+            if (state.Authorization is not null &&
+                !TargetsCompatible(state.Authorization.Targets, authorization.Targets))
+            {
+                const string message =
+                    "该材料版本已按另一份模型、路由或整理方式创建处理计划；原计划保留，请使用原配置或新材料版本";
+                if (!automatic) throw new DomainException(40901, message);
+                return await SavePendingAsync(state, "processing_target_changed", message, lockedCt);
             }
             var canExtendAuthorization = CanUseAuthorization(state.Authorization, authorization);
             if (canExtendAuthorization && state.Authorization is not null)
@@ -638,7 +649,8 @@ public sealed class NoteProcessingService(
                             NoteProcessingTaskKind.Derived),
                         owner, request.VersionId, actualAsrTaskId,
                         (plan.DerivedConsent ?? throw new DomainException(40901,
-                            "整理处理计划缺少固定模型")) with { Confirmed = true });
+                            "整理处理计划缺少固定模型")) with { Confirmed = true },
+                        plan.Organization);
                 }
                 state.PendingReason = "处理任务正在持久化入队";
                 state.Issues = [];
@@ -793,16 +805,25 @@ public sealed class NoteProcessingService(
 
     private async Task<ResolvedProcessingPlan> ResolvePlanAsync(Guid owner,
         NoteMaterialVersionDto version, NoteProcessingPreferencesDto preferences,
-        CancellationToken ct, bool includeAsr = true, bool includeOrganization = true)
+        CancellationToken ct, bool includeAsr = true, bool includeOrganization = true,
+        NoteProcessingTargetOverrides? targetOverrides = null)
     {
         var hasAudio = HasAudio(version);
         var asrRequest = includeAsr && hasAudio
-            ? await asr.BuildDefaultRequestForProcessingAsync(owner, version,
-                confirmed: false, ct)
+            ? targetOverrides is { HasAsrOverride: true }
+                ? await asr.BuildRequestForProcessingAsync(owner, version, targetOverrides,
+                    confirmed: false, ct)
+                : await asr.BuildDefaultRequestForProcessingAsync(owner, version,
+                    confirmed: false, ct)
             : null;
         var derivedConsent = includeOrganization
-            ? await derived.ResolveDefaultConsentForProcessingAsync(
-                owner, version, confirmed: false, ct)
+            ? await derived.ResolveConsentForProcessingAsync(owner, version,
+                targetOverrides?.OrganizationModelId, targetOverrides?.OrganizationModelRevision,
+                confirmed: false, ct)
+            : null;
+        var organization = includeOrganization
+            ? await derived.ResolveOrganizationForProcessingAsync(owner, version.Upload.NoteId,
+                targetOverrides?.OrganizationMode, targetOverrides?.OrganizationInstruction, ct)
             : null;
 
         var modelIds = new[] { asrRequest?.Consent?.ModelId, derivedConsent?.ModelId }
@@ -838,7 +859,8 @@ public sealed class NoteProcessingService(
             targets.Add(new(NoteProcessingTaskKind.Derived, true, true,
                 derivedConsent.ModelId, derivedConsent.ModelRevision,
                 derivedProfile?.Name, derivedProfile?.Model, derivedConsent.Endpoint,
-                "cloud", NoteAsrExecutionMode.Realtime, null, null, null, null));
+                "cloud", NoteAsrExecutionMode.Realtime, null, null, null, null,
+                organization?.Mode.ToString(), organization?.Instruction));
         }
 
         var possibleCharge = targets.Any(target => target.Paid);
@@ -857,7 +879,7 @@ public sealed class NoteProcessingService(
             NoteProcessingAuthorizationRules.CostNotice, possibleCharge, revision,
             standingRevision, preferences.StandingAuthorizationValid,
             hasAudio, targets);
-        return new(asrRequest, derivedConsent, plan);
+        return new(asrRequest, derivedConsent, organization, plan);
     }
 
     private static void ValidateManualConsent(NoteProcessingConsent? consent,
@@ -894,14 +916,16 @@ public sealed class NoteProcessingService(
             plan.Plan.AuthorizationRevision, standingAuthorizationRevision, source,
             plan.Plan.Targets);
 
-    private static string? TargetMismatch(ResolvedProcessingPlan plan, NoteAsrState? asrState,
-        NoteDerivedTaskState? derivedState, bool hasAudio, Guid owner, Guid versionId,
+    private static string? TargetMismatch(ResolvedProcessingPlan plan, NoteProcessingRecord state,
+        NoteAsrState? asrState, NoteDerivedTaskState? derivedState, bool hasAudio, Guid owner,
+        Guid versionId,
         bool checkAsrTarget, bool checkOrganizationTarget)
     {
-        if (checkAsrTarget && asrState is not null && plan.AsrRequest is not null &&
-            !SameAsrTarget(plan.AsrRequest, asrState.Request))
+        if (checkAsrTarget && plan.AsrRequest is not null &&
+            (asrState is not null && !SameAsrTarget(plan.AsrRequest, asrState.Request) ||
+             state.AsrRequest is not null && !SameAsrTarget(plan.AsrRequest, state.AsrRequest)))
             return "已有转写任务使用了不同的处理目标；原任务保留，本次不会追加新任务";
-        if (!checkOrganizationTarget || derivedState is null || plan.DerivedConsent is null)
+        if (!checkOrganizationTarget || plan.DerivedConsent is null)
             return null;
         Guid? plannedAsrTaskId = !hasAudio
             ? null
@@ -909,11 +933,13 @@ public sealed class NoteProcessingService(
                 ? asrState?.Request.TaskId
                 : asrState?.Request.TaskId ?? NoteProcessingIdentity.Task(owner, versionId,
                     NoteProcessingTaskKind.Asr);
-        return derivedState.Request.VersionId == versionId &&
-               derivedState.Request.AsrTaskId == plannedAsrTaskId &&
-               Unconfirmed(derivedState.Request.Consent) == Unconfirmed(plan.DerivedConsent)
-            ? null
-            : "已有整理任务使用了不同的处理目标；原任务保留，本次不会追加新任务";
+        if (derivedState is not null && !SameDerivedTarget(derivedState.Request,
+                plan.DerivedConsent, plan.Organization, versionId, plannedAsrTaskId))
+            return "已有整理任务使用了不同的处理目标；原任务保留，本次不会追加新任务";
+        if (state.DerivedRequest is not null && !SameDerivedTarget(state.DerivedRequest,
+                plan.DerivedConsent, plan.Organization, versionId, plannedAsrTaskId))
+            return "已有整理任务使用了不同的处理目标；原任务保留，本次不会追加新任务";
+        return null;
     }
 
     private static bool SameAsrTarget(StartNoteAsrRequest planned,
@@ -923,6 +949,14 @@ public sealed class NoteProcessingService(
         string.Equals(planned.Language, existing.Language, StringComparison.Ordinal) &&
         Unconfirmed(planned.Consent) == Unconfirmed(existing.Consent) &&
         Unconfirmed(planned.Route) == Unconfirmed(existing.Route);
+
+    private static bool SameDerivedTarget(StartNoteDerivedTaskRequest existing,
+        NoteDerivedGenerationConsent plannedConsent,
+        NoteDerivedOrganizationConfiguration? plannedOrganization, Guid versionId,
+        Guid? plannedAsrTaskId) =>
+        existing.VersionId == versionId && existing.AsrTaskId == plannedAsrTaskId &&
+        Unconfirmed(existing.Consent) == Unconfirmed(plannedConsent) &&
+        existing.Organization == plannedOrganization;
 
     private static AiAsrDestinationConsent? Unconfirmed(AiAsrDestinationConsent? consent) =>
         consent is null ? null : consent with { Confirmed = false };
@@ -948,6 +982,11 @@ public sealed class NoteProcessingService(
             current.Targets.Where(target => target.Kind == previous.Kind)
                 .All(target => target == previous));
     }
+
+    private static bool TargetsCompatible(IReadOnlyList<NoteProcessingTargetDto> existing,
+        IReadOnlyList<NoteProcessingTargetDto> current) =>
+        existing.All(previous => current.Any(target => target.Kind == previous.Kind &&
+            target == previous));
 
     private static NoteProcessingAuthorizationDto MergeAuthorization(Guid owner, Guid versionId,
         NoteProcessingAuthorizationDto existing, NoteProcessingAuthorizationDto current)
@@ -1032,6 +1071,7 @@ public sealed class NoteProcessingService(
     private sealed record ResolvedProcessingPlan(
         StartNoteAsrRequest? AsrRequest,
         NoteDerivedGenerationConsent? DerivedConsent,
+        NoteDerivedOrganizationConfiguration? Organization,
         NoteProcessingPlanDto Plan);
 
     private async Task<NoteProcessingStatusDto> GetForOwnerAsync(Guid owner, Guid noteId,

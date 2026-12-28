@@ -260,7 +260,7 @@ public static class McpToolCatalog
         AddW(tools, "notes", "delete_note",
             "Move a native note to the recycle bin; queued and in-flight processing is stopped and materials stay recoverable until restored.");
         AddW(tools, "notes", "process_note",
-            "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default ASR to new_recordings, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version.");
+            "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default ASR to new_recordings, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version. Optional ASR and organization target fields are validated against enabled models, credentials, route consent and revisions, then frozen for this processing operation.");
         AddW(tools, "notes", "retry_note_processing",
             "Retry native-note processing domains. expectedRevision is required and must match the note snapshot or selected domain revision. Omit domains and item selectors to retry only failed or pending work. ASR accepts segmentIndexes and asrConsent. Failed or pending segments use normal retry, while one selected successful segment can use G07 quality retranscription per request. Organization accepts stepKeys and consent.");
         AddW(tools, "notes", "adopt_note_result",

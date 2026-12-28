@@ -8,6 +8,29 @@ using Pim.Core.Notes;
 
 namespace Pim.Infrastructure.Notes;
 
+internal sealed record NoteProcessingTargetOverrides(
+    string? AsrModelId = null,
+    string? AsrModelRevision = null,
+    string? AsrRoute = null,
+    Guid? AsrRouteConfigRevision = null,
+    string? AsrRouteConsentVersion = null,
+    string? AsrExecutionMode = null,
+    bool? AsrBatchScopeConfirmed = null,
+    Guid? OrganizationModelId = null,
+    Guid? OrganizationModelRevision = null,
+    NoteOrganizationMode? OrganizationMode = null,
+    string? OrganizationInstruction = null)
+{
+    public bool HasAsrOverride => AsrModelId is not null || AsrModelRevision is not null ||
+        AsrRoute is not null || AsrRouteConfigRevision is not null ||
+        AsrRouteConsentVersion is not null || AsrExecutionMode is not null ||
+        AsrBatchScopeConfirmed is not null;
+
+    public bool HasOrganizationOverride => OrganizationModelId is not null ||
+        OrganizationModelRevision is not null || OrganizationMode is not null ||
+        OrganizationInstruction is not null;
+}
+
 /// <summary>Stable identities for a fixed owner/version processing scope and its child tasks.</summary>
 public static class NoteProcessingIdentity
 {

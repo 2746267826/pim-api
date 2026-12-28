@@ -370,7 +370,18 @@ public sealed record NativeNoteMcpToolProcessingStartRequest(
     Guid? VersionId,
     Guid? ExpectedRevision,
     string? RecordingScope = null,
-    IReadOnlyList<string>? Domains = null);
+    IReadOnlyList<string>? Domains = null,
+    string? AsrModelId = null,
+    string? AsrModelRevision = null,
+    string? AsrRoute = null,
+    Guid? AsrRouteConfigRevision = null,
+    string? AsrRouteConsentVersion = null,
+    string? AsrExecutionMode = null,
+    bool? AsrBatchScopeConfirmed = null,
+    Guid? OrganizationModelId = null,
+    Guid? OrganizationModelRevision = null,
+    NoteOrganizationMode? OrganizationMode = null,
+    string? OrganizationInstruction = null);
 
 public sealed record NativeNoteMcpProcessingRetryRequest(
     Guid RequestId,

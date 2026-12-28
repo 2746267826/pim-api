@@ -782,7 +782,7 @@ public sealed class NoteMcpOperationStoreTests
 
         public async Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
         {
             await Task.Yield();
             lock (_gate)
@@ -814,13 +814,18 @@ public sealed class NoteMcpOperationStoreTests
                     return new(false, before, CountRetained(owner));
                 _rows[currentKey] = current with
                 {
-                    NoteId = Guid.Empty,
+                    NoteId = noteId,
                     State = "completed",
-                    ResponseJson = null,
-                    ResponsePurgedAt = completedAt,
+                    ResponseJson = JsonSerializer.Serialize(new
+                    {
+                        receipt = new NativeNoteMcpReceiptDto(current.OperationId,
+                            current.Operation, noteId, revision, receiptStatus, false,
+                            completedAt, message)
+                    }, Json),
+                    ResponsePurgedAt = null,
                     ReceiptStatus = receiptStatus,
-                    Revision = null,
-                    Message = null,
+                    Revision = revision,
+                    Message = message,
                     ErrorCode = null,
                     ErrorMessage = null,
                     CompletedAt = completedAt,

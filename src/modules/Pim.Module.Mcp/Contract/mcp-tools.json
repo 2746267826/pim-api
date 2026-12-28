@@ -5531,7 +5531,7 @@
   },
   {
     "name": "process_note",
-    "description": "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default ASR to new_recordings, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version.",
+    "description": "Start native-note processing for one complete version. domains defaults to both asr and organization, and may select either domain alone. Existing notes default ASR to new_recordings, reusing verified successful segments from the direct base version and processing remaining segments. Explicitly set recordingScope to all_recordings to retranscribe the entire version. Optional ASR and organization target fields are validated against enabled models, credentials, route consent and revisions, then frozen for this processing operation.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5588,6 +5588,161 @@
           "title": "Domains",
           "type": "array",
           "uniqueItems": true
+        },
+        "asrModelId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional configured cloud ASR profile id. Local routes must match the configured local model id.",
+          "title": "ASR Model Id"
+        },
+        "asrModelRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional model revision used for the fixed ASR target.",
+          "title": "ASR Model Revision"
+        },
+        "asrRoute": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "enum": [
+            "local",
+            "cloud-asr",
+            "cloud-multimodal",
+            null
+          ],
+          "title": "ASR Route"
+        },
+        "asrRouteConfigRevision": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "ASR Route Config Revision"
+        },
+        "asrRouteConsentVersion": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "ASR Route Consent Version"
+        },
+        "asrExecutionMode": {
+          "anyOf": [
+            {
+              "enum": [
+                "realtime",
+                "batch"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "ASR Execution Mode"
+        },
+        "asrBatchScopeConfirmed": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Must be true when asrExecutionMode is batch.",
+          "title": "ASR Batch Scope Confirmed"
+        },
+        "organizationModelId": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Organization Model Id"
+        },
+        "organizationModelRevision": {
+          "anyOf": [
+            {
+              "format": "uuid",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Organization Model Revision"
+        },
+        "organizationMode": {
+          "anyOf": [
+            {
+              "enum": [
+                "Auto",
+                "Class",
+                "Meeting",
+                "General"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Organization Mode"
+        },
+        "organizationInstruction": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "maxLength": 20000,
+          "title": "Organization Instruction"
         }
       },
       "title": "process_noteArguments",

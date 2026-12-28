@@ -83,7 +83,11 @@ public sealed record NoteProcessingTargetDto(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     Guid? RouteConfigRevision = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    string? RouteConsentVersion = null);
+    string? RouteConsentVersion = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? OrganizationMode = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? OrganizationInstruction = null);
 
 public sealed record NoteProcessingAuthorizationDto(
     string Purpose,

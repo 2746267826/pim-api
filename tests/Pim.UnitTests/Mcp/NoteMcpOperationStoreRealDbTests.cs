@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Text.Json;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Data;
@@ -205,10 +206,19 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Null(prior.ResponseJson);
         Assert.Null(prior.ErrorMessage);
         Assert.False(string.IsNullOrWhiteSpace(prior.Fingerprint));
-        Assert.Equal(Guid.Empty, purge.NoteId);
-        Assert.Null(purge.ResponseJson);
+        Assert.Equal(noteId, purge.NoteId);
+        Assert.NotNull(purge.ResponseJson);
         Assert.Null(purge.ErrorMessage);
         Assert.Equal("completed", purge.State);
+        Assert.Equal("applied", purge.ReceiptStatus);
+        Assert.Equal("permanent deletion completed", purge.Message);
+        Assert.Null(purge.ResponsePurgedAt);
+        using (var receiptDocument = JsonDocument.Parse(purge.ResponseJson!))
+        {
+            Assert.True(receiptDocument.RootElement.TryGetProperty("receipt", out _));
+            Assert.False(receiptDocument.RootElement.TryGetProperty("result", out _));
+            Assert.DoesNotContain(privateBody, purge.ResponseJson);
+        }
         Assert.Equal(2, await database.Db.NoteMcpOperations
             .CountAsync(row => row.OwnerId == owner));
 
@@ -224,6 +234,22 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Equal(0, replayCalls);
         await Assert.ThrowsAsync<DomainException>(() =>
             store.GetAsync(owner, noteId, priorRequestId, CancellationToken.None));
+
+        var purgeReplay = await store.RunAsync<string>(owner, purgeRequestId, noteId,
+            "permanently_delete_note", new { noteId, confirmed = true }, _ =>
+            {
+                throw new InvalidOperationException("permanent delete must not run twice");
+            }, CancellationToken.None, purgeNoteResponses: true);
+        Assert.True(purgeReplay.Receipt.Replayed);
+        Assert.Equal("applied", purgeReplay.Receipt.Status);
+        Assert.Null(purgeReplay.Result);
+
+        var purgeStatus = await store.GetAsync(owner, noteId, purgeRequestId,
+            CancellationToken.None);
+        Assert.Equal("succeeded", purgeStatus.State);
+        Assert.Equal(noteId, purgeStatus.NoteId);
+        Assert.Equal("applied", purgeStatus.Receipt.Status);
+        Assert.Equal("permanent deletion completed", purgeStatus.Receipt.Message);
     }
 
     [SkippableFact]
@@ -1439,9 +1465,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
@@ -1488,9 +1514,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
@@ -1543,9 +1569,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)
@@ -1594,9 +1620,9 @@ public sealed class NoteMcpOperationStoreRealDbTests
 
         public Task<NoteMcpOperationCompletionResult> CompleteAndPurgeNoteAsync(
             Guid owner, Guid requestId, Guid noteId, string receiptStatus,
-            DateTimeOffset completedAt, CancellationToken ct)
+            Guid? revision, string message, DateTimeOffset completedAt, CancellationToken ct)
             => inner.CompleteAndPurgeNoteAsync(owner, requestId, noteId, receiptStatus,
-                completedAt, ct);
+                revision, message, completedAt, ct);
 
         public Task<NoteMcpOperationPurgeResult> PurgeNoteResponsesAsync(Guid owner,
             Guid noteId, Guid? exceptRequestId, DateTimeOffset now, CancellationToken ct)

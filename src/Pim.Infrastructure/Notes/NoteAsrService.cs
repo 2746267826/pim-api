@@ -153,6 +153,106 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         return new(taskId, owner, version.Upload.VersionId, cloudConsent, "auto",
             routeConsent);
     }
+
+    /// <summary>
+    /// Builds a fixed ASR request for the high-level native-note processor. Explicit MCP targets
+    /// are resolved through the same profile, credential, preset, route revision and Batch
+    /// guards as the regular ASR endpoint. The returned request is the durable snapshot used by
+    /// both authorization and execution.
+    /// </summary>
+    internal async Task<StartNoteAsrRequest> BuildRequestForProcessingAsync(Guid owner,
+        NoteMaterialVersionDto version, NoteProcessingTargetOverrides overrides, bool confirmed,
+        CancellationToken ct)
+    {
+        if (!overrides.HasAsrOverride)
+            return await BuildDefaultRequestForProcessingAsync(owner, version, confirmed, ct);
+
+        var taskId = NoteProcessingIdentity.Task(owner, version.Upload.VersionId,
+            NoteProcessingTaskKind.Asr);
+        var config = await db.NoteAsrRouteConfigs.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.OwnerId == owner, ct);
+        var requestedRoute = overrides.AsrRoute?.Trim();
+        var route = requestedRoute ?? config?.DefaultRoute.Trim();
+        if (route is null) route = NoteAsrRoute.CloudAsr;
+        if (!NoteAsrRoute.Known(route))
+            throw new DomainException(40001, "执行位置无效");
+
+        var executionMode = overrides.AsrExecutionMode?.Trim() ?? NoteAsrExecutionMode.Realtime;
+        if (!NoteAsrExecutionMode.Known(executionMode))
+            throw new DomainException(40001, "执行方式无效");
+        var batchScopeConfirmed = overrides.AsrBatchScopeConfirmed == true;
+        if (executionMode == NoteAsrExecutionMode.Batch &&
+            (route != NoteAsrRoute.CloudMultimodal || !batchScopeConfirmed))
+            throw new DomainException(40001,
+                "Batch 仅支持已显式确认整批分片范围与付费方式的 MiMo 多模态云端任务");
+
+        if (config is null)
+        {
+            if (requestedRoute is not null || overrides.AsrRouteConfigRevision is not null ||
+                overrides.AsrRouteConsentVersion is not null || executionMode != NoteAsrExecutionMode.Realtime)
+                throw new DomainException(40901, "路由配置不存在，请刷新后重新确认");
+
+            var selectedModelId = ParseCloudModelId(overrides.AsrModelId);
+            var (legacyConsent, _) = await DefaultCloudConsentAsync(owner, selectedModelId,
+                confirmed, ct);
+            ValidateCloudModelRevision(overrides.AsrModelRevision, legacyConsent.ModelRevision);
+            return new(taskId, owner, version.Upload.VersionId, legacyConsent);
+        }
+
+        if (overrides.AsrRouteConfigRevision is { } expectedConfigRevision &&
+            expectedConfigRevision != config.Revision)
+            throw new DomainException(40901, "路由配置已变化，请刷新后重新确认");
+        if (overrides.AsrRouteConsentVersion is { } expectedConsentVersion &&
+            !string.Equals(expectedConsentVersion, config.ConsentVersion, StringComparison.Ordinal))
+            throw new DomainException(40901, "路由同意版本已变化，请刷新后重新确认");
+
+        var routeConsent = new NoteAsrRouteConsent(route, config.Revision,
+            config.ConsentVersion, confirmed, executionMode, batchScopeConfirmed);
+        if (route == NoteAsrRoute.Local)
+        {
+            if (executionMode != NoteAsrExecutionMode.Realtime)
+                throw new DomainException(40001, "本机执行位置只支持实时执行方式");
+            if (string.IsNullOrWhiteSpace(config.LocalModelId))
+                throw new DomainException(40901, "本机执行位置尚未配置模型");
+            if (overrides.AsrModelId is { } localModelId &&
+                !string.Equals(localModelId, config.LocalModelId, StringComparison.Ordinal))
+                throw new DomainException(40901, "本机模型已变化，请刷新后重新确认");
+            if (overrides.AsrModelRevision is { } localModelRevision &&
+                !string.Equals(localModelRevision, config.LocalModelRevision, StringComparison.Ordinal))
+                throw new DomainException(40901, "本机模型 revision 已变化，请刷新后重新确认");
+            return new(taskId, owner, version.Upload.VersionId, null, "auto", routeConsent);
+        }
+
+        var selectedCloudModelId = ParseCloudModelId(overrides.AsrModelId) ?? config.CloudModelId;
+        var (cloudConsent, descriptor) = await DefaultCloudConsentAsync(owner,
+            selectedCloudModelId, confirmed, ct);
+        ValidateCloudModelRevision(overrides.AsrModelRevision, cloudConsent.ModelRevision);
+        var effectiveRoute = NoteAsrRouteResolution.EffectiveCloudRoute(route,
+            selectedCloudModelId, descriptor.Id);
+        if (effectiveRoute == NoteAsrRoute.CloudMultimodal &&
+            descriptor.Id != MimoMultimodalPreset.PresetId)
+            throw new DomainException(40901, "多模态执行位置尚未配置 MiMo 多模态预设");
+        if (effectiveRoute == NoteAsrRoute.CloudAsr &&
+            descriptor.Id == MimoMultimodalPreset.PresetId)
+            throw new DomainException(40901, "专用云端 ASR 路由不能使用多模态预设");
+        routeConsent = routeConsent with { Route = effectiveRoute };
+        return new(taskId, owner, version.Upload.VersionId, cloudConsent, "auto", routeConsent);
+    }
+
+    private static Guid? ParseCloudModelId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (!Guid.TryParse(value, out var id) || id == Guid.Empty)
+            throw new DomainException(40001, "ASR 模型标识无效");
+        return id;
+    }
+
+    private static void ValidateCloudModelRevision(string? requested, Guid actual)
+    {
+        if (requested is null) return;
+        if (!Guid.TryParse(requested, out var expected) || expected != actual)
+            throw new DomainException(40901, "ASR 模型 revision 已变化，请刷新后重新确认");
+    }
     public async Task<IReadOnlyList<NoteAsrTaskDto>> ListAsync(CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
