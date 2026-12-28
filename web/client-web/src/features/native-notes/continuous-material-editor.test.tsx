@@ -437,6 +437,24 @@ describe('continuous native-note material editor', () => {
     })
   })
 
+  it('requires deletion confirmation and restores a deleted photo with one undo', async () => {
+    Object.defineProperties(URL, {
+      createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },
+      revokeObjectURL: { configurable: true, value: vi.fn() },
+    })
+    render(<Harness />)
+
+    const body = await screen.findByLabelText('笔记正文')
+    fireEvent.contextMenu(body.querySelector('[data-pim-material-id="' + photoId + '"]')!)
+    await userEvent.click(screen.getByRole('menuitem', { name: '删除' }))
+    expect(screen.getByRole('alertdialog', { name: '确认删除正文照片' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '删除照片' }))
+    await waitFor(() => expect(body.querySelectorAll('[data-pim-material-kind="photo"]')).toHaveLength(0))
+
+    await userEvent.click(screen.getByRole('button', { name: '撤销' }))
+    await waitFor(() => expect(body.querySelectorAll('[data-pim-material-kind="photo"]')).toHaveLength(1))
+  })
+
   it('restores a photo original without changing the body block identity', async () => {
     Object.defineProperties(URL, {
       createObjectURL: { configurable: true, value: vi.fn(() => 'blob:continuous-material') },

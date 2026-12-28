@@ -1070,26 +1070,26 @@ export const ContinuousMaterialEditor = forwardRef<
   historyActionRef.current = {
     undo: () => {
       if (!bodyEditable || !editor) return false
+      if (editor.can().undo()) {
+        editor.chain().focus().undo().run()
+        return true
+      }
       if (sharedHistoryEnabled) {
         if (sharedHistoryBusy || !sharedHistoryCanUndo) return true
         onSharedHistoryUndo?.()
-        return true
-      }
-      if (editor.can().undo()) {
-        editor.chain().focus().undo().run()
         return true
       }
       return false
     },
     redo: () => {
       if (!bodyEditable || !editor) return false
+      if (editor.can().redo()) {
+        editor.chain().focus().redo().run()
+        return true
+      }
       if (sharedHistoryEnabled) {
         if (sharedHistoryBusy || !sharedHistoryCanRedo) return true
         onSharedHistoryRedo?.()
-        return true
-      }
-      if (editor.can().redo()) {
-        editor.chain().focus().redo().run()
         return true
       }
       return false
@@ -1381,18 +1381,18 @@ export const ContinuousMaterialEditor = forwardRef<
         <Quote className="size-4" aria-hidden />
       </Button>
       <Button size="sm" variant="ghost" aria-label="撤销" disabled={!bodyEditable ||
-        (sharedHistoryEnabled ? sharedHistoryBusy || !sharedHistoryCanUndo : !editor?.can().undo())}
+        (!editor?.can().undo() && (!sharedHistoryEnabled || sharedHistoryBusy || !sharedHistoryCanUndo))}
         onClick={() => historyActionRef.current.undo()}>
+        <Undo2 className="size-4" aria-hidden />
+      </Button>
       <Button size="sm" variant="ghost" aria-label="代码块" disabled={!bodyEditable} onClick={() => editor?.chain().focus().toggleCodeBlock().run()}>
         <Code2 className="size-4" aria-hidden />
       </Button>
       <Button size="sm" variant="ghost" aria-label="插入表格" disabled={!bodyEditable} onClick={() => editor?.chain().focus().insertTable({ rows: 2, cols: 2, withHeaderRow: true }).run()}>
         <Table2 className="size-4" aria-hidden />
       </Button>
-        <Undo2 className="size-4" aria-hidden />
-      </Button>
       <Button size="sm" variant="ghost" aria-label="重做" disabled={!bodyEditable ||
-        (sharedHistoryEnabled ? sharedHistoryBusy || !sharedHistoryCanRedo : !editor?.can().redo())}
+        (!editor?.can().redo() && (!sharedHistoryEnabled || sharedHistoryBusy || !sharedHistoryCanRedo))}
         onClick={() => historyActionRef.current.redo()}>
         <Redo2 className="size-4" aria-hidden />
       </Button>
