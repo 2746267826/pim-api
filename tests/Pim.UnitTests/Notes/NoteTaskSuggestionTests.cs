@@ -110,9 +110,15 @@ public sealed class NoteTaskSuggestionTests
         Assert.Equal(first.Id, replay.Id);
         Assert.Equal(NoteTaskSuggestionExtractionStatusDto.Queued, replay.Status);
         Assert.Equal(NoteTaskSuggestionSourceKindDto.DerivedRecommendations, replay.SourceKind);
-        Assert.Null(replay.ModelProfileId);
-        Assert.Null(replay.ModelRevision);
-        Assert.Null(replay.ModelEndpoint);
+        Assert.Equal("derived-recommendations-v1", replay.PromptVersion);
+        Assert.Equal(first.Id, (await harness.Service.GetDerivedRecommendationImportAsync(first.Id, default)).Id);
+        var hiddenFromOtherAccount = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.NewService(harness.Db, owner: Guid.NewGuid())
+                .GetDerivedRecommendationImportAsync(first.Id, default));
+        Assert.Equal(40401, hiddenFromOtherAccount.ErrorCode);
+        var hiddenFromTextExtractionEndpoint = await Assert.ThrowsAsync<DomainException>(() =>
+            harness.Service.GetExtractionAsync(first.Id, default));
+        Assert.Equal(40401, hiddenFromTextExtractionEndpoint.ErrorCode);
         Assert.Equal(1, harness.Source.ReadCount);
         Assert.Equal(0, harness.Wire.Calls);
 
@@ -3017,13 +3023,14 @@ public sealed class NoteTaskSuggestionTests
             TimeProvider.System);
 
         public NoteTaskSuggestionService NewService(
-            PimDbContext db, bool dispatchAvailable = true)
+            PimDbContext db, bool dispatchAvailable = true, Guid? owner = null)
         {
+            var serviceOwner = owner ?? Owner;
             return new(
                 db,
-                _currentUser,
+                owner is null ? _currentUser : new FakeUser(serviceOwner),
                 Source,
-                CreateCalendarService(db),
+                NewCalendarService(db, serviceOwner),
                 TimeProvider.System,
                 NullLogger<NoteTaskSuggestionService>.Instance,
                 Materials,

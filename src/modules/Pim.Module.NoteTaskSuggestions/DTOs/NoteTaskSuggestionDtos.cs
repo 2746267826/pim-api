@@ -65,9 +65,9 @@ public sealed record NoteTaskSuggestionExtractionDto(
     string SourceInputSha256,
     string SourceManifestSha256,
     Guid? SourceGenerationTaskId,
-    Guid? ModelProfileId,
-    Guid? ModelRevision,
-    string? ModelEndpoint,
+    Guid ModelProfileId,
+    Guid ModelRevision,
+    string ModelEndpoint,
     string PromptVersion,
     NoteTaskSuggestionExtractionStatusDto Status,
     Guid Revision,
@@ -81,6 +81,29 @@ public sealed record NoteTaskSuggestionExtractionDto(
     DateTimeOffset? StartedAt,
     DateTimeOffset? FinishedAt,
     NoteTaskSuggestionSourceKindDto SourceKind = NoteTaskSuggestionSourceKindDto.TextModel);
+
+public sealed record NoteTaskSuggestionDerivedImportDto(
+    Guid Id,
+    Guid RequestId,
+    Guid NoteId,
+    Guid ArtifactId,
+    Guid VersionId,
+    string SourceContentSha256,
+    string SourceInputSha256,
+    string SourceManifestSha256,
+    Guid? SourceGenerationTaskId,
+    string PromptVersion,
+    NoteTaskSuggestionExtractionStatusDto Status,
+    Guid Revision,
+    int AttemptCount,
+    int SuggestionCount,
+    string? ErrorCode,
+    string? ErrorMessage,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? FinishedAt,
+    NoteTaskSuggestionSourceKindDto SourceKind);
 
 public sealed record ImportNoteDerivedRecommendationsRequest(
     Guid RequestId,

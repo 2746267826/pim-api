@@ -47,16 +47,27 @@ public sealed class NoteTaskSuggestionsModule : IModule
         {
             var result = await service.ImportDerivedRecommendationsAsync(request, ct);
             return Results.Accepted(
-                NoteTaskSuggestionEndpointPaths.Extraction(result.Id),
-                ApiResponse<NoteTaskSuggestionExtractionDto>.Ok(result));
+                NoteTaskSuggestionEndpointPaths.DerivedImport(result.Id),
+                ApiResponse<NoteTaskSuggestionDerivedImportDto>.Ok(result));
         })
-        .Produces<ApiResponse<NoteTaskSuggestionExtractionDto>>(202)
+        .Produces<ApiResponse<NoteTaskSuggestionDerivedImportDto>>(202)
         .Produces(401)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(403)
         .Produces<ApiResponse<string>>(404)
         .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(503)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/derived-recommendations/imports/{id:guid}", async (
+            Guid id,
+            [FromServices] NoteTaskSuggestionService service,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteTaskSuggestionDerivedImportDto>.Ok(
+                await service.GetDerivedRecommendationImportAsync(id, ct))))
+        .Produces<ApiResponse<NoteTaskSuggestionDerivedImportDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(404)
         .Produces<ApiResponse<string>>(500);
 
         group.MapPost("/extractions", async (
@@ -234,6 +245,7 @@ public static class NoteTaskSuggestionEndpointPaths
 
     public static string Extraction(Guid id) => $"{Root}/extractions/{id:D}";
     public const string ImportDerivedRecommendations = $"{Root}/derived-recommendations/import";
+    public static string DerivedImport(Guid id) => $"{Root}/derived-recommendations/imports/{id:D}";
     public static string Suggestion(Guid id) => $"{Root}/{id:D}";
     public static string LinkCandidates(Guid id) => $"{Suggestion(id)}/link-candidates";
     public static string Confirm(Guid id) => $"{Suggestion(id)}/confirm";

@@ -3,6 +3,7 @@ import type { components } from '@/api/generated/native-notes'
 
 export type NoteTaskSuggestion = components['schemas']['NoteTaskSuggestionDto']
 export type NoteTaskSuggestionExtraction = components['schemas']['NoteTaskSuggestionExtractionDto']
+export type NoteTaskSuggestionDerivedImport = components['schemas']['NoteTaskSuggestionDerivedImportDto']
 export type NoteTaskSuggestionList = components['schemas']['NoteTaskSuggestionListDto']
 export type NoteTaskSuggestionStatus = components['schemas']['NoteTaskSuggestionStatusDto']
 export type NoteTaskSuggestionObjectState = components['schemas']['NoteTaskSuggestionObjectStateDto']
@@ -34,7 +35,10 @@ const root = '/api/v1/native-notes/task-suggestions'
 
 export const noteTaskSuggestionsApi = {
   importDerivedRecommendations: (body: ImportNoteDerivedRecommendations) =>
-    apiPost<NoteTaskSuggestionExtraction>(root + '/derived-recommendations/import', body),
+    apiPost<NoteTaskSuggestionDerivedImport>(root + '/derived-recommendations/import', body),
+  derivedRecommendationImport: (id: string, signal?: AbortSignal) =>
+    apiGet<NoteTaskSuggestionDerivedImport>(
+      `${root}/derived-recommendations/imports/${encodeURIComponent(id)}`, { signal }),
   linkCandidates: (id: string, query: string, signal?: AbortSignal) =>
     apiGet<NoteTaskSuggestionLinkCandidateList>(
       root + '/' + encodeURIComponent(id) + '/link-candidates?query=' + encodeURIComponent(query),

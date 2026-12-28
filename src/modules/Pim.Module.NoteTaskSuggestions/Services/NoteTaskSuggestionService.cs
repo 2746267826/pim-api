@@ -129,10 +129,10 @@ internal sealed class NoteTaskSuggestionService(
             }
         }
 
-        return Map(extraction);
+        return MapTextExtraction(extraction);
     }
 
-    public async Task<NoteTaskSuggestionExtractionDto> ImportDerivedRecommendationsAsync(
+    public async Task<NoteTaskSuggestionDerivedImportDto> ImportDerivedRecommendationsAsync(
         ImportNoteDerivedRecommendationsRequest request, CancellationToken ct)
     {
         var owner = Owner;
@@ -141,7 +141,7 @@ internal sealed class NoteTaskSuggestionService(
         var existing = await FindExtractionByRequestAsync(owner, request.RequestId, ct);
         await materials.EnsureNoteActiveAsync(owner, request.NoteId, ct);
         if (existing is not null)
-            return ReplayExtraction(existing, fingerprint);
+            return ReplayDerivedImport(existing, fingerprint);
         if (jobs is null)
             throw new DomainException(50301,
                 "任务建议后台处理未配置；本次未创建导入记录，请稍后重试");
@@ -214,7 +214,7 @@ internal sealed class NoteTaskSuggestionService(
             }
         }
 
-        return Map(extraction);
+        return MapDerivedImport(extraction);
     }
 
     public async Task<NoteTaskSuggestionExtractionDto> GetExtractionAsync(Guid id, CancellationToken ct)
@@ -223,9 +223,24 @@ internal sealed class NoteTaskSuggestionService(
         var entity = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == id && x.UserId == owner, ct)
             ?? throw new DomainException(40401, "任务建议提取记录不存在");
+        if (entity.SourceKind != NoteTaskSuggestionSourceKinds.TextModel)
+            throw new DomainException(40401, "任务建议提取记录不存在");
         if (!await IsVisibleAsync(owner, entity.NoteId, ct))
             throw new DomainException(40401, "任务建议提取记录不存在");
-        return Map(entity);
+        return MapTextExtraction(entity);
+    }
+
+    public async Task<NoteTaskSuggestionDerivedImportDto> GetDerivedRecommendationImportAsync(
+        Guid id, CancellationToken ct)
+    {
+        var owner = Owner;
+        var entity = await db.Set<NoteTaskSuggestionExtractionEntity>().AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == id && x.UserId == owner &&
+                x.SourceKind == NoteTaskSuggestionSourceKinds.DerivedRecommendations, ct)
+            ?? throw new DomainException(40401, "结构化推荐导入记录不存在");
+        if (!await IsVisibleAsync(owner, entity.NoteId, ct))
+            throw new DomainException(40401, "结构化推荐导入记录不存在");
+        return MapDerivedImport(entity);
     }
 
     public async Task<NoteTaskSuggestionListDto> ListAsync(
@@ -1054,7 +1069,8 @@ internal sealed class NoteTaskSuggestionService(
             entity.ActionReference);
     }
 
-    internal static NoteTaskSuggestionExtractionDto Map(NoteTaskSuggestionExtractionEntity entity) =>
+    internal static NoteTaskSuggestionExtractionDto MapTextExtraction(
+        NoteTaskSuggestionExtractionEntity entity) =>
         new(
             entity.Id,
             entity.RequestId,
@@ -1065,15 +1081,43 @@ internal sealed class NoteTaskSuggestionService(
             entity.SourceInputSha256,
             entity.SourceManifestSha256,
             entity.SourceGenerationTaskId,
-            entity.ModelProfileId,
-            entity.ModelRevision,
-            entity.ModelEndpoint,
+            entity.ModelProfileId ?? throw new InvalidOperationException(
+                "Text extraction is missing its model profile id"),
+            entity.ModelRevision ?? throw new InvalidOperationException(
+                "Text extraction is missing its model revision"),
+            entity.ModelEndpoint ?? throw new InvalidOperationException(
+                "Text extraction is missing its model endpoint"),
             entity.PromptVersion,
             Enum.Parse<NoteTaskSuggestionExtractionStatusDto>(entity.Status),
             entity.Revision,
             entity.AttemptCount,
             entity.SuggestionCount,
             entity.AiCallLogId,
+            entity.ErrorCode,
+            entity.ErrorMessage,
+            entity.CreatedAt,
+            entity.UpdatedAt,
+            entity.StartedAt,
+            entity.FinishedAt,
+            Enum.Parse<NoteTaskSuggestionSourceKindDto>(entity.SourceKind));
+
+    internal static NoteTaskSuggestionDerivedImportDto MapDerivedImport(
+        NoteTaskSuggestionExtractionEntity entity) =>
+        new(
+            entity.Id,
+            entity.RequestId,
+            entity.NoteId,
+            entity.ArtifactId,
+            entity.ArtifactVersionId,
+            entity.SourceContentSha256,
+            entity.SourceInputSha256,
+            entity.SourceManifestSha256,
+            entity.SourceGenerationTaskId,
+            entity.PromptVersion,
+            Enum.Parse<NoteTaskSuggestionExtractionStatusDto>(entity.Status),
+            entity.Revision,
+            entity.AttemptCount,
+            entity.SuggestionCount,
             entity.ErrorCode,
             entity.ErrorMessage,
             entity.CreatedAt,
@@ -1116,7 +1160,11 @@ internal sealed class NoteTaskSuggestionService(
 
     private static NoteTaskSuggestionExtractionDto ReplayExtraction(
         NoteTaskSuggestionExtractionEntity entity, string fingerprint) =>
-        Map(ReplayEntity(entity, fingerprint));
+        MapTextExtraction(ReplayEntity(entity, fingerprint));
+
+    private static NoteTaskSuggestionDerivedImportDto ReplayDerivedImport(
+        NoteTaskSuggestionExtractionEntity entity, string fingerprint) =>
+        MapDerivedImport(ReplayEntity(entity, fingerprint));
 
     private static NoteTaskSuggestionExtractionEntity ReplayEntity(
         NoteTaskSuggestionExtractionEntity entity, string fingerprint)

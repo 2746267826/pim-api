@@ -29,7 +29,7 @@ import { ApiError } from '@/api/client'
 import {
   noteTaskSuggestionsApi,
   type NoteTaskSuggestion,
-  type NoteTaskSuggestionExtraction,
+  type NoteTaskSuggestionDerivedImport,
   type ImportNoteDerivedRecommendations,
   type UpdateNoteTaskSuggestion,
 } from './api'
@@ -162,7 +162,7 @@ export function NoteTaskSuggestionsPanel({
   })
   const extraction = useQuery({
     queryKey: ['note-task-suggestion-extraction', userId, serverBinding, extractionId],
-    queryFn: ({ signal }) => noteTaskSuggestionsApi.extraction(extractionId, signal),
+    queryFn: ({ signal }) => noteTaskSuggestionsApi.derivedRecommendationImport(extractionId, signal),
     enabled: Boolean(extractionId),
     refetchInterval: (query) =>
       query.state.data?.status === 'Queued' || query.state.data?.status === 'Running' ? 3_000 : false,
@@ -398,7 +398,7 @@ export function NoteTaskSuggestionsPanel({
 }
 
 function ExtractionState({ extraction, showTechnicalDetails }: {
-  extraction: NoteTaskSuggestionExtraction
+  extraction: NoteTaskSuggestionDerivedImport
   showTechnicalDetails: boolean
 }) {
   return <div className="flex flex-wrap items-center justify-between gap-2 rounded-ctl border border-border bg-surface px-3 py-2.5 text-xs text-text-2">

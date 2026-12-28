@@ -14,7 +14,7 @@ import {
 } from './intent-storage'
 import type {
   NoteTaskSuggestion,
-  NoteTaskSuggestionExtraction,
+  NoteTaskSuggestionDerivedImport,
 } from './api'
 import type { NoteDerivedVersion } from '../api'
 
@@ -26,7 +26,7 @@ const api = vi.hoisted(() => ({
   get: vi.fn(),
   startExtraction: vi.fn(),
   importDerivedRecommendations: vi.fn(),
-  extraction: vi.fn(),
+  derivedRecommendationImport: vi.fn(),
   update: vi.fn(),
   confirm: vi.fn(),
   dismiss: vi.fn(),
@@ -127,8 +127,7 @@ const suggestion: NoteTaskSuggestion = {
   updatedAt: '2026-11-01T10:01:00Z',
   versionId,
 }
-const extraction: NoteTaskSuggestionExtraction = {
-  aiCallLogId: null,
+const extraction: NoteTaskSuggestionDerivedImport = {
   artifactId,
   attemptCount: 1,
   createdAt: '2026-11-01T10:02:00Z',
@@ -136,11 +135,8 @@ const extraction: NoteTaskSuggestionExtraction = {
   errorMessage: null,
   finishedAt: null,
   id: extractionId,
-  modelEndpoint: null,
-  modelProfileId: null,
-  modelRevision: null,
   noteId,
-  promptVersion: 'task-suggestions-v1',
+  promptVersion: 'derived-recommendations-v1',
   requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
   revision: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
   sourceContentSha256: contentSha256,
@@ -152,7 +148,6 @@ const extraction: NoteTaskSuggestionExtraction = {
   status: 'Queued',
   suggestionCount: 0,
   updatedAt: '2026-11-01T10:02:00Z',
-  versionId,
 }
 
 let client: QueryClient
@@ -187,7 +182,7 @@ beforeEach(() => {
   api.list.mockResolvedValue({ total: 0, items: [] })
   api.startExtraction.mockResolvedValue(extraction)
   api.importDerivedRecommendations.mockResolvedValue(extraction)
-  api.extraction.mockResolvedValue(extraction)
+  api.derivedRecommendationImport.mockResolvedValue(extraction)
   api.restore.mockResolvedValue(suggestion)
   api.linkExisting.mockResolvedValue(suggestion)
   api.recreate.mockResolvedValue(suggestion)
@@ -260,9 +255,9 @@ describe('NoteTaskSuggestionsPanel', () => {
 
   it('hides raw import status and diagnostics from ordinary users', async () => {
     saveExtractionId(userId, serverBinding, versionId, extractionId)
-    api.extraction.mockResolvedValue({
+    api.derivedRecommendationImport.mockResolvedValue({
       ...extraction,
-      status: 'VendorPhase' as unknown as NoteTaskSuggestionExtraction['status'],
+      status: 'VendorPhase' as unknown as NoteTaskSuggestionDerivedImport['status'],
       errorCode: 'provider-error-code',
       errorMessage: 'provider extraction diagnostic',
     })
@@ -276,9 +271,9 @@ describe('NoteTaskSuggestionsPanel', () => {
 
   it('keeps raw import status and diagnostics for admins', async () => {
     saveExtractionId(userId, serverBinding, versionId, extractionId)
-    api.extraction.mockResolvedValue({
+    api.derivedRecommendationImport.mockResolvedValue({
       ...extraction,
-      status: 'VendorPhase' as unknown as NoteTaskSuggestionExtraction['status'],
+      status: 'VendorPhase' as unknown as NoteTaskSuggestionDerivedImport['status'],
       errorCode: 'provider-error-code',
       errorMessage: 'provider extraction diagnostic',
     })
@@ -290,7 +285,7 @@ describe('NoteTaskSuggestionsPanel', () => {
 
   it('hides raw import read errors from ordinary users', async () => {
     saveExtractionId(userId, serverBinding, versionId, extractionId)
-    api.extraction.mockRejectedValue(new Error('provider extraction read diagnostic'))
+    api.derivedRecommendationImport.mockRejectedValue(new Error('provider extraction read diagnostic'))
     page(false)
 
     expect(await screen.findByText('导入状态读取失败')).toBeTruthy()
@@ -312,6 +307,8 @@ describe('NoteTaskSuggestionsPanel', () => {
     }))
     expect(api.startExtraction).not.toHaveBeenCalled()
     expect(api.importDerivedRecommendations.mock.calls[0]?.[0].requestId).toMatch(/^[0-9a-f-]{36}$/)
+    await waitFor(() => expect(api.derivedRecommendationImport).toHaveBeenCalledWith(
+      extractionId, expect.anything()))
   })
 
   it('reuses the persisted structured-import UUID after a lost response', async () => {

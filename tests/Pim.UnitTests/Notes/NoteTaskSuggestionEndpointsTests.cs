@@ -94,7 +94,11 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         Assert.True(paths.TryGetProperty(
             NoteTaskSuggestionEndpointPaths.ImportDerivedRecommendations, out var recommendationImport));
         Assert.True(recommendationImport.TryGetProperty("post", out var importOperation));
-        Assert.True(importOperation.GetProperty("responses").TryGetProperty("202", out _));
+        Assert.True(importOperation.GetProperty("responses").TryGetProperty("202", out var importAccepted));
+        Assert.True(paths.TryGetProperty(
+            NoteTaskSuggestionEndpointPaths.Root + "/derived-recommendations/imports/{id}",
+            out var importById));
+        Assert.True(importById.TryGetProperty("get", out _));
         Assert.True(paths.TryGetProperty(
             NoteTaskSuggestionEndpointPaths.Root + "/{id}/link-candidates", out _));
 
@@ -102,6 +106,7 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         Assert.True(schemas.TryGetProperty(nameof(StartNoteTaskSuggestionExtractionRequest), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionExtractionDto), out _));
+        Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDerivedImportDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionKindDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionObjectStateDto), out _));
         Assert.True(schemas.TryGetProperty(nameof(NoteTaskSuggestionDuplicateCandidateDto), out _));
@@ -120,7 +125,23 @@ public sealed class NoteTaskSuggestionEndpointsTests : IAsyncLifetime
         var extractionProperties = schemas.GetProperty(nameof(NoteTaskSuggestionExtractionDto))
             .GetProperty("properties");
         Assert.True(extractionProperties.TryGetProperty("sourceKind", out _));
-        Assert.True(extractionProperties.GetProperty("modelProfileId").GetProperty("nullable").GetBoolean());
+        var extractionSchema = schemas.GetProperty(nameof(NoteTaskSuggestionExtractionDto));
+        var extractionRequired = extractionSchema.GetProperty("required").EnumerateArray()
+            .Select(value => value.GetString()).ToHashSet(StringComparer.Ordinal);
+        foreach (var field in new[] { "modelProfileId", "modelRevision", "modelEndpoint" })
+        {
+            Assert.Contains(field, extractionRequired);
+            var property = extractionProperties.GetProperty(field);
+            Assert.False(property.TryGetProperty("nullable", out var nullable) && nullable.GetBoolean());
+        }
+        var importResponseReference = importAccepted.GetProperty("content").GetProperty("application/json")
+            .GetProperty("schema").GetProperty("$ref").GetString();
+        Assert.EndsWith(nameof(NoteTaskSuggestionDerivedImportDto) + "ApiResponse", importResponseReference);
+        var importProperties = schemas.GetProperty(nameof(NoteTaskSuggestionDerivedImportDto))
+            .GetProperty("properties");
+        Assert.False(importProperties.TryGetProperty("modelProfileId", out _));
+        Assert.False(importProperties.TryGetProperty("modelRevision", out _));
+        Assert.False(importProperties.TryGetProperty("modelEndpoint", out _));
         var recreateProperties = schemas.GetProperty(nameof(RecreateNoteTaskSuggestionRequest))
             .GetProperty("properties");
         Assert.True(recreateProperties.TryGetProperty("expectedPreviousTargetId", out _));
