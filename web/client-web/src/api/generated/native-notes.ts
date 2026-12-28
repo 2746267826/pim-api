@@ -7657,7 +7657,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["NoteTaskSuggestionExtractionDtoApiResponse"];
+                        "application/json": components["schemas"]["NoteTaskSuggestionDerivedImportDtoApiResponse"];
                     };
                 };
                 /** @description Bad Request */
@@ -7724,6 +7724,69 @@ export interface paths {
                 };
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/native-notes/task-suggestions/derived-recommendations/imports/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NoteTaskSuggestionDerivedImportDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -13636,6 +13699,50 @@ export interface components {
         };
         /** @enum {string} */
         NoteProcessingTaskKind: "Asr" | "Derived";
+        NoteTaskSuggestionDerivedImportDto: {
+            /** Format: uuid */
+            artifactId: string;
+            /** Format: int32 */
+            attemptCount: number;
+            /** Format: date-time */
+            createdAt: string;
+            errorCode?: string | null;
+            errorMessage?: string | null;
+            /** Format: date-time */
+            finishedAt?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            noteId: string;
+            promptVersion: string;
+            /** Format: uuid */
+            requestId: string;
+            /** Format: uuid */
+            revision: string;
+            sourceContentSha256: string;
+            /** Format: uuid */
+            sourceGenerationTaskId?: string | null;
+            sourceInputSha256: string;
+            sourceKind: components["schemas"]["NoteTaskSuggestionSourceKindDto"];
+            sourceManifestSha256: string;
+            /** Format: date-time */
+            startedAt?: string | null;
+            status: components["schemas"]["NoteTaskSuggestionExtractionStatusDto"];
+            /** Format: int32 */
+            suggestionCount: number;
+            /** Format: date-time */
+            updatedAt: string;
+            /** Format: uuid */
+            versionId: string;
+        };
+        NoteTaskSuggestionDerivedImportDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NoteTaskSuggestionDerivedImportDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         NoteTaskSuggestionDto: {
             actionReference?: string | null;
             /** Format: uuid */
@@ -13727,11 +13834,11 @@ export interface components {
             finishedAt?: string | null;
             /** Format: uuid */
             id: string;
-            modelEndpoint?: string | null;
+            modelEndpoint: string;
             /** Format: uuid */
-            modelProfileId?: string | null;
+            modelProfileId: string;
             /** Format: uuid */
-            modelRevision?: string | null;
+            modelRevision: string;
             /** Format: uuid */
             noteId: string;
             promptVersion: string;

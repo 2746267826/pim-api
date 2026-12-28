@@ -9067,6 +9067,136 @@
         ],
         "type": "string"
       },
+      "NoteTaskSuggestionDerivedImportDto": {
+        "additionalProperties": false,
+        "properties": {
+          "artifactId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "attemptCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "errorCode": {
+            "nullable": true,
+            "type": "string"
+          },
+          "errorMessage": {
+            "nullable": true,
+            "type": "string"
+          },
+          "finishedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "promptVersion": {
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sourceContentSha256": {
+            "type": "string"
+          },
+          "sourceGenerationTaskId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "sourceInputSha256": {
+            "type": "string"
+          },
+          "sourceKind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionSourceKindDto"
+          },
+          "sourceManifestSha256": {
+            "type": "string"
+          },
+          "startedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionExtractionStatusDto"
+          },
+          "suggestionCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifactId",
+          "attemptCount",
+          "createdAt",
+          "id",
+          "noteId",
+          "promptVersion",
+          "requestId",
+          "revision",
+          "sourceContentSha256",
+          "sourceInputSha256",
+          "sourceKind",
+          "sourceManifestSha256",
+          "status",
+          "suggestionCount",
+          "updatedAt",
+          "versionId"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionDerivedImportDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionDerivedImportDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NoteTaskSuggestionDto": {
         "additionalProperties": false,
         "properties": {
@@ -9344,17 +9474,14 @@
             "type": "string"
           },
           "modelEndpoint": {
-            "nullable": true,
             "type": "string"
           },
           "modelProfileId": {
             "format": "uuid",
-            "nullable": true,
             "type": "string"
           },
           "modelRevision": {
             "format": "uuid",
-            "nullable": true,
             "type": "string"
           },
           "noteId": {
@@ -9415,6 +9542,9 @@
           "attemptCount",
           "createdAt",
           "id",
+          "modelEndpoint",
+          "modelProfileId",
+          "modelRevision",
           "noteId",
           "promptVersion",
           "requestId",
@@ -17703,7 +17833,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NoteTaskSuggestionExtractionDtoApiResponse"
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDerivedImportDtoApiResponse"
                 }
               }
             },
@@ -17774,6 +17904,67 @@
               }
             },
             "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/native-notes/task-suggestions/derived-recommendations/imports/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDerivedImportDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
           }
         },
         "security": [
