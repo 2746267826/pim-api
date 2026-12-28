@@ -270,6 +270,23 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
     })))
   })
 
+  it('旧的 Text-only 笔记整理默认不会阻塞其他设置保存', async () => {
+    serverSettings = { ...serverSettings, noteOrganizationModelId: textAId }
+    fixture.api.saveSettings.mockImplementation(async (body) => ({
+      ...serverSettings, enabled: body.enabled, revision: rev2,
+    }))
+    open()
+    await screen.findByRole('switch', { name: '启用 SDK 直连' })
+
+    await userEvent.click(screen.getByRole('switch', { name: '启用 SDK 直连' }))
+    await waitFor(() => expect(fixture.api.saveSettings).toHaveBeenCalledOnce())
+    const [body] = fixture.api.saveSettings.mock.calls[0]!
+    expect(body).not.toHaveProperty('noteOrganizationModelId')
+    expect(fixture.notifyError).not.toHaveBeenCalled()
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent)
+      .toContain('当前配置不满足用途能力')
+  })
+
   it('保存冲突时提示错误并刷新到服务端现状，不把陈旧尝试冒充为已保存', async () => {
     const conflictMessage = 'J02 冲突：模型设置已变更，请刷新后重试'
     fixture.api.saveSettings.mockRejectedValue(new Error(conflictMessage))

@@ -181,12 +181,21 @@ function Workspace({ userId }: { userId: string }) {
     if (!settings.data) return
     setBusy(true)
     try {
+      const currentNoteOrganizationModel = models.data?.find((model) => model.id === settings.data!.noteOrganizationModelId)
+      const currentNoteOrganizationIsValid = settings.data.noteOrganizationModelId == null ||
+        currentNoteOrganizationModel?.capabilities.includes('Text') === true &&
+        currentNoteOrganizationModel?.capabilities.includes('AudioUnderstanding') === true
+      const noteOrganizationPatch = Object.prototype.hasOwnProperty.call(patch, 'noteOrganizationModelId')
+        ? { noteOrganizationModelId: patch.noteOrganizationModelId }
+        : currentNoteOrganizationIsValid
+          ? { noteOrganizationModelId: settings.data.noteOrganizationModelId ?? null }
+          : {}
       const saved = await aiApi.saveSettings({ enabled: settings.data.enabled, textModelId: settings.data.textModelId,
         visionModelId: settings.data.visionModelId, transcriptionModelId: settings.data.transcriptionModelId,
-        noteOrganizationModelId: settings.data.noteOrganizationModelId ?? null,
         noteTodoModelId: settings.data.noteTodoModelId ?? null,
         calendarPlanningModelId: settings.data.calendarPlanningModelId ?? null,
         callContentRetentionDays: settings.data.callContentRetentionDays ?? 30,
+        ...noteOrganizationPatch,
         expectedRevision: settings.data.revision, ...patch })
       qc.setQueryData([...prefix, 'settings'], saved); notifySuccess('模型设置已保存')
     } catch (error) { notifyError(errorText(error)); void refresh() }
