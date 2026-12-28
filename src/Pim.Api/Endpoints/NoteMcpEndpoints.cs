@@ -58,10 +58,13 @@ public static partial class NoteMcpEndpoints
             int? limit, int? conflictOffset, int? conflictLimit,
             int? materialFileOffset, int? materialFileLimit,
             NativeNoteMcpService service, CancellationToken ct) =>
-            Results.Ok(ApiResponse<NativeNoteMcpVersionsDto>.Ok(
-                await service.GetVersionsAsync(noteId, offset ?? 0, limit ?? 50,
-                    conflictOffset ?? 0, conflictLimit ?? 100,
-                    materialFileOffset ?? 0, materialFileLimit ?? 50, ct))))
+        {
+            var versions = await service.GetVersionsAsync(noteId, offset ?? 0, limit ?? 50,
+                conflictOffset ?? 0, conflictLimit ?? 100,
+                materialFileOffset ?? 0, materialFileLimit ?? 50, ct);
+            return Results.Ok(ApiResponse<NativeNoteMcpVersionsDto>.Ok(
+                NativeNoteMcpService.FitVersionsResponse(versions)));
+        })
             .Produces<ApiResponse<NativeNoteMcpVersionsDto>>().Produces(400).Produces(401)
             .Produces<ApiResponse<string>>(404).ExcludeFromDescription();
 

@@ -59,7 +59,8 @@ public sealed class NoteMcpOperationStore
     public async Task<NativeNoteMcpOperationResultDto<T>> RunAsync<T>(Guid owner, Guid requestId,
         Guid noteId, string operation, object fingerprintInput,
         Func<CancellationToken, Task<NativeNoteMcpOperationResultDto<T>>> action,
-        CancellationToken ct, bool purgeNoteResponses = false)
+        CancellationToken ct, bool purgeNoteResponses = false,
+        Func<bool, CancellationToken, Task<bool>>? canResumePurge = null)
     {
         if (owner == Guid.Empty) throw new DomainException(40101, "请先登录");
         if (noteId == Guid.Empty) throw new DomainException(40001, "笔记标识无效");
@@ -73,7 +74,8 @@ public sealed class NoteMcpOperationStore
             null, null);
 
         // The INSERT is the cross-instance single-winner claim. A process crash after this
-        // commit leaves a pending tombstone, which all later retries must fail closed on.
+        // commit leaves a pending tombstone. Only the durable permanent-delete path has a
+        // matching idempotent recovery flow below.
         var claimResult = await _ledger.TryInsertAsync(pending, _maxIdentityRowsPerOwner, ct);
         if (claimResult.Claim == NoteMcpOperationClaim.CapacityExceeded)
         {
@@ -93,12 +95,34 @@ public sealed class NoteMcpOperationStore
             var existing = await _ledger.FindAsync(owner, requestId, ct)
                 ?? throw new DomainException(40901,
                     "该 requestId 的幂等记录正在建立，请稍后重试，不会重复执行变更");
+            if (purgeNoteResponses && operation == "permanently_delete_note" &&
+                string.Equals(existing.Operation, operation, StringComparison.Ordinal) &&
+                string.Equals(existing.Fingerprint, fingerprint, StringComparison.Ordinal) &&
+                (existing.State is NoteMcpOperationStates.Pending or NoteMcpOperationStates.Unknown) &&
+                canResumePurge is not null &&
+                await canResumePurge(existing.State == NoteMcpOperationStates.Pending, ct))
+            {
+                // Permanent deletion has its own durable purge intent. The exact same request
+                // may safely resume that intent after a process exit left its MCP receipt pending.
+                return await ExecuteClaimedAsync(existing, owner, requestId, noteId, action, ct,
+                    purgeNoteResponses);
+            }
             return await ReplayOrRejectAsync<T>(existing, owner, requestId, noteId, operation,
                 fingerprint, operationId, ct);
         }
         SetIdentityUsageMetric(owner, claimResult.IdentityCount);
         WarnIdentityThreshold(owner, claimResult.IdentityCount - 1, claimResult.IdentityCount);
 
+        return await ExecuteClaimedAsync(pending, owner, requestId, noteId, action, ct,
+            purgeNoteResponses);
+    }
+
+    private async Task<NativeNoteMcpOperationResultDto<T>> ExecuteClaimedAsync<T>(
+        NoteMcpOperationRow pending, Guid owner, Guid requestId, Guid noteId,
+        Func<CancellationToken, Task<NativeNoteMcpOperationResultDto<T>>> action,
+        CancellationToken ct, bool purgeNoteResponses)
+    {
+        var operationId = pending.OperationId;
         NativeNoteMcpOperationResultDto<T> result;
         try
         {

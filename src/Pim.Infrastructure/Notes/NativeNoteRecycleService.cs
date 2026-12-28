@@ -409,6 +409,19 @@ public sealed class NativeNoteRecycleService(
         CancellationToken ct = default, Guid? mcpRequestId = null)
         => PurgeCoreAsync(owner, noteId, expectedDeletedAt, ct, mcpRequestId);
 
+    public async Task<bool> CanResumeMcpPurgeAsync(Guid owner, Guid noteId,
+        DateTimeOffset expectedDeletedAt, bool requireCommitted, CancellationToken ct)
+    {
+        var intent = await FindIntentAsync(owner, noteId, expectedDeletedAt, ct);
+        if (intent is null) return !requireCommitted;
+        if (intent.Phase is RecycleBinPurgePhases.DbCommitted or
+            RecycleBinPurgePhases.Completed)
+            return true;
+        if (requireCommitted || intent.Phase != RecycleBinPurgePhases.Pending)
+            return false;
+        return intent.LeaseToken is null || intent.LeaseExpiresAt <= DateTimeOffset.UtcNow;
+    }
+
     private async Task<NativeNotePurgeResult> PurgeCoreAsync(Guid owner, Guid noteId,
         DateTimeOffset? expectedDeletedAt,
         CancellationToken ct, Guid? mcpRequestId)
@@ -429,11 +442,30 @@ public sealed class NativeNoteRecycleService(
             if (await IsActiveNoteAsync(owner, noteId, ct))
                 throw new DomainException(40901, "笔记已在笔记库中，不能永久删除；请刷新回收站后重试");
 
-            if (existing is { Phase: RecycleBinPurgePhases.Completed }
-                or { Phase: RecycleBinPurgePhases.DbCommitted })
+            if (existing is { Phase: RecycleBinPurgePhases.Completed })
             {
                 await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
                 return NoWorkPurgeResult;
+            }
+
+            if (existing is { Phase: RecycleBinPurgePhases.DbCommitted } &&
+                mcpRequestId.HasValue)
+            {
+                var committed = await ClaimCommittedIntentAsync(owner, noteId, existing.Id,
+                    expectedDeletedAt ?? existing.ExpectedDeletedAt, ct);
+                if (committed.Phase == RecycleBinPurgePhases.Completed)
+                {
+                    await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
+                    return NoWorkPurgeResult;
+                }
+                var committedLease = committed.LeaseToken
+                    ?? throw new DomainException(40901, "笔记永久清理租约缺失，请刷新后重试");
+                var committedDeletedAt = committed.ExpectedDeletedAt
+                    ?? throw new DomainException(40901, "笔记永久清理代次缺失，请刷新后重试");
+                await materials.CompletePurgeAsync(owner, noteId, committedDeletedAt, ct);
+                await MarkCompletedAsync(committed.Id, committedLease, ct);
+                await PurgeMcpResponsesAsync(owner, noteId, mcpRequestId, ct);
+                return Result(committed);
             }
 
             throw new DomainException(40401, "笔记不存在或已永久删除");
@@ -860,6 +892,37 @@ public sealed class NativeNoteRecycleService(
             },
             ct);
     }
+
+    private Task<RecycleBinPurgeIntentEntity> ClaimCommittedIntentAsync(
+        Guid owner, Guid noteId, Guid intentId, DateTimeOffset? expectedDeletedAt,
+        CancellationToken ct)
+        => AdvisoryLock.RunAsync(
+            db,
+            LockKey(owner, noteId),
+            async () =>
+            {
+                var intent = await db.RecycleBinPurgeIntents.SingleOrDefaultAsync(row =>
+                    row.Id == intentId && row.UserId == owner &&
+                    row.Domain == NoteDomain && row.ItemId == noteId, ct)
+                    ?? throw new DomainException(40901, "笔记永久清理意图不存在，请刷新后重试");
+                if (intent.Phase == RecycleBinPurgePhases.Completed) return intent;
+                if (intent.Phase != RecycleBinPurgePhases.DbCommitted ||
+                    intent.ExpectedDeletedAt is not { } committedDeletedAt ||
+                    expectedDeletedAt is not { } requestedDeletedAt ||
+                    committedDeletedAt != requestedDeletedAt)
+                    throw new DomainException(40901,
+                        "笔记永久清理代次已变化，不能恢复当前 requestId");
+
+                var now = DateTimeOffset.UtcNow;
+                intent.AttemptCount++;
+                intent.LeaseToken = Guid.NewGuid();
+                intent.LeaseExpiresAt = now.Add(PurgeLease);
+                intent.UpdatedAt = now;
+                intent.LastError = null;
+                await db.SaveChangesAsync(ct);
+                return intent;
+            },
+            ct);
 
     private static HashSet<Guid> UnionIds(IEnumerable<Guid> first, IEnumerable<Guid> second)
     {

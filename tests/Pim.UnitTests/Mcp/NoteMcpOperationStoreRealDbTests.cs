@@ -197,6 +197,12 @@ public sealed class NoteMcpOperationStoreRealDbTests
                     "purged");
                 return Task.FromResult(result);
             }, CancellationToken.None, purgeNoteResponses: true);
+        var repeatedCompletion = await new PostgresNoteMcpOperationLedger(
+                Options(database.ConnectionString), RetentionLimits)
+            .CompleteAndPurgeNoteAsync(owner, purgeRequestId, noteId, "applied", null,
+                "permanent deletion completed", TimeProvider.System.GetUtcNow(),
+                CancellationToken.None);
+        Assert.True(repeatedCompletion.Completed);
 
         var prior = await database.Db.NoteMcpOperations.AsNoTracking()
             .SingleAsync(row => row.OwnerId == owner && row.RequestId == priorRequestId);
@@ -250,6 +256,56 @@ public sealed class NoteMcpOperationStoreRealDbTests
         Assert.Equal(noteId, purgeStatus.NoteId);
         Assert.Equal("applied", purgeStatus.Receipt.Status);
         Assert.Equal("permanent deletion completed", purgeStatus.Receipt.Message);
+    }
+
+    [SkippableFact]
+    public async Task PermanentPurgeRetryResumesPendingReceiptAfterInterruptedPurge()
+    {
+        await using var database = await TempMigrationDatabase.CreateAsync(
+            "test_mcp_idempotency_note_purge_recovery");
+        await database.MigrateAsync();
+        var store = Store(Options(database.ConnectionString), TimeProvider.System);
+        var owner = Guid.NewGuid();
+        var noteId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        var purgeCompleted = false;
+        var calls = 0;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => store.RunAsync<string>(
+            owner, requestId, noteId, "permanently_delete_note", new { noteId }, _ =>
+            {
+                calls++;
+                purgeCompleted = true;
+                throw new OperationCanceledException("simulated process interruption");
+            }, CancellationToken.None, purgeNoteResponses: true));
+
+        var resumed = await store.RunAsync<string>(owner, requestId, noteId,
+            "permanently_delete_note", new { noteId }, _ =>
+            {
+                calls++;
+                Assert.True(purgeCompleted);
+                return Task.FromResult(new NativeNoteMcpOperationResultDto<string>(
+                    new NativeNoteMcpReceiptDto(
+                        NoteMcpOperationStore.BuildOperationId(owner,
+                            "permanently_delete_note", requestId),
+                        "permanently_delete_note", noteId, null, "applied", false,
+                        TimeProvider.System.GetUtcNow(), "permanent deletion completed"),
+                    "purged"));
+            }, CancellationToken.None, purgeNoteResponses: true,
+            canResumePurge: (requireCommitted, _) =>
+            {
+                Assert.True(requireCommitted);
+                return Task.FromResult(true);
+            });
+
+        Assert.Equal(2, calls);
+        Assert.Equal("permanent deletion completed", resumed.Receipt.Message);
+        var stored = await database.Db.NoteMcpOperations.AsNoTracking()
+            .SingleAsync(row => row.OwnerId == owner && row.RequestId == requestId);
+        Assert.Equal("completed", stored.State);
+        using var response = JsonDocument.Parse(stored.ResponseJson!);
+        Assert.True(response.RootElement.TryGetProperty("receipt", out _));
+        Assert.False(response.RootElement.TryGetProperty("result", out _));
     }
 
     [SkippableFact]

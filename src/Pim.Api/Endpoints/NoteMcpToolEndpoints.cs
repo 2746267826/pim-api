@@ -322,7 +322,25 @@ public static partial class NoteMcpEndpoints
                 {
                     if (!request.Confirm)
                         throw new DomainException(40001, "永久删除必须显式确认");
-                    var snapshot = await service.GetVersionsAsync(noteId, 1, lockedCt);
+                    NativeNoteMcpVersionsDto snapshot;
+                    try
+                    {
+                        snapshot = await service.GetVersionsAsync(noteId, 1, lockedCt);
+                    }
+                    catch (DomainException error) when (error.ErrorCode == 40401)
+                    {
+                        // A prior attempt may have committed the purge and removed the note
+                        // before the MCP operation receipt was recorded. The exact generation
+                        // in this request lets the durable purge intent finish that receipt.
+                        var recovered = await recycle.PurgeAsync(owner, noteId,
+                            request.ExpectedDeletedAt, lockedCt, request.RequestId);
+                        var recoveredValue = new NativeNoteMcpPurgeResultDto(noteId,
+                            recovered.MaterialVersions, recovered.AsrTasks, recovered.DerivedTasks,
+                            recovered.AiCalls, recovered.AiImages, recovered.AiAudio);
+                        return WriteResult(owner, request.RequestId, noteId,
+                            "permanently_delete_note", request.ExpectedRevision, recoveredValue,
+                            "永久删除协调已恢复完成，相关数据与材料已清理");
+                    }
                     if (snapshot.Revision != request.ExpectedRevision)
                         throw new DomainException(40901, "笔记状态已变化，请重新读取永久删除预览");
                     var purged = await recycle.PurgeAsync(owner, noteId,
@@ -333,7 +351,9 @@ public static partial class NoteMcpEndpoints
                     return WriteResult(owner, request.RequestId, noteId,
                         "permanently_delete_note", snapshot.Revision, value,
                         "永久删除协调完成，原稿、材料、处理记录、建议和关联 AI 请求内容已清理");
-                }, ct, purgeNoteResponses: true);
+                }, ct, purgeNoteResponses: true,
+                canResumePurge: (requireCommitted, resumeCt) => recycle.CanResumeMcpPurgeAsync(
+                    owner, noteId, request.ExpectedDeletedAt, requireCommitted, resumeCt));
             return Results.Ok(ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpPurgeResultDto>>.Ok(result));
         })
             .Produces<ApiResponse<NativeNoteMcpOperationResultDto<NativeNoteMcpPurgeResultDto>>>()

@@ -265,6 +265,7 @@ public sealed partial class NativeNoteMcpService
     private const int MaxResultContentPageCharacters = 6_000;
     private const int MaxDefaultResultContentBytes = 12 * 1024;
     private const int MaxToolDetailResponseBytes = 44 * 1024;
+    private const int MaxToolVersionsResponseBytes = 44 * 1024;
     private static readonly JsonSerializerOptions DetailJson =
         new(JsonSerializerDefaults.Web);
 
@@ -528,6 +529,77 @@ public sealed partial class NativeNoteMcpService
         }
 
         return detail;
+    }
+
+    public static NativeNoteMcpVersionsDto FitVersionsResponse(
+        NativeNoteMcpVersionsDto versions)
+    {
+        while (JsonSerializer.SerializeToUtf8Bytes(versions, DetailJson).Length >
+               MaxToolVersionsResponseBytes)
+        {
+            if (TryShrinkMaterialFiles(versions, out var withSmallerMaterials))
+            {
+                versions = withSmallerMaterials;
+                continue;
+            }
+
+            if (versions.Versions.Count > 1)
+            {
+                var kept = KeepHalf(versions.Versions);
+                var nextOffset = versions.VersionOffset + kept.Count;
+                versions = versions with
+                {
+                    Versions = kept,
+                    VersionLimit = kept.Count,
+                    VersionHasMore = nextOffset < versions.Total,
+                    VersionNextOffset = nextOffset < versions.Total ? nextOffset : null,
+                };
+                continue;
+            }
+
+            if (versions.ConflictCandidates.Count > 1)
+            {
+                var kept = KeepHalf(versions.ConflictCandidates);
+                var nextOffset = versions.ConflictOffset + kept.Count;
+                versions = versions with
+                {
+                    ConflictCandidates = kept,
+                    ConflictLimit = kept.Count,
+                    ConflictHasMore = nextOffset < versions.ConflictTotal,
+                    ConflictNextOffset = nextOffset < versions.ConflictTotal
+                        ? nextOffset : null,
+                };
+                continue;
+            }
+
+            throw new DomainException(41301,
+                "材料版本页超过 MCP 响应预算；请缩小分页范围后重试");
+        }
+
+        return versions;
+    }
+
+    private static bool TryShrinkMaterialFiles(NativeNoteMcpVersionsDto versions,
+        out NativeNoteMcpVersionsDto updated)
+    {
+        var current = ShrinkMaterialFiles(versions.Current, out var currentChanged);
+        var items = versions.Versions.Select(version =>
+            ShrinkMaterialFiles(version, out _)).ToArray();
+        var conflicts = versions.ConflictCandidates.Select(version =>
+            ShrinkMaterialFiles(version, out _)).ToArray();
+        var changed = currentChanged || items.Zip(versions.Versions).Any(pair =>
+                pair.First.Files.Count != pair.Second.Files.Count) ||
+            conflicts.Zip(versions.ConflictCandidates).Any(pair =>
+                pair.First.Files.Count != pair.Second.Files.Count);
+        updated = changed
+            ? versions with
+            {
+                Current = current,
+                Versions = items,
+                ConflictCandidates = conflicts,
+            }
+            : versions;
+        return changed;
     }
 
     private static bool TryShrinkMaterialFiles(NativeNoteMcpToolDetailDto detail,

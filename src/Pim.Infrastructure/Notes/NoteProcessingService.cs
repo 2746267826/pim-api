@@ -365,7 +365,8 @@ public sealed class NoteProcessingService(
                 (hadAsrRequest
                     ? "all_recordings"
                     : asrRecordingScope);
-            if (asrRequested && hadAsrRequest && persistedRecordingScope != asrRecordingScope)
+            if (!automatic && asrRequested && hadAsrRequest &&
+                persistedRecordingScope != asrRecordingScope)
             {
                 if (automatic)
                     return await BuildStatusAsync(owner, version: supplied, state, autoEnabled, lockedCt);
@@ -426,9 +427,9 @@ public sealed class NoteProcessingService(
             var derivedState = await ResolveDerivedStateAsync(owner, version, state, lockedCt);
             var asrCreated = asrState is not null;
             var derivedCreated = derivedState is not null;
-            var asrRequired = asrRequested && hasAudio;
+            var asrRequired = includeAsr && hasAudio;
             var allRequiredCreated = (!asrRequired || asrCreated) &&
-                (!organizationRequested || derivedCreated);
+                (!includeOrganization || derivedCreated);
             if (asrRequired && asrState is not null &&
                 !string.Equals(asrState.RecordingScope, state.AsrRecordingScope, StringComparison.Ordinal))
             {
@@ -482,7 +483,7 @@ public sealed class NoteProcessingService(
             {
                 if (BeforePlanResolutionForTests is { } barrier) await barrier(lockedCt);
                 plan = await ResolvePlanAsync(owner, version, preferences, lockedCt,
-                    asrRequested, organizationRequested, targetOverrides);
+                    includeAsr, includeOrganization, targetOverrides);
             }
             catch (DomainException error)
             {
@@ -520,7 +521,7 @@ public sealed class NoteProcessingService(
             }
 
             var targetMismatch = TargetMismatch(plan, state, asrState, derivedState, hasAudio,
-                owner, request.VersionId, asrRequested, organizationRequested);
+                owner, request.VersionId, includeAsr, includeOrganization);
             if (targetMismatch is not null)
             {
                 if (!automatic)
@@ -639,7 +640,7 @@ public sealed class NoteProcessingService(
                 else if (asrRequired && !asrCreated)
                     state.AsrRequest = Confirm(plan.AsrRequest
                         ?? throw new DomainException(40901, "ASR 处理计划缺少固定任务"));
-                if (organizationRequested && !derivedCreated)
+                if (includeOrganization && !derivedCreated)
                 {
                     var actualAsrTaskId = asrState?.Request.TaskId ??
                         (asrRequired ? NoteProcessingIdentity.Task(owner, request.VersionId,
@@ -675,7 +676,7 @@ public sealed class NoteProcessingService(
                         };
                     _ = await processing.SaveLockedAsync(state, lockedCt);
                 }
-                if (organizationRequested && !derivedCreated)
+                if (includeOrganization && !derivedCreated)
                 {
                     startingTask = NoteProcessingTaskKind.Derived;
                     var derivedRequest = state.DerivedRequest!;

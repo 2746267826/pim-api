@@ -312,6 +312,54 @@ public sealed class NativeNoteMcpResultContentPagingTests
         DateTimeOffset.UnixEpoch,
         true);
 
+    [Fact]
+    public void NativeNoteVersionResponseFitsBudgetAndPreservesIndependentCursors()
+    {
+        var noteId = Guid.NewGuid();
+        var versions = Enumerable.Range(0, 64)
+            .Select(_ => CreateMaterialVersion(64, 1_000) with { NoteId = noteId })
+            .ToArray();
+        var conflicts = Enumerable.Range(0, 64)
+            .Select(_ => CreateMaterialVersion(64, 1_000) with { NoteId = noteId })
+            .ToArray();
+        var response = new NativeNoteMcpVersionsDto(
+            noteId,
+            Guid.NewGuid(),
+            versions[0].VersionId,
+            Total: 67,
+            HasConflict: true,
+            versions,
+            conflicts,
+            new NativeNoteMcpReceiptDto("operation", "get_native_note_versions", noteId,
+                Guid.NewGuid(), "ok", false, DateTimeOffset.UnixEpoch, "read"),
+            Current: CreateMaterialVersion(64, 1_000) with { NoteId = noteId },
+            VersionOffset: 3,
+            VersionLimit: versions.Length,
+            VersionHasMore: false,
+            ConflictOffset: 5,
+            ConflictLimit: conflicts.Length,
+            ConflictHasMore: false,
+            ConflictTotal: 69);
+
+        var fitted = NativeNoteMcpService.FitVersionsResponse(response);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(fitted,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+        Assert.InRange(bytes.Length, 1, 44 * 1024);
+        Assert.True(fitted.VersionHasMore);
+        Assert.Equal(fitted.Versions.Count, fitted.VersionLimit);
+        Assert.Equal(fitted.VersionOffset + fitted.Versions.Count,
+            fitted.VersionNextOffset);
+        Assert.True(fitted.ConflictHasMore);
+        Assert.Equal(fitted.ConflictCandidates.Count, fitted.ConflictLimit);
+        Assert.Equal(fitted.ConflictOffset + fitted.ConflictCandidates.Count,
+            fitted.ConflictNextOffset);
+        Assert.True(fitted.Versions[0].FilesHaveMore);
+        Assert.Equal(fitted.Versions[0].Files.Count, fitted.Versions[0].FilesLimit);
+        Assert.Equal(fitted.Versions[0].FilesOffset + fitted.Versions[0].Files.Count,
+            fitted.Versions[0].NextFilesOffset);
+    }
+
     private static NativeNoteMcpMaterialVersionDto CreateMaterialVersion(
         int fileCount, int pathLength) => new(
         Guid.NewGuid(), Guid.NewGuid(), null, null, "Uploaded", DateTimeOffset.UnixEpoch,

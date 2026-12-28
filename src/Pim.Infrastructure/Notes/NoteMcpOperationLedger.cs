@@ -363,7 +363,8 @@ internal sealed class PostgresNoteMcpOperationLedger(
 
             var operation = await db.NoteMcpOperations.SingleOrDefaultAsync(row =>
                 row.OwnerId == owner && row.RequestId == requestId && row.NoteId == noteId &&
-                row.State == NoteMcpOperationStates.Pending, ct);
+                (row.State == NoteMcpOperationStates.Pending ||
+                 row.State == NoteMcpOperationStates.Unknown), ct);
             var completed = 0;
             if (operation is not null)
             {
@@ -385,6 +386,15 @@ internal sealed class PostgresNoteMcpOperationLedger(
                 operation.CompletedAt = completedAt;
                 completed = 1;
                 await db.SaveChangesAsync(ct);
+            }
+            else
+            {
+                completed = await db.NoteMcpOperations.AnyAsync(row =>
+                    row.OwnerId == owner && row.RequestId == requestId && row.NoteId == noteId &&
+                    row.Operation == "permanently_delete_note" &&
+                    row.State == NoteMcpOperationStates.Completed &&
+                    row.ResponseJson != null && row.ResponsePurgedAt == null, ct)
+                    ? 1 : 0;
             }
 
             var after = await CountRetainedResponsesAsync(db, owner, ct);

@@ -720,6 +720,22 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         Assert.Equal(noteId, operationData.GetProperty("noteId").GetGuid());
         Assert.Equal("applied", operationData.GetProperty("receipt")
             .GetProperty("status").GetString());
+
+        var confirmedPurgeRetry = await host.CallAsync(host.McpAWrite,
+            "permanently_delete_note", new
+            {
+                purgeRequest.noteId,
+                requestId = Guid.NewGuid(),
+                purgeRequest.expectedRevision,
+                purgeRequest.expectedDeletedAt,
+                purgeRequest.confirm,
+            });
+        Assert.False(confirmedPurgeRetry.IsError, confirmedPurgeRetry.Payload.GetRawText());
+        var confirmedRetryData = confirmedPurgeRetry.Payload.GetProperty("data");
+        Assert.Equal(noteId, confirmedRetryData.GetProperty("result")
+            .GetProperty("noteId").GetGuid());
+        Assert.Equal("applied", confirmedRetryData.GetProperty("receipt")
+            .GetProperty("status").GetString());
     }
 
     private static HashSet<(string Method, string Route)> RegisteredNativeNoteMcpRoutes()
@@ -730,6 +746,7 @@ public sealed class NativeNoteMcpWriteAcceptanceTests
         builder.Services.AddScoped<NoteTaskSuggestionService>();
         builder.Services.AddScoped<NoteMaterialUploadStore>();
         builder.Services.AddScoped<NoteAsrService>();
+        builder.Services.AddScoped<NoteDerivedService>();
         builder.Services.AddScoped<NativeNoteRecycleService>();
         builder.Services.AddScoped<NoteMcpOperationStore>();
         builder.Services.AddScoped<ICurrentUserService>(_ =>
