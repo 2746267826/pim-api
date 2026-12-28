@@ -100,6 +100,11 @@ CASE_SHA="$SHA_OLD" CASE_ATTEMPT=1 run_case "首次运行、release 已是正式
   "publish=false" "$TMP/o4" FAKE_RELEASE_MODE=formal
 CASE_SHA="$SHA_OLD" CASE_ATTEMPT=2 run_case "旧 run 重跑、release 已是正式版 → 仍不碰" \
   "publish=false" "$TMP/o4-rerun" FAKE_RELEASE_MODE=formal
+if grep -q '^publish=false$' "$TMP/o4-rerun" && grep -q '^reason=formal-exists$' "$TMP/o4-rerun"; then
+  ok "正式版旧 run 重跑输出 formal-exists"
+else
+  bad "正式版旧 run 重跑原因错误：$(cat "$TMP/o4-rerun")"
+fi
 
 CASE_SHA="$SHA_OLD" CASE_ATTEMPT=1 run_case "首次运行、release 是 pre-release → 允许刷新" \
   "publish=true" "$TMP/o5" FAKE_RELEASE_MODE=prerelease
