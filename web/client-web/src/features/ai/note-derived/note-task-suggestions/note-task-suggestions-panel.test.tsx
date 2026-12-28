@@ -520,18 +520,18 @@ describe('NoteTaskSuggestionsPanel', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: '编辑' }))
     await userEvent.click(screen.getByRole('button', { name: '保存修改' }))
-    expect(await screen.findByText((content) => content.startsWith('保存未确认'))).toBeTruthy()
+    expect(await screen.findByRole('alert', { name: /保存未确认/ })).toBeTruthy()
     expect(screen.queryAllByText(/provider update diagnostic/)).toHaveLength(0)
     await userEvent.click(screen.getByRole('button', { name: '取消' }))
 
     await userEvent.click(screen.getByRole('button', { name: '忽略' }))
     await userEvent.click(screen.getByRole('button', { name: '再次点击确认忽略' }))
-    expect(await screen.findByText((content) => content.startsWith('忽略未确认'))).toBeTruthy()
+    expect(await screen.findByRole('alert', { name: /忽略未确认/ })).toBeTruthy()
     expect(screen.queryAllByText(/provider dismiss diagnostic/)).toHaveLength(0)
 
     await userEvent.click(screen.getByRole('button', { name: '确认加入任务' }))
     await userEvent.click(screen.getByRole('button', { name: '再次点击确认加入任务' }))
-    expect(await screen.findByText((content) => content.startsWith('确认状态未确认'))).toBeTruthy()
+    expect(await screen.findByRole('alert', { name: /确认状态未确认/ })).toBeTruthy()
     expect(screen.queryAllByText(/provider confirm diagnostic/)).toHaveLength(0)
     expect(screen.getAllByText('待确认')).not.toHaveLength(0)
   })
