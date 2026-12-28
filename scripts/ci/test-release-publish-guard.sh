@@ -98,6 +98,8 @@ CASE_SHA="$SHA_HEAD" CASE_ATTEMPT=2 run_case "重跑当前 master HEAD、release
 
 CASE_SHA="$SHA_OLD" CASE_ATTEMPT=1 run_case "首次运行、release 已是正式版 → 不碰" \
   "publish=false" "$TMP/o4" FAKE_RELEASE_MODE=formal
+CASE_SHA="$SHA_OLD" CASE_ATTEMPT=2 run_case "旧 run 重跑、release 已是正式版 → 仍不碰" \
+  "publish=false" "$TMP/o4-rerun" FAKE_RELEASE_MODE=formal
 
 CASE_SHA="$SHA_OLD" CASE_ATTEMPT=1 run_case "首次运行、release 是 pre-release → 允许刷新" \
   "publish=true" "$TMP/o5" FAKE_RELEASE_MODE=prerelease
