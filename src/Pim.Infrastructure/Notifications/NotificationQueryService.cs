@@ -450,7 +450,7 @@ public sealed class NotificationQueryService(
                 .AsNoTracking()
                 .SingleOrDefaultAsync(ct);
             if (activeSubscription is null)
-                throw new DomainException(40901, "推送订阅已失效，请重新启用浏览器推送");
+                throw new DomainException(40901, "推送订阅已失效，请在通知设置中重新启用该设备通知");
 
             var reopened = await db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE notification_deliveries
@@ -556,7 +556,7 @@ public sealed class NotificationQueryService(
             .SingleOrDefaultAsync(s => s.Id == delivery.SubscriptionId, ct);
         if (subscription is null || subscription.Status != "Active" ||
             subscription.UserId != userId)
-            throw new DomainException(40901, "推送订阅已失效，请重新启用浏览器推送");
+            throw new DomainException(40901, "推送订阅已失效，请在通知设置中重新启用该设备通知");
 
         delivery.Status = NotificationDeliveryStatuses.Pending;
         delivery.AttemptCount = 0;

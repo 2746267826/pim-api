@@ -108,7 +108,7 @@ public static class NotificationEventDrafts
                     "总结已可阅读，语音转写有片段需要处理。",
                 _ => "笔记整理结果已生成，可打开笔记查看。"
             },
-            NoteSummaryUrl(noteId),
+            NoteSummaryUrl(noteId, taskId),
             SourceNoteId: noteId,
             SourceRunId: taskId,
             SourceVersionId: versionId);
@@ -155,8 +155,8 @@ public static class NotificationEventDrafts
         return url;
     }
 
-    private static string NoteSummaryUrl(Guid noteId) =>
-        $"/native-notes?note={noteId:D}";
+    private static string NoteSummaryUrl(Guid noteId, Guid runId) =>
+        $"/native-notes/processing?noteId={noteId:D}&runId={runId:D}";
 
     private static string NormalizeNoteTitle(string? value)
     {

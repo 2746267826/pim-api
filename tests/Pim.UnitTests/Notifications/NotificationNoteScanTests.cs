@@ -124,6 +124,7 @@ public sealed class NotificationNoteScanTests
         try
         {
             var state = NotificationCategoryTests.DerivedState(user, "Succeeded", clock.UtcNow);
+            state.Coverage = state.Coverage with { Complete = true };
             await WriteDerivedAsync(storage, state);
 
             await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))

@@ -179,7 +179,9 @@ public sealed class NotificationCategoryTests
         var attention = NotificationEventDrafts.NoteDerivedAttention(
             runId, noteId, versionId, revision: Guid.NewGuid());
 
-        Assert.Equal($"/native-notes?note={noteId:D}", summary.DetailUrl);
+        Assert.Equal(
+            $"/native-notes/processing?noteId={noteId:D}&runId={runId:D}",
+            summary.DetailUrl);
         Assert.Equal(
             $"/native-notes/processing?noteId={noteId:D}&version={versionId:D}&runId={runId:D}",
             attention.DetailUrl);

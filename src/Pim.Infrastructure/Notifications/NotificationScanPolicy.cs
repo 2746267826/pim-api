@@ -37,7 +37,8 @@ internal static class NotificationScanPolicy
         {
             "Succeeded" when completeResultValidated && state.Coverage.Complete => NotificationEventDrafts.NoteDerivedCompleted(
                 state.Request.TaskId, state.NoteId, state.Request.VersionId, transcriptionState, noteTitle),
-            "Succeeded" => null,
+            "Succeeded" => NotificationEventDrafts.NoteDerivedAttention(
+                state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             "NeedsAttention" => NotificationEventDrafts.NoteDerivedAttention(
                 state.Request.TaskId, state.NoteId, state.Request.VersionId, state.Revision, noteTitle),
             _ => null

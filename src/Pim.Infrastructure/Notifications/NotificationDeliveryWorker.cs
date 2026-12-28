@@ -794,7 +794,7 @@ public sealed class NotificationDeliveryWorker(
     private static string SafeMessage(PushSendOutcome outcome) =>
         outcome switch
         {
-            PushSendOutcome.SubscriptionGone => "推送订阅已失效，请重新启用浏览器推送",
+            PushSendOutcome.SubscriptionGone => "推送订阅已失效，请在通知设置中重新启用该设备通知",
             PushSendOutcome.PermanentFailure => "推送服务拒绝了该条通知",
             _ => "推送服务暂时不可用，稍后自动重试"
         };
