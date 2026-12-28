@@ -2478,6 +2478,9 @@
       "NativeNoteMcpSuggestionConfirmRequest": {
         "additionalProperties": false,
         "properties": {
+          "createSeparate": {
+            "type": "boolean"
+          },
           "expectedRevision": {
             "format": "uuid",
             "type": "string"
