@@ -12,10 +12,10 @@ namespace Pim.Api.Services;
 /// </summary>
 public class GitHubReleaseOptions
 {
-    /// <summary>Windows 客户端仓（提供 windows / shellWindows 两个组件的版本与下载地址）。</summary>
+    /// <summary>Windows 客户端仓（提供原生 windows 客户端的版本与下载地址）。</summary>
     public string WindowsRepo { get; set; } = "2746267826/pim-windows";
 
-    /// <summary>Android 客户端仓（提供 android / shellAndroid 两个组件）。</summary>
+    /// <summary>Android 客户端仓（提供原生 android 客户端的版本与下载地址）。</summary>
     public string AndroidRepo { get; set; } = "2746267826/pim-android";
 
     /// <summary>

@@ -16,10 +16,6 @@ public record GitHubReleaseSnapshot(
     string? WindowsUrl,
     string? AndroidVersion,
     string? AndroidUrl,
-    string? ShellWindowsVersion,
-    string? ShellWindowsUrl,
-    string? ShellAndroidVersion,
-    string? ShellAndroidUrl,
     DateTimeOffset? CheckedAt,
     string? Error,
     string? ETag);
@@ -40,7 +36,7 @@ public class GitHubReleaseService : IHostedService, IDisposable
     private readonly HttpClient _http;
     private readonly GitHubReleaseOptions _opts;
     private readonly ILogger<GitHubReleaseService> _log;
-    private volatile GitHubReleaseSnapshot _snapshot = new(null, null, null, null, null, null, null, null, null, null, null, null);
+    private volatile GitHubReleaseSnapshot _snapshot = new(null, null, null, null, null, null, null, null);
     private Timer? _timer;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private string? _winETag;
@@ -151,9 +147,7 @@ public class GitHubReleaseService : IHostedService, IDisposable
             // 组件必须同时给出 url 才生效：只有版本号没有下载地址，会让客户端提示
             // 「发现新版」却无从下载（外部链接也已在解析阶段被安全校验拒掉）。
             var winComp = OnlyWithUrl(Get(winFile, "windows"));
-            var shellWinComp = OnlyWithUrl(Get(winFile, "shellWindows"));
             var andComp = OnlyWithUrl(Get(andFile, "android"));
-            var shellAndComp = OnlyWithUrl(Get(andFile, "shellAndroid"));
 
             // 只有「拿不到任何组件」才算整体失败；部分仓没发版是正常状态
             // 404（尚未发版）不算故障：客户端第一次装机时仓库本来就还没有 release。
@@ -168,18 +162,13 @@ public class GitHubReleaseService : IHostedService, IDisposable
                 WindowsUrl: winComp?.Url,
                 AndroidVersion: andComp?.Version,
                 AndroidUrl: andComp?.Url,
-                ShellWindowsVersion: shellWinComp?.Version,
-                ShellWindowsUrl: shellWinComp?.Url,
-                ShellAndroidVersion: shellAndComp?.Version,
-                ShellAndroidUrl: shellAndComp?.Url,
                 CheckedAt: DateTimeOffset.UtcNow,
                 Error: error,
                 ETag: CombineETag(win.ETag, and.ETag));
 
             _log.LogInformation(
-                "Client version refreshed windows={Windows} android={Android} shellWin={ShellWin} shellAnd={ShellAnd} error={Error} duration={Ms}ms",
+                "Client version refreshed windows={Windows} android={Android} error={Error} duration={Ms}ms",
                 _snapshot.WindowsVersion, _snapshot.AndroidVersion,
-                _snapshot.ShellWindowsVersion, _snapshot.ShellAndroidVersion,
                 error, sw.ElapsedMilliseconds);
             return _snapshot;
         }

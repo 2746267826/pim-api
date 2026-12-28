@@ -55,14 +55,6 @@
             "nullable": true,
             "type": "string"
           },
-          "shellAndroidVersion": {
-            "nullable": true,
-            "type": "string"
-          },
-          "shellWindowsVersion": {
-            "nullable": true,
-            "type": "string"
-          },
           "version": {
             "type": "string"
           },
