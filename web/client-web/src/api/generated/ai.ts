@@ -1535,6 +1535,7 @@ export interface paths {
                     revision: string;
                     capability: components["schemas"]["AiModelCapability"];
                     clientRequestId?: string;
+                    executionMode?: components["schemas"]["AiConnectionTestExecutionMode"];
                 };
                 header?: never;
                 path: {
@@ -1721,6 +1722,228 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ai/my/requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    from?: string;
+                    to?: string;
+                    module?: string;
+                    purpose?: string;
+                    sourceObjectType?: string;
+                    sourceObjectId?: string;
+                    model?: string;
+                    status?: string;
+                    page?: number;
+                    pageSize?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AiRequestLogListItemDtoPagedResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/my/requests/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AiRequestLogDetailDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/my/requests/{logId}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    logId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["BooleanApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Service Unavailable */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/requests": {
         parameters: {
             query?: never;
@@ -1740,6 +1963,8 @@ export interface paths {
                     model?: string;
                     status?: string;
                     userId?: string;
+                    connectionId?: string;
+                    modelProfileId?: string;
                     page?: number;
                     pageSize?: number;
                 };
@@ -1825,7 +2050,7 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["AiRequestLogDetailDtoApiResponse"];
+                        "application/json": components["schemas"]["AiRequestLogDiagnosticDtoApiResponse"];
                     };
                 };
                 /** @description Unauthorized */
@@ -1989,6 +2214,79 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ai/requests/{logId}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    logId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["BooleanApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Service Unavailable */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
         options?: never;
         head?: never;
         patch?: never;
@@ -2391,6 +2689,9 @@ export interface paths {
                 query?: {
                     from?: string;
                     to?: string;
+                    connectionId?: string;
+                    modelProfileId?: string;
+                    purpose?: string;
                 };
                 header?: never;
                 path?: never;
@@ -2814,10 +3115,13 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        /** @enum {string} */
+        AiConnectionTestExecutionMode: "Normal" | "Batch";
         AiConnectionTestRequest: {
             capability: components["schemas"]["AiModelCapability"];
             /** Format: uuid */
             clientRequestId: string;
+            executionMode?: components["schemas"]["AiConnectionTestExecutionMode"];
             /** Format: uuid */
             expectedRevision: string;
         };
@@ -2829,6 +3133,7 @@ export interface components {
             durationMs: number;
             errorCode?: string | null;
             errorMessage?: string | null;
+            executionMode?: components["schemas"]["AiConnectionTestExecutionMode"];
             /** Format: uuid */
             logId: string;
             /** Format: uuid */
@@ -2855,6 +3160,7 @@ export interface components {
         AiConnectionTestStatus: "Succeeded" | "Failed" | "TimedOut" | "Blocked" | "CapabilityMismatch" | "Running" | "Cancelled" | "Unknown";
         AiConnectionTestSummaryDto: {
             capability: components["schemas"]["AiModelCapability"];
+            executionMode?: components["schemas"]["AiConnectionTestExecutionMode"];
             /** Format: uuid */
             logId: string;
             /** Format: uuid */
@@ -2875,7 +3181,7 @@ export interface components {
             timestamp: string;
         };
         /** @enum {string} */
-        AiModelCapability: "Text" | "Vision" | "Transcription";
+        AiModelCapability: "Text" | "Vision" | "Transcription" | "AudioUnderstanding";
         AiModelDto: {
             asrBatchBaseUrl?: string | null;
             asrPresetId?: string | null;
@@ -2937,6 +3243,8 @@ export interface components {
         AiModelSettingsDto: {
             /** Format: uuid */
             calendarPlanningModelId?: string | null;
+            /** Format: int32 */
+            callContentRetentionDays?: number;
             enabled: boolean;
             /** Format: uuid */
             noteOrganizationModelId?: string | null;
@@ -3070,6 +3378,34 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        AiRequestLogDiagnosticDto: {
+            /** Format: int64 */
+            durationMs?: number | null;
+            errorCode?: string | null;
+            errorMessage?: string | null;
+            /** Format: date-time */
+            finishedAt?: string | null;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            initiatedAt?: string | null;
+            model: string;
+            purpose: string;
+            /** Format: date-time */
+            startedAt: string;
+            status: components["schemas"]["AiRequestStatus"];
+            usage: components["schemas"]["AiTokenUsage"];
+            /** Format: uuid */
+            userId?: string | null;
+        };
+        AiRequestLogDiagnosticDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["AiRequestLogDiagnosticDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         AiRequestLogListItemDto: {
             contentRedacted?: boolean | null;
             /** Format: int64 */
@@ -3080,6 +3416,8 @@ export interface components {
             finishReason?: string | null;
             /** Format: uuid */
             id: string;
+            /** Format: date-time */
+            initiatedAt?: string | null;
             model: string;
             /** Format: uuid */
             modelProfileId?: string | null;
@@ -3114,7 +3452,7 @@ export interface components {
             timestamp: string;
         };
         /** @enum {string} */
-        AiRequestStatus: "Succeeded" | "Failed" | "Blocked" | "TimedOut" | "FailedValidation" | "Running" | "Cancelled" | "Incomplete";
+        AiRequestStatus: "Succeeded" | "Failed" | "Blocked" | "TimedOut" | "FailedValidation" | "Running" | "Cancelled" | "Incomplete" | "Preparing" | "Queued" | "Cancelling";
         AiTextCallRequest: {
             /** Format: uuid */
             clientRequestId: string;
@@ -3172,23 +3510,36 @@ export interface components {
             /** Format: double */
             averageDurationMs?: number | null;
             /** Format: int32 */
+            cancelledCount?: number;
+            /** Format: int64 */
             completionTokens: number;
+            costTotals?: components["schemas"]["AiUsageCostTotalDto"][] | null;
             /** Format: double */
-            estimatedCost: number;
+            estimatedCost?: number | null;
             /** Format: int32 */
             failureCount: number;
             groupKey: string;
             /** Format: int32 */
             knownCostRequestCount?: number;
+            /** Format: uuid */
+            modelProfileId?: string | null;
             /** Format: int32 */
+            pendingCount?: number;
+            /** Format: int64 */
             promptTokens: number;
+            /** Format: uuid */
+            providerConnectionId?: string | null;
             /** Format: int32 */
             requestCount: number;
             /** Format: int32 */
+            resultUnknownCount?: number;
+            /** Format: int32 */
             runningCount?: number;
             /** Format: int32 */
-            successCount: number;
+            submissionUnknownCount?: number;
             /** Format: int32 */
+            successCount: number;
+            /** Format: int64 */
             totalTokens: number;
             /** Format: int32 */
             unknownTokenUsageCount?: number;
@@ -3403,31 +3754,60 @@ export interface components {
         };
         AiUsageSummaryDto: {
             /** Format: double */
+            averageBatchWaitMs?: number | null;
+            /** Format: double */
             averageDurationMs?: number | null;
+            /** Format: double */
+            averageProviderDurationMs?: number | null;
+            byConnection?: components["schemas"]["AiUsageGroupDto"][] | null;
             byModel: components["schemas"]["AiUsageGroupDto"][];
+            byModelProfile?: components["schemas"]["AiUsageGroupDto"][] | null;
             byModule: components["schemas"]["AiUsageGroupDto"][];
             byPurpose: components["schemas"]["AiUsageGroupDto"][];
             byStatus: components["schemas"]["AiUsageGroupDto"][];
             /** Format: int32 */
+            cancelledCount?: number;
+            /** Format: int64 */
             completionTokens: number;
+            /** Format: int32 */
+            confirmedFailureCount?: number;
+            /** Format: int32 */
+            confirmedRequestCount?: number;
+            costTotals?: components["schemas"]["AiUsageCostTotalDto"][] | null;
             /** Format: double */
-            estimatedCost: number;
+            estimatedCost?: number | null;
             /** Format: int32 */
             failureCount: number;
             /** Format: int32 */
             knownCostRequestCount?: number;
             /** Format: int32 */
+            notSubmittedCount?: number;
+            /** Format: int32 */
+            pendingCount?: number;
+            /** Format: int64 */
             promptTokens: number;
             /** Format: int32 */
             requestCount: number;
             /** Format: int32 */
+            resultUnknownCount?: number;
+            /** Format: int32 */
             runningCount?: number;
             /** Format: int32 */
-            successCount: number;
+            submissionUnknownCount?: number;
             /** Format: int32 */
+            submittedCount?: number;
+            /** Format: int32 */
+            successCount: number;
+            /** Format: int64 */
             totalTokens: number;
             /** Format: int32 */
+            unknownCompletionTokenUsageCount?: number;
+            /** Format: int32 */
+            unknownPromptTokenUsageCount?: number;
+            /** Format: int32 */
             unknownTokenUsageCount?: number;
+            /** Format: int32 */
+            unknownTotalTokenUsageCount?: number;
         };
         AiUsageSummaryDtoApiResponse: {
             /** Format: int32 */
@@ -3495,6 +3875,8 @@ export interface components {
         SaveAiModelSettingsRequest: {
             /** Format: uuid */
             calendarPlanningModelId?: string | null;
+            /** Format: int32 */
+            callContentRetentionDays?: number | null;
             enabled: boolean;
             /** Format: uuid */
             expectedRevision: string;

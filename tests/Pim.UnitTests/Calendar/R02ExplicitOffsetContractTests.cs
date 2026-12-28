@@ -197,6 +197,39 @@ public sealed class R02ExplicitOffsetContractTests
                 "2026-09-01T00:00:00Z")).ErrorCode);
     }
 
+    [Fact]
+    public void QueryRange_RejectsUnboundedSentinels()
+    {
+        var normalStart = new DateTimeOffset(2026, 9, 1, 0, 0, 0, TimeSpan.Zero);
+        var normalEnd = normalStart.AddHours(1);
+
+        var minStart = Assert.Throws<DomainException>(() =>
+            EventQueryContract.Validate(DateTimeOffset.MinValue, normalEnd));
+        var maxEnd = Assert.Throws<DomainException>(() =>
+            EventQueryContract.Validate(normalStart, DateTimeOffset.MaxValue));
+
+        Assert.Equal(02009, minStart.ErrorCode);
+        Assert.Contains("有界", minStart.Message);
+        Assert.Equal(02009, maxEnd.ErrorCode);
+        Assert.Contains("有界", maxEnd.Message);
+    }
+
+    [Fact]
+    public void QueryPagination_UsesStableDefaultsAndRejectsOutOfRangeValues()
+    {
+        Assert.Equal(
+            (EventQueryContract.DefaultPage, EventQueryContract.DefaultPageSize),
+            EventQueryContract.ValidatePagination(null, null));
+        Assert.Equal((2, 100), EventQueryContract.ValidatePagination(2, 100));
+
+        Assert.Equal(02009, Assert.Throws<DomainException>(
+            () => EventQueryContract.ValidatePagination(0, 20)).ErrorCode);
+        Assert.Equal(02009, Assert.Throws<DomainException>(
+            () => EventQueryContract.ValidatePagination(1, 0)).ErrorCode);
+        Assert.Equal(02009, Assert.Throws<DomainException>(
+            () => EventQueryContract.ValidatePagination(1, EventQueryContract.MaxPageSize + 1)).ErrorCode);
+    }
+
     private static CreateEventRequest DeserializeCreate(string? start)
     {
         var json = $$"""
