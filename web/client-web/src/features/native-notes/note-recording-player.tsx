@@ -100,7 +100,7 @@ function AudioChunk({
         onClick={() => void load()}>加载并播放</Button>}
     </div>
     {objectUrl && <audio controls preload="metadata" src={objectUrl} className="w-full"
-      aria-label={\`播放录音第 \${chunkNumber} 段\`} onError={() => setError('当前浏览器无法播放该录音格式')} />}
+      aria-label={`播放录音第 ${chunkNumber} 段`} onError={() => setError('当前浏览器无法播放该录音格式')} />}
     {error && <p role="alert" className="text-xs text-crit">{error}</p>}
   </div>
 }
@@ -112,7 +112,7 @@ export function NoteRecordingPlayer({
   loadFile,
 }: NoteRecordingPlayerProps) {
   const chunks = useMemo(() => recordingAudioChunks(files, recordingId), [files, recordingId])
-  const label = recordingNumber == null ? '录音回放' : \`录音 \${recordingNumber} 回放\`
+  const label = recordingNumber == null ? '录音回放' : `录音 ${recordingNumber} 回放`
 
   return <section className="mt-3 space-y-2 rounded-ctl border border-primary/30 bg-primary/5 p-3"
     aria-label={label}>
