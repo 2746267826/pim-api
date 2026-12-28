@@ -2874,7 +2874,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         var photoIndex = blocks.IndexOf(photo);
         blocks.RemoveAt(photoIndex);
         var photoBlockId = photo["id"]!.GetValue<string>();
-        var photoPath = $"assets/{photo["assetId"]!.GetValue<string>()}.png";
+        var photoAssetId = photo["assetId"]!.GetValue<string>();
+        var photoPath = $"assets/{photoAssetId}.png";
         var inputJson = input.ToJsonString(Json);
         var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
         var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
@@ -2891,7 +2892,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         manifestFiles[markdownIndex]!["sizeBytes"] = content[markdownIndex].LongLength;
         var removedIndices = manifestFiles.Select((file, index) => (file, index))
             .Where(item => item.file!["blockId"]?.GetValue<string>() == photoBlockId &&
-                (item.file["kind"]!.GetValue<string>() is "Photo" or "PhotoOriginal"))
+                (item.file!["kind"]!.GetValue<string>() is "Photo" or "PhotoOriginal"))
             .Select(item => item.index).OrderByDescending(index => index).ToArray();
         foreach (var index in removedIndices)
         {
