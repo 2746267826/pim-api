@@ -262,6 +262,7 @@ describe('Android schema-v1 note package', () => {
       source: { previewUnavailable: true },
     })
     expect(imported.blocks[0]?.kind === 'ink' && imported.blocks[0].bytes).toEqual(new Uint8Array())
+    expect(imported.blocks[0]?.kind === 'ink' && imported.blocks[0].rawInkJson).toBe(JSON.stringify(ink))
 
     const rebuilt = await buildMaterialBundle({
       versionId: '99999999-9999-4999-8999-999999999999',
@@ -274,7 +275,10 @@ describe('Android schema-v1 note package', () => {
       blocks: imported.blocks,
     })
     expect(rebuilt.files.filter((file) => file.kind === 'InkPreview')).toHaveLength(0)
-    expect(JSON.parse(rebuilt.inputJson).note.blocks[0]).toMatchObject({ previewUnavailable: true })
+    expect(JSON.parse(rebuilt.inputJson).note.blocks[0]).toMatchObject({
+      ink,
+      previewUnavailable: true,
+    })
     await expect(exportAndroidNotePackage(rebuilt)).resolves.toBeInstanceOf(Uint8Array)
   })
 
