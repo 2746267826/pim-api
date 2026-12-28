@@ -139,6 +139,7 @@ const extraction: NoteTaskSuggestionDerivedImport = {
   promptVersion: 'derived-recommendations-v1',
   requestId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
   revision: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+  versionId,
   sourceContentSha256: contentSha256,
   sourceGenerationTaskId: null,
   sourceInputSha256: version.inputSha256,
