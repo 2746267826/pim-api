@@ -114,7 +114,7 @@ public sealed class NotificationConcurrencyRegressionTests
     public async Task ManualFanoutRetry_LocksEventBeforeReopeningAndResolutionClosesFanout()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();
-        await using var _ = temp;
+        await using var tempLease = temp;
         Guid eventId;
         var noteId = Guid.NewGuid();
         var versionId = Guid.NewGuid();
@@ -170,7 +170,7 @@ public sealed class NotificationConcurrencyRegressionTests
     public async Task Fanout_DoesNotCreateDelivery_WhenEventResolvesAfterWorkerReload()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();
-        await using var _ = temp;
+        await using var tempLease = temp;
         Guid eventId;
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
         {
