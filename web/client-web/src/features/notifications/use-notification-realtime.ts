@@ -36,6 +36,7 @@ export function useNotificationRealtime({
 
   useEffect(() => {
     if (!userId || !browserSession) return
+    const activeBrowserSession = browserSession
 
     const deviceId = notificationDeviceId()
     const controller = new AbortController()
@@ -116,7 +117,7 @@ export function useNotificationRealtime({
           const response = await fetchEventStream(`/api/v1/notifications/stream${query}`, {
             signal: controller.signal,
             headers: { 'X-Pim-Device-Id': deviceId },
-            browserSession,
+            browserSession: activeBrowserSession,
           })
           if (!response.body) throw new Error('通知事件流没有响应内容')
           if (hasReportedConnectionError) {
