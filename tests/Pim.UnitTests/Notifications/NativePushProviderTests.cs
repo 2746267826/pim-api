@@ -271,7 +271,7 @@ public sealed class NativePushProviderTests
                     header => header.Key,
                     header => string.Join(",", header.Value),
                     StringComparer.OrdinalIgnoreCase),
-                request.Content?.Headers.ContentType?.MediaType);
+                request.Content?.Headers.ContentType?.MediaType));
             return respond(request);
         }
     }
