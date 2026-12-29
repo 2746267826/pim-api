@@ -11693,6 +11693,7 @@ export interface components {
             timestamp: string;
         };
         NativeNoteMcpSuggestionConfirmRequest: {
+            createSeparate?: boolean;
             /** Format: uuid */
             expectedRevision: string;
             /** Format: uuid */
