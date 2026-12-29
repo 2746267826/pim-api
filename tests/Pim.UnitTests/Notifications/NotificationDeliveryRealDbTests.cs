@@ -455,14 +455,14 @@ public sealed class NotificationDeliveryRealDbTests
             var preferences = new NotificationPreferenceService(
                 db, new FixedCurrentUser(user), clock);
             var updated = await preferences.UpdateAsync(
-                new UpdateNotificationPreferencesRequest(null, null, false, null, null, null),
+                new UpdateNotificationPreferencesRequest(null, null, null, null, false, null),
                 "device-a",
                 CancellationToken.None);
-            Assert.False(updated.TaskCompleted);
+            Assert.False(updated.NoteDerivedCompleted);
             Assert.True((await preferences.GetAsync("device-b", CancellationToken.None))
-                .TaskCompleted);
+                .NoteDerivedCompleted);
             Assert.True((await preferences.GetAsync(null, CancellationToken.None))
-                .TaskCompleted);
+                .NoteDerivedCompleted);
         }
 
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
