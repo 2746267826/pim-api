@@ -50,6 +50,7 @@ export interface NotificationItem {
   isDismissed?: boolean
   isInvalidated?: boolean
   resolvedAt?: string | null
+  isDeviceSuppressed?: boolean
 }
 
 export interface NotificationList {
@@ -122,6 +123,11 @@ export const notificationApi = {
     ),
   list: (limit = 50) =>
     apiGet<NotificationList>(`/api/v1/notifications?limit=${limit}`, deviceOptions(notificationDeviceId())),
+  get: (id: string, deviceId = notificationDeviceId()) =>
+    apiGet<NotificationItem>(
+      `/api/v1/notifications/${encodeURIComponent(id)}`,
+      deviceOptions(deviceId),
+    ),
   markRead: (id: string) =>
     apiPost<{ id: string; readAt: string | null }>(
       `/api/v1/notifications/${encodeURIComponent(id)}/read`,

@@ -146,6 +146,7 @@ public sealed class NotificationDeliveryEntity : IUserOwnedEntity
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("delivered_at")] public DateTimeOffset? DeliveredAt { get; set; }
+    [Column("provider_accepted_at")] public DateTimeOffset? ProviderAcceptedAt { get; set; }
     [Column("dead_lettered_at")] public DateTimeOffset? DeadLetteredAt { get; set; }
 
     [ForeignKey(nameof(EventId))]

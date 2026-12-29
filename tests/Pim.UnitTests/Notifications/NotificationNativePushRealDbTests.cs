@@ -91,7 +91,7 @@ public sealed class NotificationNativePushRealDbTests
             Assert.Equal(2, deliveries.Count);
             Assert.All(deliveries, delivery =>
             {
-                Assert.Equal(NotificationDeliveryStatuses.Delivered, delivery.Status);
+                Assert.Equal(NotificationDeliveryStatuses.ProviderAccepted, delivery.Status);
                 Assert.Equal(notificationId, delivery.EventId);
             });
         }
@@ -188,7 +188,7 @@ public sealed class NotificationNativePushRealDbTests
     }
 
     [SkippableFact]
-    public async Task TranscriptionCompletion_UpdatesDeliveredNotificationWithoutReopeningDismissedDevice()
+    public async Task TranscriptionCompletion_UpdatesProviderAcceptedNotificationWithoutReopeningDismissedDevice()
     {
         var (temp, clock, user) = await NewDatabaseAsync();
         await using var databaseScope = temp;
@@ -278,10 +278,10 @@ public sealed class NotificationNativePushRealDbTests
             .ToListAsync();
         Assert.Equal(2, deliveries.Count);
         Assert.Equal(
-            NotificationDeliveryStatuses.Delivered,
+            NotificationDeliveryStatuses.ProviderAccepted,
             deliveries.Single(delivery => delivery.DeviceId == devices[NotificationChannels.Fcm]).Status);
         Assert.Equal(
-            NotificationDeliveryStatuses.Delivered,
+            NotificationDeliveryStatuses.ProviderAccepted,
             deliveries.Single(delivery => delivery.DeviceId == devices[NotificationChannels.Wns]).Status);
         Assert.Equal(2, fcm.Calls);
         Assert.Equal(1, wns.Calls);

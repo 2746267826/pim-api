@@ -47,7 +47,7 @@ internal sealed class FakePushTransport : IWebPushTransport
         Messages.Enqueue(message);
         if (Handler is not null) return Handler(subscription, message, ct);
         if (Results.TryDequeue(out var result)) return Task.FromResult(result);
-        return Task.FromResult(PushSendResult.Delivered());
+        return Task.FromResult(PushSendResult.Accepted());
     }
 }
 

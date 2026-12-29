@@ -438,8 +438,8 @@ public sealed class NotificationQueryService(
                 throw new DomainException(40901, "通知对应的问题已解决，不能重新投递");
 
             // A worker claim can land between the read above and the write below. Retry only
-            // flips a row that is still DeadLetter/Skipped; once claimed or delivered the
-            // conditional update matches nothing, so Processing/Delivered can never be
+            // flips a row that is still DeadLetter/Skipped; once claimed or accepted by a
+            // provider the conditional update matches nothing, so Processing/ProviderAccepted can never be
             // rewritten to Pending.
             if (current.Status is NotificationDeliveryStatuses.Pending
                 or NotificationDeliveryStatuses.Retrying

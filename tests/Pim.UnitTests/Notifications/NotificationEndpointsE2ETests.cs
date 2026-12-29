@@ -490,7 +490,7 @@ public sealed class NotificationEndpointsE2ETests
                 .Select(d => d.Status)
                 .ToListAsync();
             Assert.All(statuses, status =>
-                Assert.Equal(NotificationDeliveryStatuses.Delivered, status));
+                Assert.Equal(NotificationDeliveryStatuses.ProviderAccepted, status));
         }
     }
 

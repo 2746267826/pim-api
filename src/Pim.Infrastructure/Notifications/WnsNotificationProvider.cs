@@ -1,5 +1,4 @@
 using System.Net;
-using System.Security;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -54,19 +53,29 @@ public sealed class WnsNotificationProvider : INotificationPushTransport
         try
         {
             var accessToken = await GetAccessTokenAsync(ct);
-            var launch = $"pim://notifications/open?notificationId={Uri.EscapeDataString(message.NotificationId.ToString("D"))}&eventType={Uri.EscapeDataString(message.EventType)}&categoryKey={Uri.EscapeDataString(message.CategoryKey)}&detailUrl={Uri.EscapeDataString(message.DetailUrl ?? string.Empty)}&noteId={Uri.EscapeDataString(message.SourceNoteId?.ToString("D") ?? string.Empty)}&runId={Uri.EscapeDataString(message.SourceRunId?.ToString("D") ?? string.Empty)}";
-            var dismiss = $"pim://notifications/dismiss?notificationId={Uri.EscapeDataString(message.NotificationId.ToString("D"))}";
-            var xml = $"<toast launch=\"{SecurityElement.Escape(launch)}\"><visual><binding template=\"ToastGeneric\"><text>{SecurityElement.Escape(message.Title)}</text><text>{SecurityElement.Escape(message.Body)}</text></binding></visual><actions><action content=\"关闭此通知\" arguments=\"{SecurityElement.Escape(dismiss)}\" activationType=\"protocol\" /></actions></toast>";
+            var payload = JsonSerializer.Serialize(new
+            {
+                protocolVersion = 1,
+                notificationId = message.NotificationId,
+                eventType = message.EventType,
+                categoryKey = message.CategoryKey,
+                deviceId = message.DeviceId,
+                silentUpdate = message.SilentUpdate,
+                title = message.Title,
+                body = message.Body,
+                detailUrl = message.DetailUrl,
+                sourceNoteId = message.SourceNoteId,
+                sourceRunId = message.SourceRunId,
+                notificationStatePath = $"/api/v1/notifications/{message.NotificationId:D}",
+                markReadPath = $"/api/v1/notifications/{message.NotificationId:D}/read"
+            });
             using var request = new HttpRequestMessage(HttpMethod.Post, channelUri);
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
-            request.Headers.TryAddWithoutValidation("X-WNS-Type", "wns/toast");
-            request.Headers.TryAddWithoutValidation("X-WNS-Cache-Policy", "cache");
+            request.Headers.TryAddWithoutValidation("X-WNS-Type", "wns/raw");
             request.Headers.TryAddWithoutValidation("X-WNS-TTL", "2419200");
-            request.Headers.TryAddWithoutValidation("X-WNS-Tag", message.NotificationId.ToString("N")[..16]);
-            request.Headers.TryAddWithoutValidation("X-WNS-Group", "pim-notifications");
-            if (message.SilentUpdate)
-                request.Headers.TryAddWithoutValidation("X-WNS-SuppressPopup", "true");
-            request.Content = new StringContent(xml, Encoding.UTF8, "text/xml");
+            request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(payload));
+            request.Content.Headers.ContentType =
+                new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(1, _options.TimeoutSeconds)));
             using var response = await _http.SendAsync(
@@ -76,7 +85,7 @@ public sealed class WnsNotificationProvider : INotificationPushTransport
                 var messageId = response.Headers.TryGetValues("X-WNS-NotificationId", out var values)
                     ? values.FirstOrDefault()
                     : null;
-                return PushSendResult.Delivered(messageId);
+                return PushSendResult.Accepted(messageId);
             }
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                 return PushSendResult.Gone("wns_channel_gone");

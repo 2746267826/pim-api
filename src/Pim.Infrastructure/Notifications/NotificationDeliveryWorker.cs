@@ -91,7 +91,8 @@ public sealed class NotificationDeliveryWorker(
                 }
 
                 var subscriptions = new List<NotificationSubscriptionEntity>();
-                if (notification.PushEligible)
+                if (notification.PushEligible &&
+                    notification.EventType != NotificationEventTypes.TaskCompleted)
                 {
                     var snapshot = NotificationEventSnapshot.Read(
                         notification.EligibleSubscriptionIdsJson);
@@ -268,6 +269,17 @@ public sealed class NotificationDeliveryWorker(
         {
             if (delivery.Status != NotificationDeliveryStatuses.Processing)
                 return;
+            if (delivery.Event.EventType == NotificationEventTypes.TaskCompleted)
+            {
+                await SetDeliveryStateAsync(
+                    delivery,
+                    NotificationDeliveryStatuses.Suppressed,
+                    "event_type_out_of_scope",
+                    "通知类型不在当前 Q06 系统推送范围",
+                    now,
+                    ct);
+                return;
+            }
             if ((delivery.Event.ExpiresAt is { } expiry && expiry <= now) ||
                 delivery.Event.CreatedAt < now.AddDays(-90))
             {
@@ -425,7 +437,7 @@ public sealed class NotificationDeliveryWorker(
                         delivery.Event.SourceNoteId,
                         delivery.Event.SourceRunId,
                         delivery.Event.EventType == NotificationEventTypes.NoteDerivedCompleted &&
-                        delivery.DeliveredAt is not null),
+                        delivery.ProviderAcceptedAt is not null),
                     sendBudget.Token);
                 result = await sendTask.WaitAsync(sendTimeout, ct);
             }
@@ -456,9 +468,9 @@ public sealed class NotificationDeliveryWorker(
 
             switch (result.Outcome)
             {
-                case PushSendOutcome.Delivered:
-                    delivery.Status = NotificationDeliveryStatuses.Delivered;
-                    delivery.DeliveredAt = now;
+                case PushSendOutcome.ProviderAccepted:
+                    delivery.Status = NotificationDeliveryStatuses.ProviderAccepted;
+                    delivery.ProviderAcceptedAt = now;
                     delivery.ProviderMessageId = result.ProviderMessageId;
                     delivery.LastErrorCode = null;
                     delivery.LastErrorMessage = null;
@@ -466,12 +478,6 @@ public sealed class NotificationDeliveryWorker(
                     delivery.LockedBy = null;
                     delivery.UpdatedAt = now;
                     await db.SaveChangesAsync(ct);
-                    await UpsertDeviceStateAsync(
-                        delivery.EventId,
-                        delivery.UserId,
-                        delivery.DeviceId,
-                        deliveredAt: now,
-                        ct);
                     break;
                 case PushSendOutcome.SubscriptionGone:
                 {
@@ -585,32 +591,6 @@ public sealed class NotificationDeliveryWorker(
                 .SetProperty(d => d.LockedUntil, (DateTimeOffset?)null)
                 .SetProperty(d => d.LockedBy, (string?)null)
                 .SetProperty(d => d.UpdatedAt, now), ct);
-    }
-
-    private async Task UpsertDeviceStateAsync(
-        Guid eventId,
-        Guid userId,
-        string deviceId,
-        DateTimeOffset? deliveredAt,
-        CancellationToken ct)
-    {
-        var state = await db.NotificationEventDeviceStates
-            .SingleOrDefaultAsync(x => x.EventId == eventId && x.DeviceId == deviceId, ct);
-        var now = clock.GetUtcNow();
-        if (state is null)
-        {
-            state = new NotificationEventDeviceStateEntity
-            {
-                EventId = eventId,
-                UserId = userId,
-                DeviceId = deviceId,
-                CreatedAt = now
-            };
-            db.NotificationEventDeviceStates.Add(state);
-        }
-        if (deliveredAt is not null) state.DeliveredAt = deliveredAt;
-        state.UpdatedAt = now;
-        await db.SaveChangesAsync(ct);
     }
 
     private async Task InsertDeliveryAsync(

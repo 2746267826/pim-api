@@ -62,6 +62,8 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
                     eventType = message.EventType,
                     categoryKey = message.CategoryKey,
                     deviceId = message.DeviceId,
+                    notificationStatePath = $"/api/v1/notifications/{message.NotificationId:D}",
+                    markReadPath = $"/api/v1/notifications/{message.NotificationId:D}/read",
                     noteId = message.SourceNoteId,
                     runId = message.SourceRunId
                 }
@@ -96,7 +98,7 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
             using var response = await _http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (response.IsSuccessStatusCode)
-                return PushSendResult.Delivered(response.Headers.Location?.ToString());
+                return PushSendResult.Accepted(response.Headers.Location?.ToString());
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                 return PushSendResult.Gone();
             if (response.StatusCode == HttpStatusCode.TooManyRequests)

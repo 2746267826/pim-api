@@ -93,6 +93,8 @@ public sealed class FcmNotificationProvider : INotificationPushTransport
                         ["body"] = message.Body,
                         ["detailUrl"] = message.DetailUrl ?? string.Empty,
                         ["deviceId"] = message.DeviceId ?? string.Empty,
+                        ["notificationStatePath"] = $"/api/v1/notifications/{message.NotificationId:D}",
+                        ["markReadPath"] = $"/api/v1/notifications/{message.NotificationId:D}/read",
                         ["noteId"] = message.SourceNoteId?.ToString("D") ?? string.Empty,
                         ["runId"] = message.SourceRunId?.ToString("D") ?? string.Empty
                     },
@@ -105,7 +107,7 @@ public sealed class FcmNotificationProvider : INotificationPushTransport
             using var response = await _http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (response.IsSuccessStatusCode)
-                return PushSendResult.Delivered(await ReadProviderMessageIdAsync(response, ct));
+                return PushSendResult.Accepted(await ReadProviderMessageIdAsync(response, ct));
             if ((int)response.StatusCode == 404 && await HasUnregisteredTokenAsync(response, ct))
                 return PushSendResult.Gone("fcm_unregistered");
             if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable ||

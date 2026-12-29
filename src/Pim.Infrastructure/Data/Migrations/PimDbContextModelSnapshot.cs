@@ -3250,6 +3250,10 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(512)")
                         .HasColumnName("provider_message_id");
 
+                    b.Property<DateTimeOffset?>("ProviderAcceptedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("provider_accepted_at");
+
                     b.Property<string>("LockedBy")
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")

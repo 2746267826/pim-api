@@ -110,6 +110,7 @@ public static class NotificationDeliveryStatuses
     public const string Pending = "Pending";
     public const string Processing = "Processing";
     public const string Retrying = "Retrying";
+    public const string ProviderAccepted = "ProviderAccepted";
     public const string Delivered = "Delivered";
     public const string DeadLetter = "DeadLetter";
     public const string Suppressed = "Suppressed";
@@ -117,7 +118,7 @@ public static class NotificationDeliveryStatuses
 
     public static readonly string[] All =
     [
-        Pending, Processing, Retrying, Delivered, DeadLetter, Suppressed, Skipped
+        Pending, Processing, Retrying, ProviderAccepted, Delivered, DeadLetter, Suppressed, Skipped
     ];
 }
 

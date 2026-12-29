@@ -260,7 +260,8 @@ public sealed class NotificationEventWriter(
                   AND s.user_id = e.user_id
                   AND d.user_id = e.user_id
                   AND d.device_id = s.device_id
-                  AND d.status = {NotificationDeliveryStatuses.Delivered}
+                  AND d.status IN ({NotificationDeliveryStatuses.ProviderAccepted},
+                                   {NotificationDeliveryStatuses.Delivered})
                   AND NOT EXISTS (
                       SELECT 1 FROM notification_event_device_states AS state
                       WHERE state.event_id = e.id
@@ -365,7 +366,9 @@ public sealed class NotificationEventWriter(
         var now = clock.GetUtcNow();
         var accountPreferences = await NotificationDevicePreferences.LoadAsync(
             db, userId, string.Empty, ct);
-        var eligibleSubscriptionIds = await EligibleSubscriptionIdsAsync(userId, draft.EventType, ct);
+        List<Guid> eligibleSubscriptionIds = [];
+        if (draft.EventType != NotificationEventTypes.TaskCompleted)
+            eligibleSubscriptionIds = await EligibleSubscriptionIdsAsync(userId, draft.EventType, ct);
         var shouldFanout = eligibleSubscriptionIds.Count > 0;
         var shouldShowInApp = accountPreferences.InAppEnabled &&
                               accountPreferences.AllowsCategory(draft.EventType);

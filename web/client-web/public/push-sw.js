@@ -20,6 +20,16 @@ self.addEventListener('push', (event) => {
       silent: payload.silentUpdate === true,
       renotify: false,
       data: { ...data, url },
+    }).then(async () => {
+      if (typeof data.eventId !== 'string') return
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+      for (const client of clients) {
+        client.postMessage({
+          type: 'pim-notification-displayed',
+          eventId: data.eventId,
+          deviceId: data.deviceId,
+        })
+      }
     }),
   )
 })

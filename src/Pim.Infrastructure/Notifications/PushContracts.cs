@@ -39,7 +39,7 @@ internal static class NotificationPushContent
 
 public enum PushSendOutcome
 {
-    Delivered,
+    ProviderAccepted,
     RetryableFailure,
     SubscriptionGone,
     PermanentFailure
@@ -51,9 +51,9 @@ public sealed record PushSendResult(
     string SafeMessage,
     string? ProviderMessageId = null)
 {
-    public static PushSendResult Delivered(string? providerMessageId = null) =>
+    public static PushSendResult Accepted(string? providerMessageId = null) =>
         new(
-            PushSendOutcome.Delivered,
+            PushSendOutcome.ProviderAccepted,
             string.Empty,
             string.Empty,
             NormalizeProviderMessageId(providerMessageId));

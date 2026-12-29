@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bell, BellRing, CheckCheck, RefreshCw, Send, Trash2, Wifi, WifiOff } from 'lucide-react'
+import { Bell, BellRing, CheckCheck, RefreshCw, Send, Trash2 } from 'lucide-react'
 import {
   Button,
   Card,
@@ -14,25 +14,21 @@ import {
   StatusBadge,
   Switch,
 } from '@/components/ui'
-import { fetchEventStream } from '@/api/client'
 import { formatTime } from '@/lib/datetime'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { cn } from '@/lib/utils'
 import {
   notificationApi,
   type NotificationDelivery,
-  type NotificationItem,
-  type NotificationList,
   type NotificationPreferences,
 } from './api'
 import { notificationDeviceId } from './device'
-import { retryDeliveryMessage } from './delivery-status'
+import { deliveryStatusLabel, retryDeliveryMessage } from './delivery-status'
 import {
   filterNotificationsByCategory,
   notificationCategoryKey,
   notificationCategoryLabel,
 } from './categories'
-import { SseParser } from './sse'
 
 const DEFAULT_PREFERENCES: Omit<NotificationPreferences, 'updatedAt'> = {
   inAppEnabled: true,
@@ -105,6 +101,7 @@ function pushSupported(): boolean {
 
 function statusTone(status: string) {
   if (status === 'Delivered') return 'ok' as const
+  if (status === 'ProviderAccepted') return 'info' as const
   if (status === 'Pending' || status === 'Retrying' || status === 'Processing') return 'info' as const
   if (status === 'DeadLetter') return 'crit' as const
   return 'warn' as const
@@ -141,9 +138,6 @@ export function NotificationsSettingsPage() {
   const [preferenceState, setPreferenceState] = useState(DEFAULT_PREFERENCES)
   const [categoryState, setCategoryState] = useState<Record<string, boolean>>(DEFAULT_PREFERENCES.categories ?? {})
   const [pushBusy, setPushBusy] = useState(false)
-  const [sseActive, setSseActive] = useState(false)
-  const [sseStatus, setSseStatus] = useState<'idle' | 'connecting' | 'live' | 'error'>('idle')
-  const [sseUnauthorized, setSseUnauthorized] = useState(false)
   const [categoryFilter, setCategoryFilter] = useState<string | null>(null)
   const preferenceSaveChain = useRef<Promise<unknown>>(Promise.resolve())
   const preferenceVersions = useRef(new Map<string, number>())
@@ -232,87 +226,6 @@ export function NotificationsSettingsPage() {
       await qc.invalidateQueries({ queryKey: ['notifications', 'list'] })
     },
   })
-
-  useEffect(() => {
-    if (!sseActive) return
-    const controller = new AbortController()
-    let stopped = false
-    let lastCursor: number | null =
-      qc.getQueryData<NotificationList>(['notifications', 'list'])?.items[0]?.cursor ?? null
-    let refreshedOnConnect = false
-    let terminalUnauthorized = false
-    setSseStatus('connecting')
-    setSseUnauthorized(false)
-
-    async function run() {
-      while (!stopped && !controller.signal.aborted) {
-        const parser = new SseParser()
-        try {
-          const query = lastCursor === null ? '' : `?after=${lastCursor}`
-          const response = await fetchEventStream(`/api/v1/notifications/stream${query}`, {
-            signal: controller.signal,
-            headers: { 'X-Pim-Device-Id': currentDeviceId },
-          })
-          if (!response.ok || !response.body) throw new Error('事件流连接失败')
-          setSseStatus('live')
-          if (!refreshedOnConnect) {
-            refreshedOnConnect = true
-            await qc.invalidateQueries({ queryKey: ['notifications', 'list'] })
-          }
-          const reader = response.body.getReader()
-          const decoder = new TextDecoder()
-          while (!stopped) {
-            const { value, done } = await reader.read()
-            if (done) break
-            for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
-              if (frame.event === 'notification-sync') {
-                await Promise.all([
-                  qc.invalidateQueries({ queryKey: ['notifications', 'list'] }),
-                  qc.invalidateQueries({ queryKey: ['notifications', 'deliveries'] }),
-                ])
-                continue
-              }
-              if (frame.event !== 'notification') continue
-              try {
-                const item = JSON.parse(frame.data) as NotificationItem
-                lastCursor = item.cursor
-                notifySuccess(`新通知：${item.title}`)
-                await Promise.all([
-                  qc.invalidateQueries({ queryKey: ['notifications', 'list'] }),
-                  qc.invalidateQueries({ queryKey: ['notifications', 'deliveries'] }),
-                ])
-              } catch {
-                // 单帧损坏不应终止实时通道。
-              }
-            }
-          }
-          if (!stopped && !controller.signal.aborted) {
-            await new Promise((resolve) => setTimeout(resolve, parser.retryMs))
-          }
-        } catch (error) {
-          if (stopped || controller.signal.aborted) break
-          // 认证已经终结（统一刷新失败并清理了会话）：继续每 3 秒重连只会重复
-          // 发送同一个过期凭据，直接停下，等用户重新登录或手动开启。
-          if ((error as { status?: number } | null)?.status === 401) {
-            terminalUnauthorized = true
-            setSseStatus('error')
-            setSseUnauthorized(true)
-            break
-          }
-          setSseStatus('error')
-          await new Promise((resolve) => setTimeout(resolve, parser.retryMs))
-        }
-      }
-      if (!stopped && !terminalUnauthorized) setSseStatus('idle')
-    }
-
-    void run()
-    return () => {
-      stopped = true
-      controller.abort()
-      setSseStatus('idle')
-    }
-  }, [sseActive, qc, currentDeviceId])
 
   const activeSubscriptions = useMemo(
     () => (subscriptions.data ?? []).filter((item) => item.status === 'Active'),
@@ -454,14 +367,6 @@ export function NotificationsSettingsPage() {
             >
               <Send className="size-4" aria-hidden /> 发送测试通知
             </Button>
-            <Button
-              variant={sseActive ? 'danger' : 'primary'}
-              size="sm"
-              onClick={() => setSseActive((value) => !value)}
-            >
-              {sseActive ? <WifiOff className="size-4" aria-hidden /> : <Wifi className="size-4" aria-hidden />}
-              {sseActive ? '停止实时接收' : '开始实时接收'}
-            </Button>
           </div>
         }
       />
@@ -469,14 +374,7 @@ export function NotificationsSettingsPage() {
       <div className="max-w-[980px] space-y-4">
         {!webPushReady && (
           <InlineAlert tone="info" title="推送通道安全降级">
-            服务端未配置 Web Push 提供方（VAPID）。站内通知与 SSE 实时事件流仍然可用；浏览器推送会显示为跳过，不会反复重试。
-          </InlineAlert>
-        )}
-        {sseStatus === 'error' && (
-          <InlineAlert tone="warn" title="实时通道暂时断开">
-            {sseUnauthorized
-              ? '登录已过期，已停止重连；请重新登录后再开启实时接收。'
-              : '正在自动重连；站内通知仍可通过刷新查看。'}
+            服务端未配置 Web Push 提供方（VAPID）。站内通知仍由应用实时同步；浏览器推送会显示为跳过，不会反复重试。
           </InlineAlert>
         )}
 
@@ -485,7 +383,7 @@ export function NotificationsSettingsPage() {
             <Bell className="size-4 text-primary" aria-hidden /> 通知偏好
           </CardTitle>
           <CardSubtitle className="mt-1">
-            站内通知为账号级；浏览器推送与类别开关按当前设备保存，只影响本设备。
+            站内通知为账号级，登录后由应用自动保持实时同步；浏览器推送与类别开关按当前设备保存，只影响本设备。
           </CardSubtitle>
           {preferences.isLoading ? (
             <div className="mt-3 space-y-2">
@@ -538,7 +436,6 @@ export function NotificationsSettingsPage() {
             <div className="mt-3 space-y-2 text-xs text-text-3">
               <div>当前浏览器：{supported ? '支持 Web Push' : '不支持 Web Push'}</div>
               <div>服务端通道：{webPushReady ? '已配置' : '未配置（安全降级）'}</div>
-              <div>实时通道：{sseActive ? (sseStatus === 'live' ? 'SSE 已连接' : 'SSE 连接中') : '未开启'}</div>
             </div>
             {currentDeviceSubscriptions.length > 0 ? (
               <Button
@@ -719,7 +616,9 @@ function DeliveryRow({
 }) {
   return (
     <div className="flex flex-wrap items-center gap-2 py-3 text-xs">
-      <StatusBadge tone={statusTone(item.status)} dot={false}>{item.status}</StatusBadge>
+      <StatusBadge tone={statusTone(item.status)} dot={false}>
+        {deliveryStatusLabel(item.status)}
+      </StatusBadge>
       <span className="min-w-0 flex-1 truncate text-text-1">{item.title}</span>
       <span className="text-text-3">尝试 {item.attemptCount} 次</span>
       <span className="truncate text-text-4">{item.deviceId}</span>

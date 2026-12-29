@@ -48,20 +48,20 @@ public sealed class NotificationConcurrencyRegressionTests
     }
 
     [SkippableFact]
-    public async Task ManualRetry_DoesNotOverwriteDelivered_WhenDeliveryCompletesBetweenReadAndWrite()
+    public async Task ManualRetry_DoesNotOverwriteProviderAccepted_WhenProviderAcceptsBetweenReadAndWrite()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();
         await using var _ = temp;
         var deliveryId = await PrepareDeliveryAsync(temp, clock, user, fake);
         await SetDeadLetterAsync(temp.ConnectionString, deliveryId);
 
-        var deliveredAt = clock.UtcNow.AddSeconds(1);
+        var acceptedAt = clock.UtcNow.AddSeconds(1);
         var interceptor = new MutateAfterDeliveryReadInterceptor(
             temp.ConnectionString,
             $"""
              UPDATE notification_deliveries
-             SET status = 'Delivered',
-                 delivered_at = '{deliveredAt:O}',
+             SET status = 'ProviderAccepted',
+                 provider_accepted_at = '{acceptedAt:O}',
                  attempt_count = 1
              WHERE id = '{deliveryId:D}'
              """);
@@ -74,9 +74,10 @@ public sealed class NotificationConcurrencyRegressionTests
         Assert.Equal(40901, error.ErrorCode);
         var stored = await NotificationTestSupport.ReadDeliveryAsync(
             temp.ConnectionString, deliveryId);
-        Assert.Equal(NotificationDeliveryStatuses.Delivered, stored.Status);
+        Assert.Equal(NotificationDeliveryStatuses.ProviderAccepted, stored.Status);
         Assert.Equal(1, stored.AttemptCount);
-        Assert.Equal(deliveredAt, stored.DeliveredAt);
+        Assert.Equal(acceptedAt, stored.ProviderAcceptedAt);
+        Assert.Null(stored.DeliveredAt);
         Assert.Equal(1, interceptor.Mutations);
     }
 
@@ -370,8 +371,8 @@ public sealed class NotificationConcurrencyRegressionTests
                 NotificationEnqueueOutcome.Enqueued,
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
-                    NotificationEventDrafts.TaskCompleted(
-                        Guid.NewGuid(), clock.UtcNow, "重试竞态"),
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
             await NotificationTestSupport.NewWorker(db, fake, clock)
                 .FanoutOnceAsync(CancellationToken.None);

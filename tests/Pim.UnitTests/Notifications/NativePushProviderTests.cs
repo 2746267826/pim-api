@@ -52,7 +52,7 @@ public sealed class NativePushProviderTests
             message,
             CancellationToken.None);
 
-        Assert.Equal(PushSendOutcome.Delivered, result.Outcome);
+        Assert.Equal(PushSendOutcome.ProviderAccepted, result.Outcome);
         Assert.Equal(
             "projects/pim-test-project/messages/0:1234567890%abcdef",
             result.ProviderMessageId);
@@ -71,10 +71,17 @@ public sealed class NativePushProviderTests
         Assert.Equal(message.Body, data.GetProperty("body").GetString());
         Assert.Equal(message.SourceRunId.ToString(), data.GetProperty("runId").GetString());
         Assert.Equal(message.DetailUrl, data.GetProperty("detailUrl").GetString());
+        Assert.Equal(message.DeviceId, data.GetProperty("deviceId").GetString());
+        Assert.Equal(
+            $"/api/v1/notifications/{message.NotificationId:D}",
+            data.GetProperty("notificationStatePath").GetString());
+        Assert.Equal(
+            $"/api/v1/notifications/{message.NotificationId:D}/read",
+            data.GetProperty("markReadPath").GetString());
     }
 
     [Fact]
-    public async Task WnsProvider_UsesStableToastTagAndEscapesServerText()
+    public async Task WnsProvider_SendsRawJsonForClientManagedToastUpdates()
     {
         var recorder = new RecordingHandler(request => request.RequestUri!.Host switch
         {
@@ -101,7 +108,8 @@ public sealed class NativePushProviderTests
                 "整理结果可读。",
                 "/native-notes/processing?noteId=00000000-0000-0000-0000-000000000001",
                 notificationId,
-                NotificationEventTypes.NoteDerivedCompleted),
+                NotificationEventTypes.NoteDerivedCompleted,
+                DeviceId: "windows-summary"),
             CancellationToken.None);
         var silentResult = await provider.SendAsync(
             new PushSubscriptionSecret("https://notify.windows.com/?token=test-channel", [], []),
@@ -111,23 +119,39 @@ public sealed class NativePushProviderTests
                 "/native-notes/processing?noteId=00000000-0000-0000-0000-000000000001",
                 notificationId,
                 NotificationEventTypes.NoteDerivedCompleted,
+                DeviceId: "windows-summary",
                 SilentUpdate: true),
             CancellationToken.None);
 
-        Assert.Equal(PushSendOutcome.Delivered, result.Outcome);
-        Assert.Equal(PushSendOutcome.Delivered, silentResult.Outcome);
+        Assert.Equal(PushSendOutcome.ProviderAccepted, result.Outcome);
+        Assert.Equal(PushSendOutcome.ProviderAccepted, silentResult.Outcome);
         Assert.Equal("wns-message-1", result.ProviderMessageId);
         Assert.Equal(3, recorder.Requests.Count);
         Assert.Equal("Bearer test-wns-token", recorder.Requests[1].Authorization);
-        Assert.Equal(notificationId.ToString("N")[..16], recorder.Requests[1].Headers["X-WNS-Tag"]);
-        Assert.Equal("wns/toast", recorder.Requests[1].Headers["X-WNS-Type"]);
-        Assert.Contains("标题 &amp; 状态", recorder.Requests[1].Body, StringComparison.Ordinal);
-        Assert.Contains("notificationId=00000000-0000-0000-0000-000000000002", recorder.Requests[1].Body, StringComparison.Ordinal);
-        Assert.DoesNotContain("test-channel", recorder.Requests[1].Body, StringComparison.Ordinal);
+        Assert.Equal("wns/raw", recorder.Requests[1].Headers["X-WNS-Type"]);
+        Assert.Equal("application/octet-stream", recorder.Requests[1].ContentType);
         Assert.False(recorder.Requests[1].Headers.ContainsKey("X-WNS-SuppressPopup"));
-        Assert.Equal("true", recorder.Requests[2].Headers["X-WNS-SuppressPopup"]);
-        Assert.Equal(recorder.Requests[1].Headers["X-WNS-Tag"],
-            recorder.Requests[2].Headers["X-WNS-Tag"]);
+        Assert.False(recorder.Requests[1].Headers.ContainsKey("X-WNS-Tag"));
+        using var firstPayload = JsonDocument.Parse(recorder.Requests[1].Body);
+        var firstData = firstPayload.RootElement;
+        Assert.Equal(1, firstData.GetProperty("protocolVersion").GetInt32());
+        Assert.Equal(notificationId, firstData.GetProperty("notificationId").GetGuid());
+        Assert.Equal(NotificationEventTypes.NoteDerivedCompleted,
+            firstData.GetProperty("eventType").GetString());
+        Assert.Equal("windows-summary", firstData.GetProperty("deviceId").GetString());
+        Assert.False(firstData.GetProperty("silentUpdate").GetBoolean());
+        Assert.Equal("标题 & 状态", firstData.GetProperty("title").GetString());
+        Assert.Equal("/api/v1/notifications/00000000-0000-0000-0000-000000000002",
+            firstData.GetProperty("notificationStatePath").GetString());
+        Assert.Equal("/api/v1/notifications/00000000-0000-0000-0000-000000000002/read",
+            firstData.GetProperty("markReadPath").GetString());
+        Assert.DoesNotContain("test-channel", recorder.Requests[1].Body, StringComparison.Ordinal);
+        using var secondPayload = JsonDocument.Parse(recorder.Requests[2].Body);
+        Assert.True(secondPayload.RootElement.GetProperty("silentUpdate").GetBoolean());
+        Assert.Equal(notificationId, secondPayload.RootElement.GetProperty("notificationId").GetGuid());
+        Assert.Equal("wns/raw", recorder.Requests[2].Headers["X-WNS-Type"]);
+        Assert.False(recorder.Requests[2].Headers.ContainsKey("X-WNS-SuppressPopup"));
+        Assert.False(recorder.Requests[2].Headers.ContainsKey("X-WNS-Tag"));
 
         static HttpResponseMessage WnsAcceptedResponse()
         {
@@ -194,7 +218,7 @@ public sealed class NativePushProviderTests
         var retried = await provider.SendAsync(subscription, message, CancellationToken.None);
 
         Assert.Equal(PushSendOutcome.RetryableFailure, rejected.Outcome);
-        Assert.Equal(PushSendOutcome.Delivered, retried.Outcome);
+        Assert.Equal(PushSendOutcome.ProviderAccepted, retried.Outcome);
         Assert.Equal(2, tokenRequestCount);
         Assert.Equal(2, wnsRequestCount);
         Assert.Equal("Bearer test-wns-token-1", recorder.Requests[1].Authorization);
@@ -246,7 +270,8 @@ public sealed class NativePushProviderTests
                 request.Headers.ToDictionary(
                     header => header.Key,
                     header => string.Join(",", header.Value),
-                    StringComparer.OrdinalIgnoreCase)));
+                    StringComparer.OrdinalIgnoreCase),
+                request.Content?.Headers.ContentType?.MediaType);
             return respond(request);
         }
     }
@@ -255,5 +280,6 @@ public sealed class NativePushProviderTests
         string Uri,
         string Body,
         string? Authorization,
-        IReadOnlyDictionary<string, string> Headers);
+        IReadOnlyDictionary<string, string> Headers,
+        string? ContentType);
 }
