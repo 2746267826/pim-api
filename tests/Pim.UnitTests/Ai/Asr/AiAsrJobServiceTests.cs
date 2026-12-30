@@ -335,6 +335,88 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Duplicate_delivery_loser_does_not_release_the_winners_provider_lease()
+    {
+        await using var fixture = await InMemoryFixture.CreateAsync();
+        var connection = new AiProviderConnectionEntity
+        {
+            Name = "G06 duplicate delivery",
+            NormalizedName = "g06 duplicate delivery",
+            StandardConcurrencyLimit = 1
+        };
+        fixture.Db.AiProviderConnections.Add(connection);
+        fixture.Profile.ProviderConnectionId = connection.Id;
+        await fixture.Db.SaveChangesAsync();
+
+        var preset = new ScriptedPreset
+        {
+            Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        };
+        var scheduler = fixture.ProviderScheduler();
+        var accepted = await fixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler)
+            .SubmitAsync(fixture.Request(), CancellationToken.None);
+        await using var firstFixture = await InMemoryFixture.OpenAsync(fixture);
+        await using var secondFixture = await InMemoryFixture.OpenAsync(fixture);
+        var firstService = firstFixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler);
+        var secondService = secondFixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler);
+        var bothBeforeClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived = 0;
+        async Task WaitBeforeFirstClaim(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref arrived) == 2) bothBeforeClaim.TrySetResult();
+            await releaseFirstClaim.Task.WaitAsync(ct);
+        }
+        async Task WaitBeforeSecondClaim(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref arrived) == 2) bothBeforeClaim.TrySetResult();
+            await releaseSecondClaim.Task.WaitAsync(ct);
+        }
+        firstService.BeforeClaimForTests = WaitBeforeFirstClaim;
+        secondService.BeforeClaimForTests = WaitBeforeSecondClaim;
+
+        Task? first = null;
+        Task? second = null;
+        try
+        {
+            first = firstService.ProcessAsync(fixture.Owner.UserId!.Value, accepted.ClientRequestId,
+                CancellationToken.None);
+            second = secondService.ProcessAsync(fixture.Owner.UserId!.Value, accepted.ClientRequestId,
+                CancellationToken.None);
+            await bothBeforeClaim.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            releaseFirstClaim.SetResult();
+            await preset.Entered!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            releaseSecondClaim.SetResult();
+            var completedDelivery = await Task.WhenAny(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+            await completedDelivery;
+
+            var lease = await fixture.Db.AiProviderDispatchLeases.AsNoTracking()
+                .SingleAsync(x => x.RequestKey == accepted.ClientRequestId.ToString("N"));
+            Assert.Equal("running", lease.Status);
+            Assert.Equal(1, preset.Calls);
+
+            preset.Release!.SetResult();
+            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+            lease = await fixture.Db.AiProviderDispatchLeases.AsNoTracking()
+                .SingleAsync(x => x.RequestKey == accepted.ClientRequestId.ToString("N"));
+            Assert.Equal("released", lease.Status);
+            Assert.Equal(AiAsrJobStatus.Succeeded,
+                (await fixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler)
+                    .GetAsync(accepted.ClientRequestId, CancellationToken.None)).Status);
+        }
+        finally
+        {
+            releaseFirstClaim.TrySetResult();
+            releaseSecondClaim.TrySetResult();
+            preset.Release!.TrySetResult();
+            if (first is not null) await first;
+            if (second is not null) await second;
+        }
+    }
+
+    [Fact]
     public async Task Late_cancel_after_provider_success_preserves_result_with_explicit_evidence()
     {
         await using var fixture = await InMemoryFixture.CreateAsync();
@@ -977,10 +1059,11 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
 
     private static AiAsrJobService Service(PimDbContext db, Owner owner, IFileAttachmentStore files,
         ISecretProtector secrets, AiAsrPresetRegistry registry, IAsrJobDispatcher dispatcher,
-        IServiceScopeFactory scopes, AiUsageLimitService? usageLimits = null) =>
+        IServiceScopeFactory scopes, AiUsageLimitService? usageLimits = null,
+        AiProviderDispatchScheduler? dispatchScheduler = null) =>
         new(db, secrets, owner, new AiTextCallGate(), registry,
             new AiAsrMaterialService(db, files, owner, registry), dispatcher, scopes,
-            NullLogger<AiAsrJobService>.Instance, usageLimits);
+            NullLogger<AiAsrJobService>.Instance, usageLimits, dispatchScheduler: dispatchScheduler);
 
     private static ServiceProvider BuildPostgresScopes(string connectionString)
     {
@@ -1131,10 +1214,14 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         }
 
         public AiAsrJobService Service(Owner owner, ScriptedPreset? preset = null,
-            AiUsageLimitService? usageLimits = null) =>
+            AiUsageLimitService? usageLimits = null,
+            AiProviderDispatchScheduler? dispatchScheduler = null) =>
             AiAsrJobServiceTests.Service(Db, owner, Files, Secrets,
                 new AiAsrPresetRegistry([preset ?? new ScriptedPreset()]), Dispatcher,
-                _scopes.GetRequiredService<IServiceScopeFactory>(), usageLimits);
+                _scopes.GetRequiredService<IServiceScopeFactory>(), usageLimits, dispatchScheduler);
+
+        public AiProviderDispatchScheduler ProviderScheduler() =>
+            new(_options, Owner);
 
         public AiAsrCallRequest Request(Owner? owner = null, byte[]? bytes = null) =>
             AiAsrJobServiceTests.Request(owner ?? Owner, Profile, bytes);

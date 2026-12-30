@@ -14,16 +14,18 @@ internal static class NoteAsrProviderAudioReader
 {
     internal static async Task<NoteAsrProviderAudio> ReadAsync(Guid owner, Guid versionId,
         NoteAsrStep step, NoteMaterialUploadStore materials, long maxSamplesPerCall,
-        CancellationToken ct, long offsetSamples = 0, long? requestedSamples = null)
+        CancellationToken ct, long offsetSamples = 0, long? requestedSamples = null,
+        bool preserveOriginalOgg = true)
     {
         var samples = requestedSamples ?? step.Samples;
         if (maxSamplesPerCall <= 0 || maxSamplesPerCall > NoteAsrPlan.MaxSamplesPerSlice ||
             samples <= 0 || samples > maxSamplesPerCall)
             throw new DomainException(40001, "ASR Provider 音频预算无效");
         var sources = NoteAsrPlan.SourcesOrLegacy(step);
-        _ = NoteAsrPlan.ToSourceSpans(step, offsetSamples, samples);
+        var sourceSpans = NoteAsrPlan.ToSourceSpans(step, offsetSamples, samples);
 
-        if (offsetSamples == 0 && samples == step.Samples && IsCompleteOriginalOgg(step, sources))
+        if (preserveOriginalOgg && offsetSamples == 0 && samples == step.Samples &&
+            IsCompleteOriginalOgg(step, sources))
         {
             var source = sources[0];
             var bytes = await materials.ReadAudioFileAsync(owner, versionId, source.FileIndex,
@@ -41,13 +43,13 @@ internal static class NoteAsrProviderAudioReader
             return new("ogg", bytes, NoteAsrPlan.OriginalOggProviderAudioDecoderVersion);
         }
 
-        if (sources.Any(source => source.Format == NoteAudioFormat.Opus))
+        if (preserveOriginalOgg && sources.Any(source => source.Format == NoteAudioFormat.Opus))
             throw new DomainException(40901,
                 "ASR 不能把部分、跨文件或混合来源的固定 Ogg/Opus 分片改写为 WAV，未发送；请按完整录音分片重试");
 
         var wav = await materials.ReadAudioRangeAsync(owner, versionId, sources, offsetSamples, samples,
             ct, maxSamplesPerCall);
-        return new("wav", wav, "wav-pcm-slice-v1");
+        return new("wav", wav, NoteAsrPlan.DecoderVersionFor(sourceSpans));
     }
 
     internal static string FileName(string prefix, string format) =>

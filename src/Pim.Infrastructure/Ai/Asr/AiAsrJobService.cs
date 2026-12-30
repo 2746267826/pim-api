@@ -45,6 +45,7 @@ public sealed class AiAsrJobService(
     private const string WaitingForQuota = "waiting_for_quota";
     internal const string QueuedAfterQuota = "queued_after_quota";
     private DateTimeOffset Now => (clock ?? TimeProvider.System).GetUtcNow();
+    internal Func<CancellationToken, Task>? BeforeClaimForTests { get; set; }
 
     internal Task RecoverExpiredAsync(CancellationToken ct) => AiAsrJobRecovery.RecoverExpiredAsync(db, Now, ct);
 
@@ -393,7 +394,6 @@ public sealed class AiAsrJobService(
         AiProviderDispatchLease? dispatchLease = null;
         if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
         {
-            if (gate.IsAsrAtCapacity) return;
             dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, job.LogId,
                 job.ClientRequestId.ToString("N"), "task:" + job.Id.ToString("N"),
                 AiProviderDispatchKinds.Standard, TimeSpan.FromSeconds(job.TimeoutSeconds + 120), ct,
@@ -404,6 +404,7 @@ public sealed class AiAsrJobService(
         var claimed = false;
         try
         {
+            if (BeforeClaimForTests is { } beforeClaim) await beforeClaim(ct);
             var now = Now;
             claimed = await TryClaimAsync(owner, clientRequestId, job.Status, now,
                 now.AddSeconds(job.TimeoutSeconds + 120), ct);
@@ -632,7 +633,8 @@ public sealed class AiAsrJobService(
         }
         finally
         {
-            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (dispatchLease is not null && claimed)
+                await dispatchScheduler!.ReleaseAsync(dispatchLease);
             if (gateEntered) gate.Exit(asr: true);
         }
 

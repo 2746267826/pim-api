@@ -2181,11 +2181,18 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 l.OwnerId == owner && l.AttemptId == retryAttempt.Id && l.Status == "Active", ct);
             var stoppedAttempt = before.StopRequested && retryAttempt.StopRequested &&
                 retryAttempt.State is "Failed" or "Unknown" or "Queued";
+            // A checkpoint failure can leave the task stopped with an unfinished step while the
+            // sync pass still observes the attempt as Running. Permit explicit recovery only when
+            // the exact stopped attempt has no active lease and every selected step is unsettled.
+            var stoppedRunningAttempt = before.StopRequested && retryAttempt.StopRequested &&
+                retryAttempt.State == "Running" &&
+                request.SegmentIndexes.All(index => index >= 0 && index < before.Steps.Count &&
+                    before.Steps[index].Current.Status is not ("Succeeded" or "Running"));
             var partialSucceededAttempt = retryAttempt.State == "Succeeded" && before.StopRequested &&
                 request.SegmentIndexes.All(index => index >= 0 && index < before.Steps.Count &&
                     before.Steps[index].Current.Status is not ("Succeeded" or "Running"));
             var recoverableState = retryAttempt.State is "Failed" or "Unknown" or "Queued" ||
-                stoppedAttempt || partialSucceededAttempt;
+                stoppedAttempt || stoppedRunningAttempt || partialSucceededAttempt;
             if (!AttemptIdentityMatches(before, retryAttempt) ||
                 hasActiveLease || !recoverableState)
                 throw new DomainException(40901, "执行快照未处于可人工恢复状态，原记录保留");
@@ -2505,8 +2512,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             }
         }
 
-        if (state.AttemptId == existing.Id && !CanExecuteAttempt(existing) &&
-            !NoteAsrTaskStore.Active(state))
+        if (state.AttemptId == existing.Id && existing.State == "Succeeded" &&
+            !CanExecuteAttempt(existing) && !NoteAsrTaskStore.Active(state))
             return state;
 
         if (NoteAsrRoute.IsCloud(existing.Route) && CanExecuteAttempt(existing))
