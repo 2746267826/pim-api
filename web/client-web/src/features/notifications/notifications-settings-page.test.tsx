@@ -27,7 +27,6 @@ const fixture = vi.hoisted(() => ({
   },
   notifySuccess: vi.fn(),
   notifyError: vi.fn(),
-  fetchEventStream: vi.fn(),
 }))
 
 vi.mock('./api', () => ({ notificationApi: fixture.api }))
@@ -37,10 +36,7 @@ vi.mock('@/lib/notify', () => ({
 }))
 vi.mock('@/lib/datetime', () => ({ formatTime: () => '2026-11-26 08:00' }))
 vi.mock('@/lib/apiBase', () => ({ apiUrl: (path: string) => path }))
-vi.mock('@/api/client', () => ({
-  getAccessToken: () => 'test-token',
-  fetchEventStream: fixture.fetchEventStream,
-}))
+vi.mock('@/api/client', () => ({ getAccessToken: () => 'test-token' }))
 vi.mock('react-router', () => ({
   Link: ({ to, children }: { to: string; children: React.ReactNode }) => (
     <a href={to}>{children}</a>
@@ -343,53 +339,10 @@ describe('NotificationsSettingsPage', () => {
     )
   })
 
-  it('resumes SSE from the newest known cursor after a silent disconnect', async () => {
-    const user = userEvent.setup()
-    const calls: string[] = []
-    fixture.fetchEventStream.mockImplementation((path: string, options?: { signal?: AbortSignal }) => {
-      calls.push(path)
-      if (calls.length === 1) {
-        const encoder = new TextEncoder()
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encoder.encode(': keep-alive\n\n'))
-            controller.enqueue(encoder.encode('retry: 10\n\n'))
-            setTimeout(() => controller.close(), 0)
-          },
-        })
-        return Promise.resolve(new Response(stream, {
-          status: 200,
-          headers: { 'content-type': 'text/event-stream' },
-        }))
-      }
-      return new Promise<Response>((_, reject) => {
-        const signal = options?.signal
-        signal?.addEventListener('abort', () =>
-          reject(new DOMException('aborted', 'AbortError')))
-      })
-    })
+  it('uses application-wide notification sync instead of a page-level SSE switch', async () => {
     renderPage()
 
-    expect(await screen.findByText('1 条未读')).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: '开始实时接收' }))
-
-    await waitFor(() => expect(calls.length).toBeGreaterThanOrEqual(2))
-    expect(calls[0]).toBe('/api/v1/notifications/stream?after=9')
-    expect(calls[1]).toBe('/api/v1/notifications/stream?after=9')
-  })
-
-  it('stops SSE reconnecting after a terminal 401 and shows the expired-session notice', async () => {
-    const user = userEvent.setup()
-    fixture.fetchEventStream.mockRejectedValue(
-      Object.assign(new Error('登录已过期，请重新登录'), { status: 401 }),
-    )
-    renderPage()
-
-    await user.click(await screen.findByRole('button', { name: '开始实时接收' }))
-
-    expect(await screen.findByText(
-      '登录已过期，已停止重连；请重新登录后再开启实时接收。',
-    )).toBeTruthy()
-    expect(fixture.fetchEventStream).toHaveBeenCalledTimes(1)
+    expect(await screen.findByText(/登录后由应用自动保持实时同步/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /实时接收/ })).toBeNull()
   })
 })
