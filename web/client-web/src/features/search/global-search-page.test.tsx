@@ -692,9 +692,10 @@ describe('GlobalSearchPage', () => {
       ...response([
         group('note', '笔记', [result('note', NOTE_ID, '旧第一页笔记', '/native-notes?note=' + NOTE_ID)], 2),
         group('task', '任务', []),
-        group('event', '日程', []),
+        group('event', '日程', [], 1),
       ], 1, 2),
-      totalCount: 2,
+      pageSize: 2,
+      totalCount: 3,
       resultSetRevision: 'rs-before-reindex',
     }
     const secondFailed = {
@@ -714,6 +715,7 @@ describe('GlobalSearchPage', () => {
           },
         },
       ], 2, 2),
+      pageSize: 2,
       totalCount: 3,
       resultSetRevision: 'rs-before-reindex',
     }
@@ -734,7 +736,7 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
     expect(await screen.findByText('旧第二页笔记')).toBeTruthy()
     expect(await screen.findByText('日程服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText('已加载 2 / 2 条')).toBeTruthy()
+    expect(screen.getByText('已加载 2 / 3 条')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
@@ -1930,7 +1932,7 @@ describe('GlobalSearchPage', () => {
     })
     expect(screen.getByText('已加载 104 / 104 条')).toBeTruthy()
     expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3')
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=6')
   })
 
   it('rejects an incomplete refreshed snapshot without falling back to revisionless paging', async () => {

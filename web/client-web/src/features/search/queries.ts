@@ -331,7 +331,9 @@ async function completeExistingSearchSnapshot(
   if (!first) throw new Error('当前搜索快照缺少第一页')
   if (first.resultSetRevision?.startsWith('local-search-')) {
     const key = localSnapshotKey(identity, params)
-    const snapshot = localSearchSnapshots.get(key)
+    const snapshot = localSearchSnapshotsByRevision.get(
+      localSnapshotRevisionKey(key, first.resultSetRevision),
+    )?.snapshot
     if (!snapshot || snapshot.revision !== first.resultSetRevision ||
         Date.now() - snapshot.createdAt > LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS) {
       throw new ApiError('本机搜索结果已变化，请从第一页重新搜索', 40901, 409)
@@ -478,7 +480,7 @@ export async function fetchGlobalSearchPages(
       items: merged.items,
       groups: merged.groups,
     })
-    const existing = localSearchSnapshots.get(key)
+    const existing = latestLocalSearchSnapshots.get(key)
     const canReuse = existing?.fingerprint === fingerprint &&
       Date.now() - existing.createdAt <= LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS
     let snapshot = canReuse ? existing : undefined
