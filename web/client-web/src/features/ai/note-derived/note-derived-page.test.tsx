@@ -1352,7 +1352,8 @@ it('clears a confirmed overview save replay after another edit moved the head', 
   const headline = await screen.findByLabelText('结论') as HTMLInputElement
   await userEvent.clear(headline)
   await userEvent.type(headline, '保留的本机结论')
-  await screen.findByRole('button', { name: '核对原保存' })
+  await waitFor(() => expect(derived.saveManual).toHaveBeenCalledOnce())
+  await waitFor(() => expect((screen.getByRole('button', { name: '核对原保存' }) as HTMLButtonElement).disabled).toBe(false))
 
   const request = derived.saveManual.mock.calls[0]?.[1] as { revisionId: string }
   confirmedOperationId = request.revisionId
