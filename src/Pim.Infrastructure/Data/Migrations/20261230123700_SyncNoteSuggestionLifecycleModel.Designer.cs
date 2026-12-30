@@ -11,8 +11,6 @@ using Pim.Infrastructure.Data;
 
 namespace Pim.Infrastructure.Data.Migrations
 {
-    [DbContext(typeof(PimDbContext))]
-    [Migration("20261230123700_SyncNoteSuggestionLifecycleModel")]
     partial class SyncNoteSuggestionLifecycleModel
     {
         protected override void BuildTargetModel(ModelBuilder modelBuilder)
