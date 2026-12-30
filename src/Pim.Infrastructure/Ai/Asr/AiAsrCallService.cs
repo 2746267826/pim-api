@@ -578,7 +578,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         AiRequestLogEntity? queuedReplay = null;
         if (old is not null)
         {
-            if (old.InputHash == fingerprint && old.Purpose == "ai.asr-call" &&
+            if (taskId is not null && old.InputHash == fingerprint && old.Purpose == "ai.asr-call" &&
                 old.Status == "queued" && dispatchScheduler is not null &&
                 profile.ProviderConnectionId is { } connectionId &&
                 old.ProviderConnectionId == connectionId)
@@ -671,21 +671,30 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
                     TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct,
                     cancelQueuedOnCancellation: taskId is null);
-                var startedAt = DateTimeOffset.UtcNow;
-                var claimed = await db.AiRequestLogs.Where(x => x.Id == row.Id && x.UserId == owner &&
-                        x.Purpose == "ai.asr-call" && x.Status == "queued")
-                    .ExecuteUpdateAsync(update => update
-                        .SetProperty(x => x.Status, "running")
-                        .SetProperty(x => x.ExecutionExpiresAt, startedAt.AddSeconds(profile.TimeoutSeconds + 60)), ct);
-                if (claimed != 1)
+                if (taskId is null)
                 {
-                    var current = await FindAsync(owner, request.ClientRequestId, ct)
-                        ?? throw new DomainException(40901, "ASR调用状态已变化，未发送服务商");
-                    return await ReplayAsync(owner, current, fingerprint, ct);
+                    row.Status = "running";
+                    row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(profile.TimeoutSeconds + 60);
+                    await db.SaveChangesAsync(ct);
+                }
+                else
+                {
+                    var startedAt = DateTimeOffset.UtcNow;
+                    var claimed = await db.AiRequestLogs.Where(x => x.Id == row.Id && x.UserId == owner &&
+                            x.Purpose == "ai.asr-call" && x.Status == "queued")
+                        .ExecuteUpdateAsync(update => update
+                            .SetProperty(x => x.Status, "running")
+                            .SetProperty(x => x.ExecutionExpiresAt, startedAt.AddSeconds(profile.TimeoutSeconds + 60)), ct);
+                    if (claimed != 1)
+                    {
+                        var current = await FindAsync(owner, request.ClientRequestId, ct)
+                            ?? throw new DomainException(40901, "ASR调用状态已变化，未发送服务商");
+                        return await ReplayAsync(owner, current, fingerprint, ct);
+                    }
+                    row.Status = "running";
+                    row.ExecutionExpiresAt = startedAt.AddSeconds(profile.TimeoutSeconds + 60);
                 }
                 ownsDispatchLease = true;
-                row.Status = "running";
-                row.ExecutionExpiresAt = startedAt.AddSeconds(profile.TimeoutSeconds + 60);
             }
             else if (!gate.TryEnter(asr: true))
             {

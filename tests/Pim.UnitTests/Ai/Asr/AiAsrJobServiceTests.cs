@@ -361,15 +361,21 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         var firstService = firstFixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler);
         var secondService = secondFixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler);
         var bothBeforeClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var arrived = 0;
-        async Task WaitBeforeClaim(CancellationToken ct)
+        async Task WaitBeforeFirstClaim(CancellationToken ct)
         {
             if (Interlocked.Increment(ref arrived) == 2) bothBeforeClaim.TrySetResult();
-            await releaseClaim.Task.WaitAsync(ct);
+            await releaseFirstClaim.Task.WaitAsync(ct);
         }
-        firstService.BeforeClaimForTests = WaitBeforeClaim;
-        secondService.BeforeClaimForTests = WaitBeforeClaim;
+        async Task WaitBeforeSecondClaim(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref arrived) == 2) bothBeforeClaim.TrySetResult();
+            await releaseSecondClaim.Task.WaitAsync(ct);
+        }
+        firstService.BeforeClaimForTests = WaitBeforeFirstClaim;
+        secondService.BeforeClaimForTests = WaitBeforeSecondClaim;
 
         Task? first = null;
         Task? second = null;
@@ -380,8 +386,9 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             second = secondService.ProcessAsync(fixture.Owner.UserId!.Value, accepted.ClientRequestId,
                 CancellationToken.None);
             await bothBeforeClaim.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            releaseClaim.SetResult();
+            releaseFirstClaim.SetResult();
             await preset.Entered!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            releaseSecondClaim.SetResult();
             var completedDelivery = await Task.WhenAny(first, second).WaitAsync(TimeSpan.FromSeconds(10));
             await completedDelivery;
 
@@ -401,7 +408,8 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         }
         finally
         {
-            releaseClaim.TrySetResult();
+            releaseFirstClaim.TrySetResult();
+            releaseSecondClaim.TrySetResult();
             preset.Release!.TrySetResult();
             if (first is not null) await first;
             if (second is not null) await second;
