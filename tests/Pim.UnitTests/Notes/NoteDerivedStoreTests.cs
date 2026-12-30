@@ -135,9 +135,6 @@ public sealed class NoteDerivedStoreTests : IDisposable
             store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId, generatedId,
                 replayedUndo.Revision, generatedId, Guid.NewGuid(), default));
         Assert.Equal(40901, wrongOperation.ErrorCode);
-        var redone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-            generatedId, undone.Revision, manualId, Guid.NewGuid(), default);
-        Assert.Equal(manualId, redone.HeadVersionId);
 
         var staleRevision = undone.Revision;
         var movedAway = await store.SelectHeadAsync(_owner, artifact.ArtifactId,
@@ -152,6 +149,9 @@ public sealed class NoteDerivedStoreTests : IDisposable
         Assert.Equal(40901, staleCas.ErrorCode);
         var afterStaleCas = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
         Assert.Equal(generatedId, afterStaleCas.HeadVersionId);
+        var redone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
+            generatedId, afterStaleCas.Revision, manualId, Guid.NewGuid(), default);
+        Assert.Equal(manualId, redone.HeadVersionId);
     }
 
     [Fact]
