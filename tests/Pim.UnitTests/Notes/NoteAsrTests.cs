@@ -1505,7 +1505,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
             Assert.Equal(state.Steps[0].Current.ProviderAudioSha256, storedAudio.Sha256);
             Assert.True(storedAudio.SizeBytes > 0);
             Assert.Equal("Queued", state.Steps[0].Current.Status);
-            Assert.Equal("Queued", state.Steps[0].Current.Attempts[0].Status);
+            Assert.Equal("Queued", Assert.Single(state.Steps[0].Attempts).Status);
 
             restarted = RunStepAs(_owner, task.TaskId, 0);
             await WaitForQueuedProviderLease(task.TaskId, TimeSpan.FromSeconds(10));
@@ -1746,12 +1746,12 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("succeeded", false)]
-    [InlineData("succeeded", true)]
-    [InlineData("blocked", true)]
-    [InlineData("running", true)]
+    [InlineData("succeeded", false, "Succeeded")]
+    [InlineData("succeeded", true, "Succeeded")]
+    [InlineData("blocked", true, "Cancelled")]
+    [InlineData("running", true, "Unknown")]
     public async Task RoutedPersistedReceiptRecoversBeforeStopGuardWithoutProviderCall(
-        string receiptStatus, bool stopRequested)
+        string receiptStatus, bool stopRequested, string expectedAttemptState)
     {
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
         await Upload(fixture);
@@ -1840,6 +1840,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             var attempt = await db.NoteAsrAttempts.AsNoTracking()
                 .SingleAsync(x => x.Id == task.AttemptId);
+            Assert.Equal(expectedAttemptState, attempt.State);
             Assert.Equal(stopRequested, attempt.StopRequested);
             var receipt = await db.AiRequestLogs.AsNoTracking().SingleAsync(x =>
                 x.UserId == _owner && x.ClientRequestId == recovered.Steps[0].Current.RequestId);
