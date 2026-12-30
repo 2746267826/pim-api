@@ -80,6 +80,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     public async Task RunAsync(Guid owner, Guid id, CancellationToken ct)
     {
         var initial = await tasks.ReadAsync(owner, id, ct);
+        if (!await EnsureCanonicalAsync(owner, id, initial, ct)) return;
         foreach (var stepIndex in NoteAsrStepScheduler.DispatchableStepIndices(initial))
             await RunStepAsync(owner, id, stepIndex, ct);
     }
@@ -87,6 +88,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     [AutomaticRetry(Attempts = 0)]
     public async Task RunStepAsync(Guid owner, Guid id, int stepIndex, CancellationToken ct)
     {
+        var initial = await tasks.ReadAsync(owner, id, ct);
+        if (!await EnsureCanonicalAsync(owner, id, initial, ct)) return;
         var scheduler = new NoteAsrStepScheduler(tasks, db);
         var claim = await scheduler.TryClaimAsync(owner, id, stepIndex, ct);
         if (claim is null) return;
@@ -1380,8 +1383,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var stopped = state.StopRequested;
         var hasActiveSteps = hasPendingReceipts ||
             state.Steps.Any(x => x.Current.Status is "Queued" or "Running" or "Unknown");
-        var nextState = terminal ? "Succeeded" : stopped || failed > 0 && !hasActiveSteps
-            ? "Failed" : "Running";
+        var nextState = stopped && !hasActiveSteps ? "Cancelled" : terminal ? "Succeeded"
+            : failed > 0 && !hasActiveSteps ? "Failed" : "Running";
         // CAS against the exact observed attempt row: a concurrent stop, retry convergence,
         // new attempt version or terminal transition must not be overwritten by this stale pass.
         var observed = await db.NoteAsrAttempts.AsNoTracking()

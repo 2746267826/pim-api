@@ -778,7 +778,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
         var complete = done.Length == state.Steps.Count &&
             (state.Route is null || state.CompletionAcknowledged);
-        var phase = complete ? "Succeeded" : state.StopRequested ? "Stopped"
+        var phase = state.StopRequested ? "Stopped" : complete ? "Succeeded"
             : state.Steps.Any(x => x.Current.Status == "Running") ? "Running"
             : state.Steps.Any(x => x.Current.Status == "Queued") ? "Queued"
             : AwaitingRoutedCommit(state) ? "Running" : "NeedsAttention";

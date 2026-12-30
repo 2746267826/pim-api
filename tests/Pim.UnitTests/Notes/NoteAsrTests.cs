@@ -1227,7 +1227,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task BusyAsrGateKeepsCurrentAndFollowingSegmentsQueuedForAutomaticResume()
+    public async Task ProviderSchedulerRunsStepsWhenLegacyAsrGateIsAtCapacity()
     {
         var normal = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "busy-note-asr");
         using var client = AuthRegistrationTestHost.Authed(_factory, normal.AccessToken);
@@ -1238,18 +1238,11 @@ public sealed class NoteAsrTests : IAsyncLifetime
         try { await RunAs(normal.UserId, task.TaskId); }
         finally { gate.Exit(asr: true); gate.Exit(asr: true); }
 
-        Assert.Equal(0, _calls);
-        task = await Data<NoteAsrTaskDto>(await client.GetAsync($"{Route}/{task.TaskId}"));
-        Assert.False(task.StopRequested); Assert.Equal("Queued", task.Phase);
-        var queued = await Data<NoteAsrSegmentsDto>(await client.GetAsync($"{Route}/{task.TaskId}/segments"));
-        Assert.Equal(4, queued.Total); Assert.All(queued.Items, segment => Assert.Equal("Queued", segment.Status));
-        using (var scope = _factory.Services.CreateScope())
-            Assert.Equal(0, await scope.ServiceProvider.GetRequiredService<PimDbContext>().AiRequestLogs
-                .CountAsync(x => x.SourceObjectId == task.TaskId.ToString()));
-
-        await RunAs(normal.UserId, task.TaskId);
         task = await Data<NoteAsrTaskDto>(await client.GetAsync($"{Route}/{task.TaskId}"));
         Assert.Equal("Succeeded", task.Phase); Assert.Equal(4, _calls);
+        Assert.Equal(4, task.CompletedSegments);
+        var completed = await Data<NoteAsrSegmentsDto>(await client.GetAsync($"{Route}/{task.TaskId}/segments"));
+        Assert.Equal(4, completed.Total); Assert.All(completed.Items, segment => Assert.Equal("Succeeded", segment.Status));
     }
 
     [Fact]
