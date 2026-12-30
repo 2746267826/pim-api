@@ -193,6 +193,7 @@ describe('offline unified search pagination', () => {
     expect(refreshedHook.result.current.data?.pages[0]?.resultSetRevision).not.toBe(revision)
 
     await act(async () => { await hook.result.current.fetchNextPage() })
+    await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(2))
 
     expect(searchApiMock.query).toHaveBeenCalledTimes(1)
     expect(searchApiMock.query).toHaveBeenCalledWith(
@@ -276,6 +277,7 @@ describe('offline unified search pagination', () => {
 
     replaceCachedTasks({ ownerId, serverBinding }, [])
     await act(async () => { await hook.result.current.fetchNextPage() })
+    await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(2))
 
     expect(hook.result.current.data?.pages[1]?.resultSetRevision).toBe(revision)
     expect(hook.result.current.data?.pages[1]?.items.map((item) => item.id)).toEqual([

@@ -667,6 +667,7 @@ export function GlobalSearchPage() {
     }
     if (!query
       || pagingHeld
+      || retryDomain
       || snapshotReloadingRef.current
       || snapshotReloading
       || page <= loadedPage
@@ -684,6 +685,7 @@ export function GlobalSearchPage() {
     page,
     pagingHeld,
     query,
+    retryDomain,
     search.hasNextPage,
     search.isError,
     search.isFetchNextPageError,
@@ -825,6 +827,7 @@ export function GlobalSearchPage() {
         searchParams,
         searchSource,
       )
+      if (page !== lastPage) updateParams({ page: lastPage })
       queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(queryKey, {
         pages: refreshedPages,
         pageParams: refreshedPages.map((loaded, index) => ({
@@ -834,7 +837,6 @@ export function GlobalSearchPage() {
       })
       snapshotApplied = true
       setSnapshotRefreshError(null)
-      if (page !== lastPage) updateParams({ page: lastPage })
     } catch (error) {
       if (explicitFirstPageReload) suppressDeepLinkRestoreRef.current = false
       if (!controller.signal.aborted && isExpiredResultSetError(error)) {
@@ -933,6 +935,7 @@ export function GlobalSearchPage() {
       const currentWindowAfterRequest = latestSearchWindow.current
       if (!currentWindowAfterRequest || !sameSearchWindow(currentWindowAfterRequest, currentWindow)) return
 
+      if (page !== lastPage) updateParams({ page: lastPage })
       queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(
         queryKey,
         {
@@ -943,7 +946,6 @@ export function GlobalSearchPage() {
           })),
         },
       )
-      if (page !== lastPage) updateParams({ page: lastPage })
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
