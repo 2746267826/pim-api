@@ -4,7 +4,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Core.Exceptions;
 using Pim.Core.Modules;
@@ -125,81 +124,80 @@ internal sealed class SearchIndexCoordinator(
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await using var transaction = await BeginTransactionIfRelationalAsync(
-            db, IsolationLevel.RepeatableRead, ct);
-
-        var states = await db.SearchIndexStates.AsNoTracking()
-            .Where(state => state.OwnerId == ownerId && request.Domains.Contains(state.Domain))
-            .ToDictionaryAsync(state => state.Domain, StringComparer.Ordinal, ct);
-        var activeIndexes = states.Values
-            .Where(state => state.ActiveSearchIndexId is not null)
-            .Select(state => state.ActiveSearchIndexId!.Value)
-            .ToHashSet();
-        var rows = activeIndexes.Count == 0
-            ? new List<SearchIndexDocumentEntity>()
-            : await db.SearchIndexDocuments.AsNoTracking()
-                .Where(document => document.OwnerId == ownerId &&
-                    request.Domains.Contains(document.Domain) &&
-                    activeIndexes.Contains(document.SearchIndexId))
-                .OrderBy(document => document.Domain)
-                .ThenBy(document => document.DocumentId)
-                .ToListAsync(ct);
-        var refreshByDomain = refreshes.ToDictionary(
-            refresh => refresh.Domain, StringComparer.Ordinal);
-        var terms = SearchEndpoints.ValidatedTerms(request.Query);
-        var runs = new List<DomainSearchRun>(request.Domains.Count);
-
-        foreach (var domain in request.Domains)
+        return await ExecuteInTransactionAsync(db, IsolationLevel.RepeatableRead, async () =>
         {
-            states.TryGetValue(domain, out var state);
-            var failure = refreshByDomain.TryGetValue(domain, out var refresh)
-                ? FailureFor(refresh, state, correlationId)
-                : FailureFromState(state, correlationId);
-            var activeSearchIndexId = state?.ActiveSearchIndexId;
-            if (activeSearchIndexId is null)
+            var states = await db.SearchIndexStates.AsNoTracking()
+                .Where(state => state.OwnerId == ownerId && request.Domains.Contains(state.Domain))
+                .ToDictionaryAsync(state => state.Domain, StringComparer.Ordinal, ct);
+            var activeIndexes = states.Values
+                .Where(state => state.ActiveSearchIndexId is not null)
+                .Select(state => state.ActiveSearchIndexId!.Value)
+                .ToHashSet();
+            var rows = activeIndexes.Count == 0
+                ? new List<SearchIndexDocumentEntity>()
+                : await db.SearchIndexDocuments.AsNoTracking()
+                    .Where(document => document.OwnerId == ownerId &&
+                        request.Domains.Contains(document.Domain) &&
+                        activeIndexes.Contains(document.SearchIndexId))
+                    .OrderBy(document => document.Domain)
+                    .ThenBy(document => document.DocumentId)
+                    .ToListAsync(ct);
+            var refreshByDomain = refreshes.ToDictionary(
+                refresh => refresh.Domain, StringComparer.Ordinal);
+            var terms = SearchEndpoints.ValidatedTerms(request.Query);
+            var runs = new List<DomainSearchRun>(request.Domains.Count);
+
+            foreach (var domain in request.Domains)
             {
-                runs.Add(new DomainSearchRun(
-                    domain, [], 0, failure, null, state?.ContentRevision ?? 0));
-                continue;
+                states.TryGetValue(domain, out var state);
+                var failure = refreshByDomain.TryGetValue(domain, out var refresh)
+                    ? FailureFor(refresh, state, correlationId)
+                    : FailureFromState(state, correlationId);
+                var activeSearchIndexId = state?.ActiveSearchIndexId;
+                if (activeSearchIndexId is null)
+                {
+                    runs.Add(new DomainSearchRun(
+                        domain, [], 0, failure, null, state?.ContentRevision ?? 0));
+                    continue;
+                }
+
+                try
+                {
+                    var documents = rows
+                        .Where(row => row.Domain == domain &&
+                            row.SearchIndexId == activeSearchIndexId.Value)
+                        .Select(row => JsonSerializer.Deserialize<SearchIndexDocument>(row.PayloadJson, Json)
+                            ?? throw new JsonException("Search index document is empty"))
+                        .ToArray();
+                    var items = SearchIndexQueryEngine.Search(
+                        documents, terms, request.Match,
+                        string.Equals(domain, "note", StringComparison.Ordinal)
+                            ? request.SelectedNoteFields
+                            : null);
+                    runs.Add(new DomainSearchRun(
+                        domain, items, items.Count, failure, activeSearchIndexId, state!.ContentRevision));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception error)
+                {
+                    logger.LogError(
+                        "Search domain index read failed with searchIndexId {searchIndexId}; domain {domain}; mode {mode}; attempt {attempt}; requestId {requestId}; correlationId {correlationId}; errorCode {errorCode}; errorMessage {errorMessage}; startedAt {startedAt}; completedAt {completedAt}; affectedCount {affectedCount}; errorType {errorType}",
+                        activeSearchIndexId, domain, refresh?.Mode ?? "read", refresh?.Attempt ?? 0, requestId, correlationId,
+                        "50001", "该领域搜索暂时不可用，请稍后重试",
+                        refresh?.StartedAt ?? DateTimeOffset.UtcNow,
+                        DateTimeOffset.UtcNow, 0, error.GetType().Name);
+                    runs.Add(new DomainSearchRun(
+                        domain, [], 0, new SearchGroupFailure(
+                            "50001", "该领域搜索暂时不可用，请稍后重试", correlationId, true),
+                        activeSearchIndexId, state!.ContentRevision));
+                }
             }
 
-            try
-            {
-                var documents = rows
-                    .Where(row => row.Domain == domain &&
-                        row.SearchIndexId == activeSearchIndexId.Value)
-                    .Select(row => JsonSerializer.Deserialize<SearchIndexDocument>(row.PayloadJson, Json)
-                        ?? throw new JsonException("Search index document is empty"))
-                    .ToArray();
-                var items = SearchIndexQueryEngine.Search(
-                    documents, terms, request.Match,
-                    string.Equals(domain, "note", StringComparison.Ordinal)
-                        ? request.SelectedNoteFields
-                        : null);
-                runs.Add(new DomainSearchRun(
-                    domain, items, items.Count, failure, activeSearchIndexId, state!.ContentRevision));
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception error)
-            {
-                logger.LogError(
-                    "Search domain index read failed with searchIndexId {searchIndexId}; domain {domain}; mode {mode}; attempt {attempt}; requestId {requestId}; correlationId {correlationId}; errorCode {errorCode}; errorMessage {errorMessage}; startedAt {startedAt}; completedAt {completedAt}; affectedCount {affectedCount}; errorType {errorType}",
-                    activeSearchIndexId, domain, refresh?.Mode ?? "read", refresh?.Attempt ?? 0, requestId, correlationId,
-                    "50001", "该领域搜索暂时不可用，请稍后重试",
-                    refresh?.StartedAt ?? DateTimeOffset.UtcNow,
-                    DateTimeOffset.UtcNow, 0, error.GetType().Name);
-                runs.Add(new DomainSearchRun(
-                    domain, [], 0, new SearchGroupFailure(
-                        "50001", "该领域搜索暂时不可用，请稍后重试", correlationId, true),
-                    activeSearchIndexId, state!.ContentRevision));
-            }
-        }
-
-        if (transaction is not null) await transaction.CommitAsync(ct);
-        return runs;
+            return runs;
+        }, ct);
     }
 
     private async Task<SearchReindexDomainResult> ReindexDomainAsync(
@@ -317,60 +315,77 @@ internal sealed class SearchIndexCoordinator(
                 var documents = await provider.BuildIndexAsync(ownerId, ct);
                 ValidateDocuments(domain, documents);
 
-                await using var transaction = await BeginTransactionIfRelationalAsync(
-                    db, isolationLevel: null, ct: ct);
-                var latest = await db.SearchIndexStates.AsNoTracking().SingleOrDefaultAsync(
-                    item => item.OwnerId == ownerId && item.Domain == domain, ct);
-                if (!OwnsRun(latest, claimedSearchIndexId, mode, attempt, requestId, correlationId))
+                var write = await ExecuteInTransactionAsync(db, isolationLevel: null, async () =>
                 {
-                    if (transaction is not null)
-                        await transaction.RollbackAsync(CancellationToken.None);
+                    db.ChangeTracker.Clear();
+                    var currentState = await db.SearchIndexStates.SingleOrDefaultAsync(
+                        item => item.OwnerId == ownerId && item.Domain == domain, ct);
+                    var currentRun = await db.SearchIndexRuns.SingleOrDefaultAsync(
+                        item => item.OwnerId == ownerId && item.Domain == domain &&
+                            item.Id == run.Id, ct);
+                    if (currentState?.ActiveSearchIndexId == claimedSearchIndexId &&
+                        currentRun?.CompletedAt is not null)
+                    {
+                        return (Completed: true,
+                            Result: CompletedElsewhereResult(domain, mode, currentState,
+                                requestId, correlationId, startedAt));
+                    }
+                    if (currentRun is null || !OwnsRun(currentState, claimedSearchIndexId,
+                            mode, attempt, requestId, correlationId))
+                    {
+                        return (Completed: false,
+                            Result: BusyResult(domain, mode, currentState, requestId,
+                                correlationId, startedAt));
+                    }
+                    var ownedState = currentState!;
+
+                    var affectedCount = mode == "full"
+                        ? await WriteFullIndexAsync(
+                            db, ownerId, domain, claimedSearchIndexId, documents, ct)
+                        : await ApplyIncrementalIndexAsync(
+                            db, ownerId, domain, ownedState, claimedSearchIndexId, documents, ct);
+
+                    var contentChanged = mode == "full" ||
+                        ownedState.ActiveSearchIndexId is null || affectedCount > 0;
+                    if (mode == "full")
+                    {
+                        var previous = await db.SearchIndexDocuments.Where(document =>
+                                document.OwnerId == ownerId && document.Domain == domain &&
+                                document.SearchIndexId != claimedSearchIndexId)
+                            .ToListAsync(ct);
+                        db.SearchIndexDocuments.RemoveRange(previous);
+                    }
+                    if (contentChanged) ownedState.ContentRevision++;
+
+                    var completedAt = DateTimeOffset.UtcNow;
+                    ownedState.ActiveSearchIndexId = claimedSearchIndexId;
+                    ownedState.RunningSearchIndexId = null;
+                    ownedState.LastSucceededAt = completedAt;
+                    ownedState.ErrorCode = null;
+                    ownedState.ErrorMessage = null;
+                    ownedState.AffectedCount = affectedCount;
+                    ownedState.Revision++;
+                    currentRun.CompletedAt = completedAt;
+                    currentRun.AffectedCount = affectedCount;
+                    await db.SaveChangesAsync(ct);
+                    return (Completed: true,
+                        Result: new SearchReindexDomainResult(
+                            domain, mode, true, claimedSearchIndexId, attempt, affectedCount,
+                            null, null, requestId, correlationId, startedAt, completedAt));
+                }, ct);
+
+                if (!write.Completed)
+                {
                     await MarkRunSupersededAsync(
                         ownerId, domain, run.Id, claimedSearchIndexId, mode, attempt,
                         requestId, correlationId, startedAt);
-                    return BusyResult(domain, mode, latest, requestId, correlationId, startedAt);
+                    return write.Result;
                 }
-
-                var affectedCount = mode == "full"
-                    ? await WriteFullIndexAsync(db, ownerId, domain, claimedSearchIndexId, documents, ct)
-                    : await ApplyIncrementalIndexAsync(
-                        db, ownerId, domain, state, claimedSearchIndexId, documents, ct);
-
-                var contentChanged = mode == "full" ||
-                    state.ActiveSearchIndexId is null || affectedCount > 0;
-                if (mode == "full")
-                {
-                    var previous = await db.SearchIndexDocuments.Where(document =>
-                            document.OwnerId == ownerId && document.Domain == domain &&
-                            document.SearchIndexId != claimedSearchIndexId)
-                        .ToListAsync(ct);
-                    db.SearchIndexDocuments.RemoveRange(previous);
-                }
-                if (contentChanged)
-                {
-                    state.ContentRevision++;
-                }
-
-                var completedAt = DateTimeOffset.UtcNow;
-                state.ActiveSearchIndexId = claimedSearchIndexId;
-                state.RunningSearchIndexId = null;
-                state.LastSucceededAt = completedAt;
-                state.ErrorCode = null;
-                state.ErrorMessage = null;
-                state.AffectedCount = affectedCount;
-                state.Revision++;
-                run.CompletedAt = completedAt;
-                run.AffectedCount = affectedCount;
-                await db.SaveChangesAsync(ct);
-                if (transaction is not null) await transaction.CommitAsync(ct);
-
                 logger.LogInformation(
                     "Search index reindex completed with searchIndexId {searchIndexId}; domain {domain}; mode {mode}; attempt {attempt}; requestId {requestId}; correlationId {correlationId}; errorCode {errorCode}; errorMessage {errorMessage}; startedAt {startedAt}; completedAt {completedAt}; affectedCount {affectedCount}",
                     claimedSearchIndexId, domain, mode, attempt, requestId, correlationId,
-                    null, null, startedAt, completedAt, affectedCount);
-                return new SearchReindexDomainResult(
-                    domain, mode, true, claimedSearchIndexId, attempt, affectedCount,
-                    null, null, requestId, correlationId, startedAt, completedAt);
+                    null, null, startedAt, write.Result.CompletedAt, write.Result.AffectedCount);
+                return write.Result;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -780,51 +795,58 @@ internal sealed class SearchIndexCoordinator(
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await using var transaction = await BeginTransactionIfRelationalAsync(
-            db, IsolationLevel.RepeatableRead, ct);
-
-        var snapshot = await db.SearchResultSnapshots.AsNoTracking().SingleOrDefaultAsync(
-            row => row.OwnerId == ownerId && row.Revision == revision &&
-                   row.ExpiresAt > DateTimeOffset.UtcNow, ct);
-        if (snapshot is null) throw ExpiredSnapshot();
-        if (!string.Equals(snapshot.RequestHash, requestHash, StringComparison.Ordinal))
-            throw SnapshotConflict();
-        var payload = JsonSerializer.Deserialize<SearchSnapshotPayload>(snapshot.PayloadJson, Json);
-        if (payload is null) throw ExpiredSnapshot();
-
-        var states = await db.SearchIndexStates.AsNoTracking()
-            .Where(state => state.OwnerId == ownerId && request.Domains.Contains(state.Domain))
-            .ToDictionaryAsync(state => state.Domain, StringComparer.Ordinal, ct);
-        foreach (var domain in request.Domains)
+        return await ExecuteInTransactionAsync(db, IsolationLevel.RepeatableRead, async () =>
         {
-            var stored = payload.Domains.SingleOrDefault(item => item.Domain == domain);
-            states.TryGetValue(domain, out var current);
-            if (stored is null || stored.SearchIndexId != current?.ActiveSearchIndexId ||
-                stored.ContentRevision != (current?.ContentRevision ?? 0))
-                throw ExpiredSnapshot();
-        }
+            var snapshot = await db.SearchResultSnapshots.AsNoTracking().SingleOrDefaultAsync(
+                row => row.OwnerId == ownerId && row.Revision == revision &&
+                       row.ExpiresAt > DateTimeOffset.UtcNow, ct);
+            if (snapshot is null) throw ExpiredSnapshot();
+            if (!string.Equals(snapshot.RequestHash, requestHash, StringComparison.Ordinal))
+                throw SnapshotConflict();
+            var payload = JsonSerializer.Deserialize<SearchSnapshotPayload>(snapshot.PayloadJson, Json);
+            if (payload is null) throw ExpiredSnapshot();
 
-        var failures = request.Domains.ToDictionary(
-            domain => domain,
-            domain => FailureFromState(
-                states.GetValueOrDefault(domain), correlationId),
-            StringComparer.Ordinal);
-        if (transaction is not null) await transaction.CommitAsync(ct);
-        return BuildPage(payload, request, snapshot.Revision, failures);
+            var states = await db.SearchIndexStates.AsNoTracking()
+                .Where(state => state.OwnerId == ownerId && request.Domains.Contains(state.Domain))
+                .ToDictionaryAsync(state => state.Domain, StringComparer.Ordinal, ct);
+            foreach (var domain in request.Domains)
+            {
+                var stored = payload.Domains.SingleOrDefault(item => item.Domain == domain);
+                states.TryGetValue(domain, out var current);
+                if (stored is null || stored.SearchIndexId != current?.ActiveSearchIndexId ||
+                    stored.ContentRevision != (current?.ContentRevision ?? 0))
+                    throw ExpiredSnapshot();
+            }
+
+            var failures = request.Domains.ToDictionary(
+                domain => domain,
+                domain => FailureFromState(
+                    states.GetValueOrDefault(domain), correlationId),
+                StringComparer.Ordinal);
+            return BuildPage(payload, request, snapshot.Revision, failures);
+        }, ct);
     }
 
-    private static async Task<IDbContextTransaction?> BeginTransactionIfRelationalAsync(
+    private static async Task<T> ExecuteInTransactionAsync<T>(
         PimDbContext db,
         IsolationLevel? isolationLevel,
+        Func<Task<T>> operation,
         CancellationToken ct)
     {
         // EF's in-memory provider does not support transactions. Keep the transactional
         // snapshot semantics for relational stores while allowing endpoint tests to exercise
         // the same coordinator with an in-memory test database.
-        if (!db.Database.IsRelational()) return null;
-        return isolationLevel is { } level
-            ? await db.Database.BeginTransactionAsync(level, ct)
-            : await db.Database.BeginTransactionAsync(ct);
+        if (!db.Database.IsRelational()) return await operation();
+        var strategy = db.Database.CreateExecutionStrategy();
+        return await strategy.ExecuteAsync(async () =>
+        {
+            await using var transaction = isolationLevel is { } level
+                ? await db.Database.BeginTransactionAsync(level, ct)
+                : await db.Database.BeginTransactionAsync(ct);
+            var result = await operation();
+            await transaction.CommitAsync(ct);
+            return result;
+        });
     }
 
     private async Task SaveSnapshotAsync(
