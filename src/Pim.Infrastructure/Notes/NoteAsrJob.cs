@@ -96,13 +96,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
 
         try
         {
-            var initial = await tasks.ReadAsync(owner, id, ct);
-            await RunLockedAsync(owner, id, stepIndex, claim, initial, ct);
+            var claimedState = await tasks.ReadAsync(owner, id, ct);
+            await RunLockedAsync(owner, id, stepIndex, claim, claimedState, ct);
         }
         catch (DomainException error) when (error.ErrorCode == 40901)
         {
-            var initial = await tasks.ReadAsync(owner, id, ct);
-            if (await materials.GetMcpNoteStatusAsync(owner, initial.NoteId, ct) == "Recycled")
+            var currentState = await tasks.ReadAsync(owner, id, ct);
+            if (await materials.GetMcpNoteStatusAsync(owner, currentState.NoteId, ct) == "Recycled")
                 await tasks.WithLockAsync(owner, token => tasks.StopLockedAsync(owner, id, token), ct);
             else
                 throw;
@@ -177,7 +177,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (receipt.Status is not ("queued" or "running"))
+                if (receipt.Status is not ("queued" or "running") && attemptSnapshot is null)
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
                     await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
@@ -187,7 +187,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             }
             var stopRequested = state.StopRequested || attemptSnapshot?.StopRequested == true;
             if (receipt?.Status == "running") return;
-            if (stopRequested)
+            if (stopRequested && attemptSnapshot is null)
             {
                 if (receipt?.Status == "queued")
                     await calls.CancelQueuedForOwnerAsync(owner, id, requestId, ct);
@@ -196,7 +196,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     : "任务已停止，此片未继续发送服务商请求", false);
                 return;
             }
-            if (attemptSnapshot is not null)
+            if (attemptSnapshot is not null && !stopRequested)
             {
                 if (!CanDispatchAttempt(attemptSnapshot, owner, id, state)) return;
                 if (!await EnsureCloudConsentAsync(owner, attemptSnapshot, ct)) return;
@@ -560,7 +560,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             async (request, token) =>
             {
                 var current = await tasks.ReadAsync(owner, taskId, token);
-                if (current.StopRequested) throw new OperationCanceledException(token);
+                var routeStopRequested = rootState.AttemptId is { } attemptId &&
+                    await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                        x.Id == attemptId && x.OwnerId == owner && x.StopRequested, token);
+                if (current.StopRequested || routeStopRequested)
+                    throw new OperationCanceledException(token);
                 if (current.AttemptId != rootState.AttemptId)
                     throw new DomainException(40901, "任务执行快照已变化");
                 if (!ExecutionMatches(current, execution))
@@ -590,7 +594,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     request.Range.Samples, providerAudioFormat,
                     providerAudioSha256, decoderVersion, sourceSpans);
                 current = await tasks.ReadAsync(owner, taskId, token);
-                if (current.StopRequested) throw new OperationCanceledException(token);
+                var latestRouteStopRequested = rootState.AttemptId is { } latestAttemptId &&
+                    await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                        x.Id == latestAttemptId && x.OwnerId == owner && x.StopRequested, token);
+                if (current.StopRequested || latestRouteStopRequested)
+                    throw new OperationCanceledException(token);
                 if (current.AttemptId != rootState.AttemptId)
                     throw new DomainException(40901, "任务执行快照已变化");
                 if (!ExecutionMatches(current, execution))
@@ -654,16 +662,37 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             async (request, token) =>
             {
                 var current = await tasks.ReadAsync(owner, taskId, token);
-                if (!ExecutionMatches(current, execution))
+                if (current.AttemptId != rootState.AttemptId ||
+                    !ExecutionMatches(current, execution))
                     return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "execution_superseded");
                 var attempt = LocateAttempt(current.Steps, rootStep.Index, request.ChildRequestId);
                 if (attempt is null) return null;
-                if (attempt.LogId is not { } logId)
+                var routeStopRequested = rootState.AttemptId is { } attemptId &&
+                    await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                        x.Id == attemptId && x.OwnerId == owner && x.StopRequested, token);
+                var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.UserId == owner && x.ClientRequestId == request.ChildRequestId &&
+                    x.Purpose == "ai.asr-call" &&
+                    x.SourceObjectType == "native-note-asr-task" &&
+                    x.SourceObjectId == taskId.ToString(), token);
+                if (attempt.LogId is { } expectedLogId && row?.Id != expectedLogId)
+                    return TerminalWithoutLog(attempt);
+                if (row is null)
+                {
+                    if (current.StopRequested || routeStopRequested)
+                        return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
                     return attempt.Status is "Running" or "Queued" ? null : TerminalWithoutLog(attempt);
-                var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == logId &&
-                    x.UserId == owner && x.Purpose == "ai.asr-call" &&
-                    x.SourceObjectId == taskId.ToString() && x.ClientRequestId == request.ChildRequestId, token);
-                return row is null ? TerminalWithoutLog(attempt) : Classify(row, attempt);
+                }
+                if (row.Status == "queued")
+                {
+                    if (current.StopRequested || routeStopRequested)
+                    {
+                        await calls.CancelQueuedForOwnerAsync(owner, taskId, request.ChildRequestId, token);
+                        return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
+                    }
+                    return null;
+                }
+                return Classify(row, attempt);
             },
             async (request, token) =>
                 await CallAdaptiveAsync(owner, taskId, rootState, rootStep, request, preparedAudio,

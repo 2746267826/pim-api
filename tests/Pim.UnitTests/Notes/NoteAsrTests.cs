@@ -1755,13 +1755,20 @@ public sealed class NoteAsrTests : IAsyncLifetime
                 .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
             await db.SaveChangesAsync();
         }
+        static void ClearReceiptCheckpoint(NoteAsrAttempt attempt)
+        {
+            attempt.Status = "Running";
+            attempt.LogId = null;
+            attempt.EvidenceId = null;
+            foreach (var child in attempt.Children) ClearReceiptCheckpoint(child);
+        }
         _ = await store.UpdateAsync(_owner, task.TaskId, state =>
         {
             state.CompletionAcknowledged = false;
             state.StopRequested = stopRequested;
             foreach (var step in state.Steps)
             {
-                step.Current.Status = "Running";
+                ClearReceiptCheckpoint(step.Current);
                 step.Current.ErrorMessage = null;
                 step.Current.EvidenceId = null;
             }
@@ -1779,7 +1786,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
         await Run(task.TaskId);
 
         Assert.Equal(1, _calls);
-        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        Assert.Equal(stopRequested ? "Stopped" : "Succeeded", (await Get(task.TaskId)).Phase);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
         Assert.Equal("Succeeded", segment.Status);
         Assert.NotNull(segment.EvidenceId);
