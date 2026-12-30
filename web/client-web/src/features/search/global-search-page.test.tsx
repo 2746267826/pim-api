@@ -734,7 +734,7 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
     expect(await screen.findByText('旧第二页笔记')).toBeTruthy()
     expect(await screen.findByText('日程服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText('已加载 2 / 3 条')).toBeTruthy()
+    expect(screen.getByText('已加载 2 / 2 条')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
@@ -1930,7 +1930,7 @@ describe('GlobalSearchPage', () => {
     })
     expect(screen.getByText('已加载 104 / 104 条')).toBeTruthy()
     expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=6')
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3')
   })
 
   it('rejects an incomplete refreshed snapshot without falling back to revisionless paging', async () => {

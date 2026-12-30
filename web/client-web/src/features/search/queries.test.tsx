@@ -180,6 +180,18 @@ describe('offline unified search pagination', () => {
     expect(hook.result.current.data?.pages[0]?.localCache).toBeDefined()
 
     replaceCachedTasks({ ownerId, serverBinding }, [])
+    const refreshedClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const refreshedWrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={refreshedClient}>{children}</QueryClientProvider>
+    )
+    const refreshedHook = renderHook(
+      () => useGlobalSearchWithSource(params, { ownerId, serverBinding }, 'cache'),
+      { wrapper: refreshedWrapper },
+    )
+    await waitFor(() => expect(refreshedHook.result.current.data?.pages[0]?.resultSetRevision)
+      .toMatch(/^local-search-/))
+    expect(refreshedHook.result.current.data?.pages[0]?.resultSetRevision).not.toBe(revision)
+
     await act(async () => { await hook.result.current.fetchNextPage() })
 
     expect(searchApiMock.query).toHaveBeenCalledTimes(1)
@@ -191,6 +203,8 @@ describe('offline unified search pagination', () => {
     expect(hook.result.current.data?.pages[1]?.items.map((item) => item.id)).toEqual([
       'task-20', 'task-21', 'task-22', 'task-23', 'task-24',
     ])
+    refreshedHook.unmount()
+    refreshedClient.clear()
     hook.unmount()
     client.clear()
   })

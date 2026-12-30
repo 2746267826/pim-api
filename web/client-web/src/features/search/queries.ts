@@ -56,9 +56,15 @@ interface LocalSearchSnapshot {
   localCache: GlobalSearchResult['localCache']
 }
 
+interface StoredLocalSearchSnapshot {
+  key: string
+  snapshot: LocalSearchSnapshot
+}
+
 const LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS = 30 * 60 * 1000
 const MAX_LOCAL_SEARCH_SNAPSHOTS = 32
-const localSearchSnapshots = new Map<string, LocalSearchSnapshot>()
+const latestLocalSearchSnapshots = new Map<string, LocalSearchSnapshot>()
+const localSearchSnapshotsByRevision = new Map<string, StoredLocalSearchSnapshot>()
 let nextLocalSnapshotRevision = 0
 
 let nextSearchPageRequestId = 0
@@ -130,13 +136,23 @@ function localSnapshotKey(identity: SearchIdentity, params: GlobalSearchParams):
   ])
 }
 
+function localSnapshotRevisionKey(key: string, revision: string): string {
+  return JSON.stringify([key, revision])
+}
+
 function storeLocalSearchSnapshot(key: string, snapshot: LocalSearchSnapshot): void {
-  localSearchSnapshots.delete(key)
-  localSearchSnapshots.set(key, snapshot)
-  while (localSearchSnapshots.size > MAX_LOCAL_SEARCH_SNAPSHOTS) {
-    const oldest = localSearchSnapshots.keys().next().value
-    if (!oldest) break
-    localSearchSnapshots.delete(oldest)
+  latestLocalSearchSnapshots.set(key, snapshot)
+  const revisionKey = localSnapshotRevisionKey(key, snapshot.revision)
+  localSearchSnapshotsByRevision.delete(revisionKey)
+  localSearchSnapshotsByRevision.set(revisionKey, { key, snapshot })
+  while (localSearchSnapshotsByRevision.size > MAX_LOCAL_SEARCH_SNAPSHOTS) {
+    const oldestKey = localSearchSnapshotsByRevision.keys().next().value
+    if (!oldestKey) break
+    const oldest = localSearchSnapshotsByRevision.get(oldestKey)
+    localSearchSnapshotsByRevision.delete(oldestKey)
+    if (oldest && latestLocalSearchSnapshots.get(oldest.key)?.revision === oldest.snapshot.revision) {
+      latestLocalSearchSnapshots.delete(oldest.key)
+    }
   }
 }
 
@@ -208,7 +224,7 @@ function buildLocalSearch(identity: SearchIdentity, params: GlobalSearchParams):
       groups: built.groups,
       localCache: built.localCache,
     })
-    const existing = localSearchSnapshots.get(key)
+    const existing = latestLocalSearchSnapshots.get(key)
     const canReuse = existing?.fingerprint === fingerprint &&
       Date.now() - existing.createdAt <= LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS
     if (canReuse) {
@@ -230,7 +246,9 @@ function buildLocalSearch(identity: SearchIdentity, params: GlobalSearchParams):
     }
     storeLocalSearchSnapshot(key, snapshot)
   } else {
-    const candidate = localSearchSnapshots.get(key)
+    const candidate = localSearchSnapshotsByRevision.get(
+      localSnapshotRevisionKey(key, params.resultSetRevision ?? ''),
+    )?.snapshot
     if (!candidate || candidate.revision !== params.resultSetRevision ||
         Date.now() - candidate.createdAt > LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS) {
       throw new ApiError('本机搜索结果已变化，请从第一页重新搜索', 40901, 409)
@@ -252,7 +270,7 @@ export function refreshCachedSearchPages(
     page: 1,
     resultSetRevision: undefined,
   })
-  const snapshot = localSearchSnapshots.get(localSnapshotKey(identity, params))
+  const snapshot = latestLocalSearchSnapshots.get(localSnapshotKey(identity, params))
   if (!snapshot || snapshot.revision !== first.resultSetRevision) {
     throw new ApiError('本机搜索快照刷新失败，请重试', 40901, 409)
   }
