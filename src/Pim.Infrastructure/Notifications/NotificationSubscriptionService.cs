@@ -276,6 +276,12 @@ public sealed class NotificationSubscriptionService(
             };
             db.NotificationDevicePreferences.Add(devicePreference);
         }
+        devicePreference.Platform = channel switch
+        {
+            NotificationChannels.Fcm => "android",
+            NotificationChannels.Wns => "windows",
+            _ => "web"
+        };
         devicePreference.PushSubscriptionStatus = "Active";
         devicePreference.LastOnlineAt = now;
         devicePreference.LastErrorCode = null;

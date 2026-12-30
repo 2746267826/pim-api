@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import type { BrowserRequestSession } from '@/api/client'
 import { fetchEventStream } from '@/api/client'
 import { notifyError, notifySuccess } from '@/lib/notify'
+import { NOTIFICATION_CATEGORY_KEYS } from './categories'
 import { notificationApi } from './api'
 import { notificationDeviceId } from './device'
 import { SseParser } from './sse'
@@ -13,16 +14,18 @@ interface NotificationRealtimeOptions {
   apiBase: string
 }
 
-interface DisplayedNotificationMessage {
-  type: 'pim-notification-displayed'
+interface HandoffAcceptedNotificationMessage {
+  type: 'pim-notification-handoff-accepted'
   eventId: string
   deviceId: string
 }
 
-function isDisplayedNotificationMessage(value: unknown): value is DisplayedNotificationMessage {
+function isHandoffAcceptedNotificationMessage(
+  value: unknown,
+): value is HandoffAcceptedNotificationMessage {
   if (typeof value !== 'object' || value === null) return false
   const message = value as Record<string, unknown>
-  return message.type === 'pim-notification-displayed' &&
+  return message.type === 'pim-notification-handoff-accepted' &&
     typeof message.eventId === 'string' &&
     typeof message.deviceId === 'string'
 }
@@ -44,7 +47,7 @@ export function useNotificationRealtime({
     let terminalUnauthorized = false
     let hasReportedConnectionError = false
     let lastCursor: number | null = null
-    const pendingReadReports = new Map<string, Promise<boolean>>()
+    const pendingDisplayReports = new Map<string, Promise<boolean>>()
 
     const refreshNotificationQueries = async () => {
       await Promise.all([
@@ -53,23 +56,58 @@ export function useNotificationRealtime({
       ])
     }
 
-    const reportRead = (eventId: string): Promise<boolean> => {
-      const pending = pendingReadReports.get(eventId)
+    const postLocalPostAcceptedWithRetry = async (eventId: string) => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await notificationApi.localPostAccepted(eventId, deviceId)
+          return
+        } catch (error) {
+          const status = (error as { status?: number } | null)?.status ?? 0
+          const transient = status === 0 || status === 408 || status === 429 || status >= 500
+          if (!transient || attempt === 2) throw error
+          await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)))
+        }
+      }
+    }
+
+    const reportDisplayedNotification = (eventId: string): Promise<boolean> => {
+      const pending = pendingDisplayReports.get(eventId)
       if (pending) return pending
 
       const request = (async () => {
         try {
-          await notificationApi.markRead(eventId)
+          const current = await notificationApi.get(eventId, deviceId)
+          await postLocalPostAcceptedWithRetry(eventId)
+          if (!current.isRead && !current.isDismissed && !current.isInvalidated &&
+              !current.resolvedAt && !current.isDeviceSuppressed &&
+              current.categoryKey !== NOTIFICATION_CATEGORY_KEYS.notesSummaryReady) {
+            await notificationApi.markRead(eventId)
+          }
           await refreshNotificationQueries()
           return true
-        } catch {
-          return false
+        } catch (error) {
+          return (error as { status?: number } | null)?.status === 404
         } finally {
-          pendingReadReports.delete(eventId)
+          pendingDisplayReports.delete(eventId)
         }
       })()
-      pendingReadReports.set(eventId, request)
+      pendingDisplayReports.set(eventId, request)
       return request
+    }
+
+    const closeOpenNotifications = async (eventId?: string) => {
+      try {
+        if (!('serviceWorker' in navigator)) return
+        const registration = await navigator.serviceWorker.getRegistration()
+        if (!registration) return
+        const openNotifications = await registration.getNotifications()
+        for (const notification of openNotifications) {
+          if (eventId && notification.data?.eventId !== eventId) continue
+          notification.close()
+        }
+      } catch {
+        // A Service Worker lookup failure must not interrupt or restart the SSE stream.
+      }
     }
 
     const withdrawReadNotifications = async () => {
@@ -81,19 +119,7 @@ export function useNotificationRealtime({
         await Promise.all(openNotifications.map(async (notification) => {
           const eventId = notification.data?.eventId
           if (typeof eventId !== 'string') return
-          try {
-            const current = await notificationApi.get(eventId, deviceId)
-            if (current.isRead || current.isDismissed || current.isInvalidated ||
-                current.resolvedAt || current.isDeviceSuppressed) {
-              notification.close()
-            } else if (await reportRead(eventId)) {
-              notification.close()
-            }
-          } catch (error) {
-            if ((error as { status?: number } | null)?.status === 404) {
-              notification.close()
-            }
-          }
+          if (await reportDisplayedNotification(eventId)) notification.close()
         }))
       } catch {
         // A Service Worker lookup failure must not interrupt or restart the SSE stream.
@@ -101,9 +127,9 @@ export function useNotificationRealtime({
     }
 
     const handleServiceWorkerMessage = (event: MessageEvent<unknown>) => {
-      if (!isDisplayedNotificationMessage(event.data) || event.data.deviceId !== deviceId) return
-      void reportRead(event.data.eventId).then((reported) => {
-        if (reported) return withdrawReadNotifications()
+      if (!isHandoffAcceptedNotificationMessage(event.data) || event.data.deviceId !== deviceId) return
+      void reportDisplayedNotification(event.data.eventId).then((reported) => {
+        if (reported) return closeOpenNotifications(event.data.eventId)
       })
     }
 

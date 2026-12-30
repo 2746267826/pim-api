@@ -86,6 +86,117 @@ public sealed class NotificationEndpointsE2ETests
     }
 
     [SkippableFact]
+    public async Task LocalPostAccepted_IsIdempotentPerDeviceAndMarksSummaryReadWhileSuppressingPendingDeliveries()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var temporaryDatabase = temp;
+        using var applicationFactory = factory;
+        var user = Guid.NewGuid();
+        const string deviceA = "summary-browser-a";
+        const string deviceB = "summary-browser-b";
+        var notificationId = await EnqueueWithTwoDeviceDeliveriesAsync(
+            temp,
+            user,
+            deviceA,
+            deviceB,
+            NotificationEventDrafts.NoteDerivedCompleted(
+                Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()));
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            var retrying = await db.NotificationDeliveries.IgnoreQueryFilters()
+                .Where(delivery => delivery.EventId == notificationId)
+                .OrderBy(delivery => delivery.DeviceId)
+                .FirstAsync();
+            retrying.Status = NotificationDeliveryStatuses.Retrying;
+            await db.SaveChangesAsync();
+        }
+        var client = Authed(applicationFactory, user);
+        var path = $"/api/v1/notifications/{notificationId:D}/local-post-accepted";
+
+        using var first = await SendWithDeviceAsync(client, HttpMethod.Post, path, deviceA, "{}");
+        var firstReceipt = await ReadDataAsync(first);
+        Assert.Equal(deviceA, firstReceipt.GetProperty("deviceId").GetString());
+        var acceptedAt = firstReceipt.GetProperty("localPostAcceptedAt").GetString();
+        Assert.False(string.IsNullOrWhiteSpace(acceptedAt));
+
+        using var repeated = await SendWithDeviceAsync(client, HttpMethod.Post, path, deviceA, "{}");
+        var repeatedReceipt = await ReadDataAsync(repeated);
+        Assert.Equal(acceptedAt, repeatedReceipt.GetProperty("localPostAcceptedAt").GetString());
+        using var secondDevice = await SendWithDeviceAsync(client, HttpMethod.Post, path, deviceB, "{}");
+        var secondDeviceReceipt = await ReadDataAsync(secondDevice);
+        Assert.Equal(deviceB, secondDeviceReceipt.GetProperty("deviceId").GetString());
+
+        await using var verify = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var notification = await verify.NotificationEvents.IgnoreQueryFilters()
+            .SingleAsync(item => item.Id == notificationId);
+        Assert.NotNull(notification.ReadAt);
+        var states = await verify.NotificationEventDeviceStates.IgnoreQueryFilters()
+            .Where(state => state.EventId == notificationId)
+            .ToListAsync();
+        Assert.Equal(2, states.Count);
+        var deviceAState = Assert.Single(states, item => item.DeviceId == deviceA);
+        var deviceBState = Assert.Single(states, item => item.DeviceId == deviceB);
+        Assert.Equal(DateTimeOffset.Parse(acceptedAt!), deviceAState.DeliveredAt);
+        Assert.Equal(
+            DateTimeOffset.Parse(secondDeviceReceipt.GetProperty("localPostAcceptedAt").GetString()!),
+            deviceBState.DeliveredAt);
+        var deliveries = await verify.NotificationDeliveries.IgnoreQueryFilters()
+            .Where(delivery => delivery.EventId == notificationId)
+            .ToListAsync();
+        Assert.Equal(2, deliveries.Count);
+        Assert.All(deliveries, delivery =>
+            Assert.Equal(NotificationDeliveryStatuses.Suppressed, delivery.Status));
+    }
+
+    [SkippableFact]
+    public async Task LocalPostAcceptedForNonSummary_RecordsOnlyTheCallingDeviceWithoutReadOrDeliverySuppression()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var temporaryDatabase = temp;
+        using var applicationFactory = factory;
+        var user = Guid.NewGuid();
+        const string deviceA = "test-browser-a";
+        const string deviceB = "test-browser-b";
+        var notificationId = await EnqueueWithTwoDeviceDeliveriesAsync(
+            temp,
+            user,
+            deviceA,
+            deviceB,
+            new NotificationEventDraft(
+                NotificationEventTypes.Test,
+                $"notification-test:{Guid.NewGuid():D}",
+                "测试通知",
+                "普通类别通知",
+                "/settings/notifications"));
+        var client = Authed(applicationFactory, user);
+        var path = $"/api/v1/notifications/{notificationId:D}/local-post-accepted";
+
+        using var missingDevice = await client.PostAsync(path, Json("{}"));
+        Assert.Equal(HttpStatusCode.BadRequest, missingDevice.StatusCode);
+        using var accepted = await SendWithDeviceAsync(client, HttpMethod.Post, path, deviceA, "{}");
+        var receipt = await ReadDataAsync(accepted);
+        Assert.Equal(deviceA, receipt.GetProperty("deviceId").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(
+            receipt.GetProperty("localPostAcceptedAt").GetString()));
+
+        await using var verify = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var notification = await verify.NotificationEvents.IgnoreQueryFilters()
+            .SingleAsync(item => item.Id == notificationId);
+        Assert.Null(notification.ReadAt);
+        var states = await verify.NotificationEventDeviceStates.IgnoreQueryFilters()
+            .Where(state => state.EventId == notificationId)
+            .ToListAsync();
+        var state = Assert.Single(states);
+        Assert.Equal(deviceA, state.DeviceId);
+        var deliveries = await verify.NotificationDeliveries.IgnoreQueryFilters()
+            .Where(delivery => delivery.EventId == notificationId)
+            .ToListAsync();
+        Assert.Equal(2, deliveries.Count);
+        Assert.All(deliveries, delivery =>
+            Assert.Equal(NotificationDeliveryStatuses.Pending, delivery.Status));
+    }
+
+    [SkippableFact]
     public async Task Preferences_ArePersistedAndPartialUpdatesKeepOtherValues()
     {
         var (temp, factory) = await NewHostAsync();
@@ -344,6 +455,39 @@ public sealed class NotificationEndpointsE2ETests
         Assert.Equal("Revoked", revokedAgain.GetProperty("status").GetString());
 
         Assert.Equal(1, await CountSubscriptionsAsync(temp));
+    }
+
+    [SkippableFact]
+    public async Task FcmSubscriptionAfterDevicePreference_UpdatesExistingDevicePlatform()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var _ = temp;
+        using var __ = factory;
+        var user = Guid.NewGuid();
+        const string deviceId = "android-preference-first";
+        var client = Authed(factory, user);
+
+        var preference = await SendWithDeviceAsync(
+            client,
+            HttpMethod.Put,
+            "/api/v1/notifications/preferences",
+            deviceId,
+            "{\"inAppEnabled\":true}");
+        _ = await ReadDataAsync(preference);
+        var subscription = await client.PostAsync(
+            "/api/v1/notifications/subscriptions",
+            Json(JsonSerializer.Serialize(new
+            {
+                deviceId,
+                channel = "FCM",
+                endpoint = $"fcm-registration-token-{Guid.NewGuid():N}"
+            })));
+        _ = await ReadDataAsync(subscription);
+
+        await using var db = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var stored = await db.NotificationDevicePreferences.IgnoreQueryFilters()
+            .SingleAsync(item => item.UserId == user && item.DeviceId == deviceId);
+        Assert.Equal("android", stored.Platform);
     }
 
     [SkippableFact]
@@ -1071,6 +1215,9 @@ public sealed class NotificationEndpointsE2ETests
             "/api/v1/notifications/subscriptions/revoke-current",
             Json("""{"deviceId":"browser-a"}"""));
         Assert.Equal(HttpStatusCode.Unauthorized, revoke.StatusCode);
+        using var localPostAccepted = await anonymous.PostAsync(
+            $"/api/v1/notifications/{Guid.NewGuid():D}/local-post-accepted", Json("{}"));
+        Assert.Equal(HttpStatusCode.Unauthorized, localPostAccepted.StatusCode);
     }
 
     [SkippableFact]
@@ -1156,6 +1303,36 @@ public sealed class NotificationEndpointsE2ETests
             builder.UseSetting("Notifications:WebPush:AllowedEndpointHosts:0", "fcm.googleapis.com");
         });
         return (temp, factory);
+    }
+
+    private static async Task<Guid> EnqueueWithTwoDeviceDeliveriesAsync(
+        TempMigrationDatabase temp,
+        Guid userId,
+        string firstDeviceId,
+        string secondDeviceId,
+        NotificationEventDraft draft)
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var transport = new FakePushTransport();
+        await using var db = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        await NotificationTestSupport.SubscribeAsync(
+            db, userId, transport, clock, deviceId: firstDeviceId);
+        await NotificationTestSupport.SubscribeAsync(
+            db, userId, transport, clock, deviceId: secondDeviceId);
+        Assert.Equal(
+            NotificationEnqueueOutcome.Enqueued,
+            await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
+                userId, draft, CancellationToken.None));
+        var notificationId = await db.NotificationEvents.IgnoreQueryFilters()
+            .Where(item => item.UserId == userId)
+            .OrderByDescending(item => item.Sequence)
+            .Select(item => item.Id)
+            .FirstAsync();
+        await NotificationTestSupport.NewWorker(db, transport, clock)
+            .FanoutOnceAsync(CancellationToken.None);
+        Assert.Equal(2, await db.NotificationDeliveries.IgnoreQueryFilters()
+            .CountAsync(delivery => delivery.EventId == notificationId));
+        return notificationId;
     }
 
     private static HttpClient Authed(WebApplicationFactory<Program> factory, Guid userId)
