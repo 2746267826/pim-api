@@ -2,20 +2,21 @@
 
 ## 范围
 
-API 提供账号级站内通知偏好、设备级浏览器推送偏好与订阅、站内通知、SSE 实时事件流和持久化投递队列。当前接入的事件：
+API 提供账号级站内通知、设备级推送偏好与订阅、SSE 实时事件流和持久化投递队列。当前接入 Web Push、FCM HTTP v1 与 Windows WNS raw provider。provider HTTP 2xx 只记录为 `ProviderAccepted`，不能证明 Android 或 Windows 客户端、操作系统实际显示。
 
-- `calendar.task.completed`：任务状态变为 `COMPLETED`（创建、更新、批量更新）。
+- `calendar.task.completed`：任务状态变为 `COMPLETED` 时可写入账号收件箱，但当前 Q06 范围没有确认该事件的系统推送，因此不进行设备 fanout。
 - `calendar.reminder.due`：提醒到达 `scheduled_at`，且未因偏好被关闭。
-- `note.transcription.completed`：笔记语音转写任务成功结束。
 - `note.transcription.attention`：笔记语音转写失败或需要人工处理。
 - `note.derived.completed`：笔记完整记录与独立分析任务成功结束。
 - `note.derived.attention`：笔记整理结果不完整或需要人工复核。
 - `upload.attention_digest`：笔记材料上传版本被显式标记为失败。
 - `notification.test`：设置页“发送测试通知”。
 
-Android FCM 与 Windows WNS 不在本仓库范围内；本仓库只提供 Web Push 与 SSE。两者的真实设备/系统通道必须由各自客户端仓库验证。
+`note.transcription.completed` 仅作为既有兼容标识保留，当前不进入 `NotificationEventTypes.All`，也不会由扫描器产生独立事件。总结已可读而 ASR 稍后完成时，服务端更新同一条 `note.derived.completed` 事件并标记为静默更新。
 
-### Q06 分类键
+Android FCM 与 Windows WNS provider 由本仓库提供。Android、Windows 客户端如何消费 payload、显示系统通知以及回报设备实际显示仍由各自客户端仓库实现和验证。本 PR 没有修改两个客户端仓库。
+
+### Q06 已确认分类键
 
 客户端筛选和展示使用以下稳定的 `categoryKey`，不要依赖内部 `eventType` 拼写：
 
@@ -25,14 +26,19 @@ Android FCM 与 Windows WNS 不在本仓库范围内；本仓库只提供 Web Pu
 | `notes.transcription_attention` | `note.transcription.attention` | 已接入扫描器与投递 |
 | `notes.organizing_review` | `note.derived.attention` | 已接入扫描器与投递 |
 | `uploads.attention_digest` | `upload.attention_digest` | 笔记材料上传失败入口已接入 |
+| `calendar.reminder_due` | `calendar.reminder.due` | 已接入提醒到期扫描与投递 |
 
-Web Push payload 的 `data.categoryKey` 携带上述精确键；站内通知记录仍保存内部
-`type`，客户端按同一映射得到分类键。QA、Android 与 Windows 对接以本表和仓库内
-`NotificationCategoryKeys` / Web `categories.ts` 为准。
+Web Push payload 的 `data.categoryKey` 携带稳定键；FCM data payload 和 WNS raw JSON 也携带对应字段。站内通知记录保存内部 `type`，客户端按同一映射得到分类键。QA、Android 与 Windows 对接以本表和仓库内 `NotificationCategoryKeys` / Web `categories.ts` 为准。
 
-本 PR 是 Q06 通知 foundation 切片，不是 Q06 全部完成。通知点击/忽略（click/dismiss）
-语义、provider message id、90 天保留策略和时区 DND 均未在本切片实现或验证，不能视为
-已完成。
+API 契约也保留 `calendar.task_completed` 与 `ai.usage.limit_reminder` 类别键。`calendar.task.completed` 可写入账号收件箱，但不属于已确认的 Q06 系统推送范围。`ai.usage.limit_reminder` 是其他功能的预留通知类别。
+
+provider message ID、90 天保留、设备 DND、退避重试、失效订阅撤销和点击/忽略状态已由当前 API 实现。系统实际显示回执和 Android/Windows 客户端生命周期仍未闭合。
+
+### WNS raw payload 与 Windows 消费端
+
+WNS 使用 `X-WNS-Type: wns/raw` 发送 UTF-8 JSON raw payload，并使用 `application/octet-stream` 内容类型。payload 提供稳定 `notificationId`、`eventType`、`categoryKey`、`deviceId`、`silentUpdate`、详情地址，以及通知状态和账号已读 API 路径。服务端不发送 `X-WNS-SuppressPopup` 或 `X-WNS-Tag`。
+
+Windows 消费端需要使用当前认证会话调用 `notificationStatePath`，并在请求中携带 payload 的 `deviceId` 作为 `X-Pim-Device-Id` 请求头，以检查账号已读、失效、问题解决和本设备抑制状态；省略该请求头时，API 无法返回本设备的 `isDeviceSuppressed`。`silentUpdate` 为 true 时，客户端以 `notificationId` 派生稳定的 toast tag/group，并调用本机 `ToastNotifier.Update(NotificationData, tag, group)` 更新现有 toast。已有 toast 不存在时，客户端需按其状态策略创建通知，并在需要静默时设置 `ToastNotification.SuppressPopup` 属性。WNS `X-WNS-Tag` 用于 tile notification queue replacement，不能作为 toast 原位更新或显示回执。WNS raw 不创建用户界面，也不保证每条 push 都到达设备。WNS HTTP 2xx 和 `X-WNS-NotificationId` 仅代表 provider 受理及 provider 消息身份。客户端成功完成本机通知操作后，可按 payload 中的 `markReadPath` 报告账号级已读。当前服务端没有 Windows 本地显示回执接口，Windows 端显示与消费尚未验证。微软文档说明了 WNS 请求头、raw payload 边界与 toast 更新 API。[WNS request and response headers](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/push-notifications/push-request-response-headers) [Raw notification overview](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/push-notifications/raw-notification-overview) [ToastNotifier.Update](https://learn.microsoft.com/en-us/uwp/api/windows.ui.notifications.toastnotifier.update)
 
 ## 安全降级
 
@@ -69,9 +75,11 @@ Notifications__WebPush__Subject=mailto:ops@example.com
 ## 队列状态
 
 - 事件先写入 `notification_events`（站内通知与 outbox 同一行），再由后台 fanout 为每个活跃订阅写入 `notification_deliveries`。
+- `calendar.task.completed` 只保留其账号收件箱事件，不创建系统推送 delivery。旧版本已排队的该类型 delivery 会由迁移标记为 `Suppressed`，worker 发送入口也会再次检查事件类型。
 - 事件创建时快照当时符合偏好的订阅；之后才重新打开的设备、或关闭期间产生的事件不会补推。关闭类别期间的事件仍以抑制状态落库，用于幂等与去重。
 - `notification_deliveries` 唯一键 `(event_id, subscription_id)` 保证重复 fanout 不重复推送。
 - 可重试失败按指数退避进入 `Retrying`；达到上限进入 `DeadLetter`，设置页可见最近安全错误并允许手动重试。
+- provider HTTP 2xx 写入 `ProviderAccepted`、`ProviderAcceptedAt` 和 provider message ID，不写 `DeliveredAt`、设备显示时间或 `Delivered` 状态。`Delivered` 仅供未来有客户端实际显示回执时表示客户端确认。迁移会把旧的伪 `Delivered` 状态改为 `ProviderAccepted` 并清空对应伪设备送达时间。
 - 投递领取租约按“批次大小 × 单次 provider 超时 + 每次固定开销 + 安全余量”推导，
   并要求 `locked_by` owner 与到期时间同时匹配才发送。这样默认 20 条串行、每条最多
   15 秒（300 秒）的批次不会在 120 秒租约后过期，旧 worker 即使晚到也不会二次发送。
@@ -105,9 +113,11 @@ Notifications__WebPush__Subject=mailto:ops@example.com
 
 ## 实时通道与登出
 
-- SSE 与普通 API 共用统一的 401 单飞 refresh：浏览器通道刷新成功后重放一次；
-  host 通道继续由宿主添加 Bearer 并走宿主刷新，不读取或清理浏览器令牌。
-- 刷新最终失败时，SSE 显示“登录已过期”并停止 3 秒重连，避免用已失效凭据持续请求。
+- 已登录的 `AppShell` 自动建立 SSE，不依赖进入通知设置页。路由切换时连接继续保持，API base、账号或浏览器认证会话改变时取消旧连接并建立新连接。断线会按 SSE retry 间隔重连并从最后已处理的 cursor 恢复，终结的 401 停止当前会话连接。
+- 每个 SSE 通知事件会刷新活跃的收件箱/投递查询并显示页面内提示。服务端每 10 秒发送 `notification-sync`，页面据此刷新收件箱并核对 Service Worker 中仍打开的通知，已读、失效、已解决或设备抑制的通知会关闭。
+- Service Worker 的 `showNotification` 成功后会向打开的应用页面发送显示消息，应用调用账号级 `POST /api/v1/notifications/{id}/read`。重新打开应用时，仍存在于浏览器通知中心的通知也会先核对状态并补报已读。当前 Service Worker 不能在没有打开应用页面时读取浏览器 Bearer token，因此该离线显示后的账号已读要等应用重新打开才补报。
+- Web 的 `showNotification` 成功回执和账号级已读只更新账号已读与在线撤下状态，不会把服务端投递记录从 `ProviderAccepted` 写为 `Delivered`。`Delivered` 仍等待客户端设备显示回执接口。
+- `notification-sync` 的在线撤下周期约为 10 秒。离线设备恢复连接后，在首次同步中核对并关闭已读或失效的本机通知。
 - 浏览器登出会在清理本地令牌前启动服务端撤销请求，再解绑 service worker；撤销失败时
   仅将 `{ deviceId, userId }` 放入 `pim.pendingPushRevocations`，下次对应账号登录后重试。
   队列不保存 endpoint、推送密钥或令牌。host 通道的桌面宿主登出由宿主协议负责，不在
@@ -120,6 +130,7 @@ Notifications__WebPush__Subject=mailto:ops@example.com
 - `GET|POST /api/v1/notifications/subscriptions`
 - `DELETE /api/v1/notifications/subscriptions/{id}`
 - `GET /api/v1/notifications`
+- `GET /api/v1/notifications/{id}`
 - `POST /api/v1/notifications/{id}/read`
 - `POST /api/v1/notifications/read-all`
 - `GET /api/v1/notifications/deliveries`

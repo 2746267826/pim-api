@@ -26,21 +26,21 @@ public static class NotificationEndpoints
         .Produces(401);
 
         group.MapGet("/preferences", async (
-            HttpContext http,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
             [FromServices] NotificationPreferenceService preferences,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationPreferenceDto>.Ok(
-                await preferences.GetAsync(DeviceId(http), ct))))
+                await preferences.GetAsync(deviceId, ct))))
         .Produces<ApiResponse<NotificationPreferenceDto>>(200)
         .Produces(401);
 
         group.MapPut("/preferences", async (
-            HttpContext http,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
             [FromBody] UpdateNotificationPreferencesRequest request,
             [FromServices] NotificationPreferenceService preferences,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationPreferenceDto>.Ok(
-                await preferences.UpdateAsync(request, DeviceId(http), ct))))
+                await preferences.UpdateAsync(request, deviceId, ct))))
         .Produces<ApiResponse<NotificationPreferenceDto>>(200)
         .Produces<ApiResponse<string>>(400)
         .Produces(401);
@@ -93,14 +93,29 @@ public static class NotificationEndpoints
         .Produces(401);
 
         group.MapGet("", async (
-            HttpContext http,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
             [FromQuery] int? limit,
             [FromQuery] long? before,
             [FromServices] NotificationQueryService query,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationListResponse>.Ok(
-                await query.ListAsync(limit ?? 50, before, ct, DeviceId(http)))))
+                await query.ListAsync(limit ?? 50, before, ct, deviceId))))
         .Produces<ApiResponse<NotificationListResponse>>(200)
+        .Produces(401);
+
+        group.MapGet("/{id:guid}", async (
+            Guid id,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
+            [FromServices] NotificationQueryService query,
+            CancellationToken ct) =>
+        {
+            var result = await query.GetAsync(id, deviceId, ct);
+            return result is null
+                ? Results.NotFound(ApiResponse<string>.Error(40401, "通知不存在或已过期"))
+                : Results.Ok(ApiResponse<NotificationDto>.Ok(result));
+        })
+        .Produces<ApiResponse<NotificationDto>>(200)
+        .Produces<ApiResponse<string>>(404)
         .Produces(401);
 
         group.MapPost("/{id:guid}/read", async (
@@ -115,11 +130,11 @@ public static class NotificationEndpoints
 
         group.MapPost("/{id:guid}/dismiss", async (
             Guid id,
-            HttpContext http,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
             [FromServices] NotificationQueryService query,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationDismissResponse>.Ok(
-                await query.DismissAsync(id, DeviceId(http), ct))))
+                await query.DismissAsync(id, deviceId, ct))))
         .Produces<ApiResponse<NotificationDismissResponse>>(200)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(404)
@@ -127,11 +142,11 @@ public static class NotificationEndpoints
 
         group.MapPost("/{id:guid}/clicked", async (
             Guid id,
-            HttpContext http,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
             [FromServices] NotificationQueryService query,
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationClickedResponse>.Ok(
-                await query.MarkClickedAsync(id, DeviceId(http), ct))))
+                await query.MarkClickedAsync(id, deviceId, ct))))
         .Produces<ApiResponse<NotificationClickedResponse>>(200)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(404)
@@ -224,6 +239,7 @@ public static class NotificationEndpoints
 
         group.MapGet("/stream", async (
             HttpContext http,
+            [FromHeader(Name = "X-Pim-Device-Id")] string? deviceId,
             [FromQuery] long? after,
             [FromServices] NotificationQueryService query,
             [FromServices] ICurrentUserService currentUser,
@@ -254,7 +270,7 @@ public static class NotificationEndpoints
                 while (!ct.IsCancellationRequested && DateTimeOffset.UtcNow < deadline)
                 {
                     var items = await query.ReadStreamBatchAsync(
-                        userId.Value, cursor, 50, ct, DeviceId(http));
+                        userId.Value, cursor, 50, ct, deviceId);
                     foreach (var item in items)
                     {
                         var payload = JsonSerializer.Serialize(item, Json);
@@ -295,6 +311,4 @@ public static class NotificationEndpoints
     private static long? ParseLastEventId(string? value) =>
         long.TryParse(value, out var parsed) && parsed > 0 ? parsed : null;
 
-    private static string? DeviceId(HttpContext http) =>
-        http.Request.Headers["X-Pim-Device-Id"].FirstOrDefault();
 }
