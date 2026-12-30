@@ -157,14 +157,26 @@ internal static class NoteDerivedStructuredOutput
         foreach (var element in suggestionsElement.EnumerateArray())
         {
             var item = RequireObject(element, "推荐事项");
-            RequireProperties(item, "推荐事项", "kind", "title", "description",
-                "priority", "due", "start", "end", "timeZoneId", "sourceReference");
+            var legacyFields = new[]
+            {
+                "kind", "title", "description", "priority", "due", "start", "end",
+                "timeZoneId", "sourceReference"
+            };
+            var currentFields = legacyFields.Append("actionReference").ToArray();
+            if (!HasProperties(item, legacyFields) && !HasProperties(item, currentFields))
+                throw new InvalidDataException("推荐事项字段与结构化契约不一致");
             var kind = RequiredString(item, "kind", "推荐事项类型").Trim();
             var title = RequiredString(item, "title", "推荐事项标题").Trim();
-            var sourceReference = RequiredString(item, "sourceReference", "推荐事项来源引用");
+            var sourceReference = RequiredNullableString(item, "sourceReference");
+            var actionReference = item.TryGetProperty("actionReference", out _)
+                ? RequiredNullableString(item, "actionReference")?.Trim()
+                : null;
             if (kind is not ("Task" or "Event") || title.Length is < 1 or > 255 ||
-                title.Any(char.IsControl) || sourceReference.Length is < 1 or > 2_000 ||
-                string.IsNullOrWhiteSpace(sourceReference) || sourceReference.Contains('\0'))
+                title.Any(char.IsControl) || sourceReference is { Length: > 2_000 } ||
+                sourceReference?.Contains('\0') == true ||
+                string.IsNullOrWhiteSpace(sourceReference) &&
+                    !string.IsNullOrWhiteSpace(actionReference) ||
+                actionReference is { Length: > 2_000 } || actionReference?.Contains('\0') == true)
                 throw new InvalidDataException("推荐事项类型、标题或来源引用无效");
             var description = RequiredNullableString(item, "description");
             if (description is { Length: > 20_000 } || description?.Contains('\0') == true)
@@ -178,7 +190,8 @@ internal static class NoteDerivedStructuredOutput
             var timeZoneId = RequiredNullableString(item, "timeZoneId")?.Trim();
             ValidateSuggestionTimes(kind, due, start, end, timeZoneId);
             suggestions.Add(new(kind, title, description, priority, due, start, end, timeZoneId,
-                sourceReference));
+                string.IsNullOrWhiteSpace(sourceReference) ? null : sourceReference,
+                string.IsNullOrWhiteSpace(actionReference) ? null : actionReference));
         }
         return suggestions;
     }
@@ -199,6 +212,13 @@ internal static class NoteDerivedStructuredOutput
         var actual = item.EnumerateObject().Select(property => property.Name).ToHashSet(StringComparer.Ordinal);
         if (actual.Count != expected.Length || expected.Any(property => !actual.Contains(property)))
             throw new InvalidDataException($"{name}字段与结构化契约不一致");
+    }
+
+    private static bool HasProperties(JsonElement item, IReadOnlyCollection<string> expected)
+    {
+        var actual = item.EnumerateObject().Select(property => property.Name)
+            .ToHashSet(StringComparer.Ordinal);
+        return actual.Count == expected.Count && expected.All(actual.Contains);
     }
 
     private static string RequiredString(JsonElement item, string property, string name)

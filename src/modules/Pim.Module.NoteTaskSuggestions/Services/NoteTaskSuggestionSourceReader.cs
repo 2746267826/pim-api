@@ -1,3 +1,4 @@
+using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
 
 namespace Pim.Module.NoteTaskSuggestions.Services;
@@ -10,7 +11,11 @@ internal sealed record NoteTaskSuggestionSource(
     string ContentSha256,
     string InputSha256,
     string ManifestSha256,
-    Guid? GenerationTaskId);
+    Guid? GenerationTaskId)
+{
+    public string SourceReferenceCorpus { get; init; } = string.Empty;
+    public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
+}
 
 internal interface INoteTaskSuggestionSourceReader
 {
@@ -25,6 +30,7 @@ internal sealed class DerivedNoteTaskSuggestionSourceReader(NoteDerivedService d
     {
         var version = await derived.GetVersionAsync(artifactId, versionId, ct);
         var artifact = await derived.GetArtifactAsync(artifactId, ct);
+        var sourceReferenceCorpus = await derived.GetSourceReferenceCorpusAsync(artifactId, versionId, ct);
         return new(
             artifact.NoteId,
             version.ArtifactId,
@@ -33,6 +39,10 @@ internal sealed class DerivedNoteTaskSuggestionSourceReader(NoteDerivedService d
             version.ContentSha256,
             version.InputSha256,
             version.ManifestSha256,
-            version.GenerationTaskId);
+            version.GenerationTaskId)
+        {
+            SourceReferenceCorpus = sourceReferenceCorpus,
+            Recommendations = version.Recommendations
+        };
     }
 }

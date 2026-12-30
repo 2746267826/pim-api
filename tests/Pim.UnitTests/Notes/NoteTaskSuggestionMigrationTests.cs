@@ -56,6 +56,8 @@ public sealed class NoteTaskSuggestionMigrationTests
         var extractionId = Guid.NewGuid();
         var firstId = Guid.NewGuid();
         var duplicateId = Guid.NewGuid();
+        var firstTaskId = Guid.NewGuid();
+        var duplicateTaskId = Guid.NewGuid();
         var artifactId = Guid.NewGuid();
         var artifactVersionId = Guid.NewGuid();
         await database.ExecuteAsync($"""
@@ -80,12 +82,12 @@ public sealed class NoteTaskSuggestionMigrationTests
                 ('{firstId}', '{owner}', '{extractionId}', 0, '{noteId}', '{artifactId}',
                  '{artifactVersionId}', '{new string('b', 64)}', '{new string('c', 64)}',
                  '{new string('d', 64)}', '历史复盘', 5, '2026-11-20T09:00:00+08:00',
-                 'Confirmed', '{Guid.NewGuid()}', '{Guid.NewGuid()}',
+                 'Confirmed', '{Guid.NewGuid()}', '{firstTaskId}',
                  '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z'),
                 ('{duplicateId}', '{owner}', '{extractionId}', 1, '{noteId}', '{artifactId}',
                  '{Guid.NewGuid()}', '{new string('e', 64)}', '{new string('f', 64)}',
                  '{new string('1', 64)}', '历史复盘', 5, '2026-11-20T09:00:00+08:00',
-                 'Confirmed', '{Guid.NewGuid()}', '{Guid.NewGuid()}',
+                 'Confirmed', '{Guid.NewGuid()}', '{duplicateTaskId}',
                  '2026-11-01T00:01:00Z', '2026-11-01T00:01:00Z', '2026-11-01T00:01:00Z');
             """);
 
@@ -99,6 +101,16 @@ public sealed class NoteTaskSuggestionMigrationTests
         Assert.NotNull(rows[0].ItemFingerprint);
         Assert.Null(rows[1].ItemFingerprint);
         Assert.Equal(NoteTaskSuggestionService.ItemFingerprint(rows[0]), rows[0].ItemFingerprint);
+
+        var links = await database.Db.Set<NoteTaskSuggestionLinkEntity>().AsNoTracking()
+            .Where(x => x.SuggestionId == firstId || x.SuggestionId == duplicateId)
+            .OrderBy(x => x.SuggestionId)
+            .ToListAsync();
+        Assert.Equal(2, links.Count);
+        Assert.Contains(links, x => x.SuggestionId == firstId &&
+            x.TargetId == firstTaskId && x.Resolution == "Created" && x.IsCurrent);
+        Assert.Contains(links, x => x.SuggestionId == duplicateId &&
+            x.TargetId == duplicateTaskId && x.Resolution == "Created" && x.IsCurrent);
 
         var duplicate = await Assert.ThrowsAsync<PostgresException>(() =>
             database.ExecuteAsync($"""
@@ -134,17 +146,23 @@ public sealed class NoteTaskSuggestionMigrationTests
         Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "time_zone_id"));
         Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "event_id"));
         Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "item_fingerprint"));
+        Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "stable_item_key"));
+        Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "source_reference"));
+        Assert.True(await database.ColumnExistsAsync("note_task_suggestions", "resolution"));
+        Assert.True(await database.TableExistsAsync("note_task_suggestion_links"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestion_extractions_user_id_request_id"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_user_id_extraction_id_ordinal"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_user_id_confirm_request_id"));
-        Assert.True(await database.IsUniqueIndexAsync(
+        Assert.False(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_task_id"));
-        Assert.True(await database.IsUniqueIndexAsync(
+        Assert.False(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_event_id"));
         Assert.True(await database.IsUniqueIndexAsync(
             "IX_note_task_suggestions_note_fingerprint_confirmed"));
+        Assert.True(await database.IsUniqueIndexAsync(
+            "IX_note_task_suggestion_links_suggestion_id"));
     }
 }

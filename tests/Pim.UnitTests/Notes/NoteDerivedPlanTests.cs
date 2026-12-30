@@ -98,7 +98,7 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains("Validated complete record", analysis, StringComparison.Ordinal);
         Assert.Contains("headline、introduction、modules、recommendations", analysis,
             StringComparison.Ordinal);
-        Assert.Contains("kind、title、description、priority、due、start、end、timeZoneId、sourceReference",
+        Assert.Contains("kind、title、description、priority、due、start、end、timeZoneId、sourceReference、actionReference",
             analysis, StringComparison.Ordinal);
         Assert.Contains("不要输出 stableItemKey", analysis, StringComparison.Ordinal);
 
@@ -109,6 +109,8 @@ public sealed class NoteDerivedPlanTests
         Assert.DoesNotContain("recommendations", previousAnalysis, StringComparison.Ordinal);
         Assert.Equal("note-derived-prompts-v5",
             NoteDerivedPrompts.PromptVersionForPlan("note-derived-v4"));
+        Assert.Equal("note-derived-prompts-v6",
+            NoteDerivedPrompts.PromptVersionForPlan("note-derived-v5"));
         Assert.Equal(NoteDerivedPrompts.PromptVersion,
             NoteDerivedPrompts.PromptVersionForPlan(NoteDerivedLimits.PlanVersion));
     }
