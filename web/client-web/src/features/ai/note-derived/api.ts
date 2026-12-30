@@ -16,6 +16,8 @@ export type RetryNoteDerived = components['schemas']['RetryNoteDerivedTaskReques
 export type SaveNoteDerivedManual = components['schemas']['SaveNoteDerivedManualRevisionRequest']
 export type SelectNoteDerivedVersion = components['schemas']['SelectNoteDerivedVersionRequest']
 export type NoteDerivedPurpose = components['schemas']['AiPurpose']
+export type NoteDerivedEditHistory = components['schemas']['NoteAsrTranscriptHistoryDto']
+export type NoteDerivedEditHistoryOperation = components['schemas']['NoteAsrTranscriptHistoryOperationRequest']
 
 export type NoteOrganizationMode = 'Auto' | 'Class' | 'Meeting' | 'General'
 export type NoteOrganizationPreferences = {
@@ -52,4 +54,10 @@ export const noteDerivedApi = {
   version: (artifactId: string, versionId: string, signal?: AbortSignal) => apiGet<NoteDerivedVersion>(`/api/v1/native-notes/derived-artifacts/${encodeURIComponent(artifactId)}/versions/${encodeURIComponent(versionId)}`, { signal }),
   saveManual: (artifactId: string, body: SaveNoteDerivedManual) => apiPost<NoteDerivedMutation>(`/api/v1/native-notes/derived-artifacts/${encodeURIComponent(artifactId)}/manual-revisions`, body),
   select: (artifactId: string, body: SelectNoteDerivedVersion) => apiPost<NoteDerivedArtifact>(`/api/v1/native-notes/derived-artifacts/${encodeURIComponent(artifactId)}/select`, body),
+  editHistory: (noteId: string, operationId?: string, signal?: AbortSignal) => {
+    const query = operationId ? `?operationId=${encodeURIComponent(operationId)}` : ''
+    return apiGet<NoteDerivedEditHistory>(`/api/v1/native-notes/${encodeURIComponent(noteId)}/edit-history${query}`, { signal })
+  },
+  undoEditHistory: (noteId: string, body: NoteDerivedEditHistoryOperation) => apiPost<NoteDerivedEditHistory>(`/api/v1/native-notes/${encodeURIComponent(noteId)}/edit-history/undo`, body),
+  redoEditHistory: (noteId: string, body: NoteDerivedEditHistoryOperation) => apiPost<NoteDerivedEditHistory>(`/api/v1/native-notes/${encodeURIComponent(noteId)}/edit-history/redo`, body),
 }

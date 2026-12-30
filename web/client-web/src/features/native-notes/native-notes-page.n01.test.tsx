@@ -209,6 +209,7 @@ function page(initialEntry = '/native-notes') {
       </QueryClientProvider>,
     },
     { path: '/native-notes/processing', element: <p>处理页</p> },
+    { path: '/native-notes/:noteId/overview', element: <p>概览页</p> },
     { path: '/search', element: <p>搜索页</p> },
     { path: '/quick-notes', element: <p>旧记录页</p> },
   ], { initialEntries: [initialEntry] })
@@ -370,6 +371,7 @@ describe('AC-N01-01 路由与服务端读回列表', () => {
     expect(nativeNotesRoutes.map((route) => route.path)).toEqual([
       'native-notes',
       'native-notes/processing',
+      'native-notes/:noteId/overview',
     ])
   })
 

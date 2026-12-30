@@ -300,13 +300,13 @@ describe('NoteAsrStartPanel', () => {
     expect(ai.noteAsrStart).toHaveBeenCalledOnce()
   })
 
-  it('shows a Batch capability 40901 without falling back to realtime or minting a new id', async () => {
+  it('keeps the original Batch intent on a submission conflict without falling back to realtime or minting a new id', async () => {
     ai.noteAsrDestinations.mockResolvedValue({ total: 1, items: [batchDestination] })
     ai.asrRouteConfig.mockResolvedValue({ ...config, defaultRoute: 'cloud-multimodal' })
     ai.noteAsrStart.mockImplementationOnce((body: { taskId: string }) => Promise.resolve({
       ...task, taskId: body.taskId, revision: '77777777-7777-4777-8777-777777777777',
     }))
-    ai.asrBatchFromTask.mockRejectedValueOnce(Object.assign(new Error('MiMo Batch 音频能力尚未验证'), { code: 40901 }))
+    ai.asrBatchFromTask.mockRejectedValueOnce(Object.assign(new Error('Batch attempt 已离开待提交状态'), { code: 40901 }))
     renderPanel()
     await screen.findByText(/合成 MiMo Batch/)
     await userEvent.click(screen.getByRole('combobox', { name: '执行方式' }))
@@ -314,8 +314,8 @@ describe('NoteAsrStartPanel', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: '确认创建录音转写任务' }))
     await userEvent.click(screen.getByRole('checkbox', { name: '确认Batch整批范围与现金计费' }))
     await userEvent.click(screen.getByRole('button', { name: '准备并提交 MiMo Batch' }))
-    expect(await screen.findByText('Batch 能力未开放或状态冲突')).toBeTruthy()
-    expect(await screen.findByText(/MiMo Batch 音频能力尚未验证/)).toBeTruthy()
+    expect(await screen.findByText('Batch 提交冲突或状态未确认')).toBeTruthy()
+    expect(await screen.findByText(/Batch attempt 已离开待提交状态/)).toBeTruthy()
     expect(await screen.findByText(/不会自动改用实时执行/)).toBeTruthy()
     expect(ai.noteAsrStart).toHaveBeenCalledOnce()
     expect(ai.asrBatchFromTask).toHaveBeenCalledOnce()

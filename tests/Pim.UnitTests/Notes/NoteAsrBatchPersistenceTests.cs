@@ -497,54 +497,6 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
-    public async Task Disabled_capability_gate_blocks_every_submission_entry_before_any_mutation()
-    {
-        Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
-        var seed = await SeedAsync();
-        var routeConfig = await AddRouteConfigAsync(seed.Owner, seed.ProfileId, "route-consent-1");
-        var factory = new SyntheticFactory((_, _) => throw new InvalidOperationException("must not send"));
-
-        await using (var db = NewDb(seed.Owner))
-        {
-            var service = NewService(db, seed.Owner, factory, allowBatch: false);
-            await using var stream = new MemoryStream(JsonlBytes(seed, "seg-0", "seg-1"), writable: false);
-            var multipart = await Assert.ThrowsAsync<DomainException>(() => service.StartAsync(
-                new StartNoteAsrBatchRequest(seed.TaskId, seed.AttemptId, seed.ProfileId, "consent-1",
-                    true), stream, stream.Length, "input.jsonl", CancellationToken.None));
-            Assert.Equal(40901, multipart.ErrorCode);
-
-            var sourceRevision = (await Tasks(seed.Owner)
-                .ReadAsync(seed.Owner, seed.TaskId, CancellationToken.None)).Revision;
-            var fromTask = await Assert.ThrowsAsync<DomainException>(() => service.StartFromTaskAsync(
-                new StartNoteAsrBatchFromTaskRequest(Guid.NewGuid(), seed.TaskId, sourceRevision, seed.Owner,
-                    new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
-                        routeConfig.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
-                    new NoteAsrBatchTarget(seed.ProfileId, seed.ProfileRevision, "consent-1", true, true),
-                    new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Manual, "gate closed")),
-                CancellationToken.None));
-            Assert.Equal(40901, fromTask.ErrorCode);
-
-            var retry = await Assert.ThrowsAsync<DomainException>(() => service.RetryFailedItemsAsync(
-                new RetryFailedNoteAsrBatchRequest(Guid.NewGuid(), Guid.NewGuid(), seed.Owner,
-                    new NoteAsrReprocessRoute(NoteAsrRoute.CloudMultimodal, routeConfig.Revision,
-                        routeConfig.ConsentVersion, NoteAsrExecutionMode.Batch, true, true),
-                    new NoteAsrBatchTarget(seed.ProfileId, seed.ProfileRevision, "consent-1", true, true),
-                    new NoteAsrReprocessReason(NoteAsrReprocessReasonKind.Quality, "gate closed")),
-                CancellationToken.None));
-            Assert.Equal(40901, retry.ErrorCode);
-        }
-
-        Assert.Empty(factory.Requests);
-        await using (var db = NewDb(seed.Owner))
-        {
-            Assert.Equal(0, await db.NoteAsrBatchJobs.CountAsync(x => x.OwnerId == seed.Owner));
-            Assert.Equal(1, await db.NoteAsrAttempts.CountAsync(x => x.OwnerId == seed.Owner));
-            Assert.Equal(1, Tasks(seed.Owner).Enumerate(seed.Owner).Count());
-        }
-        await CleanupAsync(seed.Owner);
-    }
-
-    [SkippableFact]
     public async Task Batch_scope_confirmation_must_be_frozen_in_the_request_and_task_route()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
@@ -4156,8 +4108,7 @@ public sealed class NoteAsrBatchPersistenceTests
         var presets = new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]);
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["DisableHangfire"] = "true",
-            ["NativeNotes:Batch:AllowUnverifiedAudioBatch"] = "true"
+            ["DisableHangfire"] = "true"
         }).Build();
         var routing = new NoteAsrRoutingService(db, user, materials, presets, tasks,
             new NoteAsrEvidenceService(db, tasks, user), new PassthroughSecrets(),
@@ -4714,7 +4665,7 @@ public sealed class NoteAsrBatchPersistenceTests
     private static NoteAsrBatchService NewService(PimDbContext db, Guid owner,
         IMimoBatchClientFactory factory, IMimoBatchHandleSink? sink = null,
         INoteAsrEvidenceSink? evidence = null, NoteAsrService? noteAsr = null,
-        AiAsrPresetRegistry? presets = null, bool allowBatch = true,
+        AiAsrPresetRegistry? presets = null,
         NoteMaterialUploadOptions? materialsOptions = null,
         AiProviderDispatchScheduler? dispatchScheduler = null, bool disableDispatch = false,
         NoteAsrTaskStore? taskStore = null)
@@ -4726,7 +4677,6 @@ public sealed class NoteAsrBatchPersistenceTests
             new PassthroughSecrets(),
             Options.Create(new NoteAsrBatchOptions
             {
-                AllowUnverifiedAudioBatch = allowBatch,
                 MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
             }), noteAsr, presets ?? new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]),
             dispatchScheduler: dispatchScheduler ?? (disableDispatch ? null : NewScheduler(owner)));
@@ -4834,7 +4784,7 @@ public sealed class NoteAsrBatchPersistenceTests
             };
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             return new Lease(http, new MimoBatchClient(http,
-                new MimoBatchClientOptions(baseAddress, CreateTimeout, AudioBatchEnabled: true)));
+                new MimoBatchClientOptions(baseAddress, CreateTimeout)));
         }
 
         private sealed class Lease(HttpClient http, MimoBatchClient client) : IMimoBatchClientLease

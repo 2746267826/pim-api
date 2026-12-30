@@ -511,6 +511,31 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             if (existing.Author != NoteDerivedVersionAuthor.Model ||
                 existing.IdempotencyHash != idempotencyHash)
                 throw Conflict("派生版本标识已绑定另一份内容，原版本保留");
+            if (artifact.HeadVersionId == existing.VersionId) return existing;
+
+            await using var replayLifecycle = verifiedReceipt
+                ? await _materials.LockResultWriteAsync(owner, artifact.NoteId, ct)
+                : await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
+            artifact = await ReadArtifactByIdAsync(owner, artifact.ArtifactId, ct);
+            if (artifact.HeadVersionId != existing.ObservedHeadVersionId) return existing;
+            var replayHead = artifact.HeadVersionId is { } replayHeadId
+                ? await TryReadVersionAsync(owner, artifact, replayHeadId, ct)
+                : null;
+            var replayBaseline = await ResolveModelBaselineAsync(owner, artifact, replayHead, ct);
+            var canRestoreHead = replayHead is null ||
+                replayBaseline is not null && GeneratedContentMatches(replayHead,
+                    replayBaseline.ContentSha256, replayBaseline.OverviewFingerprint ??
+                    BuildOverviewFingerprint(replayBaseline.OverviewHeadline,
+                        replayBaseline.OverviewIntroduction, replayBaseline.OverviewModules));
+            if (canRestoreHead)
+            {
+                artifact.HeadVersionId = existing.VersionId;
+                artifact.HeadRevision = Guid.NewGuid();
+                artifact.HeadOperationId = null;
+                artifact.ModelBaselineVersionId = existing.VersionId;
+                artifact.UpdatedAt = _clock.GetUtcNow();
+                await SaveArtifactAsync(artifact, ct);
+            }
             return existing;
         }
 
@@ -522,6 +547,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             : null;
         var modelBaseline = await ResolveModelBaselineAsync(owner, artifact, head, ct);
         var contentHash = Hash(draft.ContentMarkdown);
+        var overviewFingerprint = artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis
+            ? BuildOverviewFingerprint(draft.OverviewHeadline, draft.OverviewIntroduction,
+                draft.OverviewModules)
+            : null;
         var version = new NoteDerivedVersionState
         {
             Owner = owner,
@@ -540,6 +569,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             TitleSuggestion = draft.TitleSuggestion,
             Tags = draft.Tags.ToList(),
             OverviewModules = draft.OverviewModules.ToList(),
+            OverviewHeadline = draft.OverviewHeadline,
+            OverviewIntroduction = draft.OverviewIntroduction,
+            OverviewFingerprint = overviewFingerprint,
             Recommendations = draft.Recommendations?.ToList(),
             ContentSha256 = contentHash,
             InputSha256 = draft.InputSha256,
@@ -555,12 +587,15 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         };
         await SaveVersionAsync(version, ct);
         var mayAdopt = head is null ||
-            modelBaseline is not null && head.ContentSha256 == modelBaseline.ContentSha256 ||
-            head is not null && head.ContentSha256 == contentHash;
+            modelBaseline is not null && GeneratedContentMatches(head, modelBaseline.ContentSha256,
+                modelBaseline.OverviewFingerprint ?? BuildOverviewFingerprint(
+                    modelBaseline.OverviewHeadline, modelBaseline.OverviewIntroduction,
+                    modelBaseline.OverviewModules));
         if (mayAdopt)
         {
             artifact.HeadVersionId = version.VersionId;
             artifact.HeadRevision = Guid.NewGuid();
+            artifact.HeadOperationId = null;
             artifact.ModelBaselineVersionId = version.VersionId;
         }
         artifact.UpdatedAt = version.CreatedAt;
@@ -575,7 +610,6 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         if (request.ContentMarkdown is null ||
             request.ContentMarkdown.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
             throw new DomainException(41301, "人工修订正文超过允许长度，原稿保留");
-
         await using var lease = await LockAsync(owner, ct);
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
         var existing = await TryReadVersionAsync(owner, artifact, request.RevisionId, ct);
@@ -585,8 +619,27 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             if (existing.Author != NoteDerivedVersionAuthor.User ||
                 existing.IdempotencyHash != idempotencyHash)
                 throw Conflict("人工修订标识已绑定另一份内容，原稿保留");
+            if (!existing.HasConflict && artifact.HeadVersionId != existing.VersionId &&
+                artifact.HeadVersionId == existing.ObservedHeadVersionId &&
+                artifact.HeadRevision == request.ExpectedHeadRevision &&
+                request.ExpectedHeadVersionId == existing.ObservedHeadVersionId)
+            {
+                await using var replayLifecycle = await _materials.LockActiveNoteAsync(owner,
+                    artifact.NoteId, ct);
+                artifact = await ReadArtifactByIdAsync(owner, artifact.ArtifactId, ct);
+                if (artifact.HeadVersionId == existing.ObservedHeadVersionId &&
+                    artifact.HeadRevision == request.ExpectedHeadRevision)
+                {
+                    artifact.HeadVersionId = existing.VersionId;
+                    artifact.HeadRevision = Guid.NewGuid();
+                    artifact.HeadOperationId = null;
+                    artifact.UpdatedAt = _clock.GetUtcNow();
+                    await SaveArtifactAsync(artifact, ct);
+                }
+            }
+            var isHead = artifact.HeadVersionId == existing.VersionId;
             return new(await DescribeArtifactAsync(owner, artifact, ct), existing.VersionId,
-                existing.HasConflict, artifact.HeadVersionId == existing.VersionId);
+                existing.HasConflict, isHead);
         }
 
         if (artifact.HeadVersionId is null)
@@ -599,7 +652,63 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
         var matches = artifact.HeadRevision == request.ExpectedHeadRevision &&
             artifact.HeadVersionId == request.ExpectedHeadVersionId;
-        var contentHash = Hash(request.ContentMarkdown);
+        var hasStructuredOverview = request.OverviewModules is not null ||
+            request.OverviewHeadline is not null || request.OverviewIntroduction is not null;
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            hasStructuredOverview &&
+            (!request.EditSessionId.HasValue || request.EditSessionId.Value == Guid.Empty))
+            throw Invalid("概览编辑会话标识无效");
+        IReadOnlyList<NoteDerivedOverviewModuleDto> overviewModules;
+        string? overviewHeadline;
+        string? overviewIntroduction;
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            !hasStructuredOverview)
+        {
+            overviewModules = parent.OverviewModules?.ToList() ?? [];
+            overviewHeadline = parent.OverviewHeadline;
+            overviewIntroduction = parent.OverviewIntroduction;
+        }
+        else
+        {
+            try
+            {
+                overviewModules = request.OverviewModules is null
+                    ? parent.OverviewModules?.ToList() ?? []
+                    : NoteDerivedStructuredOutput.ValidateManualOverviewModules(request.OverviewModules);
+            }
+            catch (InvalidDataException error)
+            {
+                throw Invalid(error.Message);
+            }
+            overviewHeadline = request.OverviewHeadline ?? parent.OverviewHeadline;
+            overviewIntroduction = request.OverviewIntroduction ?? parent.OverviewIntroduction;
+        }
+        if (artifact.Kind != NoteDerivedArtifactKind.IndependentAnalysis &&
+            (request.OverviewModules is not null || request.OverviewHeadline is not null ||
+             request.OverviewIntroduction is not null || request.EditSessionId is not null))
+            throw Invalid("只有概览产物可以提交概览内容");
+        var contentMarkdown = request.ContentMarkdown;
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            hasStructuredOverview)
+        {
+            try
+            {
+                NoteDerivedStructuredOutput.ValidateManualOverviewText(overviewHeadline,
+                    overviewIntroduction);
+            }
+            catch (InvalidDataException error)
+            {
+                throw Invalid(error.Message);
+            }
+            contentMarkdown = NoteDerivedStructuredOutput.BuildManualOverviewMarkdown(
+                overviewHeadline!, overviewIntroduction!, overviewModules);
+        }
+        if (contentMarkdown.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
+            throw new DomainException(41301, "人工修订正文超过允许长度，原稿保留");
+        var contentHash = Hash(contentMarkdown);
+        var overviewFingerprint = artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis
+            ? BuildOverviewFingerprint(overviewHeadline, overviewIntroduction, overviewModules)
+            : null;
         var version = new NoteDerivedVersionState
         {
             Owner = owner,
@@ -614,10 +723,13 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             SourceCompleteRecordVersionId = parent.SourceCompleteRecordVersionId,
             SourceVersionId = parent.SourceVersionId,
             GenerationTaskId = null,
-            ContentMarkdown = request.ContentMarkdown,
+            ContentMarkdown = contentMarkdown,
             TitleSuggestion = parent.TitleSuggestion,
             Tags = parent.Tags?.ToList() ?? [],
-            OverviewModules = parent.OverviewModules?.ToList() ?? [],
+            OverviewModules = overviewModules.ToList(),
+            OverviewHeadline = overviewHeadline,
+            OverviewIntroduction = overviewIntroduction,
+            OverviewFingerprint = overviewFingerprint,
             Recommendations = parent.Recommendations?.ToList(),
             ContentSha256 = contentHash,
             InputSha256 = parent.InputSha256,
@@ -633,6 +745,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         {
             artifact.HeadVersionId = version.VersionId;
             artifact.HeadRevision = Guid.NewGuid();
+            artifact.HeadOperationId = null;
         }
         artifact.UpdatedAt = version.CreatedAt;
         await SaveArtifactAsync(artifact, ct);
@@ -654,11 +767,36 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
             artifact.HeadVersionId = version.VersionId;
             artifact.HeadRevision = Guid.NewGuid();
+            artifact.HeadOperationId = null;
             if (version.Author == NoteDerivedVersionAuthor.Model)
                 artifact.ModelBaselineVersionId = version.VersionId;
             artifact.UpdatedAt = _clock.GetUtcNow();
             await SaveArtifactAsync(artifact, ct);
         }
+        return await DescribeArtifactAsync(owner, artifact, ct);
+    }
+
+    internal async Task<NoteDerivedArtifactDto> SelectHeadForHistoryAsync(Guid owner,
+        Guid artifactId, Guid expectedHeadVersionId, Guid expectedHeadRevision,
+        Guid targetVersionId, Guid operationId, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
+        if (artifact.HeadVersionId == targetVersionId && artifact.HeadOperationId == operationId)
+            return await DescribeArtifactAsync(owner, artifact, ct);
+        if (artifact.HeadVersionId == targetVersionId)
+            throw Conflict("概览历史操作未推进当前 head，请刷新后重新核对");
+        if (artifact.HeadVersionId != expectedHeadVersionId ||
+            artifact.HeadRevision != expectedHeadRevision)
+            throw Conflict("概览当前版本已变化，请刷新后重新核对撤销或重做");
+        var version = await TryReadVersionAsync(owner, artifact, targetVersionId, ct)
+            ?? throw new DomainException(40401, "概览历史版本不存在");
+        await using var lifecycle = await _materials.LockActiveNoteAsync(owner, artifact.NoteId, ct);
+        artifact.HeadVersionId = version.VersionId;
+        artifact.HeadRevision = Guid.NewGuid();
+        artifact.HeadOperationId = operationId;
+        artifact.UpdatedAt = _clock.GetUtcNow();
+        await SaveArtifactAsync(artifact, ct);
         return await DescribeArtifactAsync(owner, artifact, ct);
     }
 
@@ -727,6 +865,15 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     {
         var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
         return await DescribeArtifactAsync(owner, artifact, ct);
+    }
+
+    internal async Task<bool> IsHeadFromHistoryOperationAsync(Guid owner, Guid artifactId,
+        Guid targetVersionId, Guid operationId, CancellationToken ct)
+    {
+        await using var lease = await LockAsync(owner, ct);
+        var artifact = await ReadArtifactByIdAsync(owner, artifactId, ct);
+        return artifact.HeadVersionId == targetVersionId &&
+            artifact.HeadOperationId == operationId;
     }
 
     internal static string DescribePhase(NoteDerivedTaskState state)
@@ -1015,6 +1162,8 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
         version.TitleSuggestion,
         version.Tags ?? [],
         version.OverviewModules ?? [],
+        version.OverviewHeadline,
+        version.OverviewIntroduction,
         version.Recommendations);
 
     private async Task<NoteDerivedTaskState?> TryReadTaskAsync(Guid owner, Guid taskId, CancellationToken ct)
@@ -1119,11 +1268,43 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
+    private static string BuildOverviewFingerprint(string? headline, string? introduction,
+        IReadOnlyList<NoteDerivedOverviewModuleDto>? modules)
+    {
+        var normalized = new
+        {
+            headline = headline ?? string.Empty,
+            introduction = introduction ?? string.Empty,
+            modules = (modules ?? []).Select(module => new
+            {
+                key = module.Key,
+                kind = module.Kind,
+                title = module.Title,
+                contentMarkdown = module.ContentMarkdown
+            }).ToArray()
+        };
+        return Hash(JsonSerializer.Serialize(normalized, Json));
+    }
+
+    private static bool GeneratedContentMatches(NoteDerivedVersionState? version,
+        string contentHash, string? overviewFingerprint)
+    {
+        if (version is null || version.ContentSha256 != contentHash) return false;
+        if (version.Kind != NoteDerivedArtifactKind.IndependentAnalysis) return true;
+        var storedFingerprint = version.OverviewFingerprint ?? BuildOverviewFingerprint(
+            version.OverviewHeadline, version.OverviewIntroduction, version.OverviewModules);
+        return string.Equals(storedFingerprint, overviewFingerprint, StringComparison.Ordinal);
+    }
+
     private static string GeneratedFingerprint(Guid artifactId, NoteDerivedVersionDraft draft) =>
         Hash(JsonSerializer.Serialize(new { artifactId, draft }, Json));
 
     private static string ManualFingerprint(Guid artifactId, SaveNoteDerivedManualRevisionRequest request) =>
-        Hash(JsonSerializer.Serialize(new { artifactId, request }, Json));
+        Hash(JsonSerializer.Serialize(new
+        {
+            artifactId,
+            request = request with { EditSessionId = null }
+        }, Json));
 
     private static DomainException Invalid(string message) => new(40001, message);
     private static DomainException Conflict(string message) => new(40901, message);

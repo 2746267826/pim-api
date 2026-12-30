@@ -49,6 +49,24 @@ describe('note search result target', () => {
     expect(preferredNoteLocation([{ field: 'tags', label: '标签' }])?.field).toBe('tags')
   })
 
+  it('routes summary and overview hits to the matching same-note tab', () => {
+    const summary = new URL(noteSearchHref(
+      noteResult([{ field: 'record', label: '完整记录' }]),
+      { query: '方法', scope: 'all', match: 'all', sort: 'relevance', lastLoadedPage: 1 },
+    ), 'http://pim.local')
+    expect(summary.pathname).toBe('/native-notes/' + NOTE_ID + '/overview')
+    expect(summary.searchParams.get('view')).toBe('summary')
+    expect(summary.searchParams.get('q')).toBe('方法')
+
+    const overview = new URL(noteSearchHref(
+      noteResult([{ field: 'overview', label: '概览' }]),
+      { query: '结论', scope: 'all', match: 'all', sort: 'relevance', lastLoadedPage: 1 },
+    ), 'http://pim.local')
+    expect(overview.pathname).toBe('/native-notes/' + NOTE_ID + '/overview')
+    expect(overview.searchParams.get('view')).toBe('overview')
+    expect(overview.searchParams.get('q')).toBe('结论')
+  })
+
   it('validates that the current text still contains at least one query term', () => {
     expect(noteSearchTextMatches('保留原文。', '保留 原文')).toBe(true)
     expect(noteSearchTextMatches('保留原文。', '梯度 学习率')).toBe(false)

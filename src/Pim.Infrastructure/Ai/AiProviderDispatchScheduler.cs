@@ -232,7 +232,7 @@ public sealed class AiProviderDispatchScheduler(
         }, ct);
     }
 
-    private async Task CancelQueuedAsync(Guid connectionId, string requestKey)
+    internal async Task CancelQueuedAsync(Guid connectionId, string requestKey)
     {
         try
         {

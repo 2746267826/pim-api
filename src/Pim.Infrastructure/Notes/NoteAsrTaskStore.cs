@@ -422,6 +422,14 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         try { return new(FilePath(owner, id) + ".running", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException) { return null; }
     }
+    internal FileStream? TryStepLease(Guid owner, Guid id, int stepIndex)
+    {
+        if (stepIndex < 0) throw new ArgumentOutOfRangeException(nameof(stepIndex));
+        Directory.CreateDirectory(Folder(owner));
+        var path = FilePath(owner, id) + $".step-{stepIndex:D6}.running";
+        try { return new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException) { return null; }
+    }
     internal static bool CloudPipeline(NoteAsrState state) =>
         state.ExecutionMode != NoteAsrExecutionMode.Batch &&
         state.Route is null or NoteAsrRoute.CloudAsr or NoteAsrRoute.CloudMultimodal;
@@ -701,6 +709,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
             if (state.NoteId == noteId) matching.Add((id, path));
         }
         var runLeases = new List<FileStream>();
+        var stepLeases = new List<FileStream>();
         try
         {
             foreach (var item in matching)
@@ -711,17 +720,33 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
                 runLeases.Add(lease);
             }
 
+            foreach (var item in matching)
+            {
+                var state = await ReadAsync(owner, item.Id, ct);
+                for (var stepIndex = 0; stepIndex < state.Steps.Count; stepIndex++)
+                {
+                    var lease = TryStepLease(owner, item.Id, stepIndex);
+                    if (lease is null)
+                        throw new DomainException(40901, "笔记的转写分片正在执行，请等待分片结束或停止后重试永久删除");
+                    stepLeases.Add(lease);
+                }
+            }
+
             foreach (var item in matching) File.Delete(item.Path);
         }
         finally
         {
             foreach (var lease in runLeases) await lease.DisposeAsync();
+            foreach (var lease in stepLeases) await lease.DisposeAsync();
         }
 
         foreach (var item in matching)
         {
             var running = item.Path + ".running";
             if (File.Exists(running)) File.Delete(running);
+            foreach (var stepLease in Directory.EnumerateFiles(Folder(owner),
+                         Path.GetFileName(item.Path) + ".step-*.running"))
+                File.Delete(stepLease);
         }
         var speakerRegistry = SpeakerRegistryPath(owner, noteId);
         if (File.Exists(speakerRegistry)) File.Delete(speakerRegistry);
@@ -753,7 +778,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
         var complete = done.Length == state.Steps.Count &&
             (state.Route is null || state.CompletionAcknowledged);
-        var phase = complete ? "Succeeded" : state.StopRequested ? "Stopped"
+        var phase = state.StopRequested ? "Stopped" : complete ? "Succeeded"
             : state.Steps.Any(x => x.Current.Status == "Running") ? "Running"
             : state.Steps.Any(x => x.Current.Status == "Queued") ? "Queued"
             : AwaitingRoutedCommit(state) ? "Running" : "NeedsAttention";
@@ -832,6 +857,10 @@ internal sealed class NoteAsrTranscriptEditHistoryEntry
     public Guid LastOperationId { get; set; }
     public Guid? BeforeVersionId { get; set; }
     public Guid? AfterVersionId { get; set; }
+    // Derived overview edits share this note-wide sequence with transcript and material edits.
+    // The version IDs above remain the before/after state, while this identity selects the
+    // derived artifact that owns them.
+    public Guid? DerivedArtifactId { get; set; }
 }
 
 internal sealed class NoteAsrTranscriptEditHistoryPending
@@ -843,6 +872,7 @@ internal sealed class NoteAsrTranscriptEditHistoryPending
     public Guid? EntryId { get; set; }
     public Guid? CoalesceEntryId { get; set; }
     public Guid? ExpectedVersionId { get; set; }
+    public Guid? ExpectedHeadRevision { get; set; }
     public Guid? TargetVersionId { get; set; }
     public string? MaterialFingerprint { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

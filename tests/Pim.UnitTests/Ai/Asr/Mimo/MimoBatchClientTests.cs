@@ -221,21 +221,14 @@ public sealed class MimoBatchClientTests
     }
 
     [Fact]
-    public async Task AudioBatchGate_DeniesByDefault_AndAllowsOnlyExplicitConfig()
+    public async Task AudioBatch_IsAllowedWithoutIntegrationFlag()
     {
         var (client, handler) = Create((_, _) => Task.FromResult(Json(HttpStatusCode.OK,
             BatchJson("batch_1", "validating", null))));
-        var error = Assert.Throws<MimoBatchException>(() => client.EnsureAudioBatchAllowed(true));
-        Assert.Equal(42212, error.ErrorCode);
-        client.EnsureAudioBatchAllowed(false);
-        Assert.Empty(handler.Requests);
-
-        var (enabled, enabledHandler) = Create((_, _) => Task.FromResult(Json(HttpStatusCode.OK,
-            BatchJson("batch_2", "validating", null))), audioBatchEnabled: true);
-        var outcome = await enabled.CreateBatchAsync("file-1", "/v1/chat/completions", "audio", "24h",
-            containsAudio: true, ct: default);
+        var outcome = await client.CreateBatchAsync("file-1", "/v1/chat/completions", "audio", "24h",
+            ct: default);
         Assert.IsType<MimoBatchCreateOutcome.Known>(outcome);
-        Assert.Single(enabledHandler.Requests);
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
@@ -386,8 +379,7 @@ public sealed class MimoBatchClientTests
 
     private static (MimoBatchClient Client, StubHandler Handler) Create(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder,
-        TimeSpan? createTimeout = null, long maxResponseBytes = 64L * 1024 * 1024,
-        bool audioBatchEnabled = false)
+        TimeSpan? createTimeout = null, long maxResponseBytes = 64L * 1024 * 1024)
     {
         var handler = new StubHandler(responder);
         var http = new HttpClient(handler)
@@ -397,8 +389,7 @@ public sealed class MimoBatchClientTests
         };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "synthetic-key");
         return (new MimoBatchClient(http, new MimoBatchClientOptions(http.BaseAddress!,
-            createTimeout ?? TimeSpan.FromSeconds(5), maxResponseBytes,
-            AudioBatchEnabled: audioBatchEnabled)), handler);
+            createTimeout ?? TimeSpan.FromSeconds(5), maxResponseBytes)), handler);
     }
 
     private static HttpResponseMessage Json(HttpStatusCode status, object body) =>
