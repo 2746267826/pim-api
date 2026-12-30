@@ -2,8 +2,6 @@ namespace Pim.Core.Notes;
 
 public sealed class NoteAsrBatchOptions
 {
-    /// <summary>MiMo Batch audio support is not verified; submission stays blocked unless explicitly enabled.</summary>
-    public bool AllowUnverifiedAudioBatch { get; set; }
     public int MaxJsonlBytes { get; set; } = 128 * 1024 * 1024;
 }
 
@@ -19,4 +17,4 @@ public sealed record NoteAsrBatchJobDto(Guid Id, Guid TaskId, Guid? AttemptId, s
     string ConsentRef, string CompletionWindow, int? TotalItems, int? CompletedItems, int? FailedItems,
     string? ResultJson, bool OutputImported, string? LastErrorCode, string? LastErrorMessage,
     DateTimeOffset? LastPolledAt, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
-    string AudioCapability = "NOT-VERIFIED");
+    string AudioCapability = "SUPPORTED");

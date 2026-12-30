@@ -55,7 +55,7 @@ const batch = {
   baseUrl: 'https://batch.example.test/v1', consentRef: 'consent-ref', completionWindow: '24h',
   totalItems: 4, completedItems: 1, failedItems: 0, resultJson: null, outputImported: false,
   lastErrorCode: null, lastErrorMessage: null, lastPolledAt: null, createdAt: config.updatedAt,
-  updatedAt: config.updatedAt, audioCapability: 'NOT-VERIFIED',
+  updatedAt: config.updatedAt, audioCapability: 'SUPPORTED',
 }
 
 beforeEach(() => {
@@ -113,10 +113,10 @@ describe('NoteAsrRoutingView actual generated consumers', () => {
     })
   })
 
-  it('Batch任务只展示真实验证失败标记，不自动轮询或重建', async () => {
+  it('Batch任务展示固定音频已支持，不自动轮询或重建', async () => {
     page()
     expect(await screen.findByText('MiMo Batch 长任务')).toBeTruthy()
-    expect(screen.getByText('音频能力 NOT-VERIFIED')).toBeTruthy()
+    expect(screen.getByText('固定音频已支持')).toBeTruthy()
     expect(screen.getByText(/Batch任务截止/)).toBeTruthy()
     expect(api.asrBatchPoll).not.toHaveBeenCalled()
     expect(api.asrBatchCancel).not.toHaveBeenCalled()

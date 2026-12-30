@@ -348,6 +348,7 @@ function page(initialEntry = '/native-notes') {
       </QueryClientProvider>,
     },
     { path: '/native-notes/processing', element: <ProcessingPage /> },
+    { path: '/native-notes/:noteId/overview', element: <ProcessingPage /> },
     { path: '/search', element: <SearchPage /> },
     { path: '/quick-notes', element: <p>旧记录页</p> },
   ], { initialEntries: [initialEntry] })
@@ -1761,6 +1762,16 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByRole('button', { name: '转写录音' })).toBeNull()
   })
 
+  it('opens the same-note summary and overview entry on the summary tab', async () => {
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+    await userEvent.click(await screen.findByRole('button', { name: '查看总结与概览' }))
+
+    expect(screen.getByText('处理页')).toBeTruthy()
+    expect(testRouter.state.location.pathname).toBe(`/native-notes/${noteId}/overview`)
+    expect(testRouter.state.location.search).toBe('?view=summary')
+  })
+
   it('opens a direct note URL after current loads even while the library is still pending', async () => {
     let releaseNotes!: (value: { total: number; offset: number; items: typeof source[] }) => void
     nativeApi.notes.mockReturnValue(new Promise((resolve) => { releaseNotes = resolve }))
@@ -1778,7 +1789,7 @@ describe('NativeNotesPage', () => {
     await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
     await userEvent.click(await screen.findByRole('button', { name: '整理笔记' }))
     expect(screen.getByText('处理页')).toBeTruthy()
-    expect(testRouter.state.location.search).toBe(`?noteId=${noteId}&versionId=${versionId}&action=organize`)
+    expect(testRouter.state.location.search).toBe(`?noteId=${noteId}&versionId=${versionId}&action=organize&view=summary`)
     expect(sessionStorage.getItem(`pim:native-notes:return-version:${authState.userId}:${window.location.origin}`)).toBe(noteId)
     await userEvent.click(screen.getByRole('button', { name: '返回笔记库' }))
     expect(await screen.findByRole('heading', { name: '继续写这篇笔记' })).toBeTruthy()

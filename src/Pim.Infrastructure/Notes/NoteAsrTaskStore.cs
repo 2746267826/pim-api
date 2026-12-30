@@ -778,7 +778,7 @@ public sealed class NoteAsrTaskStore(IOptions<NoteMaterialUploadOptions> options
         var failed = state.Steps.Count(x => x.Current.Status is not ("Queued" or "Running" or "Succeeded" or "NoContent"));
         var complete = done.Length == state.Steps.Count &&
             (state.Route is null || state.CompletionAcknowledged);
-        var phase = complete ? "Succeeded" : state.StopRequested ? "Stopped"
+        var phase = state.StopRequested ? "Stopped" : complete ? "Succeeded"
             : state.Steps.Any(x => x.Current.Status == "Running") ? "Running"
             : state.Steps.Any(x => x.Current.Status == "Queued") ? "Queued"
             : AwaitingRoutedCommit(state) ? "Running" : "NeedsAttention";
@@ -857,6 +857,10 @@ internal sealed class NoteAsrTranscriptEditHistoryEntry
     public Guid LastOperationId { get; set; }
     public Guid? BeforeVersionId { get; set; }
     public Guid? AfterVersionId { get; set; }
+    // Derived overview edits share this note-wide sequence with transcript and material edits.
+    // The version IDs above remain the before/after state, while this identity selects the
+    // derived artifact that owns them.
+    public Guid? DerivedArtifactId { get; set; }
 }
 
 internal sealed class NoteAsrTranscriptEditHistoryPending
@@ -868,6 +872,7 @@ internal sealed class NoteAsrTranscriptEditHistoryPending
     public Guid? EntryId { get; set; }
     public Guid? CoalesceEntryId { get; set; }
     public Guid? ExpectedVersionId { get; set; }
+    public Guid? ExpectedHeadRevision { get; set; }
     public Guid? TargetVersionId { get; set; }
     public string? MaterialFingerprint { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

@@ -79,7 +79,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     [AutomaticRetry(Attempts = 0)]
     public async Task RunAsync(Guid owner, Guid id, CancellationToken ct)
     {
+        using var taskLease = tasks.TryRunLease(owner, id);
+        if (taskLease is null) return;
         var initial = await tasks.ReadAsync(owner, id, ct);
+        if (!await EnsureCanonicalAsync(owner, id, initial, ct)) return;
         foreach (var stepIndex in NoteAsrStepScheduler.DispatchableStepIndices(initial))
             await RunStepAsync(owner, id, stepIndex, ct);
     }
@@ -87,19 +90,21 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     [AutomaticRetry(Attempts = 0)]
     public async Task RunStepAsync(Guid owner, Guid id, int stepIndex, CancellationToken ct)
     {
+        var initial = await tasks.ReadAsync(owner, id, ct);
+        if (!await EnsureCanonicalAsync(owner, id, initial, ct)) return;
         var scheduler = new NoteAsrStepScheduler(tasks, db);
         var claim = await scheduler.TryClaimAsync(owner, id, stepIndex, ct);
         if (claim is null) return;
 
         try
         {
-            var initial = await tasks.ReadAsync(owner, id, ct);
-            await RunLockedAsync(owner, id, stepIndex, claim, initial, ct);
+            var claimedState = await tasks.ReadAsync(owner, id, ct);
+            await RunLockedAsync(owner, id, stepIndex, claim, claimedState, ct);
         }
         catch (DomainException error) when (error.ErrorCode == 40901)
         {
-            var initial = await tasks.ReadAsync(owner, id, ct);
-            if (await materials.GetMcpNoteStatusAsync(owner, initial.NoteId, ct) == "Recycled")
+            var currentState = await tasks.ReadAsync(owner, id, ct);
+            if (await materials.GetMcpNoteStatusAsync(owner, currentState.NoteId, ct) == "Recycled")
                 await tasks.WithLockAsync(owner, token => tasks.StopLockedAsync(owner, id, token), ct);
             else
                 throw;
@@ -136,8 +141,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             {
                 attemptSnapshot = await db.NoteAsrAttempts.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.Id == routedAttempt && x.OwnerId == owner, ct);
-                if (attemptSnapshot is null || !CanDispatchAttempt(attemptSnapshot, owner, id, state)) return;
-                if (!await EnsureCloudConsentAsync(owner, attemptSnapshot, ct)) return;
+                if (attemptSnapshot is null || !AttemptIdentityMatches(attemptSnapshot, owner, id, state)) return;
             }
             if (state.AttemptId is { } routedAttemptId && await db.NoteAsrBatchJobs.AsNoTracking()
                     .AnyAsync(x => x.OwnerId == owner && x.AttemptId == routedAttemptId, ct))
@@ -166,26 +170,50 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             await AiCallRecovery.RecoverExpiredAsync(db, ct);
             var receipt = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(
                 x => x.UserId == owner && x.ClientRequestId == requestId, ct);
+            var stopRequested = state.StopRequested || attemptSnapshot?.StopRequested == true;
             if (receipt is not null)
             {
-                if (receipt.Purpose != "ai.asr-call" || receipt.SourceObjectId != id.ToString())
+                if (receipt.Purpose != "ai.asr-call" ||
+                    receipt.SourceObjectType != "native-note-asr-task" ||
+                    receipt.SourceObjectId != id.ToString())
                 {
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (state.Route is null && receipt.Status == "running") return;
-                if (state.Route is null)
+                if (receipt.Status is not ("queued" or "running"))
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
-                    await RecordAsync(recovered, providerDispatchStarted: true);
+                    await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
                     if (recovered.Status is AiRequestStatus.Running or AiRequestStatus.Blocked) return;
                     continue;
                 }
             }
-            if (state.StopRequested)
+            if (receipt?.Status == "running") return;
+            if (stopRequested && attemptSnapshot is null)
             {
-                await MarkAsync("Cancelled", "任务已停止，此片没有发送记录", false);
-                continue;
+                if (receipt?.Status == "queued")
+                    await calls.CancelQueuedForOwnerAsync(owner, id, requestId, ct);
+                await MarkAsync("Cancelled", receipt is null
+                    ? "任务已停止，此片没有发送记录"
+                    : "任务已停止，此片未继续发送服务商请求", false);
+                return;
+            }
+            if (stopRequested && attemptSnapshot is not null &&
+                receipt?.Status is null or "queued")
+            {
+                if (receipt?.Status == "queued")
+                    await calls.CancelQueuedForOwnerAsync(owner, id, requestId, ct);
+                var stoppedStatus = attemptSnapshot.State == "Failed" ? "Blocked" : "Cancelled";
+                await MarkAsync(stoppedStatus,
+                    attemptSnapshot.State == "Failed"
+                        ? "ASR 执行快照已处于终态，任务停止后不会重新派发"
+                        : "任务已停止，此片未继续发送服务商请求", false);
+                return;
+            }
+            if (attemptSnapshot is not null && !stopRequested)
+            {
+                if (!CanDispatchAttempt(attemptSnapshot, owner, id, state)) return;
+                if (!await EnsureCloudConsentAsync(owner, attemptSnapshot, ct)) return;
             }
             if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
             {
@@ -223,14 +251,14 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         execution, ct);
                     return;
                 }
-                byte[] bytes;
                 var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
-                var decoderVersion = NoteAsrPlan.DecoderVersionFor(sourceSpans);
+                NoteAsrProviderAudio providerAudio;
                 try
                 {
-                    bytes = await materials.ReadAudioRangeAsync(owner, state.Request.VersionId,
-                        NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, ct,
-                        NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall));
+                    providerAudio = await NoteAsrProviderAudioReader.ReadAsync(owner,
+                        state.Request.VersionId, step, materials,
+                        NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall), ct,
+                        preserveOriginalOgg: state.Route is not null);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception error) when (error is IOException or InvalidDataException or
@@ -240,6 +268,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         "本地音频输入读取失败，未发送至转写服务；请核对材料后显式重试", true);
                     return;
                 }
+                var bytes = providerAudio.Bytes;
+                var providerAudioFormat = providerAudio.Format;
+                var decoderVersion = providerAudio.DecoderVersion;
                 var providerAudioSha256 = Sha256(bytes);
                 await tasks.UpdateAsync(owner, id, current =>
                 {
@@ -247,22 +278,22 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         throw new StaleExecutionException();
                     var currentStep = current.Steps[step.Index];
                     if (currentStep.ProviderAudioSha256 is { } oldHash && oldHash != providerAudioSha256)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 摘要发生变化，本片未发送");
+                        throw new DomainException(40901, "固定原件重建的 Provider 音频摘要发生变化，本片未发送");
                     if (currentStep.DecoderVersion is { } oldDecoder && oldDecoder != decoderVersion)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 解码器版本发生变化，本片未发送");
+                        throw new DomainException(40901, "固定原件重建的 Provider 音频解码器版本发生变化，本片未发送");
                     if (currentStep.ProviderAudioFormat is { } oldFormat &&
-                        oldFormat != NoteAsrPlan.ProviderAudioFormat)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Provider 音频格式发生变化，本片未发送");
-                    currentStep.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                        oldFormat != providerAudioFormat)
+                        throw new DomainException(40901, "固定原件重建的 Provider 音频格式发生变化，本片未发送");
+                    currentStep.ProviderAudioFormat = providerAudioFormat;
                     currentStep.ProviderAudioSha256 = providerAudioSha256;
                     currentStep.DecoderVersion = decoderVersion;
-                    currentStep.Current.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                    currentStep.Current.ProviderAudioFormat = providerAudioFormat;
                     currentStep.Current.ProviderAudioSha256 = providerAudioSha256;
                     currentStep.Current.DecoderVersion = decoderVersion;
                 }, ct);
                 execution = execution with
                 {
-                    ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+                    ProviderAudioFormat = providerAudioFormat,
                     ProviderAudioSha256 = providerAudioSha256,
                     DecoderVersion = decoderVersion
                 };
@@ -274,11 +305,12 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 var consent = state.Request.Consent
                     ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
                 var request = new AiAsrCallRequest(requestId, owner,
-                    new($"segment-{step.Index + 1:D5}.wav", "wav", Convert.ToBase64String(bytes)),
+                    new(NoteAsrProviderAudioReader.FileName($"segment-{step.Index + 1:D5}", providerAudioFormat),
+                        providerAudioFormat, Convert.ToBase64String(bytes)),
                     consent, state.Request.Language, consent.ModelId);
                 var audioProvenance = new NoteAsrAudioCallProvenance(state.Request.VersionId,
                     state.InputSha256, step.Index, step.RecordingOffset, step.TimelineOffset,
-                    step.SourceOffset, step.Samples, NoteAsrPlan.ProviderAudioFormat,
+                    step.SourceOffset, step.Samples, providerAudioFormat,
                     providerAudioSha256, decoderVersion, sourceSpans);
                 if (BeforeProviderCallForTests is { } beforeProviderCall) await beforeProviderCall(ct);
                 if (state.AttemptId is { } currentAttemptId)
@@ -319,9 +351,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 catch (OperationCanceledException) when (callCancellation.IsCancellationRequested &&
                     !ct.IsCancellationRequested && !providerDispatchStarted)
                 {
-                    // A stopped task may cancel a durable admission wait. The scheduler marks the
-                    // queued provider row cancelled, and this checkpoint closes the corresponding
-                    // step without treating an unstarted call as an unknown provider outcome.
+                    await calls.CancelQueuedForOwnerAsync(owner, id, requestId, CancellationToken.None);
                     await MarkAsync("Cancelled", "任务已停止，此片未发送", false);
                     return;
                 }
@@ -473,7 +503,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
 
     private async Task<HttpResponseMessage> DispatchIfActiveAsync(Guid owner,
         NoteAsrStepExecutionSnapshot execution, CancellationToken ct,
-        Func<Task<HttpResponseMessage>> dispatch)
+        Func<Task<HttpResponseMessage>> dispatch, Guid? adaptiveRequestId = null)
     {
         if (ct.IsCancellationRequested)
         {
@@ -495,13 +525,38 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     current.StopRequested || !await tasks.IsCurrentSegmentRetryAsync(current, lockedCt))
                     throw new AiProviderSendRejectedException();
                 var step = current.Steps[execution.Claim.StepIndex];
-                if (step.Current.Status == "Queued")
+                if (adaptiveRequestId is { } requestId)
                 {
-                    step.Current.Status = "Running";
-                    await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                    var adaptiveAttempt = LocateAttempt(current.Steps,
+                        execution.Claim.StepIndex, requestId);
+                    if (adaptiveAttempt?.Status != "Running")
+                        throw new AiProviderSendRejectedException();
+                    if (requestId == step.Current.RequestId)
+                    {
+                        if (step.Current.Status == "Queued")
+                        {
+                            step.Current.Status = "Running";
+                            await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                        }
+                        else if (step.Current.Status != "Running")
+                            throw new AiProviderSendRejectedException();
+                    }
+                    else if (step.Current.Status is not ("Queued" or "Running" or "Incomplete") &&
+                             !(step.Current.Status == "Succeeded" && step.Current.EvidenceId is null))
+                    {
+                        throw new AiProviderSendRejectedException();
+                    }
                 }
-                else if (step.Current.Status != "Running")
-                    throw new AiProviderSendRejectedException();
+                else
+                {
+                    if (step.Current.Status == "Queued")
+                    {
+                        step.Current.Status = "Running";
+                        await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                    }
+                    else if (step.Current.Status != "Running")
+                        throw new AiProviderSendRejectedException();
+                }
                 lockedCt.ThrowIfCancellationRequested();
                 return dispatch();
             }, ct);
@@ -545,7 +600,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             async (request, token) =>
             {
                 var current = await tasks.ReadAsync(owner, taskId, token);
-                if (current.StopRequested) throw new OperationCanceledException(token);
+                var routeStopRequested = rootState.AttemptId is { } attemptId &&
+                    await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                        x.Id == attemptId && x.OwnerId == owner && x.StopRequested, token);
+                if (current.StopRequested || routeStopRequested)
+                    throw new OperationCanceledException(token);
                 if (current.AttemptId != rootState.AttemptId)
                     throw new DomainException(40901, "任务执行快照已变化");
                 if (!ExecutionMatches(current, execution))
@@ -560,20 +619,26 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     throw new DomainException(40901, "本地音频范围超出固定分片，本片未发送");
                 var sourceSpans = NoteAsrPlan.ToSourceSpans(rootStep, request.Range.OffsetSamples,
                     request.Range.Samples);
-                var bytes = await materials.ReadAudioRangeAsync(owner, rootState.Request.VersionId,
-                    NoteAsrPlan.SourcesOrLegacy(rootStep), request.Range.OffsetSamples,
-                    request.Range.Samples, token,
-                    NoteAsrPlan.BudgetOrDefault(rootState.SamplesPerCall));
+                var providerAudio = await NoteAsrProviderAudioReader.ReadAsync(owner,
+                    rootState.Request.VersionId, rootStep, materials,
+                    NoteAsrPlan.BudgetOrDefault(rootState.SamplesPerCall), token,
+                    request.Range.OffsetSamples, request.Range.Samples);
+                var bytes = providerAudio.Bytes;
                 var providerAudioSha256 = Sha256(bytes);
-                var decoderVersion = NoteAsrPlan.DecoderVersionFor(sourceSpans);
+                var decoderVersion = providerAudio.DecoderVersion;
+                var providerAudioFormat = providerAudio.Format;
                 var firstSource = sourceSpans[0];
                 var audioProvenance = new NoteAsrAudioCallProvenance(rootState.Request.VersionId,
                     rootState.InputSha256, rootStep.Index, firstSource.RecordingOffsetSamples,
                     firstSource.TimelineOffsetSamples, firstSource.SourceOffsetSamples,
-                    request.Range.Samples, NoteAsrPlan.ProviderAudioFormat,
+                    request.Range.Samples, providerAudioFormat,
                     providerAudioSha256, decoderVersion, sourceSpans);
                 current = await tasks.ReadAsync(owner, taskId, token);
-                if (current.StopRequested) throw new OperationCanceledException(token);
+                var latestRouteStopRequested = rootState.AttemptId is { } latestAttemptId &&
+                    await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                        x.Id == latestAttemptId && x.OwnerId == owner && x.StopRequested, token);
+                if (current.StopRequested || latestRouteStopRequested)
+                    throw new OperationCanceledException(token);
                 if (current.AttemptId != rootState.AttemptId)
                     throw new DomainException(40901, "任务执行快照已变化");
                 if (!ExecutionMatches(current, execution))
@@ -584,6 +649,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         throw new DomainException(40901, "任务执行快照或停止状态已变化");
                     if (!ExecutionMatches(state, execution))
                         throw new StaleExecutionException();
+                    var currentStep = state.Steps[rootStep.Index];
                     var attempt = LocateAttempt(state.Steps, rootStep.Index, request.ChildRequestId);
                     if (attempt is null)
                     {
@@ -605,15 +671,15 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     if (attempt.Status is not ("Queued" or "Running"))
                         throw new DomainException(40901, "Adaptive ASR attempt 已处于不可重发状态");
                     if (attempt.ProviderAudioSha256 is { } oldHash && oldHash != providerAudioSha256)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Adaptive WAV 摘要发生变化，本片未发送");
+                        throw new DomainException(40901, "固定原件重建的 Adaptive Provider 音频摘要发生变化，本片未发送");
                     if (attempt.DecoderVersion is { } priorDecoder && priorDecoder != decoderVersion)
                         throw new DomainException(40901,
-                            "固定 Ogg 原件重建的 Adaptive 解码器版本发生变化，本片未发送");
+                            "固定原件重建的 Adaptive 解码器版本发生变化，本片未发送");
                     if (attempt.ProviderAudioFormat is { } priorFormat &&
-                        priorFormat != NoteAsrPlan.ProviderAudioFormat)
+                        priorFormat != providerAudioFormat)
                         throw new DomainException(40901,
-                            "固定 Ogg 原件重建的 Adaptive Provider 音频格式发生变化，本片未发送");
-                    attempt.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                            "固定原件重建的 Adaptive Provider 音频格式发生变化，本片未发送");
+                    attempt.ProviderAudioFormat = providerAudioFormat;
                     attempt.ProviderAudioSha256 = providerAudioSha256;
                     attempt.DecoderVersion = decoderVersion;
                     if (attempt.SourceSpans.Count > 0 &&
@@ -621,6 +687,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         throw new DomainException(40901,
                             "固定 Ogg 原件重建的 Adaptive 来源范围发生变化，本片未发送");
                     attempt.SourceSpans = sourceSpans.ToList();
+                    if (request.Depth == 0 && request.Range.OffsetSamples == 0 &&
+                        request.Range.Samples == rootStep.Samples)
+                    {
+                        currentStep.ProviderAudioFormat = providerAudioFormat;
+                        currentStep.ProviderAudioSha256 = providerAudioSha256;
+                        currentStep.DecoderVersion = decoderVersion;
+                    }
                     attempt.Status = "Running";
                     attempt.ErrorMessage = null;
                 }, token);
@@ -629,16 +702,37 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             async (request, token) =>
             {
                 var current = await tasks.ReadAsync(owner, taskId, token);
-                if (!ExecutionMatches(current, execution))
+                if (current.AttemptId != rootState.AttemptId ||
+                    !ExecutionMatches(current, execution))
                     return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "execution_superseded");
                 var attempt = LocateAttempt(current.Steps, rootStep.Index, request.ChildRequestId);
                 if (attempt is null) return null;
-                if (attempt.LogId is not { } logId)
+                var routeStopRequested = rootState.AttemptId is { } attemptId &&
+                    await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                        x.Id == attemptId && x.OwnerId == owner && x.StopRequested, token);
+                var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x =>
+                    x.UserId == owner && x.ClientRequestId == request.ChildRequestId &&
+                    x.Purpose == "ai.asr-call" &&
+                    x.SourceObjectType == "native-note-asr-task" &&
+                    x.SourceObjectId == taskId.ToString(), token);
+                if (attempt.LogId is { } expectedLogId && row?.Id != expectedLogId)
+                    return TerminalWithoutLog(attempt);
+                if (row is null)
+                {
+                    if (current.StopRequested || routeStopRequested)
+                        return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
                     return attempt.Status is "Running" or "Queued" ? null : TerminalWithoutLog(attempt);
-                var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == logId &&
-                    x.UserId == owner && x.Purpose == "ai.asr-call" &&
-                    x.SourceObjectId == taskId.ToString() && x.ClientRequestId == request.ChildRequestId, token);
-                return row is null ? TerminalWithoutLog(attempt) : Classify(row, attempt);
+                }
+                if (row.Status == "queued")
+                {
+                    if (current.StopRequested || routeStopRequested)
+                    {
+                        await calls.CancelQueuedForOwnerAsync(owner, taskId, request.ChildRequestId, token);
+                        return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
+                    }
+                    return null;
+                }
+                return Classify(row, attempt);
             },
             async (request, token) =>
                 await CallAdaptiveAsync(owner, taskId, rootState, rootStep, request, preparedAudio,
@@ -726,7 +820,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var consent = rootState.Request.Consent
             ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
         var callRequest = new AiAsrCallRequest(request.ChildRequestId, owner,
-            new($"segment-{rootStep.Index + 1:D5}-{SafeBranch(request.Branch)}.wav", "wav",
+            new(NoteAsrProviderAudioReader.FileName(
+                    $"segment-{rootStep.Index + 1:D5}-{SafeBranch(request.Branch)}",
+                    prepared.Provenance.ProviderAudioFormat),
+                prepared.Provenance.ProviderAudioFormat,
                 Convert.ToBase64String(bytes)), consent, rootState.Request.Language,
             consent.ModelId, prompt);
         AiTextCallResultDto result;
@@ -756,7 +853,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         {
                             providerDispatchStarted = true;
                             return dispatch();
-                        });
+                        }, request.ChildRequestId);
                     },
                     prepared.Provenance);
                 if (result.Status == AiRequestStatus.Blocked && !providerDispatchStarted &&
@@ -835,13 +932,17 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         }, linked.Token);
     }
 
-    private static bool CanDispatchAttempt(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,
+    private static bool AttemptIdentityMatches(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,
         NoteAsrState state) =>
         attempt.OwnerId == owner &&
         attempt.TaskId == taskId &&
         attempt.VersionId == state.Request.VersionId &&
         attempt.InputSha256 == state.InputSha256 &&
-        attempt.Route == state.Route &&
+        attempt.Route == state.Route;
+
+    private static bool CanDispatchAttempt(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,
+        NoteAsrState state) =>
+        AttemptIdentityMatches(attempt, owner, taskId, state) &&
         !attempt.StopRequested &&
         attempt.State is ("Queued" or "Running");
 
@@ -903,7 +1004,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 success.Request.ChildRequestId);
             var expected = NoteAsrPlan.ToSourceSpans(step, success.Request.Range.OffsetSamples,
                 success.Request.Range.Samples);
-            if (child is null || child.ProviderAudioFormat != NoteAsrPlan.ProviderAudioFormat ||
+            if (child is null || !NoteAsrProviderAudioReader.MatchesPersistedAdaptiveProviderAudio(step,
+                    success.Request.Range.OffsetSamples, success.Request.Range.Samples,
+                    child.ProviderAudioFormat, child.DecoderVersion) ||
                 child.ProviderAudioSha256 is null || child.DecoderVersion is null ||
                 !child.SourceSpans.SequenceEqual(expected))
                 throw new InvalidDataException(
@@ -1349,8 +1452,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var stopped = state.StopRequested;
         var hasActiveSteps = hasPendingReceipts ||
             state.Steps.Any(x => x.Current.Status is "Queued" or "Running" or "Unknown");
-        var nextState = terminal ? "Succeeded" : stopped || failed > 0 && !hasActiveSteps
-            ? "Failed" : "Running";
+        var hasTerminalFailure = state.Steps.Any(x => x.Current.Status is "Blocked" or "Failed");
+        var nextState = terminal ? "Succeeded"
+            : hasTerminalFailure && !hasActiveSteps ? "Failed"
+            : stopped && !hasActiveSteps ? "Cancelled"
+            : failed > 0 && !hasActiveSteps ? "Failed" : "Running";
         // CAS against the exact observed attempt row: a concurrent stop, retry convergence,
         // new attempt version or terminal transition must not be overwritten by this stale pass.
         var observed = await db.NoteAsrAttempts.AsNoTracking()

@@ -56,7 +56,7 @@ describe('BatchMonitorPanel', () => {
     expect(screen.getByText(/成功请求已经产生费用并保留结果/)).toBeTruthy()
     expect(screen.getByText(/输入文件保留至 2026-11-30/)).toBeTruthy()
     expect(screen.getByText(/Batch任务截止 2026-11-01/)).toBeTruthy()
-    expect(screen.getByText('音频能力 NOT-VERIFIED')).toBeTruthy()
+    expect(screen.getByText('固定音频已支持')).toBeTruthy()
   })
 
   it('取消必须先显式确认，回调成功后仍不伪造终态', async () => {
@@ -113,7 +113,7 @@ describe('BatchMonitorPanel', () => {
 
     expect(screen.getByText('批量转写任务')).toBeTruthy()
     expect(screen.getByText('结果待核对')).toBeTruthy()
-    expect(screen.getByText('上游能力待验收')).toBeTruthy()
+    expect(screen.getByText('批量转写')).toBeTruthy()
     expect(screen.getByText('本次处理未完整成功，请刷新核对；页面不会自动重发。')).toBeTruthy()
     expect(screen.queryByText(/MiMo/)).toBeNull()
     expect(screen.queryByText(/供应商/)).toBeNull()
@@ -133,7 +133,7 @@ describe('BatchMonitorPanel', () => {
 
     expect(screen.getByText('MiMo Batch 长任务')).toBeTruthy()
     expect(screen.getByText('UNKNOWN 待人工核对')).toBeTruthy()
-    expect(screen.getByText('音频能力 NOT-VERIFIED')).toBeTruthy()
+    expect(screen.getByText('固定音频已支持')).toBeTruthy()
     expect(screen.getByText('供应商任务标识：batch_provider_123')).toBeTruthy()
     expect(screen.getByText('provider diagnostic detail')).toBeTruthy()
   })

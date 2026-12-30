@@ -179,25 +179,6 @@ public sealed class MimoBatchClient
         }
     }
 
-    /// <summary>
-    /// Audio Batch is not upstream-verified. Callers must explicitly enable the capability
-    /// config before submitting a batch that contains audio.
-    /// </summary>
-    public void EnsureAudioBatchAllowed(bool containsAudio)
-    {
-        if (containsAudio && !_options.AudioBatchEnabled)
-            throw new MimoBatchException(42212, "MiMo Batch音频能力尚未验证，拒绝提交音频批次");
-    }
-
-    /// <summary>Gated overload for audio-containing batches; keeps the original signature compatible.</summary>
-    public Task<MimoBatchCreateOutcome> CreateBatchAsync(string inputFileId, string endpoint, string name,
-        string? completionWindow, bool containsAudio, CancellationToken ct,
-        Func<Task>? beforeDispatch = null)
-    {
-        EnsureAudioBatchAllowed(containsAudio);
-        return CreateBatchAsync(inputFileId, endpoint, name, completionWindow, ct, beforeDispatch);
-    }
-
     private string RequireApiKey() => _http.DefaultRequestHeaders.Authorization is
         { Scheme: var scheme, Parameter: { Length: > 0 } parameter } &&
         string.Equals(scheme, "Bearer", StringComparison.OrdinalIgnoreCase)

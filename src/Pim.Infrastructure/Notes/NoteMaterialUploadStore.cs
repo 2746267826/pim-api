@@ -1639,6 +1639,37 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
     }
 
+    internal async Task<byte[]> ReadAudioFileAsync(Guid owner, Guid versionId, int fileIndex,
+        string expectedPath, string expectedSha256, NoteAudioFormat expectedFormat,
+        long expectedSamples, long maxBytes, CancellationToken ct)
+    {
+        if (maxBytes <= 0) throw Invalid("录音文件读取上限无效");
+        await using var lease = await LockAsync(owner, ct);
+        var ledger = await LoadLedgerAsync(owner, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "读取固定录音文件");
+        if (entry.Phase == "Uploading") throw Conflict("材料尚未提交完整");
+        var file = FileAt(NoteMaterialManifestValidator.Validate(
+            await RequestAsync(owner, versionId, ct), ReadLimits), fileIndex);
+        if (file.Kind != "AudioChunk" || file.Path != expectedPath || file.Sha256 != expectedSha256 ||
+            (file.AudioFormat ?? NoteAudioFormat.Wav) != expectedFormat || file.Samples != expectedSamples)
+            throw new DomainException(40901, "固定录音来源与材料版本不一致");
+        if (file.SizeBytes <= 0 || file.SizeBytes > maxBytes)
+            throw new DomainException(41301, "固定录音文件超过供应商单次音频上限");
+        await VerifyFileAsync(owner, versionId, fileIndex, file, ct);
+        using var output = new MemoryStream(checked((int)file.SizeBytes));
+        for (var part = 0; part < PartCount(file); part++)
+        {
+            await using var stream = File.OpenRead(PartFile(owner, versionId, fileIndex, part));
+            await stream.CopyToAsync(output, ct);
+        }
+        var bytes = output.ToArray();
+        if (bytes.Length != file.SizeBytes ||
+            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), Convert.FromHexString(file.Sha256)))
+            throw Conflict("固定录音材料在读取期间发生变化");
+        return bytes;
+    }
+
     internal async Task<byte[]> ReadAudioRangeAsync(Guid owner, Guid versionId,
         IReadOnlyList<NoteAsrSourceSlice> sources, long offsetSamples, long samples,
         CancellationToken ct, long? maxSamples = null)

@@ -1,5 +1,5 @@
 import { apiUrl } from '@/lib/apiBase'
-import { getString, setString, storageKeys } from '@/lib/storage'
+import { getString, setString, storageKeys, STORAGE_KEYS } from '@/lib/storage'
 import {
   createTextDraft,
   editTextDraft,
@@ -30,6 +30,16 @@ export interface PendingMutationIntent {
   readonly submittedEditRevision?: number
   readonly submittedBaseToken?: string
   readonly requestJson?: string
+}
+
+export interface PendingOverviewHistoryIntent {
+  readonly ownerId: string
+  readonly serverBinding: string
+  readonly artifactId: string
+  readonly noteId: string
+  readonly intentId: string
+  readonly requestJson: string
+  readonly updatedAt: string
 }
 
 export interface StoredNoteDerivedDraft {
@@ -72,7 +82,8 @@ export interface DraftStoragePort {
 const browserStorage: DraftStoragePort = { get: getString, set: setString }
 
 export const MAX_LOCAL_DRAFT_CHARACTERS = 1_000_000
-const STORAGE_PREFIX = 'pim.noteDerivedDraft.v1'
+const STORAGE_PREFIX = STORAGE_KEYS.noteDerivedDraftPrefix
+const HISTORY_INTENT_PREFIX = STORAGE_KEYS.noteDerivedHistoryIntentPrefix
 
 export interface StoredAiDraftSummary {
   readonly key: string
@@ -509,6 +520,7 @@ function reserveIntent(
   proposedIntentId: string,
   now: Date,
   requestJson?: string,
+  submittedText?: string,
 ): DraftStorageResult<{ readonly record: StoredNoteDerivedDraft; readonly intent: PendingMutationIntent; readonly reused: boolean }> {
   if (!proposedIntentId.trim()) {
     return { ok: false, error: { code: 'intent-conflict', message: '提交意图标识为空，未保存。' } }
@@ -518,7 +530,7 @@ function reserveIntent(
       return { ok: false, error: { code: 'intent-conflict', message: '已有另一类提交等待核对；请先核对原提交，不能静默改派新标识。' } }
     }
     if (record.pending.intentId !== proposedIntentId) {
-      return { ok: false, error: { code: 'intent-conflict', message: '已有提交等待核对；不能静默改派新的收费请求标识。' } }
+      return { ok: false, error: { code: 'intent-conflict', message: '已有提交等待核对；不能静默改派新的操作标识。' } }
     }
     if ((record.pending.requestJson ?? '') !== (requestJson ?? '')) {
       return { ok: false, error: { code: 'intent-conflict', message: '同一提交标识的请求内容已变化；请先核对原提交，不能覆盖原尝试。' } }
@@ -530,7 +542,7 @@ function reserveIntent(
     intentId: proposedIntentId,
     reservedAt: now.toISOString(),
     ...(kind === 'manual-save' ? {
-      submittedText: record.draft.text,
+      submittedText: submittedText ?? record.draft.text,
       submittedEditRevision: record.draft.editRevision,
       submittedBaseToken: record.draft.baseToken,
     } : {}),
@@ -549,8 +561,9 @@ export function reserveAndPersistIntent(
   proposedIntentId: string,
   options: { maxCharacters?: number; now?: Date; storage?: DraftStoragePort } = {},
   requestJson?: string,
+  submittedText?: string,
 ): DraftStorageResult<{ readonly record: StoredNoteDerivedDraft; readonly intent: PendingMutationIntent; readonly reused: boolean }> {
-  const reserved = reserveIntent(record, kind, proposedIntentId, options.now ?? new Date(), requestJson)
+  const reserved = reserveIntent(record, kind, proposedIntentId, options.now ?? new Date(), requestJson, submittedText)
   if (!reserved.ok) return reserved
   if (reserved.value.reused) return reserved
   const persisted = persistStoredDraft(reserved.value.record, { ...options, allowPendingChange: true })
@@ -568,6 +581,140 @@ export function clearStoredIntent(
   }
   const { pending: _pending, ...rest } = record
   return persistStoredDraft({ ...rest, updatedAt: now.toISOString() }, { now, storage, allowPendingChange: true })
+}
+
+function historyIntentStorageKey(scope: NoteDerivedDraftScope): string | null {
+  if (!isUsableDraftScope(scope) || !scope.noteId?.trim()) return null
+  const parts = [scope.ownerId, scope.serverBinding, scope.artifactId, scope.noteId]
+  return HISTORY_INTENT_PREFIX + '/' + parts.map((part) => encodeURIComponent(part)).join('/')
+}
+
+function isHistoryIntentIdentity(value: unknown): value is {
+  schemaVersion: 1
+  state: 'pending' | 'cleared'
+  ownerId: string
+  serverBinding: string
+  artifactId: string
+  noteId: string
+  intentId: string
+  requestJson?: string
+  updatedAt: string
+} {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return record.schemaVersion === 1 &&
+    (record.state === 'pending' || record.state === 'cleared') &&
+    typeof record.ownerId === 'string' && typeof record.serverBinding === 'string' &&
+    typeof record.artifactId === 'string' && typeof record.noteId === 'string' &&
+    Boolean(record.ownerId.trim() && record.serverBinding.trim() && record.artifactId.trim() &&
+      record.noteId.trim() && typeof record.intentId === 'string' && record.intentId.trim()) &&
+    (record.state === 'cleared' ||
+      (typeof record.requestJson === 'string' && Boolean(record.requestJson.trim()))) &&
+    typeof record.updatedAt === 'string' && Number.isFinite(Date.parse(record.updatedAt))
+}
+
+export function loadOverviewHistoryIntent(
+  scope: NoteDerivedDraftScope,
+  storage: DraftStoragePort = browserStorage,
+): DraftStorageResult<PendingOverviewHistoryIntent | null> {
+  const key = historyIntentStorageKey(scope)
+  if (!key) return { ok: false, error: { code: 'unbound', message: '概览历史操作没有账号、服务器、产物或笔记作用域。' } }
+  let raw: string | null
+  try { raw = storage.get(key) }
+  catch { return { ok: false, error: { code: 'corrupt', message: '本机概览历史操作无法读取。' } } }
+  if (raw === null) return { ok: true, value: null }
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!isHistoryIntentIdentity(parsed)) throw new Error('invalid history intent shape')
+    if (parsed.ownerId !== scope.ownerId || parsed.serverBinding !== scope.serverBinding ||
+        parsed.artifactId !== scope.artifactId || parsed.noteId !== scope.noteId)
+      return { ok: false, error: { code: 'scope-mismatch', message: '本机概览历史操作与当前账号、服务器或笔记不一致。' } }
+    if (parsed.state === 'cleared') return { ok: true, value: null }
+    return { ok: true, value: {
+      ownerId: parsed.ownerId,
+      serverBinding: parsed.serverBinding,
+      artifactId: parsed.artifactId,
+      noteId: parsed.noteId,
+      intentId: parsed.intentId,
+      requestJson: parsed.requestJson!,
+      updatedAt: parsed.updatedAt,
+    } }
+  } catch {
+    return { ok: false, error: { code: 'corrupt', message: '本机概览历史操作损坏；原操作状态未被替换。' } }
+  }
+}
+
+export function reserveOverviewHistoryIntent(
+  scope: NoteDerivedDraftScope,
+  intentId: string,
+  requestJson: string,
+  now = new Date(),
+  storage: DraftStoragePort = browserStorage,
+): DraftStorageResult<PendingOverviewHistoryIntent> {
+  const key = historyIntentStorageKey(scope)
+  if (!key) return { ok: false, error: { code: 'unbound', message: '概览历史操作没有账号、服务器、产物或笔记作用域。' } }
+  if (!intentId.trim() || !requestJson) return { ok: false, error: { code: 'intent-conflict', message: '概览历史操作标识或请求内容为空。' } }
+  const current = loadOverviewHistoryIntent(scope, storage)
+  if (!current.ok) return current
+  if (current.value) {
+    if (current.value.intentId !== intentId || current.value.requestJson !== requestJson)
+      return { ok: false, error: { code: 'intent-conflict', message: '已有概览历史操作等待核对，不能改派新操作。' } }
+    return { ok: true, value: current.value }
+  }
+  const record: PendingOverviewHistoryIntent = {
+    ownerId: scope.ownerId,
+    serverBinding: scope.serverBinding,
+    artifactId: scope.artifactId,
+    noteId: scope.noteId!,
+    intentId,
+    requestJson,
+    updatedAt: now.toISOString(),
+  }
+  try {
+    storage.set(key, JSON.stringify({ schemaVersion: 1, state: 'pending', ...record }))
+  } catch {
+    return { ok: false, error: { code: 'write-failed', message: '概览历史操作未能写入本机，服务器没有收到请求。' } }
+  }
+  const persisted = loadOverviewHistoryIntent(scope, storage)
+  if (!persisted.ok) return persisted
+  const value = persisted.value
+  if (!value || value.intentId !== intentId || value.requestJson !== requestJson)
+    return { ok: false, error: { code: 'cross-tab-conflict', message: '另一页面已改变概览历史操作；服务器没有收到本次请求。' } }
+  return { ok: true, value }
+}
+
+export function clearOverviewHistoryIntent(
+  scope: NoteDerivedDraftScope,
+  intentId: string,
+  now = new Date(),
+  storage: DraftStoragePort = browserStorage,
+): DraftStorageResult<null> {
+  const key = historyIntentStorageKey(scope)
+  if (!key) return { ok: false, error: { code: 'unbound', message: '概览历史操作没有账号、服务器、产物或笔记作用域。' } }
+  const current = loadOverviewHistoryIntent(scope, storage)
+  if (!current.ok) return current
+  if (!current.value) return { ok: true, value: null }
+  if (current.value.intentId !== intentId)
+    return { ok: false, error: { code: 'intent-conflict', message: '本机概览历史操作已被另一操作取代，未清除。' } }
+  try {
+    storage.set(key, JSON.stringify({
+      schemaVersion: 1,
+      state: 'cleared',
+      ownerId: scope.ownerId,
+      serverBinding: scope.serverBinding,
+      artifactId: scope.artifactId,
+      noteId: scope.noteId,
+      intentId,
+      updatedAt: now.toISOString(),
+    }))
+  } catch {
+    return { ok: false, error: { code: 'write-failed', message: '操作已由服务器确认，但本机回执状态仍待清理。' } }
+  }
+  const persisted = loadOverviewHistoryIntent(scope, storage)
+  if (!persisted.ok) return persisted
+  if (persisted.value)
+    return { ok: false, error: { code: 'cross-tab-conflict', message: '另一页面已更新概览历史操作，当前回执仍保留。' } }
+  return { ok: true, value: null }
 }
 
 function writeConflictCopy(storage: DraftStoragePort, key: string, record: StoredNoteDerivedDraft, updatedAt: string): string | null {

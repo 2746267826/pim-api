@@ -284,9 +284,10 @@ public sealed class NoteDerivedSnapshotBuilder(
                         continue;
                     }
                     var audio = storedAudio[0];
-                    var expectedName = $"segment-{step.Index + 1:D5}.wav";
-                    if (audio.Name != expectedName || audio.Format != "wav" ||
-                        audio.SizeBytes != 44 + step.Samples * 2 ||
+                    var expectedFormat = step.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat;
+                    var expectedName = NoteAsrProviderAudioReader.FileName(
+                        $"segment-{step.Index + 1:D5}", expectedFormat);
+                    if (audio.Name != expectedName || audio.Format != expectedFormat ||
                         step.ProviderAudioSha256 is { } providerSha && providerSha != audio.Sha256)
                     {
                         issues.Add(new("asr_audio_mismatch",
@@ -296,9 +297,9 @@ public sealed class NoteDerivedSnapshotBuilder(
                     }
                     try
                     {
-                        var expectedBytes = await materials.ReadAudioRangeAsync(owner,
-                            version.Upload.VersionId, NoteAsrPlan.SourcesOrLegacy(step), 0,
-                            step.Samples, ct, NoteAsrPlan.BudgetOrDefault(asr.SamplesPerCall));
+                        var expectedBytes = await NoteAsrProviderAudioReader.ReadPersistedAsync(owner,
+                            version.Upload.VersionId, step, materials,
+                            NoteAsrPlan.BudgetOrDefault(asr.SamplesPerCall), ct);
                         var expectedHash = Convert.ToHexString(SHA256.HashData(expectedBytes))
                             .ToLowerInvariant();
                         if (expectedBytes.Length != audio.SizeBytes ||

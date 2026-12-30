@@ -51,7 +51,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         string filename, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        RequireAudioCapability();
         if (request.AttemptId is not { } attemptId)
             throw new DomainException(40001, "请从本账号的云端多模态 attempt 发起");
         var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleOrDefaultAsync(
@@ -70,7 +69,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private async Task<NoteAsrBatchJobDto> StartCoreAsync(Guid owner, StartNoteAsrBatchRequest request, Stream jsonl,
         long length, string filename, string[] expectedCustomIds, CancellationToken ct)
     {
-        RequireAudioCapability();
         if (request.AttemptId is not { } attemptId || !request.BatchScopeConfirmed ||
             string.IsNullOrWhiteSpace(request.ConsentRef) || request.ConsentRef.Length > 128)
             throw new DomainException(40001, "请从本账号的云端多模态 attempt 发起，并对整批范围明确确认");
@@ -153,7 +151,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         StartNoteAsrBatchFromTaskRequest request, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        RequireAudioCapability();
         if (request is null || request.SourceTaskId == Guid.Empty || request.ClientTaskId == Guid.Empty ||
             request.ExpectedUserId != owner)
             throw new DomainException(40001, "Batch 子任务或账号标识无效");
@@ -198,7 +195,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         RetryFailedNoteAsrBatchRequest request, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
-        RequireAudioCapability();
         if (request is null || request.SourceJobId == Guid.Empty || request.ClientTaskId == Guid.Empty ||
             request.ExpectedUserId != owner)
             throw new DomainException(40001, "Batch 重试任务或账号标识无效");
@@ -265,7 +261,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         }
         try
         {
-            RequireAudioCapability();
             var attempt = await db.NoteAsrAttempts.AsNoTracking().SingleAsync(x =>
                 x.OwnerId == owner && x.Id == attemptId && x.TaskId == state.Request.TaskId, ct);
             await SubmitGeneratedAsync(owner, new(state, attempt), state.RouteConsentVersion,
@@ -739,16 +734,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         await NoteAsrRouteConsentGuard.RequireCurrentAsync(db, owner, configRevision,
             consentVersion, ct);
 
-    /// <summary>
-    /// Audio Batch is NOT-VERIFIED upstream. The single capability gate runs before any submission
-    /// mutation so a disabled flag cannot leave an orphan child task/attempt or a paid provider call.
-    /// </summary>
-    private void RequireAudioCapability()
-    {
-        if (!options.Value.AllowUnverifiedAudioBatch)
-            throw new DomainException(40901, "MiMo Batch 音频能力尚未验证；管理员显式开启后仍属 NOT-VERIFIED");
-    }
-
     private static string ReasonText(NoteAsrReprocessReason reason)
     {
         var kind = reason.Kind?.Trim().ToLowerInvariant();
@@ -781,9 +766,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     throw new DomainException(40901, "Batch provider 音频来源与固定逻辑分片不一致");
                 var step = current.Steps[index];
                 if (step.ProviderAudioSha256 is { } priorSha && priorSha != digest.Sha256)
-                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch WAV 摘要发生变化，本片未发送");
+                    throw new DomainException(40901, "固定原件重建的 Batch Provider 音频摘要发生变化，本片未发送");
                 if (step.DecoderVersion is { } priorDecoder && priorDecoder != digest.DecoderVersion)
-                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch WAV 解码器版本发生变化，本片未发送");
+                    throw new DomainException(40901, "固定原件重建的 Batch Provider 音频版本发生变化，本片未发送");
                 if (step.ProviderAudioFormat is { } priorFormat && priorFormat != digest.Format)
                     throw new DomainException(40901, "固定 Ogg 原件重建的 Batch Provider 音频格式发生变化，本片未发送");
                 step.ProviderAudioFormat = digest.Format;
@@ -1064,7 +1049,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         catch (Exception error) when (error is DomainException or IOException or InvalidDataException)
         {
             await PersistFailedAsync(job, "batch_audio_audit_persist_failed",
-                "Batch Provider WAV 来源审计未能持久化；未上传输入文件，也未调用供应商");
+                "Batch Provider 音频来源审计未能持久化；未上传输入文件，也未调用供应商");
             return Describe(job);
         }
         catch (OperationCanceledException)
@@ -1209,7 +1194,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 if (gate != BatchSubmissionGate.Ready) return gate;
                 createTask = createHttp.Client.CreateBatchAsync(job.InputFileId!,
                     MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-{job.Id:N}", request.CompletionWindow,
-                    containsAudio: true, ct: lockedCt, beforeDispatch: async () =>
+                    ct: lockedCt, beforeDispatch: async () =>
                     {
                         await AiBatchUsage.MarkCreateStartedAsync(db, usageRows, DateTimeOffset.UtcNow, lockedCt);
                         providerCreateInvoked = true;

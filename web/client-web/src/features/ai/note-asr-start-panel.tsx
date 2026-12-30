@@ -253,7 +253,7 @@ export function NoteAsrStartPanel({ userId, serverBinding, versionId, onCreated,
       setConfirmed(false)
       setBatchConfirmed(false)
       setNotice(showVersionDetails
-        ? `Batch 预览已按同一任务标识提交，进入可长达 ${result.job.completionWindow} 的闲时等待；音频上游尚未验收，需管理员显式启用，按成功请求消耗现金。`
+        ? `Batch 已按同一固定录音内容和任务标识提交，进入可长达 ${result.job.completionWindow} 的闲时等待，按成功请求消耗现金。`
         : `云端批量转写已按同一提交标识受理，最长等待 ${result.job.completionWindow}；页面不会自动改用实时执行或重复提交。`)
       onCreated?.(result.task)
       await qc.invalidateQueries({ queryKey: ['ai', userId, serverBinding, 'note-asr'] })
@@ -518,11 +518,11 @@ export function NoteAsrStartPanel({ userId, serverBinding, versionId, onCreated,
       </Button>
     </>}
     {effectiveRoute === 'cloud' && savedDestination && !intent && !batchIntent && <StatusBadge size="xs" dot={false} tone="warn">云端出域 · 可能计费</StatusBadge>}
-    {batchReady && !intent && !batchIntent && <StatusBadge size="xs" dot={false} tone="warn">{showVersionDetails ? 'Batch 预览 · 音频上游未验收' : '批量转写预览'}</StatusBadge>}
+    {batchReady && !intent && !batchIntent && <StatusBadge size="xs" dot={false} tone="ok">{showVersionDetails ? 'Batch 预览 · 固定音频已支持' : '批量转写预览'}</StatusBadge>}
     {effectiveRoute === 'local' && !intent && !batchIntent && <StatusBadge size="xs" dot={false} tone={localConfigured ? 'ok' : 'warn'}>{localConfigured ? '本机队列' : '未配置本机模型'}</StatusBadge>}
     {notice && <InlineAlert tone="ok">{notice}</InlineAlert>}
     {error && <InlineAlert tone="crit" title={batchConflict
-      ? showVersionDetails ? 'Batch 能力未开放或状态冲突' : '批量转写暂不可用或状态冲突'
+      ? showVersionDetails ? 'Batch 提交冲突或状态未确认' : '批量转写暂不可用或状态冲突'
       : '任务创建未确认'}>{error}</InlineAlert>}
   </Card>
 }
