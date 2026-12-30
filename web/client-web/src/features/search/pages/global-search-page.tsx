@@ -724,8 +724,8 @@ export function GlobalSearchPage() {
     if (page !== nextPage) updateParams({ page: nextPage })
   }
 
-  async function refreshSearchSnapshot(requestedPageOverride?: number) {
-    if (!query || !search.data || search.isFetching ||
+  async function refreshSearchSnapshot(requestedPageOverride?: number, force = false) {
+    if (!query || !search.data || (search.isFetching && !force) ||
         retryDomain || snapshotReloadingRef.current) return
 
     const requestedGeneration = retryGeneration.current
@@ -784,7 +784,7 @@ export function GlobalSearchPage() {
         })),
       })
       setSnapshotRefreshError(null)
-      if (requestedPage !== lastPage) updateParams({ page: lastPage })
+      if (page !== lastPage) updateParams({ page: lastPage })
     } catch (error) {
       if (!controller.signal.aborted && isExpiredResultSetError(error)) {
         setSnapshotRefreshError(errorDetails(error))
@@ -848,9 +848,10 @@ export function GlobalSearchPage() {
     setRetryError(null)
 
     try {
+      const loadedPages = search.data?.pages ?? []
       await queryClient.cancelQueries({ queryKey, exact: true })
       const existingPages = await completeSearchWindow(
-        identity, searchParams, search.data?.pages ?? [], controller.signal)
+        identity, searchParams, loadedPages, controller.signal)
       const reindex = await searchApi.reindex(domain, 'incremental', {
         signal: controller.signal,
       })
@@ -892,6 +893,9 @@ export function GlobalSearchPage() {
     } catch (error) {
       if (controller.signal.aborted || generation !== retryGeneration.current) return
       const detail = errorDetails(error)
+      if (isExpiredResultSetError(error)) {
+        detail.message = '搜索结果已变化，无法恢复完整分页快照'
+      }
       setRetryError({
         domain,
         message: detail.message,
@@ -908,7 +912,7 @@ export function GlobalSearchPage() {
 
   async function reloadAfterSnapshotConflict() {
     setSnapshotRefreshError(null)
-    await refreshSearchSnapshot(1)
+    await refreshSearchSnapshot(1, true)
   }
 
   const visibleGroups = groups.filter((group) =>
