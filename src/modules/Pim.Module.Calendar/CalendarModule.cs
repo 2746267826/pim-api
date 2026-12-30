@@ -65,6 +65,8 @@ public class CalendarModule : IModule
 
         services.AddScoped<ISearchProvider, TaskSearchProvider>();
         services.AddScoped<ISearchProvider, EventSearchProvider>();
+        services.AddScoped<ISearchIndexProvider, TaskSearchProvider>();
+        services.AddScoped<ISearchIndexProvider, EventSearchProvider>();
 
         // New lightweight chain (Task 7)
         services.AddScoped<GraphCalendarClient>();
@@ -672,9 +674,10 @@ public class CalendarModule : IModule
 
         group.MapGet("/events/{id:guid}", async (
             Guid id,
+            [FromQuery] string? occurrence,
             [FromServices] CalendarService svc,
             CancellationToken ct) =>
-            Results.Ok(ApiResponse<EventResponse>.Ok(await svc.GetEventAsync(id, ct))))
+            Results.Ok(ApiResponse<EventResponse>.Ok(await svc.GetEventAsync(id, occurrence, ct))))
         .Produces<ApiResponse<EventResponse>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(404)

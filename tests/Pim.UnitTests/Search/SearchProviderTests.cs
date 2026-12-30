@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Pim.Api.Search;
 using Pim.Core.Modules;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
@@ -38,6 +39,8 @@ public sealed class SearchProviderTests : IDisposable
             Due = DateTimeOffset.Parse("2026-12-01T09:00:00Z"),
             DtStart = DateTimeOffset.Parse("2026-12-02T09:00:00Z"),
             PlannedEnd = DateTimeOffset.Parse("2026-12-02T10:00:00Z"),
+            EstimatedDuration = TimeSpan.FromMinutes(90),
+            MinimumSegment = TimeSpan.FromMinutes(15),
             TaskBook = taskBook
         };
         var otherTask = new TaskEntity
@@ -60,9 +63,10 @@ public sealed class SearchProviderTests : IDisposable
             Description = "地点讨论",
             Location = "教学楼 A",
             AttendeesJson = """[{"name":"张老师","email":"teacher@example.invalid"}]""",
-            OnlineMeetingProvider = "腾讯会议",
+            IsOnlineMeeting = true,
+            OnlineMeetingProvider = "teams",
             OnlineMeetingUrl = "https://meeting.example.invalid/q08",
-            RRule = "FREQ=WEEKLY",
+            RRule = "FREQ=WEEKLY;COUNT=2",
             DtStart = DateTimeOffset.Parse("2026-12-01T10:00:00Z"),
             DtEnd = DateTimeOffset.Parse("2026-12-01T11:00:00Z")
         };
@@ -79,55 +83,129 @@ public sealed class SearchProviderTests : IDisposable
         var user = new FixedCurrentUserService(owner);
         var query = new SearchProviderQuery("课程", ["课程"], SearchMatchMode.All);
 
-        var taskResult = await new TaskSearchProvider(db, user).SearchAsync(query, default);
-        var eventResult = await new EventSearchProvider(db, user).SearchAsync(query, default);
+        var taskProvider = new TaskSearchProvider(db, user);
+        var eventProvider = new EventSearchProvider(db, user);
+        var taskResult = await SearchIndexAsync(taskProvider, owner, query);
+        var eventResult = await SearchIndexAsync(eventProvider, owner, query);
 
-        Assert.Equal(1, taskResult.Total);
-        Assert.Equal(task.Id.ToString("D"), Assert.Single(taskResult.Items).Id);
-        Assert.Equal(1, eventResult.Total);
-        Assert.Equal(ev.Id.ToString("D"), Assert.Single(eventResult.Items).Id);
-        Assert.Equal($"/tasks?task={task.Id:D}", taskResult.Items[0].Url);
-        Assert.Equal($"/calendar?event={ev.Id:D}", eventResult.Items[0].Url);
+        Assert.Equal(task.Id.ToString("D"), Assert.Single(taskResult).Id);
+        Assert.Equal(2, eventResult.Count);
+        Assert.All(eventResult, item =>
+        {
+            Assert.Equal(ev.Id.ToString("D"), item.Id);
+            Assert.Equal(ev.Id, item.EventOccurrence?.EventId);
+            Assert.False(string.IsNullOrWhiteSpace(item.EventOccurrence?.RecurrenceId));
+        });
+        Assert.Equal($"/tasks?task={task.Id:D}", taskResult[0].Url);
+        Assert.StartsWith($"/calendar?event={ev.Id:D}&occurrence=", eventResult[0].Url);
+        Assert.Equal(2, eventResult.Select(item => item.EventOccurrence!.RecurrenceId)
+            .Distinct(StringComparer.Ordinal).Count());
 
-        var checklistResult = await new TaskSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("清单关键词", ["清单关键词"], SearchMatchMode.All), default);
-        Assert.Contains("清单", Assert.Single(checklistResult.Items).MatchedFields!);
+        var checklistResult = await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("清单关键词", ["清单关键词"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(checklistResult), "checklist", "清单");
 
-        var eventFieldResult = await new EventSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("张老师", ["张老师"], SearchMatchMode.All), default);
-        Assert.Contains("参与人", Assert.Single(eventFieldResult.Items).MatchedFields!);
+        var eventFieldResult = await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("张老师", ["张老师"], SearchMatchMode.All));
+        Assert.Equal(2, eventFieldResult.Count);
+        Assert.All(eventFieldResult, result => AssertLocation(result, "participants", "参与人"));
 
-        var taskBookResult = await new TaskSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("研究任务本", ["研究任务本"], SearchMatchMode.All), default);
-        Assert.Contains("任务本", Assert.Single(taskBookResult.Items).MatchedFields!);
+        var taskBookResult = await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("研究任务本", ["研究任务本"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(taskBookResult), "taskBook", "任务本");
 
-        var dueResult = await new TaskSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("2026-12-01", ["2026-12-01"], SearchMatchMode.All), default);
-        Assert.Contains("截止时间", Assert.Single(dueResult.Items).MatchedFields!);
+        var dueResult = await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("2026-12-01", ["2026-12-01"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(dueResult), "due", "截止时间");
 
-        var scheduleResult = await new TaskSearchProvider(db, user).SearchAsync(
+        var scheduleResult = await SearchIndexAsync(taskProvider, owner,
             new SearchProviderQuery("2026-12-02 09:00", ["2026-12-02", "09:00"],
-                SearchMatchMode.All), default);
-        Assert.Contains("安排", Assert.Single(scheduleResult.Items).MatchedFields!);
+                SearchMatchMode.All));
+        AssertLocation(Assert.Single(scheduleResult), "schedule", "安排");
+        var durationResult = await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("1 小时 30 分", ["1", "小时", "30", "分"],
+                SearchMatchMode.All));
+        AssertLocation(Assert.Single(durationResult), "schedule", "安排");
 
-        var anyResult = await new TaskSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("补充 不存在", ["补充", "不存在"], SearchMatchMode.Any), default);
-        Assert.Contains("描述", Assert.Single(anyResult.Items).MatchedFields!);
-        var allResult = await new TaskSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("补充 不存在", ["补充", "不存在"], SearchMatchMode.All), default);
-        Assert.Empty(allResult.Items);
+        var anyResult = await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("补充 不存在", ["补充", "不存在"], SearchMatchMode.Any));
+        AssertLocation(Assert.Single(anyResult), "description", "描述");
+        var allResult = await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("补充 不存在", ["补充", "不存在"], SearchMatchMode.All));
+        Assert.Empty(allResult);
 
-        var locationResult = await new EventSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("教学楼 A", ["教学楼 A"], SearchMatchMode.All), default);
-        Assert.Contains("地点", Assert.Single(locationResult.Items).MatchedFields!);
+        var locationResult = await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("教学楼 A", ["教学楼 A"], SearchMatchMode.All));
+        Assert.Equal(2, locationResult.Count);
+        Assert.All(locationResult, result => AssertLocation(result, "location", "地点"));
 
-        var meetingResult = await new EventSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("腾讯会议", ["腾讯会议"], SearchMatchMode.All), default);
-        Assert.Contains("会议链接", Assert.Single(meetingResult.Items).MatchedFields!);
+        var meetingResult = await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("Microsoft Teams", ["Microsoft Teams"], SearchMatchMode.All));
+        Assert.Equal(2, meetingResult.Count);
+        Assert.All(meetingResult, result => AssertLocation(result, "meetingLink", "会议链接"));
+        var staleMeeting = new EventEntity
+        {
+            Calendar = calendar,
+            CalendarId = calendar.Id,
+            Title = "没有会议的日程",
+            IsOnlineMeeting = false,
+            OnlineMeetingProvider = "teams",
+            DtStart = DateTimeOffset.Parse("2026-12-01T10:00:00Z"),
+            DtEnd = DateTimeOffset.Parse("2026-12-01T11:00:00Z")
+        };
+        db.Add(staleMeeting);
+        await db.SaveChangesAsync();
+        var staleMeetingResult = await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("Microsoft Teams", ["Microsoft Teams"], SearchMatchMode.All));
+        Assert.Equal(2, staleMeetingResult.Count);
+        var meetingUrlResult = await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("q08", ["q08"], SearchMatchMode.All));
+        Assert.Empty(meetingUrlResult);
 
-        var recurrenceResult = await new EventSearchProvider(db, user).SearchAsync(
-            new SearchProviderQuery("2026-12-01", ["2026-12-01"], SearchMatchMode.All), default);
-        Assert.Contains("重复日程", Assert.Single(recurrenceResult.Items).MatchedFields!);
+        var recurrenceResult = await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("2026-12-01", ["2026-12-01"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(recurrenceResult), "recurrence", "重复日程");
+    }
+
+    [Fact]
+    public async Task EventIndexBoundsLongAndHighFrequencySeriesToDisplayWindows()
+    {
+        await using var db = CreateDb();
+        var owner = Guid.NewGuid();
+        var calendar = new CalendarEntity { UserId = owner, Name = "重复搜索日历" };
+        var now = DateTimeOffset.UtcNow;
+        db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Calendar = calendar,
+                CalendarId = calendar.Id,
+                Title = "长期每日系列",
+                IsSeriesMaster = true,
+                RRule = "FREQ=DAILY;COUNT=500000",
+                DtStart = now.AddDays(-20),
+                DtEnd = now.AddDays(-20).AddHours(1)
+            },
+            new EventEntity
+            {
+                Calendar = calendar,
+                CalendarId = calendar.Id,
+                Title = "高频秒级系列",
+                IsSeriesMaster = true,
+                RRule = "FREQ=SECONDLY;COUNT=100000",
+                DtStart = now.AddMinutes(-5),
+                DtEnd = now.AddMinutes(-4)
+            });
+        await db.SaveChangesAsync();
+
+        var provider = new EventSearchProvider(db, new FixedCurrentUserService(owner));
+        var documents = await provider.BuildIndexAsync(owner, default);
+
+        Assert.InRange(documents.Count, 1, 5_000);
+        Assert.All(documents, document =>
+        {
+            Assert.Equal("event", document.Domain);
+            Assert.NotNull(document.EventOccurrence?.RecurrenceId);
+        });
     }
 
     [Fact]
@@ -208,51 +286,51 @@ public sealed class SearchProviderTests : IDisposable
         var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
             materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
 
-        var body = await provider.SearchAsync(
-            new SearchProviderQuery("课堂材料", ["课堂材料"], SearchMatchMode.All), default);
-        var bodyHit = Assert.Single(body.Items);
+        var body = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("课堂材料", ["课堂材料"], SearchMatchMode.All));
+        var bodyHit = Assert.Single(body);
         Assert.Equal(ownNote.NoteId.ToString("D"), bodyHit.Id);
         Assert.Equal($"/native-notes?note={ownNote.NoteId:D}", bodyHit.Url);
-        Assert.Contains("正文", bodyHit.MatchedFields!);
+        AssertLocation(bodyHit, "body", "正文");
 
-        var derived = await provider.SearchAsync(
-            new SearchProviderQuery("批次B", ["批次B"], SearchMatchMode.All), default);
-        Assert.Contains("完整记录", Assert.Single(derived.Items).MatchedFields!);
+        var derived = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("批次B", ["批次B"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(derived), "summary", "完整记录");
 
-        var transcript = await provider.SearchAsync(
-            new SearchProviderQuery("课堂转写", ["课堂转写"], SearchMatchMode.All), default);
-        var transcriptHit = Assert.Single(transcript.Items);
-        Assert.Contains("转写", transcriptHit.MatchedFields!);
+        var transcript = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("课堂转写", ["课堂转写"], SearchMatchMode.All));
+        var transcriptHit = Assert.Single(transcript);
+        AssertLocation(transcriptHit, "transcript", "转写");
         var transcriptLocation = Assert.Single(transcriptHit.FieldLocations!);
         Assert.Equal(taskId, transcriptLocation.TaskId);
         Assert.Equal(ownNote.VersionId, transcriptLocation.VersionId);
         Assert.Equal(0, transcriptLocation.SegmentIndex);
-        var unaccepted = await provider.SearchAsync(
-            new SearchProviderQuery("未受理的转写证据", ["未受理的转写证据"], SearchMatchMode.All), default);
-        Assert.Empty(unaccepted.Items);
+        var unaccepted = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("未受理的转写证据", ["未受理的转写证据"], SearchMatchMode.All));
+        Assert.Empty(unaccepted);
 
-        var summary = await provider.SearchAsync(
-            new SearchProviderQuery("总结检索词", ["总结检索词"], SearchMatchMode.All), default);
-        Assert.Contains("总结", Assert.Single(summary.Items).MatchedFields!);
+        var summary = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("总结检索词", ["总结检索词"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(summary), "summary", "总结");
 
-        var overview = await provider.SearchAsync(
-            new SearchProviderQuery("概览检索词", ["概览检索词"], SearchMatchMode.All), default);
-        Assert.Contains("概览", Assert.Single(overview.Items).MatchedFields!);
+        var overview = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("概览检索词", ["概览检索词"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(overview), "overview", "概览");
 
-        var tags = await provider.SearchAsync(
-            new SearchProviderQuery("标签检索词", ["标签检索词"], SearchMatchMode.All), default);
-        Assert.Contains("标签", Assert.Single(tags.Items).MatchedFields!);
+        var tags = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("标签检索词", ["标签检索词"], SearchMatchMode.All));
+        AssertLocation(Assert.Single(tags), "tags", "标签");
 
-        var crossFieldAll = await provider.SearchAsync(
+        var crossFieldAll = await SearchIndexAsync(provider, owner,
             new SearchProviderQuery("总结检索词 标签检索词",
-                ["总结检索词", "标签检索词"], SearchMatchMode.All), default);
-        Assert.Single(crossFieldAll.Items);
+                ["总结检索词", "标签检索词"], SearchMatchMode.All));
+        Assert.Single(crossFieldAll);
 
         var otherProvider = new NoteSearchProvider(db, new FixedCurrentUserService(other),
             materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
-        var otherResult = await otherProvider.SearchAsync(
-            new SearchProviderQuery("课堂材料", ["课堂材料"], SearchMatchMode.All), default);
-        Assert.Empty(otherResult.Items);
+        var otherResult = await SearchIndexAsync(otherProvider, other,
+            new SearchProviderQuery("课堂材料", ["课堂材料"], SearchMatchMode.All));
+        Assert.Empty(otherResult);
     }
 
     [Fact]
@@ -279,11 +357,11 @@ public sealed class SearchProviderTests : IDisposable
         var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
             materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
 
-        var result = await provider.SearchAsync(
-            new SearchProviderQuery("同一关键词", ["同一关键词"], SearchMatchMode.All), default);
+        var result = await SearchIndexAsync(provider, owner,
+            new SearchProviderQuery("同一关键词", ["同一关键词"], SearchMatchMode.All));
 
-        Assert.Equal(3, result.Total);
-        var byTitle = result.Items.ToDictionary(item => item.Title);
+        Assert.Equal(3, result.Count);
+        var byTitle = result.ToDictionary(item => item.Title);
         Assert.Equal(EditedAt(2026, 9, 18), byTitle["甲一"].UpdatedAt);
         Assert.Equal(CreatedAt(2026, 9, 1), byTitle["甲一"].CreatedAt);
         Assert.Null(byTitle["甲二"].UpdatedAt);
@@ -292,8 +370,46 @@ public sealed class SearchProviderTests : IDisposable
         Assert.Equal(CreatedAt(2026, 9, 5), byTitle["甲三"].CreatedAt);
     }
 
+    [Fact]
+    public async Task NoteIndexBuildFailsWhenAnOwnedAsrCheckpointCannotBeRead()
+    {
+        await using var db = CreateDb();
+        var options = Options.Create(new NoteMaterialUploadOptions { StorageRoot = _root });
+        var materials = new NoteMaterialUploadStore(options);
+        var derivedStore = new NoteDerivedStore(options);
+        var asrStore = new NoteAsrTaskStore(options);
+        var owner = Guid.NewGuid();
+        await CreateNoteAsync(materials, owner, "可搜索笔记", "保留最后成功索引");
+
+        var taskId = Guid.NewGuid();
+        var taskFolder = Path.Combine(_root, "asr-tasks", owner.ToString("D"));
+        Directory.CreateDirectory(taskFolder);
+        await File.WriteAllTextAsync(Path.Combine(taskFolder, taskId.ToString("D") + ".json"), "{");
+
+        var provider = new NoteSearchProvider(db, new FixedCurrentUserService(owner),
+            materials, derivedStore, asrStore, NullLogger<NoteSearchProvider>.Instance);
+
+        await Assert.ThrowsAsync<JsonException>(() => provider.BuildIndexAsync(owner, default));
+    }
+
     private static DateTimeOffset CreatedAt(int year, int month, int day) =>
         new(year, month, day, 0, 0, 0, TimeSpan.Zero);
+
+    private static async Task<IReadOnlyList<SearchResult>> SearchIndexAsync(
+        ISearchIndexProvider provider,
+        Guid ownerId,
+        SearchProviderQuery query)
+    {
+        var documents = await provider.BuildIndexAsync(ownerId, default);
+        return SearchIndexQueryEngine.Search(documents, query.Terms, query.Match, query.NoteFields);
+    }
+
+    private static void AssertLocation(SearchResult result, string field, string label)
+    {
+        Assert.Contains(field, result.MatchedFields!);
+        Assert.Contains(result.FieldLocations!, location =>
+            location.Field == field && location.Label == label);
+    }
 
     private static DateTimeOffset EditedAt(int year, int month, int day) =>
         new(year, month, day, 2, 0, 0, TimeSpan.Zero);

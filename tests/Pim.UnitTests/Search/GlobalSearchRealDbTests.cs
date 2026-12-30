@@ -99,8 +99,16 @@ public sealed class GlobalSearchRealDbTests
             Assert.DoesNotContain(otherItems, item =>
                 item.GetProperty("id").GetString() == seeded.OwnerEventId.ToString("D"));
 
+            using var pageOne = await ownerClient.GetAsync(
+                $"/api/v1/search?q={Uri.EscapeDataString("研究方法")}&page=1&pageSize=1");
+            Assert.Equal(HttpStatusCode.OK, pageOne.StatusCode);
+            var pageOneData = (await AuthRegistrationTestHost.ReadJsonAsync(pageOne))
+                .GetProperty("data");
+            var pageOneRevision = ReadRevision(pageOneData);
+
             using var pageTwo = await ownerClient.GetAsync(
-                $"/api/v1/search?q={Uri.EscapeDataString("研究方法")}&page=2&pageSize=1");
+                $"/api/v1/search?q={Uri.EscapeDataString("研究方法")}&page=2&pageSize=1"
+                + $"&resultSetRevision={pageOneRevision}");
             Assert.Equal(HttpStatusCode.OK, pageTwo.StatusCode);
             var pageTwoData = (await AuthRegistrationTestHost.ReadJsonAsync(pageTwo))
                 .GetProperty("data");

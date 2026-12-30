@@ -16,7 +16,7 @@ public sealed class NoteSearchProvider(
     NoteDerivedStore derived,
     NoteAsrTaskStore asrTasks,
     ILogger<NoteSearchProvider> logger,
-    NoteDerivedJob? derivedJob = null) : ISearchProvider
+    NoteDerivedJob? derivedJob = null) : ISearchProvider, ISearchIndexProvider
 {
     private static readonly Regex ImagePattern = new(@"!\[[^\]]*\]\([^)]*\)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -160,6 +160,87 @@ public sealed class NoteSearchProvider(
         return new SearchProviderResponse(Domain, matches.Count, matches);
     }
 
+    public async Task<IReadOnlyList<SearchIndexDocument>> BuildIndexAsync(
+        Guid ownerId, CancellationToken ct)
+    {
+        var sources = await materials.ListSearchSourcesAsync(ownerId, ct);
+        var snapshots = await derived.ListSearchSnapshotsAsync(ownerId, ct);
+        var transcripts = await LoadTranscriptsAsync(ownerId, sources, ct);
+        var visionFields = derivedJob is null
+            ? new Dictionary<(Guid NoteId, Guid VersionId), List<VisionField>>()
+            : await LoadVisionFieldsAsync(derivedJob, ownerId, sources, ct);
+        var conflicts = sources.GroupBy(source => source.NoteId)
+            .ToDictionary(group => group.Key, group => group.Any(source => source.Pending));
+        var documents = new List<SearchIndexDocument>(sources.Count);
+
+        foreach (var source in sources)
+        {
+            var fields = ReadFields(source)
+                .Select(field => field with
+                {
+                    VersionId = source.VersionId,
+                    Pending = source.Pending
+                })
+                .ToList();
+            if (source.IsCurrent && snapshots.TryGetValue(source.NoteId, out var snapshot))
+            {
+                fields.RemoveAll(field => field.Name is "summary" or "overview");
+                AddField(fields, "summary", "总结", snapshot.CompleteRecord, 48,
+                    versionId: source.VersionId);
+                AddField(fields, "overview", "概览", snapshot.IndependentAnalysis, 45,
+                    versionId: source.VersionId);
+            }
+            if (transcripts.TryGetValue((source.NoteId, source.VersionId), out var noteTranscripts))
+            {
+                foreach (var transcript in noteTranscripts)
+                    AddField(fields, "transcript", "转写", transcript.Text, 42,
+                        transcript.Index, transcript.VersionId, transcript.TaskId,
+                        transcript.SegmentIndex, transcript.EvidenceId, pending: source.Pending);
+            }
+            if (visionFields.TryGetValue((source.NoteId, source.VersionId), out var noteVision))
+            {
+                foreach (var vision in noteVision)
+                    AddField(fields, vision.Field, vision.Label, vision.Text, 40,
+                        vision.Index, vision.VersionId, vision.TaskId, null,
+                        vision.EvidenceId, vision.SourceId, source.Pending);
+            }
+
+            var noteId = source.NoteId.ToString("D");
+            var inputCreatedAt = ReadCreatedAt(source.InputJson) ?? source.CreatedAt;
+            var updatedAt = source.ContentSavedAtMillis is { } millis
+                ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
+                : (DateTimeOffset?)null;
+            documents.Add(new SearchIndexDocument(
+                $"{noteId}|{source.VersionId:D}",
+                noteId,
+                Domain,
+                "notes",
+                "note",
+                fields.First(field => field.Name == "title").Text,
+                $"/native-notes?note={noteId}",
+                fields.Select(field => new SearchIndexField(
+                    field.Name,
+                    field.Label,
+                    field.Text,
+                    field.Score,
+                    field.Index,
+                    field.SourceId,
+                    field.VersionId,
+                    field.TaskId,
+                    field.SegmentIndex,
+                    field.EvidenceId,
+                    field.Pending)).ToArray(),
+                updatedAt,
+                inputCreatedAt,
+                IsCurrent: source.IsCurrent,
+                HasConflict: conflicts.GetValueOrDefault(source.NoteId),
+                IsPinned: source.IsPinned,
+                IsFavorite: source.IsFavorite,
+                FolderPath: source.FolderPath));
+        }
+        return documents;
+    }
+
     private static bool IsSelectedField(string field, IReadOnlySet<string>? selected)
     {
         if (selected is null) return true;
@@ -189,7 +270,8 @@ public sealed class NoteSearchProvider(
                 or Pim.Core.Exceptions.DomainException)
             {
                 logger.LogWarning(error,
-                    "Skipping an unreadable native-note ASR checkpoint during search");
+                    "Native-note ASR checkpoint could not be read for search indexing");
+                throw;
             }
         }
         var attemptIds = tasks.Where(task => task.AttemptId is not null)
@@ -250,7 +332,8 @@ public sealed class NoteSearchProvider(
                 or Pim.Core.Exceptions.DomainException)
             {
                 logger.LogWarning(error,
-                    "Skipping an unreadable native-note ASR checkpoint during search");
+                    "Native-note accepted ASR evidence could not be read for search indexing");
+                throw;
             }
         }
 
@@ -313,8 +396,8 @@ public sealed class NoteSearchProvider(
             or InvalidDataException or InvalidOperationException
             or Pim.Core.Exceptions.DomainException)
         {
-            logger.LogWarning(error, "Skipping derived tasks during native-note search");
-            return result;
+            logger.LogWarning(error, "Native-note derived tasks could not be read for search indexing");
+            throw;
         }
         var tasksBySource = allTasks
             .GroupBy(task => (task.NoteId, task.Request.VersionId))
@@ -343,8 +426,8 @@ public sealed class NoteSearchProvider(
                         or Pim.Core.Exceptions.DomainException)
                     {
                         logger.LogWarning(error,
-                            "Skipping an unreadable derived task during native-note search");
-                        continue;
+                            "Native-note image evidence could not be read for search indexing");
+                        throw;
                     }
                     foreach (var item in evidence)
                     {
@@ -392,7 +475,8 @@ public sealed class NoteSearchProvider(
                 or Pim.Core.Exceptions.DomainException)
             {
                 logger.LogWarning(error,
-                    "Skipping derived image text for one native note during search");
+                    "Native-note image text could not be read for search indexing");
+                throw;
             }
         }
         return result;

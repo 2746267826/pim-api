@@ -31,6 +31,12 @@ export interface NoteSearchContext {
   noteFields?: string
 }
 
+export interface SearchFieldTarget {
+  field: string
+  index: number | null
+  sourceId: string | null
+}
+
 export const NOTE_SEARCH_FIELD_LABELS: Record<string, string> = {
   title: '标题',
   body: '正文',
@@ -154,9 +160,33 @@ export function noteSearchExcerpt(
   return segments
 }
 
+export function parseSearchFieldTarget(params: URLSearchParams): SearchFieldTarget | null {
+  const field = params.get('field')?.trim() ?? ''
+  if (!field) return null
+  const rawIndex = params.get('index')
+  const parsedIndex = rawIndex == null || rawIndex.trim() === '' ? Number.NaN : Number(rawIndex)
+  return {
+    field,
+    index: Number.isInteger(parsedIndex) && parsedIndex >= 1 ? parsedIndex : null,
+    sourceId: params.get('sourceId'),
+  }
+}
+
+function searchResultLocation(item: SearchResult): SearchFieldLocation | null {
+  if (item.domain === 'note') return preferredNoteLocation(item.fieldLocations)
+  return item.fieldLocations?.[0] ?? null
+}
+
 export function noteSearchHref(item: SearchResult, context: NoteSearchContext): string {
-  if (item.domain !== 'note') return item.url
   const url = new URL(item.url, 'http://pim.local')
+  if (item.domain === 'event' && item.eventOccurrence) {
+    url.searchParams.set('event', item.eventOccurrence.eventId)
+    if (item.eventOccurrence.recurrenceId) {
+      url.searchParams.set('occurrence', item.eventOccurrence.recurrenceId)
+    } else {
+      url.searchParams.delete('occurrence')
+    }
+  }
   url.searchParams.set('q', context.query)
   url.searchParams.set('scope', context.scope)
   url.searchParams.set('match', context.match)
@@ -167,24 +197,30 @@ export function noteSearchHref(item: SearchResult, context: NoteSearchContext): 
   if (context.noteFields !== undefined) {
     url.searchParams.set('noteFields', context.noteFields)
   }
-  const location = preferredNoteLocation(item.fieldLocations)
+  const location = searchResultLocation(item)
   if (location?.field) {
     url.searchParams.set('field', location.field)
     if (location.index !== null && location.index !== undefined) {
       url.searchParams.set('index', String(location.index))
+    } else {
+      url.searchParams.delete('index')
     }
-    if (location.versionId) url.searchParams.set('sourceVersion', location.versionId)
-    if (location.taskId) url.searchParams.set('sourceTask', location.taskId)
-    if (location.segmentIndex !== null && location.segmentIndex !== undefined) {
-      url.searchParams.set('sourceSegment', String(location.segmentIndex))
+    if (item.domain === 'note') {
+      if (location.versionId) url.searchParams.set('sourceVersion', location.versionId)
+      if (location.taskId) url.searchParams.set('sourceTask', location.taskId)
+      if (location.segmentIndex !== null && location.segmentIndex !== undefined) {
+        url.searchParams.set('sourceSegment', String(location.segmentIndex))
+      }
+      if (location.evidenceId) url.searchParams.set('sourceEvidence', location.evidenceId)
+      if (location.sourceId) url.searchParams.set('sourceMaterial', location.sourceId)
+      if (location.excerpt) {
+        url.searchParams.set('sourceExcerpt', clipSourceExcerpt(location.excerpt, context.query))
+      }
+      if (location.pending) url.searchParams.set('sourcePending', '1')
+      if (item.hasConflict) url.searchParams.set('sourceConflict', '1')
+    } else if (location.sourceId) {
+      url.searchParams.set('sourceId', location.sourceId)
     }
-    if (location.evidenceId) url.searchParams.set('sourceEvidence', location.evidenceId)
-    if (location.sourceId) url.searchParams.set('sourceMaterial', location.sourceId)
-    if (location.excerpt) {
-      url.searchParams.set('sourceExcerpt', clipSourceExcerpt(location.excerpt, context.query))
-    }
-    if (location.pending) url.searchParams.set('sourcePending', '1')
-    if (item.hasConflict) url.searchParams.set('sourceConflict', '1')
   }
   return `${url.pathname}${url.search}`
 }

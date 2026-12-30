@@ -85,6 +85,7 @@ public static class EventResponseMapper
             DisplayTimeZoneId: EventTimeZoneResolver.DefaultDisplayTimeZoneId,
             DisplayLocalStart: isAllDay ? null : EventTimeZoneResolver.FormatLocal(start),
             DisplayLocalEnd: isAllDay ? null : EventTimeZoneResolver.FormatLocal(end),
+            CreatedAt: e.CreatedAt,
             UpdatedAt: e.UpdatedAt);
     }
 }

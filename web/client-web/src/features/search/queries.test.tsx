@@ -4,8 +4,17 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { ApiError } from '@/api/client'
+import { setApiBase } from '@/lib/apiBase'
+import { cacheTasks, replaceCachedTasks } from './local-calendar-search'
 import type { GlobalSearchParams, GlobalSearchResult, SearchGroup } from './types'
-import { searchKeys, useGlobalSearch, useSearchIdentity } from './queries'
+import {
+  fetchGlobalSearchPages,
+  searchKeys,
+  useGlobalSearch,
+  useGlobalSearchWithSource,
+  useSearchIdentity,
+} from './queries'
+import type { TaskResponse } from '@/features/calendar/types'
 
 const authState = vi.hoisted(() => ({ userId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }))
 const searchApiMock = vi.hoisted(() => ({ query: vi.fn() }))
@@ -75,9 +84,9 @@ function failedNoteGroup(code: string): SearchGroup {
     items: [],
     failure: {
       code,
-      message: code === '4001' ? '搜索结果已变化' : '笔记服务暂时不可用',
+      message: code === '40901' ? '搜索结果已变化' : '笔记服务暂时不可用',
       correlationId: `corr-${code}`,
-      retryable: code !== '4001',
+      retryable: code !== '40901',
     },
   }
 }
@@ -89,7 +98,178 @@ function healthyGroup(domain: SearchGroup['domain']): SearchGroup {
 afterEach(() => {
   cleanup()
   vi.clearAllMocks()
+  localStorage.clear()
+  setApiBase('')
   authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+})
+
+describe('refreshed search pagination', () => {
+  it('loads through the new page containing every previously loaded match', async () => {
+    const revision = 'a'.repeat(64)
+    const refreshedRevision = 'b'.repeat(64)
+    const refreshedPage = (page: number): GlobalSearchResult => ({
+      ...groupedResult(page, 5, [
+        { ...healthyGroup('note'), items: [] },
+        { ...healthyGroup('task'), items: [] },
+        { ...healthyGroup('event'), items: [] },
+      ], refreshedRevision),
+      totalCount: 100,
+      retainedThroughPage: page === 1 ? 4 : null,
+    })
+    searchApiMock.query
+      .mockResolvedValueOnce(refreshedPage(1))
+      .mockResolvedValueOnce(refreshedPage(2))
+      .mockResolvedValueOnce(refreshedPage(3))
+      .mockResolvedValueOnce(refreshedPage(4))
+
+    const loaded = await fetchGlobalSearchPages(
+      { ownerId: authState.userId, serverBinding: 'https://pim.example' },
+      { ...params, refresh: 'auto' },
+      new AbortController().signal,
+      2,
+      { revision, loadedItemCount: 40, loadedItems: [] },
+    )
+
+    expect(loaded.map((page) => page.page)).toEqual([1, 2, 3, 4])
+    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 3, 4])
+    expect(searchApiMock.query.mock.calls[0]?.[0]).toMatchObject({
+      previousResultSetRevision: revision,
+      previousLoadedCount: 40,
+    })
+    expect(searchApiMock.query.mock.calls.slice(1).every((call) =>
+      call[0].previousResultSetRevision === undefined && call[0].previousLoadedCount === undefined))
+      .toBe(true)
+    expect(searchApiMock.query.mock.calls.slice(1).every((call) =>
+      call[0].resultSetRevision === refreshedRevision))
+      .toBe(true)
+  })
+})
+
+describe('offline unified search pagination', () => {
+  it('keeps a network-fallback continuation on the local snapshot', async () => {
+    const ownerId = authState.userId
+    const serverBinding = 'https://pim-cache.example'
+    setApiBase(serverBinding)
+    const tasks = Array.from({ length: 25 }, (_, index) => ({
+      id: `task-${index.toString().padStart(2, '0')}`,
+      title: `研究任务 ${index}`,
+      description: null,
+      taskBookId: null,
+      due: null,
+      dtStart: null,
+      plannedEnd: null,
+      createdAt: '2026-11-25T00:00:00Z',
+      updatedAt: '2026-11-25T00:00:00Z',
+    }) as TaskResponse)
+    cacheTasks({ ownerId, serverBinding }, tasks)
+    searchApiMock.query.mockRejectedValueOnce(new ApiError('连接中断', -1, 0))
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearch(params, identity)
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.items).toHaveLength(20))
+    const revision = hook.result.current.data?.pages[0]?.resultSetRevision
+    expect(revision).toMatch(/^local-search-/)
+    expect(hook.result.current.data?.pages[0]?.localCache).toBeDefined()
+
+    replaceCachedTasks({ ownerId, serverBinding }, [])
+    await act(async () => { await hook.result.current.fetchNextPage() })
+
+    expect(searchApiMock.query).toHaveBeenCalledTimes(1)
+    expect(searchApiMock.query).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1 }),
+      expect.anything(),
+    )
+    expect(hook.result.current.data?.pages[1]?.resultSetRevision).toBe(revision)
+    expect(hook.result.current.data?.pages[1]?.items.map((item) => item.id)).toEqual([
+      'task-20', 'task-21', 'task-22', 'task-23', 'task-24',
+    ])
+    hook.unmount()
+    client.clear()
+  })
+
+  it('reuses a local revision when a refreshed snapshot has identical content', async () => {
+    const ownerId = authState.userId
+    const serverBinding = 'https://pim-cache.example'
+    setApiBase(serverBinding)
+    cacheTasks({ ownerId, serverBinding }, [{
+      id: 'task-stable',
+      title: '研究任务',
+      description: null,
+      taskBookId: null,
+      due: null,
+      dtStart: null,
+      plannedEnd: null,
+      createdAt: '2026-11-25T00:00:00Z',
+      updatedAt: '2026-11-25T00:00:00Z',
+    } as TaskResponse])
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearchWithSource(params, identity, 'cache')
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.items).toHaveLength(1))
+    const revision = hook.result.current.data?.pages[0]?.resultSetRevision
+    await act(async () => { await hook.result.current.refetch() })
+
+    expect(hook.result.current.data?.pages[0]?.resultSetRevision).toBe(revision)
+    hook.unmount()
+    client.clear()
+  })
+
+  it('keeps later pages bound to the first local content snapshot', async () => {
+    const ownerId = authState.userId
+    const serverBinding = 'https://pim-cache.example'
+    setApiBase(serverBinding)
+    const tasks = Array.from({ length: 25 }, (_, index) => ({
+      id: `task-${index.toString().padStart(2, '0')}`,
+      title: `研究任务 ${index}`,
+      description: null,
+      taskBookId: null,
+      due: null,
+      dtStart: null,
+      plannedEnd: null,
+      createdAt: '2026-11-25T00:00:00Z',
+      updatedAt: '2026-11-25T00:00:00Z',
+    }) as TaskResponse)
+    cacheTasks({ ownerId, serverBinding }, tasks)
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    )
+    const hook = renderHook(() => {
+      const identity = useSearchIdentity()
+      return useGlobalSearchWithSource(params, identity, 'cache')
+    }, { wrapper })
+
+    await waitFor(() => expect(hook.result.current.data?.pages[0]?.items).toHaveLength(20))
+    const revision = hook.result.current.data?.pages[0]?.resultSetRevision
+    expect(revision).toMatch(/^local-search-/)
+    expect(hook.result.current.data?.pages[0]?.totalCount).toBe(25)
+
+    replaceCachedTasks({ ownerId, serverBinding }, [])
+    await act(async () => { await hook.result.current.fetchNextPage() })
+
+    expect(hook.result.current.data?.pages[1]?.resultSetRevision).toBe(revision)
+    expect(hook.result.current.data?.pages[1]?.items.map((item) => item.id)).toEqual([
+      'task-20', 'task-21', 'task-22', 'task-23', 'task-24',
+    ])
+    expect(searchApiMock.query).not.toHaveBeenCalled()
+    hook.unmount()
+    client.clear()
+  })
 })
 
 describe('useGlobalSearch identity fence', () => {
@@ -169,7 +349,7 @@ describe('useGlobalSearch identity fence', () => {
     )
   })
 
-  it('keeps page-number-only requests when an older API omits the revision', async () => {
+  it('does not continue a server snapshot when its first page omits the revision', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -184,11 +364,12 @@ describe('useGlobalSearch identity fence', () => {
     }, { wrapper })
 
     await waitFor(() => expect(hook.result.current.data?.pages[0]?.query).toBe('第一页'))
+    expect(hook.result.current.hasNextPage).toBe(false)
     await act(async () => {
       await hook.result.current.fetchNextPage()
     })
 
-    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
+    expect(searchApiMock.query).toHaveBeenCalledTimes(1)
   })
 
   it('does not turn a failed append page into a local cache continuation', async () => {
@@ -230,7 +411,7 @@ describe('useGlobalSearch identity fence', () => {
       .mockResolvedValueOnce(groupedResult(3, 3, healthy(), revisionA))
       .mockResolvedValueOnce(groupedResult(1, 3, healthy(), revisionA))
       .mockResolvedValueOnce(groupedResult(2, 3, [
-        failedNoteGroup('4001'),
+        failedNoteGroup('40901'),
         healthyGroup('task'),
         healthyGroup('event'),
       ]))

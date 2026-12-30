@@ -255,6 +255,21 @@ export function readLocalNoteCache(scope: LocalNoteSearchScope): CachedNoteConte
   return readCache(scope)
 }
 
+/** Remove acknowledged recycled notes from this account/server's offline cache. */
+export function removeCachedNoteContent(
+  scope: LocalNoteSearchScope,
+  noteIds: readonly string[],
+): boolean {
+  if (noteIds.length === 0) return true
+  const removed = new Set(noteIds)
+  return writeCache(scope, readCache(scope).filter((note) => !removed.has(note.noteId)))
+}
+
+/** A recycled folder may contain notes absent from the client cache's folder metadata. */
+export function clearCachedNoteContent(scope: LocalNoteSearchScope): boolean {
+  return writeCache(scope, [])
+}
+
 function textContainsAnyTerm(text: string, terms: readonly string[]): boolean {
   if (!text || !terms.length) return false
   const haystack = text.toLocaleLowerCase()
@@ -394,26 +409,45 @@ function toSearchResult(candidate: CandidateNote, params: GlobalSearchParams): S
     score: scoreForMatchedFields(matched.map((field) => field.field)),
     matchedFields,
     fieldLocations: locations,
-    sourceState: candidate.pending ? 'pending' : 'cache',
+    sourceState: candidate.pending ? 'pending_sync' : 'device_cache',
     updatedAt: candidate.updatedAt,
     createdAt: candidate.createdAt,
     sortKey: `note|${candidate.note.noteId}`,
   }
 }
 
+function compareTimeDescending(left: string | null | undefined, right: string | null | undefined): number {
+  return (Date.parse(right ?? '') || 0) - (Date.parse(left ?? '') || 0)
+}
+
 function compareResults(params: GlobalSearchParams, left: SearchResult, right: SearchResult): number {
-  if (params.sort === 'recent_edited' || params.sort === 'recent_created') {
-    const leftValue = params.sort === 'recent_created'
-      ? left.createdAt
-      : left.updatedAt ?? left.createdAt
-    const rightValue = params.sort === 'recent_created'
-      ? right.createdAt
-      : right.updatedAt ?? right.createdAt
-    return (Date.parse(rightValue ?? '') || 0) - (Date.parse(leftValue ?? '') || 0)
+  const leftCreated = left.createdAt
+  const rightCreated = right.createdAt
+  const leftEdited = left.updatedAt
+  const rightEdited = right.updatedAt
+
+  let primary = 0
+  if (params.sort === 'recent_created') {
+    primary = compareTimeDescending(leftCreated, rightCreated)
+      || compareTimeDescending(leftEdited, rightEdited)
+  } else if (params.sort === 'recent_edited') {
+    primary = compareTimeDescending(leftEdited, rightEdited)
+      || compareTimeDescending(leftCreated, rightCreated)
+  } else {
+    const leftTitleHit = left.fieldLocations?.some((location) => location.field === 'title') === true
+    const rightTitleHit = right.fieldLocations?.some((location) => location.field === 'title') === true
+    primary = Number(rightTitleHit) - Number(leftTitleHit)
+      || compareTimeDescending(leftEdited, rightEdited)
+      || (right.score ?? 0) - (left.score ?? 0)
+      || compareTimeDescending(leftCreated, rightCreated)
   }
-  return (right.score ?? 0) - (left.score ?? 0)
-    || (Date.parse(right.updatedAt ?? right.createdAt ?? '') || 0)
-      - (Date.parse(left.updatedAt ?? left.createdAt ?? '') || 0)
+  return primary
+    || left.domain.localeCompare(right.domain)
+    || left.type.localeCompare(right.type)
+    || left.id.localeCompare(right.id)
+    || (left.eventOccurrence?.recurrenceId ?? '').localeCompare(
+      right.eventOccurrence?.recurrenceId ?? '',
+    )
 }
 
 /**
@@ -429,6 +463,7 @@ export function buildLocalNoteSearch(
   const drafts = listNoteDrafts(scope.ownerId, scope.serverBinding)
     .map((summary) => summary.draft)
   const candidates = draftOverlay(cached, drafts)
+  const hasNoteCache = candidates.length > 0
   const results = params.scope === 'task' || params.scope === 'event'
     ? []
     : candidates
@@ -459,8 +494,12 @@ export function buildLocalNoteSearch(
     localCache: {
       mode: 'offline',
       cachedNotes: cached.length,
+      cachedTasks: 0,
+      cachedEvents: 0,
       pendingNotes: candidates.filter((candidate) => candidate.pending).length,
       fields: ['title', 'body', 'summary', 'overview', 'tags', 'transcript'],
+      availableDomains: hasNoteCache ? ['note'] : [],
+      unavailableDomains: hasNoteCache ? [] : ['note'],
     },
   }
 }
@@ -471,53 +510,91 @@ export function buildLocalNoteSearch(
  * server row (and add the note when the server cannot see the draft yet) so an
  * old word cannot survive only because it is still in the accepted version.
  */
-export function mergePendingDraftsIntoServerResult(
+export function readPendingNoteDrafts(scope: LocalNoteSearchScope): StoredNoteDraft[] {
+  return listNoteDrafts(scope.ownerId, scope.serverBinding)
+    .map((summary) => summary.draft)
+}
+
+export function mergePendingDraftsIntoServerPages(
   scope: LocalNoteSearchScope,
   params: GlobalSearchParams,
-  serverResult: GlobalSearchResult,
+  serverPages: readonly GlobalSearchResult[],
+  drafts: readonly StoredNoteDraft[] = readPendingNoteDrafts(scope),
 ): GlobalSearchResult {
-  if (params.scope === 'task' || params.scope === 'event') return serverResult
-  const drafts = listNoteDrafts(scope.ownerId, scope.serverBinding)
-    .map((summary) => summary.draft)
-  if (!drafts.length) return serverResult
+  const serverResult = serverPages[0]
+  if (!serverResult || params.scope === 'task' || params.scope === 'event' || drafts.length === 0) {
+    return serverResult ?? {
+      items: [],
+      page: 1,
+      pageSize: params.pageSize ?? 20,
+      totalCount: 0,
+      totalPages: 0,
+      query: params.q,
+      scope: params.scope,
+      match: params.match,
+      sort: params.sort,
+      groups: [],
+      generatedAt: new Date().toISOString(),
+    }
+  }
+
   const candidates = draftOverlay(readCache(scope), drafts)
     .filter((candidate) => candidate.pending)
-  if (!candidates.length) return serverResult
+  if (!candidates.length) {
+    return {
+      ...serverResult,
+      items: serverPages.flatMap((page) => page.items),
+      groups: serverResult.groups.map((group) => ({
+        ...group,
+        items: serverPages.flatMap((page) =>
+          page.groups.find((candidate) => candidate.domain === group.domain)?.items ?? []),
+      })),
+    }
+  }
+
   const pendingIds = new Set(candidates.map((candidate) => candidate.note.noteId))
   const pendingResults = candidates
     .map((candidate) => toSearchResult(candidate, params))
     .filter((result): result is SearchResult => result !== null)
     .sort((left, right) => compareResults(params, left, right))
-  const pageSize = params.pageSize ?? 20
-  let sawNoteGroup = false
-  const groups: SearchGroup[] = serverResult.groups.map((group) => {
-    if (group.domain !== 'note') return group
-    sawNoteGroup = true
-    const items = group.items.filter((item) => !pendingIds.has(item.id))
-    const removed = group.items.length - items.length
-    if (serverResult.page === 1) items.push(...pendingResults)
-    items.sort((left, right) => compareResults(params, left, right))
-    return {
-      ...group,
-      items: items.slice(0, pageSize),
-      totalCount: Math.max(0, group.totalCount - removed
-        + (serverResult.page === 1 ? pendingResults.length : 0)),
-    }
-  })
-  if (!sawNoteGroup && serverResult.page === 1 && pendingResults.length > 0) {
+  const allServerItems = serverPages.flatMap((page) => page.items)
+  const replacedServerCount = allServerItems.filter((item) =>
+    item.domain === 'note' && pendingIds.has(item.id)).length
+  const items = allServerItems
+    .filter((item) => item.domain !== 'note' || !pendingIds.has(item.id))
+    .concat(pendingResults)
+    .sort((left, right) => compareResults(params, left, right))
+  const groupTotals = new Map(serverResult.groups.map((group) => [group.domain, group.totalCount]))
+  groupTotals.set('note', Math.max(0, (groupTotals.get('note') ?? 0) - replacedServerCount
+    + pendingResults.length))
+  const groups: SearchGroup[] = serverResult.groups.map((group) => ({
+    ...group,
+    totalCount: groupTotals.get(group.domain) ?? group.totalCount,
+    items: items.filter((item) => item.domain === group.domain),
+  }))
+  if (!groups.some((group) => group.domain === 'note') && pendingResults.length > 0) {
     groups.push({
       domain: 'note',
       label: '笔记',
       totalCount: pendingResults.length,
-      items: pendingResults.slice(0, pageSize),
+      items: pendingResults,
     })
   }
-  const totalCount = groups.reduce((sum, group) => sum + group.totalCount, 0)
+  const totalCount = Math.max(0, serverResult.totalCount - replacedServerCount + pendingResults.length)
+  const pageSize = params.pageSize ?? serverResult.pageSize
   return {
     ...serverResult,
     groups,
-    items: groups.flatMap((group) => group.items),
+    items,
     totalCount,
     totalPages: totalCount === 0 ? 0 : Math.ceil(totalCount / pageSize),
   }
+}
+
+export function mergePendingDraftsIntoServerResult(
+  scope: LocalNoteSearchScope,
+  params: GlobalSearchParams,
+  serverResult: GlobalSearchResult,
+): GlobalSearchResult {
+  return mergePendingDraftsIntoServerPages(scope, params, [serverResult])
 }

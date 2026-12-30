@@ -1015,7 +1015,7 @@
   },
   {
     "name": "search_calendar_events",
-    "description": "Search calendar events by keyword with optional time range. Returns Event[]. Uses /calendar/events?search and falls back to /search. Omitted ranges use a legal 366-day window centered on now; if only start or end is supplied, the other boundary is filled to keep the same 366-day maximum.",
+    "description": "Search calendar events by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision.",
     "inputSchema": {
       "properties": {
         "q": {
@@ -1055,6 +1055,18 @@
           "default": 20,
           "title": "Pagesize",
           "type": "integer"
+        },
+        "resultSetRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resultsetrevision"
         }
       },
       "required": [
@@ -1066,7 +1078,7 @@
   },
   {
     "name": "search_calendar_tasks",
-    "description": "Search calendar tasks by keyword with optional time range. Returns Task[].",
+    "description": "Search calendar tasks by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision.",
     "inputSchema": {
       "properties": {
         "q": {
@@ -1106,6 +1118,18 @@
           "default": 20,
           "title": "Pagesize",
           "type": "integer"
+        },
+        "resultSetRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resultsetrevision"
         }
       },
       "required": [
@@ -2784,14 +2808,39 @@
   },
   {
     "name": "search_pim",
-    "description": "Global search across PIM events, tasks and native notes. Returns GlobalSearchResult with top-level items plus domain groups; legacy type/limit remain accepted. type comma-separated e.g. 'event,task,note'; files use the separate file search tool.",
+    "description": "Search notes, tasks, and events with unified ordering and snapshot pagination. File search remains a separate tool.",
     "inputSchema": {
       "properties": {
         "q": {
           "title": "Q",
           "type": "string"
         },
-        "type": {
+        "scope": {
+          "default": "all",
+          "title": "Scope",
+          "type": "string"
+        },
+        "match": {
+          "default": "all",
+          "title": "Match",
+          "type": "string"
+        },
+        "sort": {
+          "default": "relevance",
+          "title": "Sort",
+          "type": "string"
+        },
+        "page": {
+          "default": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "pageSize": {
+          "default": 20,
+          "title": "Pagesize",
+          "type": "integer"
+        },
+        "noteFields": {
           "anyOf": [
             {
               "type": "string"
@@ -2801,12 +2850,19 @@
             }
           ],
           "default": null,
-          "title": "Type"
+          "title": "Notefields"
         },
-        "limit": {
-          "default": 20,
-          "title": "Limit",
-          "type": "integer"
+        "resultSetRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resultsetrevision"
         }
       },
       "required": [

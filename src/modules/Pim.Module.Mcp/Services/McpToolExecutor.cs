@@ -1299,15 +1299,29 @@ public sealed class McpToolExecutor
             && (IsSearchUnsupported(obj) || IsCalendarWindowContractError(obj)))
         {
             var q = GetString(args, "q") ?? string.Empty;
+            var match = GetString(args, "match") ?? "all";
+            var sort = GetString(args, "sort") ?? "relevance";
+            var page = GetInt(args, "page") ?? 1;
             var pageSize = GetInt(args, "pageSize") ?? 20;
+            var resultSetRevision = GetString(args, "resultSetRevision");
             var searchSpec = new McpToolSpec
             {
                 Name = "search_pim",
                 Method = "GET",
                 Route = "/api/v1/search",
-                QueryParams = new[] { "q", "type", "limit" },
+                QueryParams = new[] { "q", "scope", "match", "sort", "page", "pageSize", "resultSetRevision" },
             };
-            var fallback = await CallAsync(searchSpec, new JsonObject { ["q"] = q, ["type"] = spec.Kind == McpToolKind.SearchEvents ? "event" : "task", ["limit"] = pageSize }, accessToken, redact: false, ct);
+            var fallbackArgs = new JsonObject
+            {
+                ["q"] = q,
+                ["scope"] = spec.Kind == McpToolKind.SearchEvents ? "event" : "task",
+                ["match"] = match,
+                ["sort"] = sort,
+                ["page"] = page,
+                ["pageSize"] = pageSize,
+                ["resultSetRevision"] = resultSetRevision,
+            };
+            var fallback = await CallAsync(searchSpec, fallbackArgs, accessToken, redact: false, ct);
             return fallback;
         }
         return result;

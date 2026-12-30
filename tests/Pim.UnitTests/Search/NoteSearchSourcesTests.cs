@@ -44,10 +44,11 @@ public sealed class NoteSearchSourcesTests : IDisposable
             "q=%E6%AD%A3%E6%96%87%E8%AF%8D&scope=note&noteFields=body");
         var bodyItem = Assert.Single(body.GetProperty("items").EnumerateArray());
         Assert.Equal("范围标题", bodyItem.GetProperty("title").GetString());
-        Assert.Equal("正文",
+        Assert.Equal("body",
             Assert.Single(bodyItem.GetProperty("matchedFields").EnumerateArray()).GetString());
         var bodyLocation = Assert.Single(bodyItem.GetProperty("fieldLocations").EnumerateArray());
         Assert.Equal("body", bodyLocation.GetProperty("field").GetString());
+        Assert.Equal("正文", bodyLocation.GetProperty("label").GetString());
         Assert.Equal(1, bodyLocation.GetProperty("index").GetInt32());
         Assert.Equal(note.NoteId.ToString("D"), bodyItem.GetProperty("id").GetString());
 
@@ -67,16 +68,16 @@ public sealed class NoteSearchSourcesTests : IDisposable
         Assert.Equal(0, await SearchTotalAsync(client,
             "q=%E6%AD%A3%E6%96%87%E8%AF%8D&scope=note&noteFields=title"));
 
-        // Other domains and the legacy type/limit call keep working with the new parameter.
+        // Other domains ignore note field selection, while removed legacy parameters are rejected.
         await SeedTaskAsync(factory, owner.UserId, "正文词任务");
         var taskData = await SearchAsync(client,
             "q=%E6%AD%A3%E6%96%87%E8%AF%8D&scope=task&noteFields=body");
         Assert.Contains(taskData.GetProperty("items").EnumerateArray(),
             item => item.GetProperty("domain").GetString() == "task");
-        var legacy = await SearchAsync(client,
-            "q=%E6%AD%A3%E6%96%87%E8%AF%8D&type=note&limit=10");
-        Assert.Contains(legacy.GetProperty("items").EnumerateArray(),
-            item => item.GetProperty("domain").GetString() == "note");
+        using var legacy = await client.GetAsync(
+            "/api/v1/search?q=%E6%AD%A3%E6%96%87%E8%AF%8D&type=note&limit=10");
+        Assert.Equal(HttpStatusCode.BadRequest, legacy.StatusCode);
+        Assert.Equal(40001, (await AuthRegistrationTestHost.ReadErrorAsync(legacy)).Code);
 
         using var invalid = await client.GetAsync("/api/v1/search?q=x&noteFields=bogus");
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);

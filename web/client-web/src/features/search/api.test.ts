@@ -4,14 +4,14 @@ import { setApiBase } from '@/lib/apiBase'
 import { searchApi } from './api'
 
 const BASE = 'https://192.0.2.10:5858'
-let urls: string[] = []
+let requests: Array<{ url: string; init?: RequestInit }> = []
 
 beforeEach(() => {
-  urls = []
+  requests = []
   setApiBase(BASE)
   clearTokens()
-  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-    urls.push(String(input))
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    requests.push({ url: String(input), init })
     return new Response(JSON.stringify({
       code: 0,
       message: 'ok',
@@ -52,7 +52,7 @@ describe('searchApi', () => {
       pageSize: 50,
     })
 
-    const url = new URL(urls.at(-1)!)
+    const url = new URL(requests.at(-1)!.url)
     expect(url.origin + url.pathname).toBe(`${BASE}/api/v1/search`)
     expect(url.searchParams.get('q')).toBe('研究 方法')
     expect(url.searchParams.get('scope')).toBe('event')
@@ -74,7 +74,7 @@ describe('searchApi', () => {
       pageSize: 20,
       resultSetRevision: 'rs-42',
     })
-    expect(new URL(urls.at(-1)!).searchParams.get('resultSetRevision')).toBe('rs-42')
+    expect(new URL(requests.at(-1)!.url).searchParams.get('resultSetRevision')).toBe('rs-42')
 
     await searchApi.query({
       q: '研究',
@@ -84,7 +84,7 @@ describe('searchApi', () => {
       page: 1,
       pageSize: 20,
     })
-    expect(new URL(urls.at(-1)!).searchParams.has('resultSetRevision')).toBe(false)
+    expect(new URL(requests.at(-1)!.url).searchParams.has('resultSetRevision')).toBe(false)
   })
 
   it('sends the explicit note-field scope, including an empty one', async () => {
@@ -97,7 +97,7 @@ describe('searchApi', () => {
       pageSize: 20,
       noteFields: ['title', 'summary'],
     })
-    expect(new URL(urls.at(-1)!).searchParams.get('noteFields')).toBe('title,summary')
+    expect(new URL(requests.at(-1)!.url).searchParams.get('noteFields')).toBe('title,summary')
 
     await searchApi.query({
       q: '研究',
@@ -108,8 +108,34 @@ describe('searchApi', () => {
       pageSize: 20,
       noteFields: [],
     })
-    const url = new URL(urls.at(-1)!)
+    const url = new URL(requests.at(-1)!.url)
     expect(url.searchParams.has('noteFields')).toBe(true)
     expect(url.searchParams.get('noteFields')).toBe('')
+  })
+
+  it('sends the internal refresh policy on a new first-page snapshot request', async () => {
+    await searchApi.query({
+      q: '研究',
+      scope: 'all',
+      match: 'all',
+      sort: 'relevance',
+      page: 1,
+      pageSize: 20,
+      refresh: 'none',
+    })
+
+    expect(new URL(requests.at(-1)!.url).searchParams.get('refresh')).toBe('none')
+  })
+
+  it('reindexes only the requested domain and mode', async () => {
+    await searchApi.reindex('event', 'incremental')
+
+    const request = requests.at(-1)!
+    expect(request.url).toBe(`${BASE}/api/v1/search/reindex`)
+    expect(request.init?.method).toBe('POST')
+    expect(JSON.parse(String(request.init?.body))).toEqual({
+      domain: 'event',
+      mode: 'incremental',
+    })
   })
 })

@@ -1,4 +1,5 @@
 using Microsoft.AspNetCore.Mvc;
+using Pim.Api.Infrastructure;
 using Pim.Api.Search;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
@@ -49,13 +50,15 @@ public static class NoteLibraryEndpoints
             .Produces<ApiResponse<string>>(409);
 
         group.MapPost("/bulk/scope", async (NativeNoteBulkScopeRequest request,
-            NoteMaterialUploadStore store, ICurrentUserService user, IServiceScopeFactory scopeFactory,
-            HttpContext http, ILoggerFactory loggerFactory, CancellationToken ct) =>
+            NoteMaterialUploadStore store, SearchIndexCoordinator coordinator,
+            ICurrentUserService user, HttpContext http, CancellationToken ct) =>
         {
             var owner = UserId(user);
             var scope = request.Scope == "search"
                 ? new NativeNoteBulkScopeDto([], await SearchEndpoints.SelectAllNotesAsync(
-                    request.Q, request.Match, request.NoteFields, scopeFactory, http, loggerFactory, ct))
+                    request.Q, request.Match, request.NoteFields, coordinator, owner,
+                    http.TraceIdentifier,
+                    http.Items[CorrelationIdMiddleware.HeaderName]?.ToString() ?? http.TraceIdentifier, ct))
                 : await store.GetBulkScopeAsync(owner, request, ct);
             return Results.Ok(ApiResponse<NativeNoteBulkScopeDto>.Ok(scope));
         })

@@ -248,6 +248,8 @@ builder.Services.AddSingleton<Pim.Infrastructure.Notes.NoteMaterialUploadStore>(
 builder.Services.AddSingleton<Pim.Infrastructure.Notes.NoteAsrTaskStore>();
 builder.Services.AddSingleton<Pim.Infrastructure.Notes.NoteDerivedStore>();
 builder.Services.AddScoped<Pim.Core.Modules.ISearchProvider, Pim.Infrastructure.Notes.NoteSearchProvider>();
+builder.Services.AddScoped<Pim.Core.Modules.ISearchIndexProvider, Pim.Infrastructure.Notes.NoteSearchProvider>();
+builder.Services.AddSingleton<Pim.Api.Search.SearchIndexCoordinator>();
 builder.Services.AddSingleton<Pim.Infrastructure.Notes.NoteProcessingStore>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteDerivedSnapshotBuilder>();
 builder.Services.AddScoped<Pim.Infrastructure.Notes.NoteAsrService>();

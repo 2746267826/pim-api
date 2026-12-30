@@ -1,17 +1,16 @@
-using System.Globalization;
-using System.Security.Cryptography;
-using System.Text.Json;
-using Microsoft.Extensions.DependencyInjection;
+using System.Text.RegularExpressions;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.OpenApi.Models;
 using Pim.Api.Infrastructure;
 using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Modules;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Auth;
 
 namespace Pim.Api.Search;
 
-public static class SearchEndpoints
+public static partial class SearchEndpoints
 {
     private const int MaxQueryLength = 200;
     private const int MaxTerms = 10;
@@ -31,13 +30,9 @@ public static class SearchEndpoints
 
     public static void MapSearchEndpoints(this IEndpointRouteBuilder endpoints)
     {
-        var group = endpoints.MapGroup("/api/v1/search")
-            .RequireAuthorization();
-
+        var group = endpoints.MapGroup("/api/v1/search").RequireAuthorization();
         group.MapGet("/", async (
             string? q,
-            string? type,
-            int? limit,
             string? scope,
             string? match,
             string? sort,
@@ -45,138 +40,76 @@ public static class SearchEndpoints
             int? pageSize,
             string? noteFields,
             string? resultSetRevision,
-            IServiceScopeFactory scopeFactory,
+            string? previousResultSetRevision,
+            int? previousLoadedCount,
+            string? refresh,
+            SearchIndexCoordinator coordinator,
             ICurrentUserService user,
             HttpContext http,
-            ILoggerFactory loggerFactory,
             CancellationToken ct) =>
         {
-            var logger = loggerFactory.CreateLogger("Pim.Api.Search");
-            var requestedPage = ParsePage(page);
-            var requestedPageSize = ParsePageSize(pageSize, limit);
-            var requestedMatch = ParseMatch(match);
-            var requestedSort = ParseSort(sort);
-            var requestedNoteFields = ParseNoteFields(noteFields);
-            var noteFieldSelection = FormatNoteFields(requestedNoteFields);
-            var domains = ResolveDomains(scope, type,
-                allowLegacyFile: string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(type));
-            var noteSearch = domains.Count == 1 && domains[0] == "note";
-            var crossDomainSearch = !noteSearch && domains.Count > 0;
-            if (resultSetRevision is not null
-                && (requestedPage == 1
-                    || resultSetRevision.Length != 64 || !resultSetRevision.All(Uri.IsHexDigit)))
-                throw new DomainException(40001, "resultSetRevision 只接受续页的 64 位十六进制结果版本");
+            if (user.UserId is not Guid ownerId) return Results.Unauthorized();
+            if (http.Request.Query.ContainsKey("type") || http.Request.Query.ContainsKey("limit"))
+                throw new DomainException(40001, "type 和 limit 已从全局搜索接口移除");
 
-            var trimmed = q?.Trim() ?? string.Empty;
-            var terms = ValidatedTerms(trimmed);
+            var query = (q ?? string.Empty).Trim();
+            var domains = ResolveDomains(scope);
+            var selectedMatch = ParseMatch(match);
+            var selectedSort = ParseSort(sort);
+            var selectedPage = ParsePage(page);
+            var selectedPageSize = ParsePageSize(pageSize);
+            var selectedNoteFields = ParseNoteFields(noteFields);
+            var refreshIndexes = ParseRefreshIndexes(refresh);
+            var noteFieldSelection = FormatNoteFields(selectedNoteFields);
+            if (resultSetRevision is not null && selectedPage == 1)
+                throw new DomainException(40001, "第一页不能携带 resultSetRevision");
+            if (selectedPage > 1 && resultSetRevision is null)
+                throw SearchIndexCoordinator.ExpiredSnapshot();
+            if (selectedPage > 1 &&
+                (resultSetRevision!.Length != 64 || !resultSetRevision.All(Uri.IsHexDigit)))
+                throw new DomainException(40001, "resultSetRevision 必须是第一页返回的 64 位十六进制值");
+            if ((previousResultSetRevision is null) != (previousLoadedCount is null))
+                throw new DomainException(40001, "previousResultSetRevision 和 previousLoadedCount 必须同时提供");
+            if (selectedPage > 1 && previousResultSetRevision is not null)
+                throw new DomainException(40001, "前一搜索快照只能用于刷新第一页");
+            if (previousResultSetRevision is not null &&
+                (previousResultSetRevision.Length != 64 ||
+                 !previousResultSetRevision.All(Uri.IsHexDigit)))
+                throw new DomainException(40001, "previousResultSetRevision 必须是 64 位十六进制值");
+            if (previousLoadedCount is < 0)
+                throw new DomainException(40001, "previousLoadedCount 不能小于 0");
 
-            var generatedAt = DateTimeOffset.UtcNow;
+            var terms = ValidatedTerms(query);
             if (terms.Count == 0)
             {
-                if (resultSetRevision is not null)
-                    throw new DomainException(40001, "续页须保留原搜索关键词");
                 return Results.Ok(ApiResponse<GlobalSearchResult>.Ok(new GlobalSearchResult(
-                    Array.Empty<SearchResult>(),
-                    requestedPage,
-                    requestedPageSize,
-                    0,
-                    0,
-                    string.Empty,
-                    FormatDomains(domains),
-                    FormatMatch(requestedMatch),
-                    FormatSort(requestedSort),
-                    domains.Select(domain => new SearchGroup(
-                        domain, DomainLabels[domain], 0, Array.Empty<SearchResult>())).ToArray(),
-                    generatedAt,
-                    noteFieldSelection)));
+                    Array.Empty<SearchResult>(), selectedPage, selectedPageSize,
+                    0, 0, string.Empty, FormatDomains(domains),
+                    FormatMatch(selectedMatch), FormatSort(selectedSort),
+                    domains.Select(domain => new SearchGroup(domain, DomainLabels[domain],
+                        0, Array.Empty<SearchResult>())).ToArray(),
+                    DateTimeOffset.UtcNow, noteFieldSelection, RetainedThroughPage: 0)));
             }
 
             var correlationId = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString()
                 ?? http.TraceIdentifier;
-            var providerQuery = new SearchProviderQuery(
-                trimmed,
-                terms,
-                requestedMatch,
-                requestedNoteFields);
-
-            var runs = await Task.WhenAll(domains.Select(domain =>
-                RunDomainAsync(domain, scopeFactory, providerQuery,
-                    correlationId, logger, ct)));
-
-            // The endpoint owns the global order and page boundary. Providers must return
-            // their complete match set; truncating per domain would drop later pages.
-            var allItems = runs
-                .SelectMany(run => run.Response?.Items ?? Array.Empty<SearchResult>())
-                .ToList();
-            var ordered = SortItems(allItems, requestedSort);
-            var totalCount = runs.Sum(run => run.Response?.Total ?? 0);
-            // Return the domain failure before evaluating continuity so the client can retry that page.
-            string? revision = null;
-            if (noteSearch && runs[0].Failure is null)
-            {
-                var serialized = JsonSerializer.SerializeToUtf8Bytes(new
-                {
-                    user.UserId,
-                    Query = trimmed,
-                    Match = requestedMatch,
-                    NoteFields = noteFieldSelection,
-                    Sort = requestedSort,
-                    PageSize = requestedPageSize,
-                    TotalCount = totalCount,
-                    Items = ordered,
-                });
-                revision = Convert.ToHexString(SHA256.HashData(serialized)).ToLowerInvariant();
-                if (resultSetRevision is not null &&
-                    !string.Equals(resultSetRevision, revision, StringComparison.OrdinalIgnoreCase))
-                    throw new DomainException(40901, "搜索结果已更新，请从第一页重新搜索");
-            }
-            else if (crossDomainSearch && runs.All(run => run.Failure is null))
-            {
-                revision = BuildCrossDomainRevision(
-                    user.UserId,
-                    domains,
-                    trimmed,
-                    terms,
-                    requestedMatch,
-                    noteFieldSelection,
-                    requestedSort,
-                    requestedPageSize,
-                    totalCount,
-                    ordered,
-                    runs);
-                if (resultSetRevision is not null &&
-                    !string.Equals(resultSetRevision, revision, StringComparison.OrdinalIgnoreCase))
-                    throw new DomainException(4001, "搜索结果已更新，请从第一页重新搜索");
-            }
-
-            var totalPages = totalCount == 0
-                ? 0
-                : (int)Math.Ceiling(totalCount / (double)requestedPageSize);
-            var offset = ((long)requestedPage - 1) * requestedPageSize;
-            var pageItems = offset >= ordered.Count
-                ? new List<SearchResult>()
-                : ordered.Skip((int)offset).Take(requestedPageSize).ToList();
-            var groups = runs.Select(run => new SearchGroup(
-                run.Domain,
-                DomainLabels[run.Domain],
-                run.Response?.Total ?? 0,
-                pageItems.Where(item => string.Equals(item.Domain, run.Domain, StringComparison.Ordinal)).ToArray(),
-                run.Failure)).ToArray();
-
-            return Results.Ok(ApiResponse<GlobalSearchResult>.Ok(new GlobalSearchResult(
-                pageItems,
-                requestedPage,
-                requestedPageSize,
-                totalCount,
-                totalPages,
-                trimmed,
+            var request = new SearchExecutionRequest(
+                query,
                 FormatDomains(domains),
-                FormatMatch(requestedMatch),
-                FormatSort(requestedSort),
-                groups,
-                generatedAt,
+                domains,
+                selectedMatch,
+                selectedSort,
+                selectedPage,
+                selectedPageSize,
                 noteFieldSelection,
-                revision)));
+                selectedNoteFields,
+                resultSetRevision,
+                previousResultSetRevision,
+                previousLoadedCount,
+                refreshIndexes);
+            var result = await coordinator.SearchAsync(
+                ownerId, request, http.TraceIdentifier, correlationId, ct);
+            return Results.Ok(ApiResponse<GlobalSearchResult>.Ok(result));
         })
         .Produces<ApiResponse<GlobalSearchResult>>(200)
         .Produces(401)
@@ -184,152 +117,195 @@ public static class SearchEndpoints
         .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<string>>(500)
         .WithMetadata(CreateSearchOperationMetadata());
+
+        group.MapGet("/status", async (
+            SearchIndexCoordinator coordinator,
+            ICurrentUserService user,
+            CancellationToken ct) =>
+        {
+            if (user.UserId is not Guid ownerId) return Results.Unauthorized();
+            var result = await coordinator.GetStatusAsync(ownerId, ct);
+            return Results.Ok(ApiResponse<SearchStatusResult>.Ok(result));
+        })
+        .Produces<ApiResponse<SearchStatusResult>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapPost("/reindex", async (
+            [FromBody] SearchReindexRequest request,
+            SearchIndexCoordinator coordinator,
+            ICurrentUserService user,
+            HttpContext http,
+            CancellationToken ct) =>
+        {
+            if (user.UserId is not Guid ownerId) return Results.Unauthorized();
+            var correlationId = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString()
+                ?? http.TraceIdentifier;
+            var result = await coordinator.ReindexAsync(
+                ownerId, request, http.TraceIdentifier, correlationId, ct);
+            return Results.Ok(ApiResponse<SearchReindexResult>.Ok(result));
+        })
+        .Accepts<SearchReindexRequest>("application/json")
+        .Produces<ApiResponse<SearchReindexResult>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(400)
+        .Produces<ApiResponse<string>>(500);
     }
 
-    private static async Task<DomainRun> RunDomainAsync(
-        string domain,
-        IServiceScopeFactory scopeFactory,
-        SearchProviderQuery query,
+    internal static IReadOnlyList<string> ValidatedTerms(string query)
+    {
+        if (query.Length > MaxQueryLength)
+            throw new DomainException(40001, $"q 最多允许 {MaxQueryLength} 个字符");
+        var terms = TermsPattern().Split(query)
+            .Where(term => term.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (terms.Length > MaxTerms)
+            throw new DomainException(40001, $"q 最多允许 {MaxTerms} 个关键词");
+        return terms;
+    }
+
+    internal static async Task<Guid[]> SelectAllNotesAsync(
+        string? rawQuery,
+        string? match,
+        string? noteFields,
+        SearchIndexCoordinator coordinator,
+        Guid ownerId,
+        string requestId,
         string correlationId,
-        ILogger logger,
         CancellationToken ct)
     {
-        try
-        {
-            // Each domain gets its own DbContext/current-user scope. A single request-scoped
-            // context must not be used by concurrent providers (EF Core rejects overlapping work).
-            await using var scope = scopeFactory.CreateAsyncScope();
-            var providers = scope.ServiceProvider.GetServices<ISearchProvider>()
-                .Where(provider => string.Equals(provider.Domain, domain,
-                    StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            if (providers.Length == 0)
-                return new DomainRun(domain,
-                    new SearchProviderResponse(domain, 0, Array.Empty<SearchResult>()), null);
+        var query = rawQuery?.Trim() ?? string.Empty;
+        if (ValidatedTerms(query).Count == 0)
+            throw new DomainException(40001, "请先输入搜索关键词");
 
-            var responses = new List<SearchProviderResponse>(providers.Length);
-            foreach (var provider in providers)
-                responses.Add(await provider.SearchAsync(query, ct));
-            var items = responses
-                .SelectMany(response => response.Items)
-                .Select(item => item with
-                {
-                    Domain = domain,
-                    SourceState = string.IsNullOrWhiteSpace(item.SourceState)
-                        ? "server"
-                        : item.SourceState
-                })
-                .ToArray();
-            return new DomainRun(domain,
-                new SearchProviderResponse(domain, responses.Sum(response => response.Total), items), null);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        var selectedFields = ParseNoteFields(noteFields);
+        var formattedFields = FormatNoteFields(selectedFields);
+        var first = await coordinator.SearchAsync(
+            ownerId,
+            new SearchExecutionRequest(
+                query, "note", ["note"], ParseMatch(match), SearchSort.Relevance,
+                1, MaxPageSize, formattedFields, selectedFields, null),
+            requestId, correlationId, ct);
+        var group = first.Groups.Single();
+        if (group.Failure is not null || first.ResultSetRevision is null)
+            throw new DomainException(50301, "未能取得完整搜索范围，请重试全选");
+
+        var ids = new List<Guid>(first.TotalCount);
+        AppendNoteIds(first.Items, ids);
+        for (var page = 2; page <= first.TotalPages; page++)
         {
-            throw;
+            var next = await coordinator.SearchAsync(
+                ownerId,
+                new SearchExecutionRequest(
+                    query, "note", ["note"], ParseMatch(match), SearchSort.Relevance,
+                    page, MaxPageSize, formattedFields, selectedFields, first.ResultSetRevision),
+                requestId, correlationId, ct);
+            if (next.Groups.Single().Failure is not null ||
+                !string.Equals(next.ResultSetRevision, first.ResultSetRevision, StringComparison.Ordinal))
+                throw new DomainException(50301, "搜索内容已变化，请重新执行全选");
+            AppendNoteIds(next.Items, ids);
         }
-        catch (DomainException error)
+
+        if (ids.Count != first.TotalCount)
+            throw new DomainException(50301, "未能取得完整搜索范围，请重试全选");
+        return ids.Distinct().ToArray();
+    }
+
+    private static void AppendNoteIds(IReadOnlyList<SearchResult> items, ICollection<Guid> ids)
+    {
+        foreach (var item in items)
         {
-            logger.LogWarning(error,
-                "Search domain {Domain} failed with domain error {ErrorCode}; correlation {CorrelationId}",
-                domain, error.ErrorCode, correlationId);
-            return new DomainRun(domain, null, new SearchGroupFailure(
-                error.ErrorCode.ToString(CultureInfo.InvariantCulture), error.Message, correlationId,
-                error.ErrorCode >= 50000));
-        }
-        catch (Exception error)
-        {
-            logger.LogError(error,
-                "Search domain {Domain} failed; correlation {CorrelationId}", domain, correlationId);
-            return new DomainRun(domain, null, new SearchGroupFailure(
-                "50001", "该领域搜索暂时不可用，请稍后重试", correlationId, true));
+            if (!Guid.TryParse(item.Id, out var id))
+                throw new DomainException(50002, "笔记搜索结果包含无效身份");
+            ids.Add(id);
         }
     }
 
-    private static List<SearchResult> SortItems(
-        IReadOnlyList<SearchResult> items, SearchSort sort)
-    {
-        IOrderedEnumerable<SearchResult> ordered = sort switch
-        {
-            SearchSort.RecentEdited => items
-                .OrderByDescending(item => item.UpdatedAt ?? item.CreatedAt ?? DateTimeOffset.MinValue)
-                .ThenByDescending(item => item.CreatedAt ?? DateTimeOffset.MinValue)
-                .ThenBy(item => item.Domain, StringComparer.Ordinal),
-            SearchSort.RecentCreated => items
-                .OrderByDescending(item => item.CreatedAt ?? DateTimeOffset.MinValue)
-                .ThenByDescending(item => item.UpdatedAt ?? DateTimeOffset.MinValue)
-                .ThenBy(item => item.Domain, StringComparer.Ordinal),
-            _ => items
-                .OrderByDescending(item => item.Score)
-                .ThenByDescending(item => item.UpdatedAt ?? item.CreatedAt ?? DateTimeOffset.MinValue)
-                .ThenByDescending(item => item.CreatedAt ?? DateTimeOffset.MinValue)
-                .ThenBy(item => item.Domain, StringComparer.Ordinal)
-        };
+    internal static string FormatMatch(SearchMatchMode value) =>
+        value == SearchMatchMode.Any ? "any" : "all";
 
-        return ordered
-            .ThenBy(item => item.Type, StringComparer.Ordinal)
-            .ThenBy(item => item.Id, StringComparer.Ordinal)
-            .ThenBy(item => item.EventOccurrence?.RecurrenceId ?? string.Empty, StringComparer.Ordinal)
-            .Select(item => item with { SortKey = BuildSortKey(item, sort) })
-            .ToList();
+    internal static string FormatSort(SearchSort value) => value switch
+    {
+        SearchSort.RecentEdited => "recent_edited",
+        SearchSort.RecentCreated => "recent_created",
+        _ => "relevance"
+    };
+
+    private static IReadOnlyList<string> ResolveDomains(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            string.Equals(value.Trim(), "all", StringComparison.OrdinalIgnoreCase))
+            return AllDomains;
+        var domain = value.Trim().ToLowerInvariant();
+        if (domain is "note" or "task" or "event") return [domain];
+        throw new DomainException(40001, "scope 只能是 all、note、task 或 event");
     }
 
-    private static string BuildSortKey(SearchResult item, SearchSort sort)
+    private static string FormatDomains(IReadOnlyList<string> domains) =>
+        domains.Count == AllDomains.Length ? "all" : string.Join(',', domains);
+
+    private static SearchMatchMode ParseMatch(string? value)
     {
-        // e139: an unknown edit time is written as a literal `none`, never as MinValue, so the
-        // key names the value that was actually compared and unknown never reads as a timestamp.
-        var primary = sort switch
-        {
-            SearchSort.RecentEdited => string.Join('|',
-                OptionTime(item.UpdatedAt ?? item.CreatedAt),
-                OptionTime(item.CreatedAt)),
-            SearchSort.RecentCreated => string.Join('|',
-                OptionTime(item.CreatedAt),
-                OptionTime(item.UpdatedAt)),
-            _ => string.Join('|',
-                item.Score.ToString("R", CultureInfo.InvariantCulture),
-                OptionTime(item.UpdatedAt ?? item.CreatedAt),
-                OptionTime(item.CreatedAt))
-        };
-        return string.Join('|', primary, item.Domain, item.Type, item.Id,
-            item.EventOccurrence?.RecurrenceId ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(value) ||
+            string.Equals(value.Trim(), "all", StringComparison.OrdinalIgnoreCase))
+            return SearchMatchMode.All;
+        if (string.Equals(value.Trim(), "any", StringComparison.OrdinalIgnoreCase))
+            return SearchMatchMode.Any;
+        throw new DomainException(40001, "match 只能是 all 或 any");
     }
 
-    private static string OptionTime(DateTimeOffset? value) =>
-        value is { } stamp ? stamp.ToString("O", CultureInfo.InvariantCulture) : "none";
-
-    private static string BuildCrossDomainRevision(
-        Guid? userId,
-        IReadOnlyList<string> domains,
-        string query,
-        IReadOnlyList<string> terms,
-        SearchMatchMode match,
-        string noteFields,
-        SearchSort sort,
-        int pageSize,
-        int totalCount,
-        IReadOnlyList<SearchResult> ordered,
-        IReadOnlyList<DomainRun> runs)
+    private static SearchSort ParseSort(string? value)
     {
-        var serialized = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            UserId = userId,
-            Domains = domains,
-            Scope = FormatDomains(domains),
-            Query = query,
-            Terms = terms,
-            Match = FormatMatch(match),
-            NoteFields = noteFields,
-            Sort = FormatSort(sort),
-            PageSize = pageSize,
-            TotalCount = totalCount,
-            GroupTotals = runs.Select(run => new
-            {
-                run.Domain,
-                Total = run.Response?.Total ?? 0
-            }).ToArray(),
-            Items = ordered,
-        });
-        return Convert.ToHexString(SHA256.HashData(serialized)).ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(value) ||
+            string.Equals(value.Trim(), "relevance", StringComparison.OrdinalIgnoreCase))
+            return SearchSort.Relevance;
+        if (string.Equals(value.Trim(), "recent_edited", StringComparison.OrdinalIgnoreCase))
+            return SearchSort.RecentEdited;
+        if (string.Equals(value.Trim(), "recent_created", StringComparison.OrdinalIgnoreCase))
+            return SearchSort.RecentCreated;
+        throw new DomainException(40001, "sort 只能是 relevance、recent_edited 或 recent_created");
+    }
+
+    private static int ParsePage(int? value)
+    {
+        if (value is null) return 1;
+        if (value < 1) throw new DomainException(40001, "page 必须大于等于 1");
+        return value.Value;
+    }
+
+    private static int ParsePageSize(int? value)
+    {
+        if (value is null) return 20;
+        if (value is < 1 or > MaxPageSize)
+            throw new DomainException(40001, $"pageSize 必须在 1 到 {MaxPageSize} 之间");
+        return value.Value;
+    }
+
+    private static bool ParseRefreshIndexes(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            string.Equals(value.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (string.Equals(value.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+            return false;
+        throw new DomainException(40001, "refresh 只能是 auto 或 none");
+    }
+
+    private static IReadOnlySet<string>? ParseNoteFields(string? value)
+    {
+        if (value is null) return null;
+        var fields = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (fields.Any(field => !AllowedNoteFields.Contains(field)))
+            throw new DomainException(40001, "noteFields 包含不支持的笔记字段");
+        return fields.Select(field => field.ToLowerInvariant())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static string FormatNoteFields(IReadOnlySet<string>? fields)
+    {
+        if (fields is null || NoteFieldOrder.All(fields.Contains)) return "all";
+        return string.Join(',', NoteFieldOrder.Where(fields.Contains));
     }
 
     private static OpenApiOperation CreateSearchOperationMetadata() => new()
@@ -337,36 +313,24 @@ public static class SearchEndpoints
         Tags = [new OpenApiTag { Name = "Pim.Api" }],
         Parameters =
         [
-            QueryParameter("q", "搜索词，最多 200 个字符；按空白拆分为最多 10 个词。"),
-            QueryParameter("type", "旧客户端领域参数；保留 task、event、calendar 和 file 的既有兼容行为。"),
-            QueryParameter("limit", "旧客户端每页数量；1 到 100，超过 100 按 100 处理。"),
-            QueryParameter("scope", "领域范围 all、note、task、event 或 calendar；省略时等同 all。"),
-            QueryParameter("match", "匹配方式 all 或 any；省略或空值等同 all。"),
-            QueryParameter("sort", "排序 relevance、recent_edited 或 recent_created。"),
-            QueryParameter("page", "页码，从 1 开始。"),
-            QueryParameter("pageSize", "每页数量 1 到 100，默认 20。"),
-            QueryParameter("noteFields",
-                "笔记字段范围 title、body、transcript、summary、overview、tags 的逗号列表；省略表示全部。"),
-            QueryParameter("resultSetRevision",
-                "仅 page 大于 1 时可传的结果集版本，必须为 64 位十六进制。"
-                + "跨任务、日程、笔记且所有选中领域成功时，同版本续页取得同一稳定结果集；"
-                + "查询条件或可见内容变化时返回 HTTP 409 / 业务码 4001。"
-                + "scope=notes 的续页继续使用 HTTP 409 / 业务码 40901；page=1 不接受该参数。")
+            QueryParameter("q", "Search text, up to 200 characters and 10 whitespace-separated terms."),
+            QueryParameter("scope", "Search scope all, note, task, or event. Files remain on the independent file search endpoint."),
+            QueryParameter("match", "Match mode all or any. Defaults to all."),
+            QueryParameter("sort", "Unified ordering relevance, recent_edited, or recent_created."),
+            QueryParameter("page", "One-based page number. Page continuations require resultSetRevision."),
+            QueryParameter("pageSize", "Unified page size from 1 to 100, default 20."),
+            QueryParameter("noteFields", "Comma-separated note fields title, body, transcript, summary, overview, and tags."),
+            QueryParameter("resultSetRevision", "Opaque 64-digit snapshot revision returned by page 1. The snapshot expires after 30 minutes."),
+            QueryParameter("previousResultSetRevision", "Previous first-page revision used to preserve the loaded result window after content refresh."),
+            QueryParameter("previousLoadedCount", "Number of results loaded from the previous revision before refresh."),
+            QueryParameter("refresh", "First-page index refresh mode auto or none. Defaults to auto; none reads current indexes. Continuation pages always read the first-page content snapshot.")
         ],
         Responses = new OpenApiResponses
         {
-            ["200"] = JsonResponse(
-                "搜索成功。跨任务、日程、笔记且所有选中领域成功时，resultSetRevision 绑定用户、"
-                + "范围、查询、匹配、笔记字段、排序、页大小、总数和完整有序结果；同版本续页稳定且不重复。"
-                + "选中领域失败时仍返回 HTTP 200 部分结果，但不返回该版本。scope=notes 的版本语义保持原行为。"),
-            ["400"] = JsonResponse(
-                "参数校验失败，业务码 40001；包括非法分页、排序、匹配、noteFields、scope，"
-                + "以及不是 64 位十六进制的 resultSetRevision。"),
+            ["200"] = JsonResponse("Unified search results from one persisted content snapshot. A failed domain keeps its independent failure state."),
+            ["400"] = JsonResponse("Invalid query, scope, match, sort, pagination, note field selection, or legacy type/limit parameter."),
             ["401"] = new OpenApiResponse { Description = "Unauthorized" },
-            ["409"] = JsonResponse(
-                "续页结果集已过期：非笔记范围返回业务码 4001；scope=notes 保留业务码 40901。"
-                + "两者的 HTTP 状态均为 409，客户端应清理旧窗口并从第一页重取。"),
-            ["500"] = JsonResponse("Internal Server Error")
+            ["409"] = JsonResponse("Search result snapshot expired. Restart from page 1.")
         }
     };
 
@@ -387,179 +351,6 @@ public static class SearchEndpoints
         }
     };
 
-    private static int ParsePage(int? page)
-    {
-        var value = page ?? 1;
-        if (value < 1) throw new DomainException(40001, "page 必须大于等于 1");
-        return value;
-    }
-
-    private static int ParsePageSize(int? pageSize, int? legacyLimit)
-    {
-        if (pageSize is { } requested)
-        {
-            if (requested is < 1 or > MaxPageSize)
-                throw new DomainException(40001, $"pageSize/limit 必须在 1 到 {MaxPageSize} 之间");
-            return requested;
-        }
-        if (legacyLimit is { } legacy)
-        {
-            if (legacy < 1)
-                throw new DomainException(40001, $"pageSize/limit 必须在 1 到 {MaxPageSize} 之间");
-            // The legacy endpoint capped `limit` at 100 instead of rejecting it.
-            return Math.Min(legacy, MaxPageSize);
-        }
-        return 20;
-    }
-
-    private static SearchMatchMode ParseMatch(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value) ||
-            string.Equals(value.Trim(), "all", StringComparison.OrdinalIgnoreCase))
-            return SearchMatchMode.All;
-        if (string.Equals(value.Trim(), "any", StringComparison.OrdinalIgnoreCase))
-            return SearchMatchMode.Any;
-        throw new DomainException(40001, "match 只能是 all 或 any");
-    }
-
-    private static SearchSort ParseSort(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value) ||
-            string.Equals(value.Trim(), "relevance", StringComparison.OrdinalIgnoreCase))
-            return SearchSort.Relevance;
-        if (string.Equals(value.Trim(), "recent_edited", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(value.Trim(), "recent", StringComparison.OrdinalIgnoreCase))
-            return SearchSort.RecentEdited;
-        if (string.Equals(value.Trim(), "recent_created", StringComparison.OrdinalIgnoreCase))
-            return SearchSort.RecentCreated;
-        throw new DomainException(40001, "sort 只能是 relevance、recent_edited 或 recent_created");
-    }
-
-    private static IReadOnlySet<string>? ParseNoteFields(string? value)
-    {
-        // Omitted means the confirmed six classes plus the two legacy derived sources.
-        // An explicit empty value is a real empty scope: it must not fall back to all.
-        if (value is null) return null;
-        var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var token in value.Split(',',
-                     StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            if (!AllowedNoteFields.Contains(token))
-                throw new DomainException(40001,
-                    "noteFields 只能是 title、body、transcript、summary、overview、tags 的逗号列表");
-            selected.Add(token.ToLowerInvariant());
-        }
-        return selected;
-    }
-
-    private static IReadOnlyList<string> ResolveDomains(string? scope, string? legacyType,
-        bool allowLegacyFile)
-    {
-        var raw = string.IsNullOrWhiteSpace(scope) ? legacyType : scope;
-        if (string.IsNullOrWhiteSpace(raw)) return AllDomains;
-
-        var selected = new HashSet<string>(StringComparer.Ordinal);
-        var ignoredLegacyFile = false;
-        var selectAll = false;
-        foreach (var token in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            switch (token.ToLowerInvariant())
-            {
-                case "all":
-                    selectAll = true;
-                    break;
-                case "note":
-                case "notes":
-                    selected.Add("note");
-                    break;
-                case "task":
-                case "tasks":
-                    selected.Add("task");
-                    break;
-                case "event":
-                case "events":
-                    selected.Add("event");
-                    break;
-                case "calendar":
-                    selected.Add("task");
-                    selected.Add("event");
-                    break;
-                case "file":
-                case "files":
-                    if (!allowLegacyFile)
-                    {
-                        throw new DomainException(40001,
-                            "scope/type 只能是 all、note、task、event 或 calendar");
-                    }
-                    // Files keep their independent /api/v1/files/search endpoint. The former
-                    // global endpoint accepted `type=file` but had no provider for it; keep that
-                    // legacy call successful (and empty) instead of turning it into a 400.
-                    ignoredLegacyFile = true;
-                    break;
-                default:
-                    throw new DomainException(40001,
-                        "scope/type 只能是 all、note、task、event 或 calendar");
-            }
-        }
-
-        if (selectAll) return AllDomains;
-        if (selected.Count == 0 && !ignoredLegacyFile)
-            throw new DomainException(40001,
-                "scope/type 只能是 all、note、task、event 或 calendar");
-        return AllDomains.Where(selected.Contains).ToArray();
-    }
-
-    private static IReadOnlyList<string> ValidatedTerms(string query)
-    {
-        if (query.Length > MaxQueryLength)
-            throw new DomainException(40001, $"搜索关键词最多 {MaxQueryLength} 个字符");
-        var terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
-            .Select(term => term.Trim())
-            .Where(term => term.Length > 0)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        if (terms.Length > MaxTerms)
-            throw new DomainException(40001, $"搜索关键词最多 {MaxTerms} 个词");
-        return terms;
-    }
-
-    internal static async Task<Guid[]> SelectAllNotesAsync(string? q, string? match, string? noteFields,
-        IServiceScopeFactory scopeFactory, HttpContext http, ILoggerFactory loggerFactory, CancellationToken ct)
-    {
-        var trimmed = q?.Trim() ?? string.Empty;
-        var terms = ValidatedTerms(trimmed);
-        if (terms.Count == 0) throw new DomainException(40001, "请先输入搜索关键词");
-        var query = new SearchProviderQuery(trimmed, terms, ParseMatch(match), ParseNoteFields(noteFields));
-        var correlation = http.Items[CorrelationIdMiddleware.HeaderName]?.ToString() ?? http.TraceIdentifier;
-        var run = await RunDomainAsync("note", scopeFactory, query, correlation,
-            loggerFactory.CreateLogger("Pim.Api.Search"), ct);
-        if (run.Response is null || run.Response.Items.Count != run.Response.Total)
-            throw new DomainException(50301, "未能取得完整搜索范围，请重试全选");
-        return run.Response.Items.Select(item => Guid.Parse(item.Id)).Distinct().ToArray();
-    }
-
-    private static string FormatDomains(IReadOnlyList<string> domains)
-        => domains.Count == AllDomains.Length ? "all" : string.Join(',', domains);
-
-    private static string FormatMatch(SearchMatchMode match)
-        => match == SearchMatchMode.Any ? "any" : "all";
-
-    private static string FormatSort(SearchSort sort) => sort switch
-    {
-        SearchSort.RecentEdited => "recent_edited",
-        SearchSort.RecentCreated => "recent_created",
-        _ => "relevance"
-    };
-
-    private static string FormatNoteFields(IReadOnlySet<string>? fields)
-    {
-        if (fields is null) return "all";
-        if (fields.Count == 0) return string.Empty;
-        return string.Join(',', NoteFieldOrder.Where(fields.Contains));
-    }
-
-    private sealed record DomainRun(
-        string Domain,
-        SearchProviderResponse? Response,
-        SearchGroupFailure? Failure);
+    [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
+    private static partial Regex TermsPattern();
 }

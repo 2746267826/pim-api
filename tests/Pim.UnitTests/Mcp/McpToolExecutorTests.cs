@@ -407,11 +407,15 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
-    public async Task Limit_OutOfRange_Returns400()
+    public async Task SearchPim_PageSizeAbove100_Returns400()
     {
         CreateExecutor();
-        var result = await CallTool("search_pim", new Dictionary<string, JsonElement> { ["q"] = Json("\"x\""), ["limit"] = Json("0") });
-        Assert.Equal("limit must be 1..100", result!["error"]!.GetValue<string>());
+        var result = await CallTool("search_pim", new Dictionary<string, JsonElement>
+        {
+            ["q"] = Json("\"x\""),
+            ["pageSize"] = Json("101"),
+        });
+        Assert.Equal("pageSize must be between 1 and 100", result!["error"]!.GetValue<string>());
     }
 
     [Fact]

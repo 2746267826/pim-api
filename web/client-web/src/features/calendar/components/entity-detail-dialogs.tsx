@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 import { CalendarClock, Pause, Pencil, Play, Square, Timer } from 'lucide-react'
 import {
   Button,
@@ -14,6 +14,7 @@ import { htmlToPlainText } from '@/lib/text'
 import { cn } from '@/lib/utils'
 import { TASK_STATUS, TASK_STATUS_LABEL } from '../types'
 import {
+  useTaskChecklist,
   useTaskSegments,
   useTaskTimer,
   useTaskTimerActions,
@@ -32,14 +33,97 @@ import { CALENDAR_DISPLAY_TIME_ZONE } from '../event-timezone'
 
 /* ── 通用行 ─────────────────────────────────────────────────── */
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+function Row({
+  label,
+  children,
+  searchField,
+  searchIndex,
+  searchSourceId,
+  searchTarget = false,
+}: {
+  label: string
+  children: ReactNode
+  searchField?: string
+  searchIndex?: number | null
+  searchSourceId?: string | null
+  searchTarget?: boolean
+}) {
   if (children == null || children === '' || children === false) return null
   return (
-    <div className="flex gap-3 border-b border-divider py-2 last:border-b-0">
+    <div
+      data-search-field={searchField}
+      data-search-index={searchIndex ?? undefined}
+      data-search-source-id={searchSourceId ?? undefined}
+      tabIndex={searchTarget ? -1 : undefined}
+      className={cn(
+        'flex gap-3 border-b border-divider py-2 last:border-b-0',
+        searchTarget && 'rounded-sm bg-primary/10 ring-1 ring-primary/40',
+      )}
+    >
       <span className="w-20 shrink-0 pt-0.5 text-xs text-text-3">{label}</span>
       <span className="min-w-0 flex-1 text-[13px] break-words text-text-1">{children}</span>
     </div>
   )
+}
+
+function useSearchFieldFocus(
+  domain: 'event' | 'task',
+  entityId: string | null,
+  field: string | null | undefined,
+  index: number | null | undefined,
+  focusRevision?: number,
+  sourceId?: string | null,
+) {
+  const targetField = domain === 'event' && field === 'recurrence' ? 'occurrence' : field
+
+  useEffect(() => {
+    if (!entityId || !targetField) return
+    const detail = [...document.querySelectorAll<HTMLElement>('[data-search-detail]')]
+      .find((element) => element.dataset.searchDetail === domain)
+    if (!detail) return
+    const candidates = [...detail.querySelectorAll<HTMLElement>('[data-search-field]')]
+      .filter((element) => element.dataset.searchField === targetField)
+    const target = sourceId
+      ? candidates.find((element) => element.dataset.searchSourceId === sourceId)
+        ?? candidates.find((element) => element.dataset.searchIndex == null &&
+          element.dataset.searchSourceId == null)
+      : index == null
+        ? candidates.find((element) => element.dataset.searchIndex == null) ?? candidates[0]
+        : candidates.find((element) => element.dataset.searchIndex === String(index)) ?? candidates[0]
+    if (!target) return
+    target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    target.focus({ preventScroll: true })
+  }, [domain, entityId, focusRevision, index, sourceId, targetField])
+
+  return (searchField: string, searchIndex?: number | null, searchSourceId?: string | null) =>
+    targetField === searchField
+    && (sourceId
+      ? searchSourceId === sourceId
+      : index == null ? searchIndex == null : searchIndex === index)
+}
+
+function compareChecklistIds(left: string, right: string): number {
+  // Match the provider's .NET Guid.CompareTo ordering after SortOrder.
+  const leftFirst = Number.parseInt(left.slice(0, 8), 16) | 0
+  const rightFirst = Number.parseInt(right.slice(0, 8), 16) | 0
+  if (leftFirst !== rightFirst) return leftFirst - rightFirst
+
+  const leftSecond = Number.parseInt(left.slice(9, 13), 16) << 16 >> 16
+  const rightSecond = Number.parseInt(right.slice(9, 13), 16) << 16 >> 16
+  if (leftSecond !== rightSecond) return leftSecond - rightSecond
+
+  const leftThird = Number.parseInt(left.slice(14, 18), 16) << 16 >> 16
+  const rightThird = Number.parseInt(right.slice(14, 18), 16) << 16 >> 16
+  if (leftThird !== rightThird) return leftThird - rightThird
+
+  const leftTail = left.slice(19).replaceAll('-', '')
+  const rightTail = right.slice(19).replaceAll('-', '')
+  for (let offset = 0; offset < leftTail.length; offset += 2) {
+    const difference = Number.parseInt(leftTail.slice(offset, offset + 2), 16)
+      - Number.parseInt(rightTail.slice(offset, offset + 2), 16)
+    if (difference !== 0) return difference
+  }
+  return 0
 }
 
 /** 空值占位（用于「必须可见但可能为空」的字段） */
@@ -117,14 +201,23 @@ export function formatRrule(rrule: string | null | undefined): string | null {
 export function EventDetailDialog({
   event,
   calendarName,
+  searchField,
+  searchIndex,
+  searchSourceId,
   onClose,
   onEdit,
 }: {
   event: EventResponse | null
   calendarName?: string
+  searchField?: string | null
+  searchIndex?: number | null
+  searchSourceId?: string | null
   onClose: () => void
   onEdit: (event: EventResponse) => void
 }) {
+  const isSearchTarget = useSearchFieldFocus(
+    'event', event?.id ?? null, searchField, searchIndex, undefined, searchSourceId,
+  )
   if (!event) return null
   const durationMin =
     event.dtStart && event.dtEnd
@@ -136,10 +229,18 @@ export function EventDetailDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-[600px]">
         <DialogHeader title="日程详情" description={calendarName} />
-        <DialogBody className="max-h-[62dvh] overflow-y-auto">
+        <DialogBody data-search-detail="event" className="max-h-[62dvh] overflow-y-auto">
           {/* 标题与状态 */}
           <div className="mb-1 flex flex-wrap items-center gap-2">
-            <h3 className={cn('text-[15px] font-semibold', event.isCancelled ? 'text-text-4 line-through' : 'text-text-1')}>
+            <h3
+              data-search-field="title"
+              tabIndex={isSearchTarget('title') ? -1 : undefined}
+              className={cn(
+                'text-[15px] font-semibold',
+                event.isCancelled ? 'text-text-4 line-through' : 'text-text-1',
+                isSearchTarget('title') && 'rounded-sm bg-primary/10 ring-1 ring-primary/40',
+              )}
+            >
               {event.title}
             </h3>
             <StatusBadge tone={event.isCancelled ? 'neutral' : event.status === 'CONFIRMED' ? 'ok' : 'warn'} dot={false}>
@@ -152,14 +253,14 @@ export function EventDetailDialog({
 
           <div className="mt-2">
             {event.isAllDay ? (
-              <Row label="事件当地日期">
+              <Row label="事件当地日期" searchField="occurrence" searchTarget={isSearchTarget('occurrence')}>
                 {event.allDayStartDate && event.allDayEndDateExclusive
                   ? `${event.allDayStartDate} 至 ${event.allDayEndDateExclusive}（结束日期不含）· 全天`
                   : '全天日期未知；未从绝对时刻推断'}
               </Row>
             ) : (
               <>
-                <Row label="事件当地时间">
+                <Row label="事件当地时间" searchField="occurrence" searchTarget={isSearchTarget('occurrence')}>
                   {event.timeZoneResolution === 'resolved' && event.timeZoneId && event.localStart && event.localEnd
                     ? `${event.timeZoneId} · ${event.localStart.replace('T', ' ')}–${event.localEnd.replace('T', ' ')}`
                     : `时区未知；按 ${event.displayTimeZoneId ?? CALENDAR_DISPLAY_TIME_ZONE} 显示 ${event.displayLocalStart?.replace('T', ' ') ?? '—'}–${event.displayLocalEnd?.replace('T', ' ') ?? '—'}`}
@@ -171,7 +272,9 @@ export function EventDetailDialog({
                 </Row>
               </>
             )}
-            <Row label="绝对时刻">{event.dtStart} – {event.dtEnd}</Row>
+            <Row label="绝对时刻" searchField="occurrence" searchTarget={isSearchTarget('occurrence')}>
+              {event.dtStart} – {event.dtEnd}
+            </Row>
             <Row label="时区判定">
               {event.timeZoneResolution === 'resolved'
                 ? '已解析'
@@ -189,11 +292,15 @@ export function EventDetailDialog({
             <Row label="日历本">
               {calendarName ?? <Empty />}
             </Row>
-            <Row label="地点">{event.location || <Empty />}</Row>
+            <Row label="地点" searchField="location" searchTarget={isSearchTarget('location')}>
+              {event.location || <Empty />}
+            </Row>
             <Row label="闲忙">{SHOW_AS_LABEL[event.showAs ?? ''] ?? event.showAs ?? <Empty />}</Row>
             <Row label="重要度">{IMPORTANCE_LABEL[event.importance ?? ''] ?? event.importance ?? <Empty />}</Row>
             <Row label="敏感度">{SENSITIVITY_LABEL[event.sensitivity ?? ''] ?? event.sensitivity ?? <Empty />}</Row>
-            <Row label="重复">{formatRrule(readEventRrule(event)) ?? <Empty />}</Row>
+            <Row label="重复" searchField="recurrence">
+              {formatRrule(readEventRrule(event)) ?? <Empty />}
+            </Row>
             <Row label="提醒">
               {event.isReminderOn ? (
                 <span className="flex items-center gap-1.5">
@@ -218,7 +325,7 @@ export function EventDetailDialog({
             <Row label="组织者">
               {event.organizer ? [event.organizer.name, event.organizer.email].filter(Boolean).join(' · ') : <Empty />}
             </Row>
-            <Row label="参会人">
+            <Row label="参会人" searchField="participants" searchTarget={isSearchTarget('participants')}>
               {attendees.length > 0 ? (
                 <ul className="space-y-0.5">
                   {attendees.map((a, i) => (
@@ -232,7 +339,7 @@ export function EventDetailDialog({
                 <Empty />
               )}
             </Row>
-            <Row label="在线会议">
+            <Row label="在线会议" searchField="meetingLink" searchTarget={isSearchTarget('meetingLink')}>
               {event.isOnlineMeeting ? (
                 event.onlineMeetingUrl ? (
                   <a href={event.onlineMeetingUrl} target="_blank" rel="noreferrer" className="text-primary hover:underline">
@@ -254,7 +361,7 @@ export function EventDetailDialog({
                 <Empty />
               )}
             </Row>
-            <Row label="描述">
+            <Row label="描述" searchField="description" searchTarget={isSearchTarget('description')}>
               {event.description ? (
                 <span className="whitespace-pre-wrap">{htmlToPlainText(event.description)}</span>
               ) : (
@@ -383,26 +490,52 @@ function TaskTimerSection({ taskId, readOnly = false }: { taskId: string; readOn
 export function TaskDetailDialog({
   task,
   taskBookName,
+  searchField,
+  searchIndex,
+  searchSourceId,
   onClose,
   onEdit,
 }: {
   task: TaskResponse | null
   taskBookName?: string
+  searchField?: string | null
+  searchIndex?: number | null
+  searchSourceId?: string | null
   onClose: () => void
   onEdit: (task: TaskResponse) => void
 }) {
+  const checklistQuery = useTaskChecklist(task?.id ?? null, searchField === 'checklist')
+  const checklist = [...(checklistQuery.data ?? task?.checklistItems ?? [])]
+    .sort((left, right) =>
+      left.sortOrder - right.sortOrder || compareChecklistIds(left.id, right.id),
+    )
+  const checklistTargetMissing = searchField === 'checklist'
+    && (searchSourceId
+      ? !checklist.some((item) => item.id === searchSourceId)
+      : searchIndex != null && !checklist.some((_, index) => index + 1 === searchIndex))
+  const isSearchTarget = useSearchFieldFocus(
+    'task', task?.id ?? null, searchField, searchIndex, checklistQuery.dataUpdatedAt,
+    searchSourceId,
+  )
   if (!task) return null
   const done = task.status === TASK_STATUS.completed || task.status === TASK_STATUS.cancelled
-  const checklist = task.checklistItems ?? []
   const doneCount = checklist.filter((c) => c.isDone).length
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-[600px]">
         <DialogHeader title="任务详情" description={taskBookName} />
-        <DialogBody className="max-h-[62dvh] overflow-y-auto">
+        <DialogBody data-search-detail="task" className="max-h-[62dvh] overflow-y-auto">
           <div className="mb-1 flex flex-wrap items-center gap-2">
-            <h3 className={cn('text-[15px] font-semibold', task.status === TASK_STATUS.completed ? 'text-text-4 line-through' : 'text-text-1')}>
+            <h3
+              data-search-field="title"
+              tabIndex={isSearchTarget('title') ? -1 : undefined}
+              className={cn(
+                'text-[15px] font-semibold',
+                task.status === TASK_STATUS.completed ? 'text-text-4 line-through' : 'text-text-1',
+                isSearchTarget('title') && 'rounded-sm bg-primary/10 ring-1 ring-primary/40',
+              )}
+            >
               {task.title}
             </h3>
             <StatusBadge
@@ -427,23 +560,44 @@ export function TaskDetailDialog({
             <Row label="状态">{TASK_STATUS_LABEL[task.status] ?? task.status}</Row>
             <Row label="优先级">{PRIORITY_LABEL[task.priority] ?? String(task.priority)}</Row>
             <Row label="完成度">{task.percentComplete}%</Row>
-            <Row label="任务本">{taskBookName ?? <Empty />}</Row>
-            <Row label="截止">
+            <Row label="任务本" searchField="taskBook" searchTarget={isSearchTarget('taskBook')}>
+              {taskBookName ?? <Empty />}
+            </Row>
+            <Row label="截止" searchField="due" searchTarget={isSearchTarget('due')}>
               {task.due ? <DueText due={task.due} inactive={done} /> : <Empty />}
             </Row>
-            <Row label="计划开始">{task.dtStart ? formatTime(task.dtStart) : <Empty />}</Row>
-            <Row label="计划结束">{task.plannedEnd ? formatTime(task.plannedEnd) : <Empty />}</Row>
+            <Row label="计划开始" searchField="schedule" searchTarget={isSearchTarget('schedule')}>
+              {task.dtStart ? formatTime(task.dtStart) : <Empty />}
+            </Row>
+            <Row label="计划结束" searchField="schedule" searchTarget={isSearchTarget('schedule')}>
+              {task.plannedEnd ? formatTime(task.plannedEnd) : <Empty />}
+            </Row>
             <Row label="预计时长">
               {task.estimatedDuration ? formatDuration((durationToMinutes(task.estimatedDuration) ?? 0) * 60) : <Empty />}
             </Row>
             <Row label="最小时段">
               {task.minimumSegment ? formatDuration((durationToMinutes(task.minimumSegment) ?? 0) * 60) : <Empty />}
             </Row>
-            <Row label="清单">
+            <Row
+              label="清单"
+              searchField="checklist"
+              searchTarget={isSearchTarget('checklist') || checklistTargetMissing}
+            >
               {checklist.length > 0 ? (
                 <ul className="space-y-0.5">
-                  {checklist.map((c) => (
-                    <li key={c.id} className={cn('flex items-start gap-1.5', c.isDone && 'text-text-4 line-through')}>
+                  {checklist.map((c, index) => (
+                    <li
+                      key={c.id}
+                      data-search-field="checklist"
+                      data-search-index={index + 1}
+                      data-search-source-id={c.id}
+                      tabIndex={isSearchTarget('checklist', index + 1, c.id) ? -1 : undefined}
+                      className={cn(
+                        'flex items-start gap-1.5',
+                        c.isDone && 'text-text-4 line-through',
+                        isSearchTarget('checklist', index + 1, c.id) && 'rounded-sm bg-primary/10 ring-1 ring-primary/40',
+                      )}
+                    >
                       <span aria-hidden>{c.isDone ? '✓' : '○'}</span>
                       <span className="min-w-0 flex-1">{c.title}</span>
                     </li>
@@ -454,7 +608,7 @@ export function TaskDetailDialog({
                 <Empty />
               )}
             </Row>
-            <Row label="描述">
+            <Row label="描述" searchField="description" searchTarget={isSearchTarget('description')}>
               {task.description ? (
                 <span className="whitespace-pre-wrap">{htmlToPlainText(task.description)}</span>
               ) : (

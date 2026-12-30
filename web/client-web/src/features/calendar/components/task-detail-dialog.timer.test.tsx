@@ -13,7 +13,7 @@
  * task-timer.test.ts 覆盖；本文件断言详情弹窗对这些数据的呈现与操作。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 
 import type { TaskExecutionSegment, TaskResponse, TaskTimerState } from '../types'
 import { TaskDetailDialog } from './entity-detail-dialogs'
@@ -30,6 +30,7 @@ let segmentsError: Error | null = null
 let timerError: Error | null = null
 
 vi.mock('../queries', () => ({
+  useTaskChecklist: () => ({ data: [] }),
   useTaskSegments: () => ({ data: segmentsFixture, isPending: segmentsFixture == null && segmentsError == null, isError: segmentsError != null, error: segmentsError }),
   useTaskTimer: () => ({ data: timerFixture, isPending: timerFixture == null && timerError == null, isError: timerError != null, error: timerError }),
   useTaskTimerActions: () => ({
@@ -115,6 +116,48 @@ async function userEventClick(button: HTMLElement) {
 }
 
 describe('任务详情计时区（pim-web#29）', () => {
+  it.each([
+    ['taskBook', '任务本'],
+    ['due', '截止'],
+    ['schedule', '计划开始'],
+  ])('搜索命中 %s 后聚焦到对应任务字段', async (field, label) => {
+    const current = task({
+      due: '2026-12-10T10:00:00Z',
+      dtStart: '2026-12-02T10:00:00Z',
+      plannedEnd: '2026-12-02T11:00:00Z',
+      taskBookId: 'book-1',
+    })
+    render(
+      <TaskDetailDialog
+        task={current}
+        taskBookName="发布计划"
+        searchField={field}
+        onClose={() => {}}
+        onEdit={() => {}}
+      />,
+    )
+
+    const target = screen.getByText(label).closest(`[data-search-field="${field}"]`)
+    await waitFor(() => expect(target).toBe(document.activeElement))
+    expect(target?.className).toContain('ring-primary/40')
+  })
+
+  it('清单搜索序号在当前数据中不存在时聚焦清单区域', async () => {
+    render(
+      <TaskDetailDialog
+        task={task()}
+        searchField="checklist"
+        searchIndex={4}
+        onClose={() => {}}
+        onEdit={() => {}}
+      />,
+    )
+
+    const target = screen.getByText('清单').closest('[data-search-field="checklist"]')
+    await waitFor(() => expect(target).toBe(document.activeElement))
+    expect(target?.className).toContain('ring-primary/40')
+  })
+
   it('正在计时时显示累计与本轮时长，暂停/结束可用，开始禁用', async () => {
     segmentsFixture = [segment()]
     timerFixture = timerState({ accumulatedSeconds: 120, runningSegmentId: 'seg-1' })

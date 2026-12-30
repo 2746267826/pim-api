@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { getString, remove, setString, STORAGE_KEYS } from '@/lib/storage'
-import { calendarsApi, segmentsApi, taskBooksApi, tasksApi, taskTimerApi } from '../api'
+import { calendarsApi, checklistApi, segmentsApi, taskBooksApi, tasksApi, taskTimerApi } from '../api'
 import { useTasksInfinite } from '../queries'
 import { TASK_STATUS, type PagedResult, type TaskResponse, type TasksPagedParams } from '../types'
 import { TasksPage } from './tasks-page'
@@ -195,6 +195,24 @@ describe('L04 任务列表', () => {
     renderPage()
     await screen.findByText('报告 2')
     expect(requests.at(-1)).toMatchObject({ page: 1, sortBy: 'priority' })
+  })
+
+  it('从搜索清单命中进入任务详情并聚焦服务端返回的清单序号', async () => {
+    const detailTask = task(9)
+    vi.spyOn(tasksApi, 'get').mockResolvedValue(detailTask)
+    vi.spyOn(checklistApi, 'list').mockResolvedValue([
+      { id: '00000000-0000-4000-8000-000000000001', taskId: detailTask.id, title: '整理资料', isDone: false, sortOrder: 1 },
+      { id: '00000000-0000-4000-8000-000000000002', taskId: detailTask.id, title: '核对发布清单', isDone: false, sortOrder: 2 },
+    ])
+
+    renderPage(`/tasks?task=${detailTask.id}&field=checklist&index=2`)
+
+    const dialog = await screen.findByRole('dialog', { name: '任务详情' })
+    const matchedItem = await within(dialog).findByText('核对发布清单')
+    const target = matchedItem.closest('[data-search-field="checklist"][data-search-index="2"]')
+    await waitFor(() => expect(target).toBe(document.activeElement))
+    expect(target?.className).toContain('ring-primary/40')
+    expect(checklistApi.list).toHaveBeenCalledWith(detailTask.id, expect.anything())
   })
 
   it('追加失败保留已有任务，重试同一批并按稳定 ID 去重，切回之前条件只显示首批', async () => {

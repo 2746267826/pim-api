@@ -4,6 +4,7 @@ import {
   noteSearchExcerpt,
   noteSearchTextMatches,
   noteSearchHref,
+  parseSearchFieldTarget,
   parseNoteSearchTarget,
   preferredNoteLocation,
   returnToSearchHref,
@@ -69,6 +70,52 @@ describe('note search result target', () => {
     expect(url.searchParams.get('field')).toBe('body')
     expect(url.searchParams.get('index')).toBe('3')
     expect(url.searchParams.get('page')).toBe('2')
+  })
+
+  it('carries task field identity and checklist index into the task detail route', () => {
+    const href = noteSearchHref({
+      ...noteResult([{ field: 'checklist', label: '清单', index: 2 }]),
+      moduleName: 'calendar',
+      type: 'task',
+      domain: 'task',
+      id: 'task-1',
+      title: '准备发布',
+      url: '/tasks?task=task-1',
+    }, { query: '发布', scope: 'task', match: 'all', sort: 'relevance', lastLoadedPage: 1 })
+    const url = new URL(href, 'http://pim.local')
+    expect(url.pathname).toBe('/tasks')
+    expect(url.searchParams.get('task')).toBe('task-1')
+    expect(url.searchParams.get('field')).toBe('checklist')
+    expect(url.searchParams.get('index')).toBe('2')
+    expect(url.searchParams.get('q')).toBe('发布')
+    expect(parseSearchFieldTarget(url.searchParams)).toEqual({ field: 'checklist', index: 2 })
+  })
+
+  it('carries the exact event occurrence and matched event field into the calendar route', () => {
+    const recurrenceId = '2026-12-02T10:00:00.0000000+00:00'
+    const href = noteSearchHref({
+      ...noteResult([{ field: 'participants', label: '参与人' }]),
+      moduleName: 'calendar',
+      type: 'event',
+      domain: 'event',
+      id: 'series-1',
+      title: '例会',
+      url: '/calendar?event=series-1',
+      eventOccurrence: {
+        eventId: 'series-1',
+        recurrenceId,
+        seriesMasterId: 'series-1',
+        startsAt: '2026-12-02T10:00:00.0000000+00:00',
+      },
+    }, { query: '张三', scope: 'event', match: 'any', sort: 'recent_created', lastLoadedPage: 3 })
+    const url = new URL(href, 'http://pim.local')
+    expect(url.pathname).toBe('/calendar')
+    expect(url.searchParams.get('event')).toBe('series-1')
+    expect(url.searchParams.get('occurrence')).toBe(recurrenceId)
+    expect(url.searchParams.get('field')).toBe('participants')
+    expect(url.searchParams.get('q')).toBe('张三')
+    expect(url.searchParams.get('page')).toBe('3')
+    expect(parseSearchFieldTarget(url.searchParams)).toEqual({ field: 'participants', index: null })
   })
 
   it('builds a visible excerpt that only marks the query terms', () => {

@@ -298,8 +298,16 @@ public class CalendarService
         return EventResponseMapper.MapExpanded(expanded, seriesUpdatedAt);
     }
 
-    public async Task<EventResponse> GetEventAsync(Guid id, CancellationToken ct = default)
+    public Task<EventResponse> GetEventAsync(Guid id, CancellationToken ct = default)
+        => GetEventAsync(id, null, ct);
+
+    public async Task<EventResponse> GetEventAsync(
+        Guid id, string? occurrence, CancellationToken ct = default)
     {
+        var normalizedOccurrence = EventFieldValidator.NormalizeRecurrenceId(occurrence);
+        if (normalizedOccurrence is not null)
+            return await GetEventOccurrenceAsync(id, normalizedOccurrence, ct);
+
         var snapshot = await _db.Set<EventEntity>()
             .AsNoTracking()
             .Where(item => item.Id == id && item.Calendar.UserId == UserId)
@@ -321,6 +329,79 @@ public class CalendarService
         return snapshot.Entity.IsException && snapshot.SeriesUpdatedAt.HasValue
             ? response with { UpdatedAt = snapshot.SeriesUpdatedAt.Value }
             : response;
+    }
+
+    private async Task<EventResponse> GetEventOccurrenceAsync(
+        Guid id, string recurrenceId, CancellationToken ct)
+    {
+        var addressedEvent = await _db.Set<EventEntity>()
+            .AsNoTracking()
+            .Where(item => item.Id == id
+                && item.Calendar.UserId == UserId
+                && item.DeletedAt == null
+                && item.Calendar.DeletedAt == null)
+            .FirstOrDefaultAsync(ct)
+            ?? throw new DomainException(40401, "日程不存在");
+
+        var masterId = addressedEvent.IsException && addressedEvent.SeriesMasterId.HasValue
+            ? addressedEvent.SeriesMasterId.Value
+            : addressedEvent.Id;
+        var master = addressedEvent.Id == masterId
+            ? addressedEvent
+            : await _db.Set<EventEntity>()
+                .AsNoTracking()
+                .Where(item => item.Id == masterId
+                    && item.Calendar.UserId == UserId
+                    && item.DeletedAt == null
+                    && item.Calendar.DeletedAt == null)
+                .FirstOrDefaultAsync(ct);
+        if (master is null || string.IsNullOrWhiteSpace(master.RRule))
+            throw new DomainException(40401, "日程发生项不存在");
+
+        var exceptions = await _db.Set<EventEntity>()
+            .AsNoTracking()
+            .Where(item => item.IsException
+                && item.SeriesMasterId == master.Id
+                && item.Calendar.UserId == UserId
+                && item.DeletedAt == null
+                && item.Calendar.DeletedAt == null)
+            .ToListAsync(ct);
+        var matchingException = exceptions
+            .Where(item => string.Equals(
+                RecurrenceService.StoredRecurrenceKey(item.RecurrenceId),
+                recurrenceId,
+                StringComparison.Ordinal))
+            .OrderByDescending(item => item.UpdatedAt)
+            .ThenByDescending(item => item.CreatedAt)
+            .FirstOrDefault();
+
+        var occurrenceStart = matchingException?.DtStart
+            ?? DateTimeOffset.Parse(
+                recurrenceId, System.Globalization.CultureInfo.InvariantCulture);
+        if (occurrenceStart == DateTimeOffset.MinValue)
+            throw new DomainException(40401, "日程发生项不存在");
+        var occurrenceEnd = matchingException?.DtEnd
+            ?? occurrenceStart.Add(master.DtEnd - master.DtStart);
+        if (occurrenceEnd <= occurrenceStart)
+            occurrenceEnd = occurrenceStart.AddTicks(1);
+        if (occurrenceEnd >= DateTimeOffset.MaxValue.AddTicks(-1))
+            throw new DomainException(40401, "日程发生项不存在");
+
+        var series = new List<EventEntity>(exceptions.Count + 1) { master };
+        series.AddRange(exceptions);
+        var expanded = _recurrence.ExpandEventsV2(
+                series, occurrenceStart.AddTicks(-1), occurrenceEnd.AddTicks(1))
+            .FirstOrDefault(item => item.SeriesMasterId == master.Id
+                && string.Equals(
+                    RecurrenceService.StoredRecurrenceKey(item.RecurrenceId),
+                    recurrenceId,
+                    StringComparison.Ordinal));
+        if (expanded is null)
+            throw new DomainException(40401, "日程发生项不存在");
+
+        return MapExpandedEvent(
+            expanded,
+            new Dictionary<Guid, DateTimeOffset> { [master.Id] = master.UpdatedAt });
     }
 
     public async Task<EventResponse> CreateEventAsync(CreateEventRequest request, CancellationToken ct)
@@ -2379,7 +2460,8 @@ public class CalendarService
             FormatDuration(t.EstimatedDuration),
             FormatDuration(t.MinimumSegment),
             t.DtStart, t.Due, t.Status, t.IsInbox, t.SortOrder,
-            t.SubTasks.Select(MapTask).ToList(), t.PlannedEnd, t.TaskBookId, t.PercentComplete);
+            t.SubTasks.Select(MapTask).ToList(), t.PlannedEnd, t.TaskBookId, t.PercentComplete,
+            t.CreatedAt, t.UpdatedAt);
 
     // 真库回放修复：确保周期展开按 Asia/Shanghai 本地日期去重，避免跨时区重复
     private static DateTimeOffset NormalizeRecurrenceStart(DateTimeOffset start, TimeZoneInfo? tz = null)

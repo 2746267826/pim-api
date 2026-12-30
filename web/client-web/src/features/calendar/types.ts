@@ -68,6 +68,8 @@ export interface EventResponse {
   sourceTimeZoneId: string | null
   sourceUid: string | null
   recurrenceId: string | null
+  createdAt?: string | null
+  updatedAt?: string | null
   descriptionFormat: string | null
   showAs: string | null
   importance: string | null
@@ -149,6 +151,8 @@ export interface TaskResponse {
   plannedEnd: string | null
   taskBookId: string | null
   percentComplete: number
+  createdAt?: string | null
+  updatedAt?: string | null
   /** 前端可选声明；后端 TaskResponse 不返回（05/calendar.md 备注） */
   checklistItems?: TaskChecklistItem[]
 }
