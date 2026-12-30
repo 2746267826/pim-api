@@ -70,7 +70,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
             new(conflicted.Artifact.Revision, manualB), default);
         Assert.Equal(manualB, selectedB.HeadVersionId);
         var replayA = await store.AppendManualAsync(_owner, artifact.ArtifactId, requestA, default);
-        Assert.False(replayA.HasConflict);
+        Assert.True(replayA.HasConflict);
         Assert.False(replayA.IsHead);
         Assert.Equal(manualB, replayA.Artifact.HeadVersionId);
 
@@ -121,19 +121,41 @@ public sealed class NoteDerivedStoreTests : IDisposable
 
         var conflict = await Assert.ThrowsAsync<DomainException>(() =>
             store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-                generatedId, generatedId, default));
+                generatedId, current.Revision, generatedId, Guid.NewGuid(), default));
         Assert.Equal(40901, conflict.ErrorCode);
 
+        var undoOperationId = Guid.NewGuid();
         var undone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-            manualId, generatedId, default);
+            manualId, current.Revision, generatedId, undoOperationId, default);
         Assert.Equal(generatedId, undone.HeadVersionId);
+        var replayedUndo = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
+            manualId, Guid.NewGuid(), generatedId, undoOperationId, default);
+        Assert.Equal(generatedId, replayedUndo.HeadVersionId);
+        var wrongOperation = await Assert.ThrowsAsync<DomainException>(() =>
+            store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId, generatedId,
+                replayedUndo.Revision, generatedId, Guid.NewGuid(), default));
+        Assert.Equal(40901, wrongOperation.ErrorCode);
         var redone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-            generatedId, manualId, default);
+            generatedId, undone.Revision, manualId, Guid.NewGuid(), default);
         Assert.Equal(manualId, redone.HeadVersionId);
+
+        var staleRevision = undone.Revision;
+        var movedAway = await store.SelectHeadAsync(_owner, artifact.ArtifactId,
+            new(undone.Revision, manualId), default);
+        Assert.Equal(manualId, movedAway.HeadVersionId);
+        var movedBack = await store.SelectHeadAsync(_owner, artifact.ArtifactId,
+            new(movedAway.Revision, generatedId), default);
+        Assert.Equal(generatedId, movedBack.HeadVersionId);
+        var staleCas = await Assert.ThrowsAsync<DomainException>(() =>
+            store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId, generatedId,
+                staleRevision, manualId, Guid.NewGuid(), default));
+        Assert.Equal(40901, staleCas.ErrorCode);
+        var afterStaleCas = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        Assert.Equal(generatedId, afterStaleCas.HeadVersionId);
     }
 
     [Fact]
-    public async Task MarkdownOnlyOverviewRevisionClearsParentStructureForLegacyClients()
+    public async Task MarkdownOnlyOverviewRevisionPreservesParentStructureForLegacyClients()
     {
         var store = Store;
         var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
@@ -155,10 +177,51 @@ public sealed class NoteDerivedStoreTests : IDisposable
         var version = await store.GetVersionAsync(_owner, artifact.ArtifactId, mutation.VersionId,
             default);
 
-        Assert.Null(version.OverviewHeadline);
-        Assert.Null(version.OverviewIntroduction);
-        Assert.Empty(version.OverviewModules!);
+        Assert.Equal("旧结论", version.OverviewHeadline);
+        Assert.Equal("旧说明", version.OverviewIntroduction);
+        Assert.Equal("route", Assert.Single(version.OverviewModules!).Key);
         Assert.Equal(markdown, version.ContentMarkdown);
+    }
+
+    [Fact]
+    public async Task RegenerationDoesNotAdoptWhenOnlyOverviewModuleIdentityWasEdited()
+    {
+        var store = Store;
+        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.IndependentAnalysis, default);
+        var generatedId = Guid.NewGuid();
+        var generatedModule = new NoteDerivedOverviewModuleDto(
+            "route", "text", "主线", "同一正文");
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(generatedId, "# 结论\n\n说明\n\n## 主线\n\n同一正文",
+                NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "结论",
+                OverviewIntroduction = "说明",
+                OverviewModules = [generatedModule]
+            }, default);
+        var current = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        var manualId = Guid.NewGuid();
+        await store.AppendManualAsync(_owner, artifact.ArtifactId,
+            new SaveNoteDerivedManualRevisionRequest(manualId, current.HeadRevision,
+                current.HeadVersionId, "客户端正文会被重建",
+                [generatedModule with { Key = "renamed-route" }], "结论", "说明", Guid.NewGuid()),
+            default);
+
+        var afterManual = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        var candidateId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(candidateId, "# 结论\n\n说明\n\n## 主线\n\n同一正文",
+                NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "结论",
+                OverviewIntroduction = "说明",
+                OverviewModules = [generatedModule]
+            }, default);
+
+        var final = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        Assert.Equal(afterManual.HeadVersionId, final.HeadVersionId);
+        Assert.Equal(manualId, final.HeadVersionId);
     }
 
     [Fact]
@@ -189,7 +252,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task NewGenerationPreservesChangedManualHead_AndAdvancesWhenContentMatches()
+    public async Task NewGenerationPreservesChangedManualHead_EvenWhenContentMatches()
     {
         var store = Store;
         var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
@@ -214,7 +277,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
         await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
             Draft(matching, "人工修改"), default);
         var adopted = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
-        Assert.Equal(matching, adopted.HeadVersionId);
+        Assert.Equal(manualId, adopted.HeadVersionId);
     }
 
     [Fact]

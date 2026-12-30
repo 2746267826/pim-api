@@ -1050,12 +1050,14 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                     Entry = entry,
                     EntryId = entry.Id,
                     ExpectedVersionId = expectedVersionId,
+                    ExpectedHeadRevision = artifact.Revision,
                     TargetVersionId = targetVersionId
                 };
                 history.Pending.Add(pendingDerived);
                 await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
                 await _derived.SelectHeadForHistoryAsync(owner, artifactId,
-                    expectedVersionId.Value, targetVersionId.Value, lockedCt);
+                    expectedVersionId.Value, artifact.Revision, targetVersionId.Value,
+                    request.OperationId, lockedCt);
                 CompleteTranscriptEditHistoryMutation(history, pendingDerived);
                 await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
                 return DescribeTranscriptEditHistory(history, request.OperationId);
@@ -1395,11 +1397,32 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                     pending.TargetVersionId is not { } targetVersionId)
                     throw new InvalidDataException("Overview history operation is missing its version identities");
                 var artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);
-                if (artifact.HeadVersionId == expectedVersionId)
-                    await _derived.SelectHeadForHistoryAsync(owner, artifactId,
-                        expectedVersionId, targetVersionId, ct);
-                artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);
+                if (artifact.HeadVersionId == targetVersionId &&
+                    await _derived.IsHeadFromHistoryOperationAsync(owner, artifactId,
+                        targetVersionId, pending.OperationId, ct))
+                {
+                    CompleteTranscriptEditHistoryMutation(history, pending);
+                    changed = true;
+                    continue;
+                }
                 if (artifact.HeadVersionId == targetVersionId)
+                {
+                    history.Pending.Remove(pending);
+                    changed = true;
+                    continue;
+                }
+                if (artifact.HeadVersionId == expectedVersionId)
+                {
+                    pending.ExpectedHeadRevision ??= artifact.Revision;
+                    if (artifact.Revision == pending.ExpectedHeadRevision)
+                        await _derived.SelectHeadForHistoryAsync(owner, artifactId,
+                            expectedVersionId, pending.ExpectedHeadRevision.Value, targetVersionId,
+                            pending.OperationId, ct);
+                }
+                artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);
+                if (artifact.HeadVersionId == targetVersionId &&
+                    await _derived.IsHeadFromHistoryOperationAsync(owner, artifactId,
+                        targetVersionId, pending.OperationId, ct))
                     CompleteTranscriptEditHistoryMutation(history, pending);
                 else
                     history.Pending.Remove(pending);

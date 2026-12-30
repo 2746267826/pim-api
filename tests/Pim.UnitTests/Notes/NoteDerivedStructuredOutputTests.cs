@@ -157,6 +157,33 @@ public sealed class NoteDerivedStructuredOutputTests
     }
 
     [Fact]
+    public void OverviewReusesParentModuleKeysAcrossRegenerationAndOrderChanges()
+    {
+        const string response = """
+            {
+              "headline":"概览",
+              "introduction":"说明",
+              "modules":[
+                {"kind":"text","title":"新增","contentMarkdown":"新模块"},
+                {"kind":"bullets","title":"后续安排","contentMarkdown":"- 新事项"},
+                {"kind":"text","title":"主线","contentMarkdown":"新事实"}
+              ],
+              "recommendations":[]
+            }
+            """;
+        var parent = new[]
+        {
+            new NoteDerivedOverviewModuleDto("route", "text", "主线", "旧事实"),
+            new NoteDerivedOverviewModuleDto("actions", "bullets", "后续安排", "- 旧事项")
+        };
+
+        var parsed = NoteDerivedStructuredOutput.ParseOverview(response, parentModules: parent);
+
+        Assert.Equal(["overview-0001", "actions", "route"],
+            parsed.Modules.Select(module => module.Key));
+    }
+
+    [Fact]
     public void ManualOverviewModulesKeepStableKeysAndValidateSupportedShapes()
     {
         var modules = new[]

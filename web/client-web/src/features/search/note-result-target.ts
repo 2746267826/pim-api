@@ -44,6 +44,7 @@ export const NOTE_SEARCH_FIELD_LABELS: Record<string, string> = {
   handwriting: '手写文字',
 }
 
+const DERIVED_FIELDS = ['record', 'summary', 'analysis', 'overview']
 const PRIMARY_FIELDS = ['title', 'body']
 
 export function noteSearchFieldLabel(field: string | null | undefined): string {
@@ -69,6 +70,10 @@ export function preferredNoteLocation(
   const withoutTags = locations.filter((item) => item.field !== 'tags')
   const pending = withoutTags.filter((item) => item.pending)
   const candidates = pending.length > 0 ? pending : withoutTags
+  for (const field of DERIVED_FIELDS) {
+    const location = candidates.find((item) => item.field === field)
+    if (location) return location
+  }
   for (const field of PRIMARY_FIELDS) {
     const location = candidates.find((item) => item.field === field)
     if (location) return location
@@ -168,6 +173,16 @@ export function noteSearchHref(item: SearchResult, context: NoteSearchContext): 
     url.searchParams.set('noteFields', context.noteFields)
   }
   const location = preferredNoteLocation(item.fieldLocations)
+  const derivedView = location?.field === 'record' || location?.field === 'summary'
+    ? 'summary'
+    : location?.field === 'analysis' || location?.field === 'overview'
+      ? 'overview'
+      : null
+  if (derivedView) {
+    url.pathname = '/native-notes/' + encodeURIComponent(item.id) + '/overview'
+    url.searchParams.delete('note')
+    url.searchParams.set('view', derivedView)
+  }
   if (location?.field) {
     url.searchParams.set('field', location.field)
     if (location.index !== null && location.index !== undefined) {

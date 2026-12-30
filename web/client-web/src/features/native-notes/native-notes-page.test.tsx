@@ -348,6 +348,7 @@ function page(initialEntry = '/native-notes') {
       </QueryClientProvider>,
     },
     { path: '/native-notes/processing', element: <ProcessingPage /> },
+    { path: '/native-notes/:noteId/overview', element: <ProcessingPage /> },
     { path: '/search', element: <SearchPage /> },
     { path: '/quick-notes', element: <p>旧记录页</p> },
   ], { initialEntries: [initialEntry] })
@@ -1759,6 +1760,16 @@ describe('NativeNotesPage', () => {
 
     expect(await screen.findByRole('button', { name: '整理笔记' })).toBeTruthy()
     expect(screen.queryByRole('button', { name: '转写录音' })).toBeNull()
+  })
+
+  it('opens the same-note summary and overview entry on the summary tab', async () => {
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+    await userEvent.click(await screen.findByRole('button', { name: '查看总结与概览' }))
+
+    expect(screen.getByText('处理页')).toBeTruthy()
+    expect(testRouter.state.location.pathname).toBe(`/native-notes/${noteId}/overview`)
+    expect(testRouter.state.location.search).toBe('?view=summary')
   })
 
   it('opens a direct note URL after current loads even while the library is still pending', async () => {

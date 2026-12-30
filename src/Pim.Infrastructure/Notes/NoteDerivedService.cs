@@ -431,7 +431,7 @@ public sealed class NoteDerivedService(
                 lockedCt);
             var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(new
             {
-                artifactId, request
+                artifactId, request = request with { EditSessionId = null }
             }, Json));
             if (history.OperationReceipts.TryGetValue(request.RevisionId, out var receipt))
             {
@@ -485,11 +485,11 @@ public sealed class NoteDerivedService(
             }
 
             var mutation = await store.AppendManualAsync(owner, artifactId, request, lockedCt);
-            if (mutation.IsHead || !mutation.HasConflict)
+            if (mutation.IsHead)
             {
                 CompleteOverviewEditHistory(history, pending);
             }
-            else
+            else if (mutation.HasConflict)
             {
                 history.Pending.Remove(pending);
             }

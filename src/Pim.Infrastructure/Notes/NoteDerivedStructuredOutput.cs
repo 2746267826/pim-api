@@ -53,7 +53,8 @@ internal static class NoteDerivedStructuredOutput
     }
 
     public static NoteDerivedStructuredOverview ParseOverview(string response,
-        bool requireRecommendations = true)
+        bool requireRecommendations = true,
+        IReadOnlyList<NoteDerivedOverviewModuleDto>? parentModules = null)
     {
         using var document = ParseDocument(response, "概览");
         var root = RequireObject(document.RootElement, "概览输出");
@@ -74,7 +75,11 @@ internal static class NoteDerivedStructuredOutput
             throw new InvalidDataException($"概览模块数量必须在 1-{MaxModules} 之间");
 
         var modules = new List<NoteDerivedOverviewModuleDto>(modulesElement.GetArrayLength());
-        var index = 0;
+        var usedKeys = new HashSet<string>(StringComparer.Ordinal);
+        var reservedParentKeys = parentModules is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : parentModules.Select(candidate => candidate.Key).ToHashSet(StringComparer.Ordinal);
+        var nextGeneratedKey = 1;
         foreach (var element in modulesElement.EnumerateArray())
         {
             var item = RequireObject(element, "概览模块");
@@ -83,7 +88,20 @@ internal static class NoteDerivedStructuredOutput
             var title = RequiredString(item, "title", "概览模块标题").Trim();
             var body = RequiredString(item, "contentMarkdown", "概览模块正文").Trim();
             ValidateOverviewModule(kind, title, body, allowEmptyBody: false);
-            modules.Add(new($"overview-{++index:D4}", kind, title, body));
+            var parent = parentModules?.FirstOrDefault(candidate =>
+                !usedKeys.Contains(candidate.Key) && candidate.Kind == kind &&
+                candidate.Title == title);
+            var key = parent?.Key;
+            var reusedParentKey = key is not null;
+            while (key is null || usedKeys.Contains(key) ||
+                   !reusedParentKey && reservedParentKeys.Contains(key))
+            {
+                key = $"overview-{nextGeneratedKey++:D4}";
+                reusedParentKey = false;
+            }
+            var stableKey = key ?? throw new InvalidDataException("概览模块标识生成失败");
+            usedKeys.Add(stableKey);
+            modules.Add(new(stableKey, kind, title, body));
         }
 
         var markdown = new StringBuilder();

@@ -847,6 +847,7 @@ internal sealed class NoteAsrTranscriptEditHistoryPending
     public Guid? EntryId { get; set; }
     public Guid? CoalesceEntryId { get; set; }
     public Guid? ExpectedVersionId { get; set; }
+    public Guid? ExpectedHeadRevision { get; set; }
     public Guid? TargetVersionId { get; set; }
     public string? MaterialFingerprint { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

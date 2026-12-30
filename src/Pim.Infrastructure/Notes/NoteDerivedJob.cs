@@ -1538,6 +1538,15 @@ public sealed class NoteDerivedJob(
         string? overviewHeadline = null;
         string? overviewIntroduction = null;
         IReadOnlyList<NoteDerivedTaskSuggestionDraft>? recommendations = null;
+        var artifactId = kind == NoteDerivedArtifactKind.CompleteRecord
+            ? state.CompleteRecordArtifactId : state.IndependentAnalysisArtifactId;
+        var artifact = await tasks.GetArtifactAsync(state.Owner, artifactId, ct);
+        IReadOnlyList<NoteDerivedOverviewModuleDto> parentOverviewModules = [];
+        if (kind == NoteDerivedArtifactKind.IndependentAnalysis && artifact.HeadVersionId is { } headVersionId)
+        {
+            var headVersion = await tasks.GetVersionAsync(state.Owner, artifactId, headVersionId, ct);
+            parentOverviewModules = headVersion.OverviewModules ?? [];
+        }
         if (state.Plan.Input.StructuredOutput && kind == NoteDerivedArtifactKind.CompleteRecord)
         {
             var record = NoteDerivedStructuredOutput.ParseRecord(content);
@@ -1549,7 +1558,8 @@ public sealed class NoteDerivedJob(
         else if (state.Plan.Input.StructuredOutput)
         {
             var overview = NoteDerivedStructuredOutput.ParseOverview(content,
-                NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
+                NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion),
+                parentOverviewModules);
             contentMarkdown = overview.Markdown;
             overviewModules = overview.Modules;
             overviewHeadline = overview.Headline;
@@ -1561,9 +1571,6 @@ public sealed class NoteDerivedJob(
             titleSuggestion = ExtractTitleSuggestion(content);
         }
 
-        var artifactId = kind == NoteDerivedArtifactKind.CompleteRecord
-            ? state.CompleteRecordArtifactId : state.IndependentAnalysisArtifactId;
-        var artifact = await tasks.GetArtifactAsync(state.Owner, artifactId, ct);
         Guid? recordVersion = null;
         if (kind == NoteDerivedArtifactKind.IndependentAnalysis)
         {

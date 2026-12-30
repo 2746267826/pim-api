@@ -1332,6 +1332,27 @@ it('anchors the new overview module form to its add control', async () => {
   expect(screen.getByLabelText('模块正文')).toBeTruthy()
 })
 
+it('uses legacy Markdown when structured fields belong to an older overview version', async () => {
+  const legacyMarkdownVersion: NoteDerivedVersion = {
+    ...overviewVersion,
+    contentMarkdown: '# 新结论\n\n新说明\n\n## 新模块\n\n新正文',
+    overviewHeadline: '旧结论',
+    overviewIntroduction: '旧说明',
+    overviewModules: [{ key: 'old-module', kind: 'text', title: '旧模块', contentMarkdown: '旧正文' }],
+  }
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(legacyMarkdownVersion)
+  window.history.replaceState({}, '', `/native-notes/processing?noteId=${noteId}&view=overview`)
+
+  page()
+
+  expect(await screen.findByText('新结论')).toBeTruthy()
+  expect(screen.getByText('新说明')).toBeTruthy()
+  expect(screen.getByText('新模块')).toBeTruthy()
+  expect(screen.getByText('新正文')).toBeTruthy()
+  expect(screen.queryByText('旧结论')).toBeNull()
+})
+
 it('persists the original overview undo operation and verifies its receipt after a lost response', async () => {
   derived.artifacts.mockResolvedValue([overviewArtifact])
   derived.version.mockResolvedValue(overviewVersion)
