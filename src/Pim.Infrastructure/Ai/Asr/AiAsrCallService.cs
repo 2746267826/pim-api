@@ -680,11 +680,20 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 else
                 {
                     var startedAt = DateTimeOffset.UtcNow;
-                    var claimed = await db.AiRequestLogs.Where(x => x.Id == row.Id && x.UserId == owner &&
-                            x.Purpose == "ai.asr-call" && x.Status == "queued")
-                        .ExecuteUpdateAsync(update => update
-                            .SetProperty(x => x.Status, "running")
-                            .SetProperty(x => x.ExecutionExpiresAt, startedAt.AddSeconds(profile.TimeoutSeconds + 60)), ct);
+                    var claimed = 0;
+                    if (db.Database.IsRelational())
+                    {
+                        claimed = await db.AiRequestLogs.Where(x => x.Id == row.Id && x.UserId == owner &&
+                                x.Purpose == "ai.asr-call" && x.Status == "queued")
+                            .ExecuteUpdateAsync(update => update
+                                .SetProperty(x => x.Status, "running")
+                                .SetProperty(x => x.ExecutionExpiresAt,
+                                    startedAt.AddSeconds(profile.TimeoutSeconds + 60)), ct);
+                    }
+                    else if (row.Status == "queued")
+                    {
+                        claimed = 1;
+                    }
                     if (claimed != 1)
                     {
                         var current = await FindAsync(owner, request.ClientRequestId, ct)
@@ -693,6 +702,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     }
                     row.Status = "running";
                     row.ExecutionExpiresAt = startedAt.AddSeconds(profile.TimeoutSeconds + 60);
+                    if (!db.Database.IsRelational()) await db.SaveChangesAsync(ct);
                 }
                 ownsDispatchLease = true;
             }

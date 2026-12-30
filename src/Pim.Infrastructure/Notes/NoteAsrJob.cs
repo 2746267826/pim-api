@@ -168,6 +168,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             await AiCallRecovery.RecoverExpiredAsync(db, ct);
             var receipt = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(
                 x => x.UserId == owner && x.ClientRequestId == requestId, ct);
+            var stopRequested = state.StopRequested || attemptSnapshot?.StopRequested == true;
             if (receipt is not null)
             {
                 if (receipt.Purpose != "ai.asr-call" ||
@@ -177,7 +178,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (receipt.Status is not ("queued" or "running") && attemptSnapshot is null)
+                if (receipt.Status is not ("queued" or "running") &&
+                    (attemptSnapshot is null || stopRequested))
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
                     await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
@@ -185,7 +187,6 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     continue;
                 }
             }
-            var stopRequested = state.StopRequested || attemptSnapshot?.StopRequested == true;
             if (receipt?.Status == "running") return;
             if (stopRequested && attemptSnapshot is null)
             {
@@ -194,6 +195,18 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 await MarkAsync("Cancelled", receipt is null
                     ? "任务已停止，此片没有发送记录"
                     : "任务已停止，此片未继续发送服务商请求", false);
+                return;
+            }
+            if (stopRequested && attemptSnapshot is not null &&
+                receipt?.Status is null or "queued")
+            {
+                if (receipt?.Status == "queued")
+                    await calls.CancelQueuedForOwnerAsync(owner, id, requestId, ct);
+                var stoppedStatus = attemptSnapshot.State == "Failed" ? "Blocked" : "Cancelled";
+                await MarkAsync(stoppedStatus,
+                    attemptSnapshot.State == "Failed"
+                        ? "ASR 执行快照已处于终态，任务停止后不会重新派发"
+                        : "任务已停止，此片未继续发送服务商请求", false);
                 return;
             }
             if (attemptSnapshot is not null && !stopRequested)
@@ -1412,7 +1425,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var stopped = state.StopRequested;
         var hasActiveSteps = hasPendingReceipts ||
             state.Steps.Any(x => x.Current.Status is "Queued" or "Running" or "Unknown");
-        var nextState = stopped && !hasActiveSteps ? "Cancelled" : terminal ? "Succeeded"
+        var hasTerminalFailure = state.Steps.Any(x => x.Current.Status is "Blocked" or "Failed");
+        var nextState = terminal ? "Succeeded"
+            : hasTerminalFailure && !hasActiveSteps ? "Failed"
+            : stopped && !hasActiveSteps ? "Cancelled"
             : failed > 0 && !hasActiveSteps ? "Failed" : "Running";
         // CAS against the exact observed attempt row: a concurrent stop, retry convergence,
         // new attempt version or terminal transition must not be overwritten by this stale pass.
