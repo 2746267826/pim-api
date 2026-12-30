@@ -177,9 +177,10 @@ export function useNotificationRealtime({
     }
 
     const handleServiceWorkerMessage = (event: MessageEvent<unknown>) => {
-      if (!isHandoffAcceptedNotificationMessage(event.data) || event.data.deviceId !== deviceId) return
-      void reportDisplayedNotification(event.data.eventId).then((reported) => {
-        if (reported) return closeOpenNotifications(event.data.eventId)
+      const message = event.data
+      if (!isHandoffAcceptedNotificationMessage(message) || message.deviceId !== deviceId) return
+      void reportDisplayedNotification(message.eventId).then((reported) => {
+        if (reported) return closeOpenNotifications(message.eventId)
       })
     }
 
