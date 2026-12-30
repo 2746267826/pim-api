@@ -1746,10 +1746,12 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RoutedProviderSuccessBeforeEvidenceCommitRecoversWithoutProviderCall(
-        bool stopRequested)
+    [InlineData("succeeded", false)]
+    [InlineData("succeeded", true)]
+    [InlineData("blocked", true)]
+    [InlineData("running", true)]
+    public async Task RoutedPersistedReceiptRecoversBeforeStopGuardWithoutProviderCall(
+        string receiptStatus, bool stopRequested)
     {
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
         await Upload(fixture);
@@ -1768,6 +1770,17 @@ public sealed class NoteAsrTests : IAsyncLifetime
             attempt.State = stopRequested ? "Unknown" : "Running";
             attempt.StopRequested = stopRequested;
             attempt.CompletedSegments = 0;
+            var receipt = await db.AiRequestLogs.SingleAsync(x =>
+                x.Id == committed.Steps[0].Current.LogId && x.UserId == _owner);
+            receipt.Status = receiptStatus;
+            receipt.FinishedAt = receiptStatus == "running" ? null : DateTimeOffset.UtcNow;
+            receipt.ExecutionExpiresAt = receiptStatus == "running"
+                ? DateTimeOffset.UtcNow.AddMinutes(1) : null;
+            if (receiptStatus == "blocked")
+            {
+                receipt.ErrorCode = "configuration_unavailable";
+                receipt.ErrorMessage = "ASR target is unavailable";
+            }
             db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
                 .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
             await db.SaveChangesAsync();
@@ -1807,19 +1820,30 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var recovered = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
         Assert.Equal(stopRequested, recovered.StopRequested);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
-        Assert.Equal("Succeeded", segment.Status);
-        Assert.NotNull(segment.EvidenceId);
+        if (receiptStatus == "running")
+        {
+            Assert.Equal("Running", segment.Status);
+            Assert.Null(segment.EvidenceId);
+        }
+        else if (receiptStatus == "blocked")
+        {
+            Assert.Equal("Cancelled", segment.Status);
+            Assert.Null(segment.EvidenceId);
+        }
+        else
+        {
+            Assert.Equal("Succeeded", segment.Status);
+            Assert.NotNull(segment.EvidenceId);
+        }
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             var attempt = await db.NoteAsrAttempts.AsNoTracking()
                 .SingleAsync(x => x.Id == task.AttemptId);
             Assert.Equal(stopRequested, attempt.StopRequested);
-            var receiptId = recovered.Steps[0].Current.LogId;
-            Assert.NotNull(receiptId);
             var receipt = await db.AiRequestLogs.AsNoTracking().SingleAsync(x =>
-                x.Id == receiptId && x.ClientRequestId == recovered.Steps[0].Current.RequestId);
-            Assert.Equal("succeeded", receipt.Status);
+                x.UserId == _owner && x.ClientRequestId == recovered.Steps[0].Current.RequestId);
+            Assert.Equal(receiptStatus, receipt.Status);
         }
     }
 
