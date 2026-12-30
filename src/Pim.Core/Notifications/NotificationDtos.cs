@@ -233,6 +233,10 @@ public sealed record NotificationReadAllResponse(int Updated);
 
 public sealed record NotificationDismissResponse(Guid Id, string DeviceId, DateTimeOffset DismissedAt);
 public sealed record NotificationClickedResponse(Guid Id, string DeviceId, DateTimeOffset ClickedAt);
+public sealed record NotificationLocalPostAcceptedResponse(
+    Guid Id,
+    string DeviceId,
+    DateTimeOffset LocalPostAcceptedAt);
 public sealed record NotificationResolveResponse(Guid Id, DateTimeOffset ResolvedAt);
 
 public sealed record NotificationTestResponse(bool Enqueued, string Message);

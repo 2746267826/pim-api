@@ -117,6 +117,7 @@ public sealed class NotificationEventDeviceStateEntity : IUserOwnedEntity
     [Column("user_id")] public Guid UserId { get; set; }
     [Column("device_id")][MaxLength(160)] public string DeviceId { get; set; } = string.Empty;
     [Column("delivered_at")] public DateTimeOffset? DeliveredAt { get; set; }
+    [Column("local_post_accepted_at")] public DateTimeOffset? LocalPostAcceptedAt { get; set; }
     [Column("clicked_at")] public DateTimeOffset? ClickedAt { get; set; }
     [Column("dismissed_at")] public DateTimeOffset? DismissedAt { get; set; }
     [Column("suppressed_at")] public DateTimeOffset? SuppressedAt { get; set; }

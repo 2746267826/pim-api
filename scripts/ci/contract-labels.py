@@ -2,6 +2,7 @@
 """Check open PR module claims for related work across the three PIM repositories."""
 
 import argparse
+import base64
 import json
 import re
 import subprocess
@@ -12,6 +13,7 @@ REPOSITORIES = ("pim-api", "pim-android", "pim-windows")
 PREFIX = "contract:"
 WORK_ORDER = re.compile(r"(?<![\w-])WO-\d{8}-\d{2,}(?![\w-])", re.IGNORECASE)
 MODULE_PATH = re.compile(r"^(?:contract/(?:modules|locks)|scripts/contract/operations)/([a-z0-9-]+)\.json$")
+ROUTING_MODULE = re.compile(r"^[a-z0-9-]+$")
 
 
 def run_gh(*args):
@@ -24,11 +26,47 @@ def work_order(pull):
     return next(iter(matches)) if len(matches) == 1 else None
 
 
-def changed_claims(filenames):
+def routing_claims(before, after):
+    def modules(document):
+        if not isinstance(document, dict) or not isinstance(document.get("modules"), dict):
+            return None
+        if not isinstance(document.get("fallbackPath"), str) or \
+                not isinstance(document.get("schemaVersion"), int) or \
+                isinstance(document.get("schemaVersion"), bool):
+            return None
+        for name, prefixes in document["modules"].items():
+            if not ROUTING_MODULE.fullmatch(name) or name in {"shared", "fallback"}:
+                return None
+            if not isinstance(prefixes, list) or not prefixes or any(
+                    not isinstance(prefix, str) or not prefix.startswith("/")
+                    for prefix in prefixes):
+                return None
+        return document["modules"]
+
+    before_modules = modules(before)
+    after_modules = modules(after)
+    if before_modules is None or after_modules is None:
+        return {"shared"}
+    before_global = {key: value for key, value in before.items() if key != "modules"}
+    after_global = {key: value for key, value in after.items() if key != "modules"}
+    if before_global != after_global:
+        return {"shared"}
+    return {
+        name for name in before_modules.keys() | after_modules.keys()
+        if before_modules.get(name) != after_modules.get(name)
+    }
+
+
+def changed_claims(filenames, repo=None, routing_before=None, routing_after=None):
     claims = set()
     for filename in filenames:
-        if filename in {"contract/shared.json", "contract/routing.json", "contract/locks/shared.json"}:
+        if filename in {"contract/shared.json", "contract/locks/shared.json"}:
             claims.add("shared")
+        elif filename == "contract/routing.json":
+            if repo == "pim-api":
+                claims.update(routing_claims(routing_before, routing_after))
+            else:
+                claims.add("shared")
         elif filename == "contract/fallback.json":
             claims.add("fallback")
         elif match := MODULE_PATH.fullmatch(filename):
@@ -72,6 +110,19 @@ def claim_files(pull):
             for name in (file["filename"], file.get("previous_filename", ""))]
 
 
+def routing_at_revision(repo, revision):
+    response = run_gh(
+        f"repos/{repo}/contents/contract/routing.json?ref={revision}")
+    if response.get("encoding") != "base64" or not isinstance(response.get("content"), str):
+        return None
+    try:
+        encoded = "".join(response["content"].split())
+        content = base64.b64decode(encoded, validate=True)
+        return json.loads(content)
+    except (ValueError, json.JSONDecodeError):
+        return None
+
+
 def can_publish_shared(repo, files, pull):
     if repo != "pim-api" or "contract/shared.json" not in files:
         return True
@@ -91,7 +142,17 @@ def main():
     files = claim_files(current)
     if len(files) != 2 * source_read_count(current):
         parser.error("The PR changed while reading claims. Re-run the check")
-    claims = changed_claims(files)
+    routing_before = None
+    routing_after = None
+    if name == "pim-api" and "contract/routing.json" in files:
+        try:
+            routing_before = routing_at_revision(args.repo, current["base"]["sha"])
+            routing_after = routing_at_revision(args.repo, current["head"]["sha"])
+        except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
+            # A missing/unavailable routing snapshot must keep the conservative shared claim.
+            routing_before = None
+            routing_after = None
+    claims = changed_claims(files, name, routing_before, routing_after)
     if not claims:
         return
     observed = run_gh(base)

@@ -25,7 +25,7 @@ self.addEventListener('push', (event) => {
       const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
       for (const client of clients) {
         client.postMessage({
-          type: 'pim-notification-displayed',
+          type: 'pim-notification-handoff-accepted',
           eventId: data.eventId,
           deviceId: data.deviceId,
         })

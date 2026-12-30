@@ -1401,6 +1401,72 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications/{id}/local-post-accepted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Records a client-reported local notification handoff acceptance after the platform notification framework accepts the handoff. This timestamp does not confirm operating-system rendering or human visibility. The receipt is stored per device and does not change delivered_at, click, or dismiss state. For notes.summary_ready reported by a server-classified Web device, the server also marks the account notification as read and suppresses pending or retrying deliveries for other devices. Android device receipts only record local_post_accepted_at and never mark the account notification as read. Other categories only record the per-device receipt, and the Web consumer separately calls the account read endpoint after display to preserve its existing behavior. */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    "X-Pim-Device-Id": string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationLocalPostAcceptedResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications/{id}/read": {
         parameters: {
             query?: never;
@@ -1801,6 +1867,21 @@ export interface components {
             /** Format: int32 */
             code: number;
             data?: components["schemas"]["NotificationListResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationLocalPostAcceptedResponse: {
+            deviceId: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            localPostAcceptedAt: string;
+        };
+        NotificationLocalPostAcceptedResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationLocalPostAcceptedResponse"];
             message: string;
             /** Format: date-time */
             timestamp: string;

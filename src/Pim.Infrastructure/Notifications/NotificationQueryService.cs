@@ -340,6 +340,177 @@ public sealed class NotificationQueryService(
         return new NotificationClickedResponse(id, normalizedDeviceId, state.ClickedAt.Value);
     }
 
+    public async Task<NotificationLocalPostAcceptedResponse> MarkLocalPostAcceptedAsync(
+        Guid id,
+        string? deviceId,
+        CancellationToken ct)
+    {
+        var userId = UserId;
+        var normalizedDeviceId = NotificationDeviceId.NormalizeRequired(deviceId);
+        var now = clock.GetUtcNow();
+        if (!db.Database.IsRelational())
+            return await MarkLocalPostAcceptedInTransactionAsync(
+                id, userId, normalizedDeviceId, now, ct);
+
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            // Npgsql retries reject transactions started outside their execution strategy.
+            // Clear tracked state before a replay so a committed/unknown first attempt cannot
+            // leave stale notification or device-state entities in the next attempt.
+            db.ChangeTracker.Clear();
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var response = await MarkLocalPostAcceptedInTransactionAsync(
+                id, userId, normalizedDeviceId, now, ct);
+            await transaction.CommitAsync(ct);
+            return response;
+        });
+    }
+
+    private async Task<NotificationLocalPostAcceptedResponse> MarkLocalPostAcceptedInTransactionAsync(
+        Guid id,
+        Guid userId,
+        string normalizedDeviceId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        var notification = await db.NotificationEvents
+            .SingleOrDefaultAsync(x => x.Id == id && x.UserId == userId, ct)
+            ?? throw new DomainException(40401, "通知不存在");
+        var localPostAcceptedAt = await RecordLocalPostAcceptedAsync(
+            notification.Id, userId, normalizedDeviceId, now, ct);
+        var categoryKey = string.IsNullOrWhiteSpace(notification.CategoryKey)
+            ? NotificationCategories.ForEventType(notification.EventType)
+            : notification.CategoryKey;
+        var isServerClassifiedWebDevice = categoryKey == NotificationCategoryKeys.NotesSummaryReady &&
+            await db.NotificationDevicePreferences
+                .AsNoTracking()
+                .AnyAsync(preference => preference.UserId == userId &&
+                                        preference.DeviceId == normalizedDeviceId &&
+                                        preference.Platform == "web", ct);
+        if (isServerClassifiedWebDevice)
+            await MarkSummaryReadAndSuppressPendingAsync(notification, userId, now, ct);
+
+        return new NotificationLocalPostAcceptedResponse(
+            notification.Id, normalizedDeviceId, localPostAcceptedAt);
+    }
+
+    private async Task<DateTimeOffset> RecordLocalPostAcceptedAsync(
+        Guid eventId,
+        Guid userId,
+        string deviceId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO notification_event_device_states
+                    (id, event_id, user_id, device_id, local_post_accepted_at, created_at, updated_at)
+                VALUES ({Guid.NewGuid()}, {eventId}, {userId}, {deviceId}, {now}, {now}, {now})
+                ON CONFLICT (event_id, device_id) DO NOTHING
+                """, ct);
+            await db.NotificationEventDeviceStates
+                .Where(state => state.EventId == eventId &&
+                                state.UserId == userId &&
+                                state.DeviceId == deviceId)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(
+                        state => state.LocalPostAcceptedAt,
+                        state => state.LocalPostAcceptedAt ?? now)
+                    .SetProperty(state => state.UpdatedAt, now), ct);
+            return await db.NotificationEventDeviceStates
+                .AsNoTracking()
+                .Where(state => state.EventId == eventId &&
+                                state.UserId == userId &&
+                                state.DeviceId == deviceId)
+                .Select(state => state.LocalPostAcceptedAt!.Value)
+                .SingleAsync(ct);
+        }
+
+        var state = await db.NotificationEventDeviceStates
+            .SingleOrDefaultAsync(item => item.EventId == eventId &&
+                                          item.UserId == userId &&
+                                          item.DeviceId == deviceId, ct);
+        if (state is null)
+        {
+            state = new NotificationEventDeviceStateEntity
+            {
+                EventId = eventId,
+                UserId = userId,
+                DeviceId = deviceId,
+                LocalPostAcceptedAt = now,
+                CreatedAt = now
+            };
+            db.NotificationEventDeviceStates.Add(state);
+        }
+        else
+        {
+            state.LocalPostAcceptedAt ??= now;
+        }
+        state.UpdatedAt = now;
+        await db.SaveChangesAsync(ct);
+        return state.LocalPostAcceptedAt!.Value;
+    }
+
+    private async Task MarkSummaryReadAndSuppressPendingAsync(
+        NotificationEventEntity notification,
+        Guid userId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                WITH accepted_event AS (
+                    UPDATE notification_events
+                    SET read_at = COALESCE(read_at, {now}),
+                        updated_at = CASE WHEN read_at IS NULL THEN {now} ELSE updated_at END
+                    WHERE id = {notification.Id} AND user_id = {userId}
+                    RETURNING id
+                )
+                UPDATE notification_deliveries AS delivery
+                SET status = {NotificationDeliveryStatuses.Suppressed},
+                    last_error_code = {"account_read"},
+                    last_error_message = {"账号已读，其他设备不再弹出"},
+                    updated_at = {now}
+                FROM accepted_event
+                WHERE delivery.user_id = {userId}
+                  AND delivery.event_id = accepted_event.id
+                  AND delivery.status IN ({NotificationDeliveryStatuses.Pending},
+                                           {NotificationDeliveryStatuses.Retrying})
+                """, ct);
+            return;
+        }
+
+        notification.ReadAt ??= now;
+        notification.UpdatedAt = now;
+        await db.SaveChangesAsync(ct);
+        var pendingDeliveries = db.NotificationDeliveries
+            .Where(delivery => delivery.UserId == userId &&
+                               delivery.EventId == notification.Id &&
+                               (delivery.Status == NotificationDeliveryStatuses.Pending ||
+                                delivery.Status == NotificationDeliveryStatuses.Retrying));
+        if (db.Database.IsRelational())
+        {
+            await pendingDeliveries.ExecuteUpdateAsync(setters => setters
+                .SetProperty(delivery => delivery.Status, NotificationDeliveryStatuses.Suppressed)
+                .SetProperty(delivery => delivery.LastErrorCode, "account_read")
+                .SetProperty(delivery => delivery.LastErrorMessage, "账号已读，其他设备不再弹出")
+                .SetProperty(delivery => delivery.UpdatedAt, now), ct);
+            return;
+        }
+
+        var deliveries = await pendingDeliveries.ToListAsync(ct);
+        foreach (var delivery in deliveries)
+        {
+            delivery.Status = NotificationDeliveryStatuses.Suppressed;
+            delivery.LastErrorCode = "account_read";
+            delivery.LastErrorMessage = "账号已读，其他设备不再弹出";
+            delivery.UpdatedAt = now;
+        }
+        if (deliveries.Count > 0) await db.SaveChangesAsync(ct);
+    }
+
     public async Task<NotificationResolveResponse> ResolveAsync(Guid id, CancellationToken ct)
     {
         var userId = UserId;

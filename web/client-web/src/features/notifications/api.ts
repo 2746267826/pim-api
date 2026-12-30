@@ -133,6 +133,12 @@ export const notificationApi = {
       `/api/v1/notifications/${encodeURIComponent(id)}/read`,
       {},
     ),
+  localPostAccepted: (id: string, deviceId = notificationDeviceId()) =>
+    apiPost<{ id: string; deviceId: string; localPostAcceptedAt: string }>(
+      `/api/v1/notifications/${encodeURIComponent(id)}/local-post-accepted`,
+      {},
+      deviceOptions(deviceId),
+    ),
   markAllRead: () =>
     apiPost<{ updated: number }>('/api/v1/notifications/read-all', {}),
   dismiss: (id: string) =>
