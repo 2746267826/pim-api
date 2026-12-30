@@ -434,11 +434,8 @@ function compareResults(params: GlobalSearchParams, left: SearchResult, right: S
     primary = compareTimeDescending(leftEdited, rightEdited)
       || compareTimeDescending(leftCreated, rightCreated)
   } else {
-    const leftTitleHit = left.fieldLocations?.some((location) => location.field === 'title') === true
-    const rightTitleHit = right.fieldLocations?.some((location) => location.field === 'title') === true
-    primary = Number(rightTitleHit) - Number(leftTitleHit)
+    primary = (right.score ?? 0) - (left.score ?? 0)
       || compareTimeDescending(leftEdited, rightEdited)
-      || (right.score ?? 0) - (left.score ?? 0)
       || compareTimeDescending(leftCreated, rightCreated)
   }
   return primary

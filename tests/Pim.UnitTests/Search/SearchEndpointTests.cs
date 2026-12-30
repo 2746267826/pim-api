@@ -354,10 +354,10 @@ public sealed class SearchEndpointTests
         var oldIds = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
         var newIds = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
         IReadOnlyList<SearchIndexDocument> documents = Response("note",
-            Hit("note", oldIds[0], "alpha old 0", 50),
-            Hit("note", oldIds[1], "alpha old 1", 40),
-            Hit("note", oldIds[2], "alpha old 2", 30),
-            Hit("note", oldIds[3], "alpha old 3", 20));
+            Hit("note", oldIds[0], "old note 0", 50, searchText: "alpha"),
+            Hit("note", oldIds[1], "old note 1", 40, searchText: "alpha"),
+            Hit("note", oldIds[2], "old note 2", 30, searchText: "alpha"),
+            Hit("note", oldIds[3], "old note 3", 20, searchText: "alpha"));
         var note = new StubProvider("note", _ => documents);
         using var factory = CreateHost(note);
         using var client = await AuthedClientAsync(factory, "search-refresh-boundary");
@@ -369,14 +369,14 @@ public sealed class SearchEndpointTests
         var previousRevision = ReadRevision(initialData);
 
         documents = Response("note",
-            Hit("note", newIds[0], "alpha new 0", 100),
-            Hit("note", newIds[1], "alpha new 1", 90),
-            Hit("note", newIds[2], "alpha new 2", 80),
-            Hit("note", newIds[3], "alpha new 3", 70),
-            Hit("note", oldIds[0], "alpha old 0", 50),
-            Hit("note", oldIds[1], "alpha old 1", 40),
-            Hit("note", oldIds[2], "alpha old 2", 30),
-            Hit("note", oldIds[3], "alpha old 3", 20));
+            Hit("note", newIds[0], "new note 0", 100, searchText: "alpha"),
+            Hit("note", newIds[1], "new note 1", 90, searchText: "alpha"),
+            Hit("note", newIds[2], "new note 2", 80, searchText: "alpha"),
+            Hit("note", newIds[3], "new note 3", 70, searchText: "alpha"),
+            Hit("note", oldIds[0], "old note 0", 50, searchText: "alpha"),
+            Hit("note", oldIds[1], "old note 1", 40, searchText: "alpha"),
+            Hit("note", oldIds[2], "old note 2", 30, searchText: "alpha"),
+            Hit("note", oldIds[3], "old note 3", 20, searchText: "alpha"));
         using var refreshed = await client.GetAsync(
             "/api/v1/search?q=alpha&scope=note&pageSize=2&previousResultSetRevision="
             + previousRevision + "&previousLoadedCount=2");
@@ -497,6 +497,12 @@ public sealed class SearchEndpointTests
         var revision = ReadRevision(await ReadDataAsync(first));
         title = "alpha note changed";
 
+        using var rebuild = await client.PostAsJsonAsync(
+            "/api/v1/search/reindex", new SearchReindexRequest("note", "incremental"));
+        Assert.Equal(HttpStatusCode.OK, rebuild.StatusCode);
+        Assert.True(Assert.Single((await ReadDataAsync(rebuild))
+            .GetProperty("domains").EnumerateArray()).GetProperty("succeeded").GetBoolean());
+
         using var stale = await client.GetAsync(
             $"/api/v1/search?q=alpha&page=2&pageSize=1&resultSetRevision={revision}");
 
@@ -553,6 +559,12 @@ public sealed class SearchEndpointTests
             "/api/v1/search?q=alpha&scope=note&page=1&pageSize=1");
         var revision = ReadRevision(await ReadDataAsync(first));
         title = "alpha note changed";
+
+        using var rebuild = await client.PostAsJsonAsync(
+            "/api/v1/search/reindex", new SearchReindexRequest("note", "incremental"));
+        Assert.Equal(HttpStatusCode.OK, rebuild.StatusCode);
+        Assert.True(Assert.Single((await ReadDataAsync(rebuild))
+            .GetProperty("domains").EnumerateArray()).GetProperty("succeeded").GetBoolean());
 
         using var stale = await client.GetAsync(
             $"/api/v1/search?q=alpha&scope=note&page=2&pageSize=1&resultSetRevision={revision}");

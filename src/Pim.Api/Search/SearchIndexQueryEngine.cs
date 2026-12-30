@@ -44,9 +44,8 @@ internal static partial class SearchIndexQueryEngine
                 .OrderByDescending(item => item.CreatedAt ?? DateTimeOffset.MinValue)
                 .ThenByDescending(item => item.UpdatedAt ?? DateTimeOffset.MinValue),
             _ => items
-                .OrderByDescending(HasTitleHit)
+                .OrderByDescending(item => item.Score)
                 .ThenByDescending(item => item.UpdatedAt)
-                .ThenByDescending(item => item.Score)
                 .ThenByDescending(item => item.CreatedAt ?? DateTimeOffset.MinValue)
         };
 
@@ -172,9 +171,7 @@ internal static partial class SearchIndexQueryEngine
             score,
             locations.Select(location => location.Field).Distinct(StringComparer.Ordinal).ToArray(),
             locations,
-            SourceState: visibleFields.Any(item => item.Field.Field.Pending)
-                ? "pending_confirmation"
-                : "server",
+            SourceState: display.Document.IsCurrent ? "server" : "pending_confirmation",
             UpdatedAt: display.Document.UpdatedAt,
             CreatedAt: display.Document.CreatedAt,
             HasConflict: hits.Any(hit => hit.Document.HasConflict),
@@ -188,19 +185,17 @@ internal static partial class SearchIndexQueryEngine
     {
         var locations = new List<SearchFieldLocation>();
         var seenLocations = new HashSet<(
-            string Field,
-            int? Index,
-            string? SourceId,
-            Guid? VersionId,
-            Guid? TaskId,
-            int? SegmentIndex,
-            Guid? EvidenceId,
-            bool Pending)>();
+            string Field, string Label, int? Index, string? SourceId,
+            Guid? VersionId, Guid? TaskId, int? SegmentIndex, Guid? EvidenceId)>();
         foreach (var matched in fields)
         {
             var field = matched.Field;
-            var identity = (field.Name, field.Index, field.SourceId, field.VersionId,
-                field.TaskId, field.SegmentIndex, field.EvidenceId, field.Pending);
+            var isTranscriptSegment = field.Name == "transcript";
+            var identity = (field.Name, field.Label, field.Index, field.SourceId,
+                isTranscriptSegment ? field.VersionId : null,
+                isTranscriptSegment ? field.TaskId : null,
+                isTranscriptSegment ? field.SegmentIndex : null,
+                isTranscriptSegment ? field.EvidenceId : null);
             if (!seenLocations.Add(identity)) continue;
             locations.Add(new SearchFieldLocation(
                 field.Name,
@@ -269,10 +264,12 @@ internal static partial class SearchIndexQueryEngine
     }
 
     private static string PositionKey(SearchIndexField field) => string.Join('|',
-        field.Name, field.Label, field.Text, field.Index?.ToString(CultureInfo.InvariantCulture) ?? "",
-        field.SourceId ?? "", field.TaskId?.ToString("D") ?? "",
-        field.SegmentIndex?.ToString(CultureInfo.InvariantCulture) ?? "",
-        field.EvidenceId?.ToString("D") ?? "");
+        field.Name, field.Label, field.Index?.ToString(CultureInfo.InvariantCulture) ?? "",
+        field.SourceId ?? "",
+        field.Name == "transcript" ? field.VersionId?.ToString("D") ?? "" : "",
+        field.Name == "transcript" ? field.TaskId?.ToString("D") ?? "" : "",
+        field.Name == "transcript" ? field.SegmentIndex?.ToString(CultureInfo.InvariantCulture) ?? "" : "",
+        field.Name == "transcript" ? field.EvidenceId?.ToString("D") ?? "" : "");
 
     private static string BuildSortKey(SearchResult item, SearchSort sort)
     {
@@ -283,18 +280,13 @@ internal static partial class SearchIndexQueryEngine
             SearchSort.RecentCreated => string.Join('|',
                 OptionTime(item.CreatedAt), OptionTime(item.UpdatedAt)),
             _ => string.Join('|',
-                HasTitleHit(item) ? "1" : "0",
-                OptionTime(item.UpdatedAt),
                 item.Score.ToString("R", CultureInfo.InvariantCulture),
+                OptionTime(item.UpdatedAt),
                 OptionTime(item.CreatedAt))
         };
         return string.Join('|', primary, item.Domain, item.Type, item.Id,
             item.EventOccurrence?.RecurrenceId ?? string.Empty);
     }
-
-    private static bool HasTitleHit(SearchResult item) =>
-        item.FieldLocations?.Any(location => string.Equals(
-            location.Field, "title", StringComparison.Ordinal)) == true;
 
     private static string OptionTime(DateTimeOffset? value) =>
         value is { } stamp ? stamp.ToString("O", CultureInfo.InvariantCulture) : "none";

@@ -284,7 +284,7 @@ public sealed class NoteSearchSourcesTests : IDisposable
     }
 
     [Fact]
-    public async Task SameExcerptWithDifferentFullTextKeepsBothConflictLocations()
+    public async Task SameOrdinaryPositionWithDifferentFullTextKeepsOnlyCurrentLocation()
     {
         using var factory = CreateHost();
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(
@@ -307,17 +307,11 @@ public sealed class NoteSearchSourcesTests : IDisposable
         var shared = await SearchAsync(client, "q=" + Uri.EscapeDataString(term) +
             "&scope=note&noteFields=body");
         var sharedItem = Assert.Single(shared.GetProperty("items").EnumerateArray());
-        var locations = sharedItem.GetProperty("fieldLocations").EnumerateArray().ToArray();
-        Assert.Equal(2, locations.Length);
-        Assert.All(locations, location => Assert.Equal(
-            locations[0].GetProperty("excerpt").GetString(),
-            location.GetProperty("excerpt").GetString()));
-        Assert.Contains(locations, location =>
-            location.GetProperty("versionId").GetGuid() == currentVersion &&
-            !location.GetProperty("pending").GetBoolean());
-        Assert.Contains(locations, location =>
-            location.GetProperty("versionId").GetGuid() == pendingVersion &&
-            location.GetProperty("pending").GetBoolean());
+        Assert.Equal("server", sharedItem.GetProperty("sourceState").GetString());
+        var location = Assert.Single(sharedItem.GetProperty("fieldLocations").EnumerateArray());
+        Assert.Equal(currentVersion, location.GetProperty("versionId").GetGuid());
+        Assert.False(location.GetProperty("pending").GetBoolean());
+        Assert.Equal(1, location.GetProperty("index").GetInt32());
     }
 
     [Fact]
