@@ -62,7 +62,8 @@ public record SearchResult(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsPinned = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsFavorite = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    IReadOnlyList<NativeNoteFolderPathSegmentDto>? FolderPath = null
+    IReadOnlyList<NativeNoteFolderPathSegmentDto>? FolderPath = null,
+    SearchGroupFailure? Failure = null
 );
 
 public sealed record SearchFieldLocation(

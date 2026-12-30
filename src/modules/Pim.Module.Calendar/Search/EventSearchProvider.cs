@@ -27,7 +27,8 @@ public sealed class EventSearchProvider(
 
         var events = await db.Set<EventEntity>()
             .AsNoTracking()
-            .Where(item => item.Calendar.UserId == userId)
+            .Where(item => item.Calendar.UserId == userId &&
+                item.DeletedAt == null && item.Calendar.DeletedAt == null)
             .ToListAsync(ct);
 
         var matches = new List<SearchResult>();
@@ -88,7 +89,8 @@ public sealed class EventSearchProvider(
     {
         var events = await db.Set<EventEntity>()
             .AsNoTracking()
-            .Where(item => item.Calendar.UserId == ownerId)
+            .Where(item => item.Calendar.UserId == ownerId &&
+                item.DeletedAt == null && item.Calendar.DeletedAt == null)
             .ToListAsync(ct);
         var documents = new List<SearchIndexDocument>();
 

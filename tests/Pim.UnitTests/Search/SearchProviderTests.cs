@@ -55,6 +55,42 @@ public sealed class SearchProviderTests : IDisposable
             UserId = owner,
             Title = "核对清单关键词"
         };
+        var deletedChecklist = new TaskChecklistItemEntity
+        {
+            TaskId = task.Id,
+            UserId = owner,
+            Title = "已删除清单专属词",
+            DeletedAt = DateTimeOffset.UtcNow
+        };
+        var deletedTask = new TaskEntity
+        {
+            UserId = owner,
+            Title = "已删除任务专属词",
+            DeletedAt = DateTimeOffset.UtcNow
+        };
+        var deletedTaskBook = new TaskBookEntity
+        {
+            UserId = owner,
+            Name = "已删除任务本专属词",
+            DeletedAt = DateTimeOffset.UtcNow
+        };
+        var otherTaskBook = new TaskBookEntity
+        {
+            UserId = other,
+            Name = "其他账号任务本专属词"
+        };
+        var taskInDeletedTaskBook = new TaskEntity
+        {
+            UserId = owner,
+            Title = "仍有效的任务",
+            TaskBook = deletedTaskBook
+        };
+        var taskWithOtherAccountBook = new TaskEntity
+        {
+            UserId = owner,
+            Title = "另一个有效任务",
+            TaskBook = otherTaskBook
+        };
         var ev = new EventEntity
         {
             Calendar = calendar,
@@ -78,7 +114,33 @@ public sealed class SearchProviderTests : IDisposable
             DtStart = DateTimeOffset.Parse("2026-12-01T10:00:00Z"),
             DtEnd = DateTimeOffset.Parse("2026-12-01T11:00:00Z")
         };
-        db.AddRange(calendar, otherCalendar, taskBook, task, otherTask, checklist, ev, otherEvent);
+        var deletedEvent = new EventEntity
+        {
+            Calendar = calendar,
+            CalendarId = calendar.Id,
+            Title = "已删除日程专属词",
+            DtStart = DateTimeOffset.Parse("2026-12-01T10:00:00Z"),
+            DtEnd = DateTimeOffset.Parse("2026-12-01T11:00:00Z"),
+            DeletedAt = DateTimeOffset.UtcNow
+        };
+        var deletedCalendar = new CalendarEntity
+        {
+            UserId = owner,
+            Name = "已删除日历",
+            DeletedAt = DateTimeOffset.UtcNow
+        };
+        var eventInDeletedCalendar = new EventEntity
+        {
+            Calendar = deletedCalendar,
+            CalendarId = deletedCalendar.Id,
+            Title = "已删除日历日程专属词",
+            DtStart = DateTimeOffset.Parse("2026-12-01T10:00:00Z"),
+            DtEnd = DateTimeOffset.Parse("2026-12-01T11:00:00Z")
+        };
+        db.AddRange(calendar, otherCalendar, taskBook, deletedTaskBook, otherTaskBook, task,
+            taskInDeletedTaskBook, taskWithOtherAccountBook, otherTask, deletedTask, checklist,
+            deletedChecklist, ev, otherEvent, deletedEvent, deletedCalendar,
+            eventInDeletedCalendar);
         await db.SaveChangesAsync();
         var user = new FixedCurrentUserService(owner);
         var query = new SearchProviderQuery("课程", ["课程"], SearchMatchMode.All);
@@ -100,6 +162,21 @@ public sealed class SearchProviderTests : IDisposable
         Assert.StartsWith($"/calendar?event={ev.Id:D}&occurrence=", eventResult[0].Url);
         Assert.Equal(2, eventResult.Select(item => item.EventOccurrence!.RecurrenceId)
             .Distinct(StringComparer.Ordinal).Count());
+
+        Assert.Empty(await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("已删除任务专属词", ["已删除任务专属词"], SearchMatchMode.All)));
+        Assert.Empty(await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("已删除清单专属词", ["已删除清单专属词"], SearchMatchMode.All)));
+        Assert.Empty(await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("已删除任务本专属词", ["已删除任务本专属词"], SearchMatchMode.All)));
+        Assert.Empty(await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("其他账号任务本专属词", ["其他账号任务本专属词"], SearchMatchMode.All)));
+        Assert.Single(await SearchIndexAsync(taskProvider, owner,
+            new SearchProviderQuery("仍有效的任务", ["仍有效的任务"], SearchMatchMode.All)));
+        Assert.Empty(await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("已删除日程专属词", ["已删除日程专属词"], SearchMatchMode.All)));
+        Assert.Empty(await SearchIndexAsync(eventProvider, owner,
+            new SearchProviderQuery("已删除日历日程专属词", ["已删除日历日程专属词"], SearchMatchMode.All)));
 
         var checklistResult = await SearchIndexAsync(taskProvider, owner,
             new SearchProviderQuery("清单关键词", ["清单关键词"], SearchMatchMode.All));

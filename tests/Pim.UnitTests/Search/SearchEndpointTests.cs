@@ -84,6 +84,7 @@ public sealed class SearchEndpointTests
             Assert.False(string.IsNullOrWhiteSpace(item.GetProperty("snippet").GetString()));
             Assert.False(string.IsNullOrWhiteSpace(item.GetProperty("url").GetString()));
             Assert.Equal("server", item.GetProperty("sourceState").GetString());
+            Assert.Equal(JsonValueKind.Null, item.GetProperty("failure").ValueKind);
             Assert.NotEmpty(item.GetProperty("matchedFields").EnumerateArray());
             var locations = item.GetProperty("fieldLocations").EnumerateArray().ToArray();
             Assert.NotEmpty(locations);
@@ -681,6 +682,12 @@ public sealed class SearchEndpointTests
         Assert.Equal(revision, ReadRevision(failedData));
         Assert.Contains(failedData.GetProperty("items").EnumerateArray(),
             item => noteIds.Contains(item.GetProperty("id").GetString(), StringComparer.Ordinal));
+        var failedNoteItems = failedData.GetProperty("items").EnumerateArray()
+            .Where(item => noteIds.Contains(item.GetProperty("id").GetString(), StringComparer.Ordinal))
+            .ToArray();
+        Assert.NotEmpty(failedNoteItems);
+        Assert.All(failedNoteItems, item =>
+            Assert.Equal("50001", item.GetProperty("failure").GetProperty("code").GetString()));
         Assert.Equal(callsAfterRefresh, note.Calls);
 
         failNote = false;
@@ -692,6 +699,12 @@ public sealed class SearchEndpointTests
         Assert.Equal(HttpStatusCode.OK, recovered.StatusCode);
         var recoveredData = await ReadDataAsync(recovered);
         Assert.Equal(revision, ReadRevision(recoveredData));
+        var recoveredNoteItems = recoveredData.GetProperty("items").EnumerateArray()
+            .Where(item => noteIds.Contains(item.GetProperty("id").GetString(), StringComparer.Ordinal))
+            .ToArray();
+        Assert.NotEmpty(recoveredNoteItems);
+        Assert.All(recoveredNoteItems, item =>
+            Assert.Equal(JsonValueKind.Null, item.GetProperty("failure").ValueKind));
         Assert.Null(recoveredData.GetProperty("groups").EnumerateArray()
             .Single(group => group.GetProperty("domain").GetString() == "note")
             .GetProperty("failure").GetString());

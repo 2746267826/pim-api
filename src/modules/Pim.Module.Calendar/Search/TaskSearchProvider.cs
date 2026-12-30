@@ -18,8 +18,9 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
 
         var tasks = await db.Set<TaskEntity>()
             .AsNoTracking()
-            .Where(task => task.UserId == userId)
-            .Include(task => task.ChecklistItems)
+            .Where(task => task.UserId == userId && task.DeletedAt == null)
+            .Include(task => task.ChecklistItems.Where(item =>
+                item.UserId == userId && item.DeletedAt == null))
             .Include(task => task.TaskBook)
             .ToListAsync(ct);
 
@@ -38,8 +39,9 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
             for (var index = 0; index < checklist.Length; index++)
                 fields.Add(new("checklist", "清单", checklist[index].Title, 40, index + 1,
                     checklist[index].Id.ToString("D")));
-            if (!string.IsNullOrWhiteSpace(task.TaskBook?.Name))
-                fields.Add(new("taskBook", "任务本", task.TaskBook.Name, 45));
+            if (task.TaskBook is { DeletedAt: null } taskBook && taskBook.UserId == userId &&
+                !string.IsNullOrWhiteSpace(taskBook.Name))
+                fields.Add(new("taskBook", "任务本", taskBook.Name, 45));
             if (task.Due is { } due)
                 fields.Add(new("due", "截止时间", SearchScoring.DateText(due), 25));
             var schedule = SearchScoring.ScheduleText(
@@ -75,8 +77,9 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
     {
         var tasks = await db.Set<TaskEntity>()
             .AsNoTracking()
-            .Where(task => task.UserId == ownerId)
-            .Include(task => task.ChecklistItems)
+            .Where(task => task.UserId == ownerId && task.DeletedAt == null)
+            .Include(task => task.ChecklistItems.Where(item =>
+                item.UserId == ownerId && item.DeletedAt == null))
             .Include(task => task.TaskBook)
             .ToListAsync(ct);
 
@@ -94,8 +97,9 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
             for (var index = 0; index < checklist.Length; index++)
                 fields.Add(new SearchField("checklist", "清单", checklist[index].Title, 40,
                     index + 1, checklist[index].Id.ToString("D")));
-            if (!string.IsNullOrWhiteSpace(task.TaskBook?.Name))
-                fields.Add(new SearchField("taskBook", "任务本", task.TaskBook.Name, 45));
+            if (task.TaskBook is { DeletedAt: null } taskBook && taskBook.UserId == ownerId &&
+                !string.IsNullOrWhiteSpace(taskBook.Name))
+                fields.Add(new SearchField("taskBook", "任务本", taskBook.Name, 45));
             if (task.Due is { } due)
                 fields.Add(new SearchField("due", "截止时间", SearchScoring.DateText(due), 25));
             var schedule = SearchScoring.ScheduleText(

@@ -868,16 +868,24 @@ internal sealed class SearchIndexCoordinator(
             ? 0
             : (int)Math.Ceiling(payload.TotalCount / (double)request.PageSize);
         var offset = (long)(request.Page - 1) * request.PageSize;
-        var items = offset >= payload.Items.Count
+        var snapshotItems = offset >= payload.Items.Count
             ? Array.Empty<SearchResult>()
             : payload.Items.Skip((int)offset).Take(request.PageSize).ToArray();
+        var domainFailures = request.Domains.ToDictionary(
+            domain => domain,
+            domain => currentFailures is not null && currentFailures.TryGetValue(domain, out var current)
+                ? current
+                : payload.Domains.SingleOrDefault(item => item.Domain == domain)?.Failure,
+            StringComparer.Ordinal);
+        var items = snapshotItems.Select(item => item with
+        {
+            Failure = domainFailures.GetValueOrDefault(item.Domain)
+        }).ToArray();
         var groups = request.Domains.Select(domain =>
         {
             var snapshotDomain = payload.Domains.SingleOrDefault(item => item.Domain == domain);
             var domainItems = items.Where(item => item.Domain == domain).ToArray();
-            var failure = currentFailures is not null && currentFailures.TryGetValue(domain, out var current)
-                ? current
-                : snapshotDomain?.Failure;
+            var failure = domainFailures[domain];
             return new SearchGroup(
                 domain,
                 DomainLabels[domain],
