@@ -13,33 +13,60 @@ export type ObjectMenuState =
   | { kind: 'folder'; folder: NativeNoteFolder; x: number; y: number; trigger: HTMLElement }
   | { kind: 'note'; note: NoteLibraryEntry; x: number; y: number; trigger: HTMLElement }
 
-export type ObjectMenuSelection = 'open' | 'rename' | 'move' | 'delete-folder' | 'edit-tags'
+export type ObjectMenuSelection =
+  | 'open'
+  | 'rename'
+  | 'move'
+  | 'delete-folder'
+  | 'edit-tags'
+  | 'select-for-bulk'
+  | 'toggle-pin'
+  | 'toggle-favorite'
 
 export function FolderRow({
   folder,
   onEnter,
   onManage,
+  bulkMode = false,
+  bulkSelected = false,
+  bulkDisabled = false,
+  onToggleBulk,
 }: {
   folder: NativeNoteFolder
   onEnter: () => void
   onManage: (x: number, y: number, trigger: HTMLElement) => void
+  bulkMode?: boolean
+  bulkSelected?: boolean
+  bulkDisabled?: boolean
+  onToggleBulk?: () => void
 }) {
   const gesture = useObjectMenuGesture<HTMLButtonElement>(onManage)
-  return <button
-    ref={gesture.ref}
-    {...gesture.handlers}
-    type="button"
-    data-folder-id={folder.folderId}
-    title="长按或右键管理文件夹"
-    className="flex w-full items-center gap-2 rounded-ctl border border-border bg-bg p-3 text-left outline-none transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/40"
-    onClick={onEnter}
-  >
-    <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary">
-      <Folder className="size-4" aria-hidden />
-    </span>
-    <span className="min-w-0 flex-1 truncate text-sm font-medium text-text-1">{folder.name}</span>
-    <ChevronRight className="size-4 shrink-0 text-text-4" aria-hidden />
-  </button>
+  return <div className="flex items-center gap-2">
+    {bulkMode && <input
+      type="checkbox"
+      className="size-5 shrink-0 accent-primary"
+      aria-label={`选择文件夹 ${folder.name}`}
+      checked={bulkSelected}
+      disabled={bulkDisabled}
+      onChange={onToggleBulk}
+      onClick={(event) => event.stopPropagation()}
+    />}
+    <button
+      ref={gesture.ref}
+      {...gesture.handlers}
+      type="button"
+      data-folder-id={folder.folderId}
+      title="长按或右键管理文件夹"
+      className="flex min-w-0 flex-1 items-center gap-2 rounded-ctl border border-border bg-bg p-3 text-left outline-none transition-colors hover:border-border-strong hover:bg-surface-2 focus-visible:ring-2 focus-visible:ring-primary/40"
+      onClick={onEnter}
+    >
+      <span className="grid size-8 shrink-0 place-items-center rounded-ctl bg-surface-2 text-primary">
+        <Folder className="size-4" aria-hidden />
+      </span>
+      <span className="min-w-0 flex-1 truncate text-sm font-medium text-text-1">{folder.name}</span>
+      <ChevronRight className="size-4 shrink-0 text-text-4" aria-hidden />
+    </button>
+  </div>
 }
 
 export function ObjectMenu({
@@ -47,22 +74,30 @@ export function ObjectMenu({
   menuRef,
   onClose,
   onSelect,
+  selectedForBulk = false,
+  offline = false,
 }: {
   menu: ObjectMenuState
   menuRef: { current: HTMLDivElement | null }
   onClose: (refocus: boolean) => void
   onSelect: (selection: ObjectMenuSelection) => void
+  selectedForBulk?: boolean
+  offline?: boolean
 }) {
-  const actions: ReadonlyArray<{ selection: ObjectMenuSelection; label: string }> =
+  const actions: ReadonlyArray<{ selection: ObjectMenuSelection; label: string; disabled?: boolean }> =
     menu.kind === 'folder'
       ? [
         { selection: 'open', label: '打开文件夹' },
+        { selection: 'select-for-bulk', label: selectedForBulk ? '从批量选择移除' : '加入批量选择', disabled: offline },
         { selection: 'rename', label: '文件夹改名' },
         { selection: 'move', label: '移动文件夹' },
         { selection: 'delete-folder', label: '删除文件夹及内容' },
       ]
       : [
         { selection: 'open', label: '打开笔记' },
+        { selection: 'select-for-bulk', label: selectedForBulk ? '从批量选择移除' : '加入批量选择', disabled: offline },
+        { selection: 'toggle-pin', label: menu.note.isPinned ? '取消置顶' : '置顶笔记' },
+        { selection: 'toggle-favorite', label: menu.note.isFavorite ? '取消收藏' : '收藏笔记' },
         { selection: 'move', label: '移动笔记' },
         { selection: 'edit-tags', label: '编辑标签' },
       ]
@@ -110,6 +145,7 @@ export function ObjectMenu({
       key={action.selection}
       type="button"
       role="menuitem"
+      disabled={action.disabled}
       className="flex w-full items-center rounded-ctl px-3 py-2 text-left text-sm text-text-1 outline-none transition-colors hover:bg-surface-2 focus-visible:bg-surface-2"
       onClick={() => onSelect(action.selection)}
     >
@@ -203,6 +239,10 @@ function useObjectMenuGesture<T extends HTMLElement>(
 
 export function NoteLibraryCard({
   item,
+  bulkMode = false,
+  bulkSelected = false,
+  bulkDisabled = false,
+  onToggleBulk,
   canViewVersions,
   selected,
   expanded,
@@ -217,6 +257,10 @@ export function NoteLibraryCard({
   onBrowseTag,
 }: {
   item: NoteLibraryEntry
+  bulkMode?: boolean
+  bulkSelected?: boolean
+  bulkDisabled?: boolean
+  onToggleBulk?: () => void
   canViewVersions: boolean
   selected: boolean
   expanded: boolean
@@ -252,6 +296,15 @@ export function NoteLibraryCard({
     className={`rounded-ctl border p-3 transition-colors ${selected ? 'border-primary bg-primary/5' : 'border-border bg-bg'}`}
   >
     <div className="flex items-start gap-2">
+      {bulkMode && <input
+        type="checkbox"
+        className="mt-1 size-5 shrink-0 accent-primary"
+        aria-label={`选择笔记 ${item.title}`}
+        checked={bulkSelected}
+        disabled={bulkDisabled}
+        onChange={onToggleBulk}
+        onClick={(event) => event.stopPropagation()}
+      />}
       <button
         ref={openButtonRef}
         type="button"
@@ -263,6 +316,10 @@ export function NoteLibraryCard({
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-text-1">{item.title}</span>
+          {(item.isPinned || item.isFavorite) && <span className="mt-1 flex flex-wrap gap-1">
+            {item.isPinned && <StatusBadge tone="info" dot={false} size="xs">置顶</StatusBadge>}
+            {item.isFavorite && <StatusBadge tone="warn" dot={false} size="xs">收藏</StatusBadge>}
+          </span>}
           <span className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-text-4">
             <span>创建 {formatNoteTime(item.createdAt)}</span>
             <span>{item.lastModifiedAt ? `最后编辑 ${formatNoteTime(item.lastModifiedAt)}` : '编辑时间未知'}</span>

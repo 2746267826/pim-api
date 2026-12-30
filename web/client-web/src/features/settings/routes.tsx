@@ -15,6 +15,9 @@ const McpSettingsPage = lazyPage(settingsPages, 'McpSettingsPage')
 const NoteProcessingSettingsPage = lazyPage(settingsPages, 'NoteProcessingSettingsPage')
 const RecycleBinPage = lazyPage(() => import('@/features/recycle-bin/pages/recycle-bin-page'), 'RecycleBinPage')
 const AccountSecurityPage = lazyPage(() => import('@/features/settings/pages/account-security-page'), 'AccountSecurityPage')
+const MyAiCallsPage = lazyPage(() => import('@/features/ai/my-ai-calls-page'), 'MyAiCallsPage')
+const AiRequestDetailPage = lazyPage(() => import('@/features/ai/my-ai-calls-page'), 'AiRequestDetailPage')
+const AdminAiRequestDetailPage = lazyPage(() => import('@/features/ai/my-ai-calls-page'), 'AdminAiRequestDetailPage')
 
 export const settingsRoutes = [
   { path: 'settings', element: <SettingsHubPage /> },
@@ -24,6 +27,8 @@ export const settingsRoutes = [
   { path: 'settings/google', element: <GoogleDrivePage /> },
   { path: 'settings/data-reliability', element: <DataReliabilityPage /> },
   { path: 'settings/account', element: <AccountSecurityPage /> },
+  { path: 'settings/ai/my-calls', element: <MyAiCallsPage /> },
+  { path: 'settings/ai/my-calls/:requestId', element: <AiRequestDetailPage /> },
   { path: 'settings/note-processing', element: <NoteProcessingSettingsPage /> },
   { path: 'settings/sync', element: <Navigate to="/settings/microsoft?tab=outlook" replace /> },
   { path: 'settings/mcp', element: <McpSettingsPage /> },
@@ -33,5 +38,6 @@ export const settingsRoutes = [
 
 export const settingsAdminRoutes = [
   { path: 'settings/ai', element: <AiSettingsPage /> },
+  { path: 'settings/ai/requests/:requestId', element: <AdminAiRequestDetailPage /> },
   { path: 'settings/users', element: <AdminUsersPage /> },
 ] satisfies RouteObject[]

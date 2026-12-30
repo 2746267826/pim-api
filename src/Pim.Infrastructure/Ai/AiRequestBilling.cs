@@ -110,6 +110,9 @@ internal sealed record AiRequestBilling(
     }
 
     internal static AiUsageRequestDto Describe(AiRequestLogEntity row)
+        => Describe(AiRequestBillingRow.From(row));
+
+    internal static AiUsageRequestDto Describe(AiRequestBillingRow row)
     {
         var facts = Read(row.BillingJson);
         AiUsageAmountDto? configured = null;
@@ -165,7 +168,7 @@ internal sealed record AiRequestBilling(
             configured, configured is not null && lines.Any(x => x.Amount is null), actual, providerEstimate, lines);
     }
 
-    private void Price(List<AiUsagePriceLineDto> lines, AiRequestLogEntity row, AiPriceRateDto rate)
+    private void Price(List<AiUsagePriceLineDto> lines, AiRequestBillingRow row, AiPriceRateDto rate)
     {
         if (rate.Billing == AiPricingUnits.Duration)
         {
@@ -240,4 +243,25 @@ internal sealed record AiRequestBilling(
     private static int? Count(JsonElement json, string name) =>
         Property(json, name) is { ValueKind: JsonValueKind.Number } value &&
         value.TryGetInt32(out var count) && count >= 0 ? count : null;
+}
+
+internal sealed record AiRequestBillingRow(
+    Guid Id,
+    string Model,
+    string? ModelProfileName,
+    string Status,
+    DateTimeOffset StartedAt,
+    DateTimeOffset? InitiatedAt,
+    int? PromptTokens,
+    int? CompletionTokens,
+    int? TotalTokens,
+    decimal? EstimatedCost,
+    string? Currency,
+    string? BillingJson,
+    string MetadataJson)
+{
+    internal static AiRequestBillingRow From(AiRequestLogEntity row) => new(
+        row.Id, row.Model, row.ModelProfileName, row.Status, row.StartedAt, row.InitiatedAt,
+        row.PromptTokens, row.CompletionTokens, row.TotalTokens, row.EstimatedCost,
+        row.Currency, row.BillingJson, row.MetadataJson);
 }

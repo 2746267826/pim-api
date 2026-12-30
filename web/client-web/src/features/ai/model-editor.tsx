@@ -5,8 +5,13 @@ import { notifyError } from '@/lib/notify'
 import { aiApi, type AiProviderConnection, type AsrPreset, type Capability, type Model, type SaveModel } from './api'
 import { asrAudioLimitLabel, asrModelOptionLabel, isMimoPro } from './asr-model-guidance'
 
-export const capabilityNames: Record<Capability, string> = { Text: '文本', Vision: '视觉', Transcription: '语音转写' }
-export const capabilities: Capability[] = ['Text', 'Vision', 'Transcription']
+export const capabilityNames: Record<Capability, string> = {
+  Text: '文本',
+  Vision: '视觉',
+  Transcription: '语音转写',
+  AudioUnderstanding: '音频理解',
+}
+export const capabilities: Capability[] = ['Text', 'Vision', 'AudioUnderstanding', 'Transcription']
 
 export function ModelEditor({ model, save, close, initialAsr = false, connections, connectionsLoading = false }: {
   model: Model | null
@@ -34,7 +39,9 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
   const estimatedAsrMinutes = tokens > 0 ? Math.floor(tokens / (2318 / 507.924) / 60) : 0
   const editedPrompt = prompt.trim() || null
   const endpointChanged = Boolean(model && baseUrl.trim().replace(/\/+$/, '') !== model.baseUrl.trim().replace(/\/+$/, ''))
-  const keyRequired = !model || endpointChanged || !model.hasApiKey
+  const batchEndpointChanged = Boolean(model && batchBaseUrl.trim().replace(/\/+$/, '') !== (model.asrBatchBaseUrl ?? '').trim().replace(/\/+$/, ''))
+  const presetChanged = Boolean(model && presetId !== (model.asrPresetId ?? ''))
+  const keyRequired = !model || endpointChanged || batchEndpointChanged || presetChanged || !model.hasApiKey
   const presets = useQuery({ queryKey: ['ai-asr-presets'], queryFn: ({ signal }) => aiApi.asrPresets(signal), enabled: asr })
   const preset = presets.data?.find((p) => p.id === presetId)
   function choosePreset(value: string) {
@@ -55,7 +62,7 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
         if (batchBaseUrl.trim() && !multimodal) { notifyError('Batch 地址仅用于 MiMo 多模态 ASR 配置'); return }
         if (editedPrompt && editedPrompt.length > 4000) { notifyError('转写提示词不能超过4000个字符'); return }
         if (editedPrompt && !multimodal) { notifyError('仅 MiMo 多模态预设支持自定义转写提示词'); return }
-        if (keyRequired && !key.trim()) { notifyError('API地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据'); return }
+        if (keyRequired && !key.trim()) { notifyError('接收凭据的地址或ASR预设已变化，必须重新输入 API Key；不会沿用旧地址的凭据'); return }
         setSaving(true)
         void save({ name, baseUrl, model: modelId, enabled, capabilities: caps, timeoutSeconds: timeout, maxOutputTokens: tokens,
           apiKey: key || null, expectedRevision: model?.revision ?? null,
@@ -77,7 +84,7 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
               <p>上限按服务端解码后的音频大小校验；页面不会把未支持的URL导入方式显示为可用。</p>
             </div>}</div>}
           <div><Label htmlFor="ai-model-endpoint">API 根地址</Label><Input id="ai-model-endpoint" required type="url" maxLength={2048} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://example.com/v1" />
-            <p className="mt-1 text-xs text-text-3">地址由 PIM 服务器访问。填写实际前缀（如 /v1），不包含密钥或查询参数。</p></div>
+            <p className="mt-1 text-xs text-text-3">远端地址使用 HTTPS；本机回环服务可使用 HTTP。填写实际前缀（如 /v1），不包含密钥或查询参数。</p></div>
           <div><Label htmlFor="ai-model-identifier">模型标识</Label>{asr && preset && preset.models.length > 1 ? <Select id="ai-model-identifier" ariaLabel="模型标识" value={modelId} options={preset.models.map((value) => ({ value, label: asrModelOptionLabel(value) }))} onValueChange={setModelId} />
             : <Input id="ai-model-identifier" required maxLength={128} value={modelId} readOnly={asr} onChange={(e) => setModelId(e.target.value)} placeholder="服务商提供的模型 ID" />}
             {asr && isMimoPro(modelId) && <p role="alert" className="mt-1 text-xs leading-5 text-warn">MiMo Pro 不推荐用于长音频；课堂录音等长材料请优先使用推荐的长音频模型 Flash。</p>}</div>
@@ -90,7 +97,7 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
             <p className="mt-1 text-xs text-text-3">{connectionsLoading ? '正在读取连接配置…' : connections.length ? '同一连接下的文字、视觉、ASR、Batch 和连接测试共享用量提醒。' : '暂无共享连接，留空会为新模型自动创建独立连接；也可先在统计页新建连接。'}</p>
           </div>}
           <div><Label htmlFor="ai-model-key">API Key{model?.hasApiKey ? '（已保存）' : ''}</Label><Input id="ai-model-key" required={keyRequired} type="password" autoComplete="new-password" maxLength={4096} value={key} onChange={(e) => setKey(e.target.value)} />
-            <p className="mt-1 text-xs text-text-3">{endpointChanged ? 'API 地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据。' : '保存后不再回显；地址不变时编辑可留空保留原凭据。无鉴权的本地服务可填写非空占位值。'}</p></div>
+            <p className="mt-1 text-xs text-text-3">{endpointChanged ? 'API 地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据。' : batchEndpointChanged ? 'Batch 地址已变化，必须重新输入 API Key；不会沿用旧地址的凭据。' : presetChanged ? 'ASR 接入预设已变化，必须重新输入 API Key。' : '保存后不再回显；接收凭据的地址和预设不变时可留空保留。无鉴权的本机回环服务可填写非空占位值。'}</p></div>
           {multimodal && <div className="space-y-2 rounded-ctl border border-border p-3">
             <div><Label htmlFor="ai-asr-prompt">转写提示词</Label>
               <textarea id="ai-asr-prompt" aria-label="转写提示词" maxLength={4000} rows={4}
@@ -102,7 +109,7 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
             <div><Label htmlFor="ai-asr-batch-base">MiMo Batch API 根地址（可选）</Label>
               <Input id="ai-asr-batch-base" type="url" maxLength={2048} value={batchBaseUrl}
                 onChange={(event) => setBatchBaseUrl(event.target.value)} placeholder="https://batch-api-<region>.xiaomimimo.com/v1" />
-              <p className="mt-1 text-xs leading-5 text-text-3">仅用于 Batch 长任务，必须填写 batch-api-* 专用 origin，不能复用实时 ASR 地址；留空表示未配置 Batch。</p>
+              <p className="mt-1 text-xs leading-5 text-text-3">仅用于 MiMo Batch 长任务，地址须为受信任的 batch-api-地区.xiaomimimo.com HTTPS 服务。修改或移除此地址时需重新填写 API Key；留空表示未配置 Batch。</p>
             </div>
           </div>}
           {asr && preset && !multimodal && <p className="text-xs leading-5 text-text-3">该预设保持固定转写协议；自定义提示词与 Batch 地址仅对 MiMo 多模态预设开放。</p>}
@@ -111,7 +118,7 @@ export function ModelEditor({ model, save, close, initialAsr = false, connection
               if (cap === 'Transcription') { setCaps(e.target.checked ? ['Transcription'] : ['Text']); setPresetId('') }
               else { setPresetId(''); setCaps((old) => e.target.checked ? [...old.filter((c) => c !== 'Transcription'), cap] : old.filter((c) => c !== cap)) }
             }} />{capabilityNames[cap]}</label>)}
-          </div><p className="mt-2 text-xs text-text-3">文本与视觉可共用模型；ASR通过预设接入并隔离凭据。</p></fieldset>
+          </div><p className="mt-2 text-xs text-text-3">文本、视觉和音频理解由兼容模型声明；语音转写通过专用预设接入并隔离凭据。</p></fieldset>
           <div className="grid grid-cols-2 gap-3"><div><Label htmlFor="ai-model-timeout">超时（秒）</Label><Input id="ai-model-timeout" type="number" required min={1} max={600} value={timeout} onChange={(e) => setTimeoutValue(Number(e.target.value))} />
             {asr && <p className="mt-1 text-xs text-text-3">这是服务商请求预算；实时单条转写由后台任务执行，不再受浏览器网关 60 秒等待限制。</p>}</div>
             <div><Label htmlFor="ai-model-output">输出 token 上限</Label><Input id="ai-model-output" type="number" required min={1} max={131072} value={tokens} onChange={(e) => setTokens(Number(e.target.value))} />

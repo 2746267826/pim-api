@@ -503,8 +503,6 @@ export interface components {
             checkedAt?: string | null;
             error?: string | null;
             latestVersion?: string | null;
-            shellAndroidVersion?: string | null;
-            shellWindowsVersion?: string | null;
             version: string;
             webBuiltAt?: string | null;
             webSha?: string | null;

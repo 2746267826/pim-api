@@ -66,3 +66,20 @@ public sealed class WebPushOptions
         "push.apple.com"
     ];
 }
+
+public sealed class FcmOptions
+{
+    /// <summary>Service-account JSON supplied through encrypted deployment configuration.</summary>
+    public string? ServiceAccountJson { get; set; }
+    public int TimeoutSeconds { get; set; } = 10;
+}
+
+public sealed class WnsOptions
+{
+    /// <summary>WNS package SID/client id supplied through encrypted deployment configuration.</summary>
+    public string? ClientId { get; set; }
+    public string? ClientSecret { get; set; }
+    public string TokenEndpoint { get; set; } = "https://login.live.com/accesstoken.srf";
+    public string Scope { get; set; } = "notify.windows.com";
+    public int TimeoutSeconds { get; set; } = 10;
+}

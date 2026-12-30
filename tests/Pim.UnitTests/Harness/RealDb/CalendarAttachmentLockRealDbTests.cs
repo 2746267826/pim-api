@@ -86,12 +86,12 @@ public sealed class CalendarAttachmentLockRealDbTests
         var occurrence = await calendar.UpdateEventAsync(master.Id, edit, "this", default);
         Assert.NotEqual(master.Id, occurrence.Id);
         expected = [files[3].Id];
-        var fromMaster = await calendar.UpdateEventAsync(master.Id,
-            edit with { AttachmentReferences = [Reference(files[3])] }, "this", default);
+        var fromMaster = await calendar.UpdateEventAsync(occurrence.Id,
+            edit with { AttachmentReferences = [Reference(files[3])] }, "this", master.Id, occurrence.UpdatedAt, default);
         Assert.Equal(occurrence.Id, fromMaster.Id);
         expected = [files[4].Id];
-        await calendar.UpdateEventAsync(occurrence.Id,
-            edit with { AttachmentReferences = [Reference(files[4])] }, "this", default);
+        occurrence = await calendar.UpdateEventAsync(occurrence.Id,
+            edit with { AttachmentReferences = [Reference(files[4])] }, "this", master.Id, fromMaster.UpdatedAt, default);
         expected = [files[5].Id];
         var fromOccurrence = await calendar.UpdateEventAsync(occurrence.Id,
             edit with { AttachmentReferences = [Reference(files[5])] }, "series", default);

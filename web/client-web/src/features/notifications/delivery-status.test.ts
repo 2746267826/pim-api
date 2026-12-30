@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { retryDeliveryMessage } from './delivery-status'
+import { deliveryStatusLabel, retryDeliveryMessage } from './delivery-status'
 
 describe('retryDeliveryMessage', () => {
   it('claims a requeue only for the Pending state returned after reopening', () => {
@@ -13,4 +13,11 @@ describe('retryDeliveryMessage', () => {
       expect(retryDeliveryMessage(status)).not.toContain('已重新排队')
     },
   )
+
+  it('labels provider acceptance without claiming device display', () => {
+    expect(deliveryStatusLabel('ProviderAccepted')).toBe(
+      '推送服务已受理，设备显示未确认',
+    )
+    expect(retryDeliveryMessage('ProviderAccepted')).toContain('设备实际显示未确认')
+  })
 })

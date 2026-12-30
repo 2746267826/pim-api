@@ -6,7 +6,7 @@
  *   - 页面只呈现登录表单（用户名、密码、提交按钮）；
  *   - 不存在「登录/注册」模式切换控件、不存在邮箱输入框、不存在显示名输入框、
  *     不存在指向注册的链接或提示；
- *   - 必须保持不变：内联错误提示、登录成功后的原路由回跳、host 通道既有说明文案。
+ *   - 必须保持不变：内联错误提示、登录成功后的原路由回跳。
  *
  * 本文件只含测试，不含产品实现。
  */
@@ -25,16 +25,12 @@ const { loginMock, navigateMock } = vi.hoisted(() => ({
 /** useAuth 的可控替身：只替换会话上下文，不重复验证 AuthProvider 内部逻辑 */
 type AuthStub = {
   user: { id: string; username: string; displayName: string | null; role: string } | null
-  hostChannel: 'browser' | 'host'
   login: typeof loginMock
-  retryBoot: () => void
 }
 
 const authState: AuthStub = {
   user: null,
-  hostChannel: 'browser',
   login: loginMock,
-  retryBoot: vi.fn(),
 }
 
 vi.mock('@/features/auth/auth-context', () => ({
@@ -52,7 +48,6 @@ vi.mock('react-router', () => ({
 describe('REQ-11 登录页只有登录，没有注册入口', () => {
   beforeEach(() => {
     authState.user = null
-    authState.hostChannel = 'browser'
     loginMock.mockReset()
     navigateMock.mockReset()
   })
@@ -112,20 +107,4 @@ describe('REQ-11 登录页只有登录，没有注册入口', () => {
     await waitFor(() => expect(navigateMock).toHaveBeenCalledWith('/today', { replace: true }))
   })
 
-  it('AC-11.6 host 通道下既有说明文案仍在，且不出现注册入口', () => {
-    authState.hostChannel = 'host'
-    render(<LoginPage />)
-
-    expect(screen.getByText('请在桌面客户端登录')).toBeTruthy()
-    expect(
-      screen.getByText('嵌入页面不提供账号密码登录或注册。请使用桌面客户端的登录窗口登录，然后点重试。'),
-    ).toBeTruthy()
-    // 说明文案里出现「注册」二字是既有措辞（必须保持不变），但不得有可点的注册入口
-    expect(screen.queryByText('注册')).toBeNull()
-    expect(document.querySelector('[role="tablist"]')).toBeNull()
-    expect(screen.queryByRole('link', { name: /注册/ })).toBeNull()
-    // host 通道下连登录表单也不该出现
-    expect(screen.queryByLabelText('用户名或邮箱')).toBeNull()
-    expect(screen.queryByLabelText('密码')).toBeNull()
-  })
 })

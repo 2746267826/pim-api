@@ -68,7 +68,8 @@ public sealed class NoteDerivedJob(
     Func<string, CancellationToken, Task>? beforeSendProbe = null,
     Func<string, CancellationToken, Task>? afterSendClaimProbe = null,
     Func<string, CancellationToken, Task>? preProviderSendProbe = null,
-    Func<string, CancellationToken, Task>? beforeProviderDispatchProbe = null)
+    Func<string, CancellationToken, Task>? beforeProviderDispatchProbe = null) :
+    INoteDerivedNotificationReceiptVerifier
 {
     private static readonly TimeSpan UnknownWithoutReceiptAfter = TimeSpan.FromMinutes(15);
 
@@ -617,6 +618,9 @@ public sealed class NoteDerivedJob(
             receiptContext, issues);
     }
 
+    public async Task<bool> HasCompleteReceiptAsync(Guid owner, Guid taskId, CancellationToken ct) =>
+        (await ReceiptAsync(owner, taskId, ct)).Complete;
+
     /// <summary>
     /// Search may consume recognized image text only through the same accepted evidence path the
     /// derived pipeline uses. LoadEvidenceAsync requires a succeeded step, a readable receipt,
@@ -871,7 +875,8 @@ public sealed class NoteDerivedJob(
             return new(null, Issue("record_version_invalid",
                 "完整记录具体版本的身份、来源或正文校验失败，独立分析未发送", step.Key));
         var analysis = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersionId,
-            recordVersion.ContentMarkdown, evidence, audioBatched);
+            recordVersion.ContentMarkdown, evidence, audioBatched,
+            NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
         return analysis.Length > NoteDerivedLimits.MaxSynthesisInputChars
             ? new(null, Issue("analysis_input_too_large",
                 $"独立分析输入 {analysis.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
@@ -1316,8 +1321,12 @@ public sealed class NoteDerivedJob(
         {
             return Issue("publish_blocked", error.Message, stepKey);
         }
+        catch (InvalidDataException error)
+        {
+            return Issue("model_output_invalid", error.Message, stepKey);
+        }
         catch (Exception error) when (error is IOException or DbUpdateException or DbException or
-            TimeoutException or System.Text.Json.JsonException or InvalidDataException)
+            TimeoutException or System.Text.Json.JsonException)
         {
             logger.LogWarning("Derived task {TaskId} step {StepKey} could not publish ({ErrorType})",
                 taskId, stepKey, error.GetType().Name);
@@ -1520,6 +1529,34 @@ public sealed class NoteDerivedJob(
     {
         var kind = step.Kind == NoteDerivedStepKind.RecordSynthesis
             ? NoteDerivedArtifactKind.CompleteRecord : NoteDerivedArtifactKind.IndependentAnalysis;
+        var versionId = VersionId(state.Request.TaskId, step.Current.RequestId, kind);
+        var promptVersion = NoteDerivedPrompts.PromptVersionForPlan(state.Plan.PlanVersion);
+        var contentMarkdown = content;
+        string? titleSuggestion = null;
+        IReadOnlyList<string> tags = [];
+        IReadOnlyList<NoteDerivedOverviewModuleDto> overviewModules = [];
+        IReadOnlyList<NoteDerivedTaskSuggestionDraft>? recommendations = null;
+        if (state.Plan.Input.StructuredOutput && kind == NoteDerivedArtifactKind.CompleteRecord)
+        {
+            var record = NoteDerivedStructuredOutput.ParseRecord(content);
+            contentMarkdown = record.SummaryMarkdown;
+            titleSuggestion = record.Title;
+            tags = record.Tags;
+            recommendations = record.Recommendations;
+        }
+        else if (state.Plan.Input.StructuredOutput)
+        {
+            var overview = NoteDerivedStructuredOutput.ParseOverview(content,
+                NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
+            contentMarkdown = overview.Markdown;
+            overviewModules = overview.Modules;
+            recommendations = overview.Recommendations;
+        }
+        else if (kind == NoteDerivedArtifactKind.CompleteRecord)
+        {
+            titleSuggestion = ExtractTitleSuggestion(content);
+        }
+
         var artifactId = kind == NoteDerivedArtifactKind.CompleteRecord
             ? state.CompleteRecordArtifactId : state.IndependentAnalysisArtifactId;
         var artifact = await tasks.GetArtifactAsync(state.Owner, artifactId, ct);
@@ -1533,25 +1570,59 @@ public sealed class NoteDerivedJob(
                 NoteDerivedArtifactKind.CompleteRecord);
         }
         var draft = new NoteDerivedVersionDraft(
-            VersionId(state.Request.TaskId, step.Current.RequestId, kind),
+            versionId,
             kind,
             artifact.HeadVersionId,
             recordVersion,
             state.Request.VersionId,
             state.Request.TaskId,
-            content,
+            contentMarkdown,
             state.InputSha256,
             state.ManifestSha256,
             state.Plan.PlanVersion,
-            NoteDerivedPrompts.PromptVersionForPlan(state.Plan.PlanVersion),
+            promptVersion,
             receipt.Id,
             state.Request.Consent.ModelId,
             state.Request.Consent.ModelRevision,
             state.Request.Consent.Endpoint,
-            coverage);
+            coverage)
+        {
+            TitleSuggestion = titleSuggestion,
+            Tags = tags,
+            OverviewModules = overviewModules,
+            Recommendations = recommendations
+        };
         // The caller already holds the owner lease, so the final validation and this candidate
         // append cannot be interleaved by a retry, stop or receipt rewrite.
         _ = await tasks.AppendGeneratedLockedAsync(state.Owner, artifactId, draft, ct);
+        if (kind == NoteDerivedArtifactKind.CompleteRecord && titleSuggestion is not null)
+        {
+            try
+            {
+                _ = await materials.ApplyGeneratedTitleSuggestionAsync(state.Owner, state.NoteId,
+                    state.Request.VersionId, titleSuggestion, ct);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                DomainException or System.Text.Json.JsonException)
+            {
+                logger.LogWarning("Generated note title suggestion could not be persisted for task {TaskId} ({ErrorType})",
+                    state.Request.TaskId, error.GetType().Name);
+            }
+        }
+    }
+
+    private static string? ExtractTitleSuggestion(string markdown)
+    {
+        foreach (var line in markdown.Split('\n'))
+        {
+            var candidate = line.Trim();
+            if (!candidate.StartsWith("# ", StringComparison.Ordinal)) continue;
+            var title = candidate[2..].Trim();
+            return title.Length is > 0 and <= 500 && !title.Any(char.IsControl)
+                ? title
+                : null;
+        }
+        return null;
     }
 
     private async Task<SourceCheck> ValidateSourcesAsync(NoteDerivedTaskState state, CancellationToken ct,
@@ -1565,9 +1636,12 @@ public sealed class NoteDerivedJob(
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == consent.ModelId, ct);
         var runtimeEnabled = await db.AiModelRuntime.AsNoTracking().AnyAsync(x => x.Enabled, ct);
-        var required = state.Plan.Input.Images.Count > 0 ? 3 : 1;
+        var required = AiModelCapabilityFlags.Text |
+            (state.Plan.Input.Images.Count > 0 ? AiModelCapabilityFlags.Vision : 0) |
+            (state.Plan.Input.Audio.Count > 0 ? AiModelCapabilityFlags.AudioUnderstanding : 0);
         if (consent.Confirmed != true || !runtimeEnabled || profile is null || !profile.Enabled ||
-            (profile.Capabilities & required) != required || profile.Capabilities == 4)
+            (profile.Capabilities & required) != required ||
+            profile.Capabilities == AiModelCapabilityFlags.Transcription)
             issues.Add(Issue("destination_unavailable", "生成模型、能力或 SDK 运行配置当前不可用"));
         else if (consent.ModelRevision != profile.Revision ||
             !string.Equals(consent.Endpoint, profile.BaseUrl, StringComparison.Ordinal))
@@ -1672,7 +1746,8 @@ public sealed class NoteDerivedJob(
                     proof.SourceSha256 != transcript.SourceSha256 ||
                     proof.SourceOffsetSamples != transcript.SourceOffsetSamples ||
                     proof.Samples != transcript.Samples ||
-                    !string.Equals(proof.ResultText, transcript.Text, StringComparison.Ordinal) ||
+                    !string.Equals(proof.ResultText, transcript.MachineText ?? transcript.Text,
+                        StringComparison.Ordinal) ||
                     !string.Equals(proof.ProviderHandle, transcript.ProviderHandle, StringComparison.Ordinal) ||
                     !string.Equals(proof.ReceiptKind, transcript.ReceiptKind, StringComparison.Ordinal))
                 {
@@ -1691,7 +1766,8 @@ public sealed class NoteDerivedJob(
                 receipt.SourceObjectType != "native-note-asr-task" ||
                 receipt.SourceObjectId != state.Request.AsrTaskId.Value.ToString("D") ||
                 receipt.Status != "succeeded" ||
-                !string.Equals(receipt.ResponseText, transcript.Text, StringComparison.Ordinal))
+                !string.Equals(receipt.ResponseText, transcript.MachineText ?? transcript.Text,
+                    StringComparison.Ordinal))
             {
                 issues.Add(Issue("asr_receipt_mismatch",
                     "ASR 片段 owner、版本、来源、摘要、尝试或成功回执不一致",

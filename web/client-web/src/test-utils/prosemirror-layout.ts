@@ -10,6 +10,11 @@ const rect = {
   toJSON: () => ({}),
 } as DOMRect
 
+type LayoutPrototype = {
+  getClientRects?: () => DOMRectList
+  getBoundingClientRect?: () => DOMRect
+}
+
 export function installProseMirrorLayoutStubs() {
   if (typeof document.elementFromPoint !== 'function') {
     Object.defineProperty(document, 'elementFromPoint', {
@@ -17,18 +22,36 @@ export function installProseMirrorLayoutStubs() {
       value: () => document.querySelector('[data-testid="continuous-note-editor"]') ?? document.body,
     })
   }
-  for (const prototype of [Element.prototype, Range.prototype]) {
-    if (typeof prototype.getClientRects !== 'function') {
+  for (const prototype of [Node.prototype, Range.prototype]) {
+    const layoutPrototype = prototype as unknown as LayoutPrototype
+    if (typeof layoutPrototype.getClientRects !== 'function') {
       Object.defineProperty(prototype, 'getClientRects', {
         configurable: true,
-        value: () => [rect],
+        value: () => [rect] as unknown as DOMRectList,
       })
     }
-    if (typeof prototype.getBoundingClientRect !== 'function') {
+    if (typeof layoutPrototype.getBoundingClientRect !== 'function') {
       Object.defineProperty(prototype, 'getBoundingClientRect', {
         configurable: true,
         value: () => rect,
       })
     }
   }
+}
+
+export function insertTextAtEndOfProseMirrorEditor(editor: HTMLElement, text: string) {
+  const paragraphs = editor.querySelectorAll<HTMLElement>('[data-pim-markdown-block-id] p')
+  const paragraph = paragraphs.item(paragraphs.length - 1)
+  if (!paragraph) throw new Error('ProseMirror editor has no Markdown paragraph')
+
+  editor.focus()
+  const textNode = document.createTextNode(text)
+  paragraph.append(textNode)
+  const range = document.createRange()
+  range.setStart(textNode, text.length)
+  range.collapse(true)
+  const selection = window.getSelection()
+  selection?.removeAllRanges()
+  selection?.addRange(range)
+  editor.dispatchEvent(new Event('input', { bubbles: true }))
 }

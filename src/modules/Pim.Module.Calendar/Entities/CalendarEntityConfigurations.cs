@@ -28,6 +28,7 @@ public class EventEntityConfiguration : IEntityTypeConfiguration<EventEntity>
         builder.Property(e => e.CategoriesJson).HasDefaultValue("[]");
         builder.Property(e => e.AttendeesJson).HasDefaultValue("[]");
         builder.Property(e => e.AttachmentReferencesJson).HasDefaultValue("[]");
+        builder.Property(e => e.UpdatedAt).IsConcurrencyToken();
         builder.Property(e => e.IsReminderOn).HasDefaultValue(false);
         builder.Property(e => e.IsOnlineMeeting).HasDefaultValue(false);
         builder.Property(e => e.IsSeriesMaster).HasDefaultValue(false);

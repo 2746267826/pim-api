@@ -11,17 +11,19 @@ public static class NotificationEventTypes
     public const string Test = "notification.test";
     /// <summary>Q06 upload attention digest emitted when a note material upload fails.</summary>
     public const string UploadAttentionDigest = "upload.attention_digest";
+    /// <summary>J09 connection-level AI usage limit reminder.</summary>
+    public const string AiUsageLimitReminder = "ai.usage.limit_reminder";
 
     public static readonly string[] All =
     [
         TaskCompleted,
         CalendarReminderDue,
-        NoteTranscriptionCompleted,
         NoteTranscriptionAttention,
         NoteDerivedCompleted,
         NoteDerivedAttention,
         Test,
-        UploadAttentionDigest
+        UploadAttentionDigest,
+        AiUsageLimitReminder
     ];
 }
 
@@ -37,6 +39,7 @@ public static class NotificationCategoryKeys
     public const string UploadsAttentionDigest = "uploads.attention_digest";
     public const string CalendarTaskCompleted = "calendar.task_completed";
     public const string CalendarReminderDue = "calendar.reminder_due";
+    public const string AiUsageLimitReminder = "ai.usage.limit_reminder";
 
     public static readonly string[] Required =
     [
@@ -45,7 +48,8 @@ public static class NotificationCategoryKeys
         NotesOrganizingReview,
         UploadsAttentionDigest,
         CalendarTaskCompleted,
-        CalendarReminderDue
+        CalendarReminderDue,
+        AiUsageLimitReminder
     ];
 }
 
@@ -71,7 +75,9 @@ public static class NotificationCategories
             [NotificationEventTypes.CalendarReminderDue] =
                 NotificationCategoryKeys.CalendarReminderDue,
             [NotificationEventTypes.UploadAttentionDigest] =
-                NotificationCategoryKeys.UploadsAttentionDigest
+                NotificationCategoryKeys.UploadsAttentionDigest,
+            [NotificationEventTypes.AiUsageLimitReminder] =
+                NotificationCategoryKeys.AiUsageLimitReminder
         };
 
     public static string ForEventType(string eventType) =>
@@ -95,6 +101,8 @@ public static class NotificationCategories
 public static class NotificationChannels
 {
     public const string WebPush = "WebPush";
+    public const string Fcm = "FCM";
+    public const string Wns = "WNS";
 }
 
 public static class NotificationDeliveryStatuses
@@ -102,6 +110,7 @@ public static class NotificationDeliveryStatuses
     public const string Pending = "Pending";
     public const string Processing = "Processing";
     public const string Retrying = "Retrying";
+    public const string ProviderAccepted = "ProviderAccepted";
     public const string Delivered = "Delivered";
     public const string DeadLetter = "DeadLetter";
     public const string Suppressed = "Suppressed";
@@ -109,7 +118,7 @@ public static class NotificationDeliveryStatuses
 
     public static readonly string[] All =
     [
-        Pending, Processing, Retrying, Delivered, DeadLetter, Suppressed, Skipped
+        Pending, Processing, Retrying, ProviderAccepted, Delivered, DeadLetter, Suppressed, Skipped
     ];
 }
 
@@ -150,7 +159,7 @@ public sealed record CreateNotificationSubscriptionRequest(
     string DeviceId,
     string Channel,
     string Endpoint,
-    NotificationSubscriptionKeysDto Keys);
+    NotificationSubscriptionKeysDto? Keys = null);
 
 public sealed record RevokeCurrentNotificationSubscriptionRequest(
     string? DeviceId,
@@ -171,6 +180,8 @@ public sealed record NotificationSubscriptionDto(
 public sealed record NotificationCapabilitiesDto(
     bool WebPushConfigured,
     string? WebPushPublicKey,
+    bool FcmConfigured,
+    bool WnsConfigured,
     bool SseEnabled,
     IReadOnlyList<string> EventTypes);
 
@@ -187,7 +198,12 @@ public sealed record NotificationDto(
     string? CategoryKey = null,
     bool IsDismissed = false,
     bool IsInvalidated = false,
-    DateTimeOffset? ResolvedAt = null);
+    DateTimeOffset? ResolvedAt = null,
+    Guid? SourceNoteId = null,
+    Guid? SourceRunId = null,
+    Guid? SourceVersionId = null,
+    Guid? SourceObjectId = null,
+    bool IsDeviceSuppressed = false);
 
 public sealed record NotificationListResponse(
     IReadOnlyList<NotificationDto> Items,

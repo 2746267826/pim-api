@@ -8,8 +8,10 @@ import { parseMaterialVersion, sha256Hex, type NoteMaterialVersion } from '../na
 type NoteAsrSegment = NoteAsrSegments['items'][number]
 type PlaybackTask = Pick<NoteAsrTask, 'noteId' | 'versionId' | 'sampleRate' | 'inputSha256' | 'manifestSha256'>
 type PlaybackSegment = Pick<NoteAsrSegment,
-  'recordingId' | 'recordingOffsetSamples' | 'sourceOffsetSamples' | 'sourceFileIndex' | 'sourcePath' | 'sourceSha256' | 'samples'>
+  'recordingId' | 'recordingSegment' | 'chunkIndex' | 'recordingOffsetSamples' | 'timelineOffsetSamples' |
+  'sourceOffsetSamples' | 'sourceFileIndex' | 'sourcePath' | 'sourceSha256' | 'sourceSpans' | 'samples'>
 type JsonObject = Record<string, unknown>
+const RECORDING_SAMPLE_RATE_HZ = 16_000
 
 interface RecordingChunk {
   fileIndex: number
@@ -18,6 +20,8 @@ interface RecordingChunk {
   sha256: string
   sizeBytes: number
   samples: number
+  recordingSegment: number
+  chunkIndex: number
   recordingOffsetSamples: number
   mediaType: 'audio/ogg' | 'audio/wav'
 }
@@ -155,8 +159,7 @@ export async function buildNoteAsrRecordingPlaybackPlan(
     const recordingSegment = source?.segment
     const chunkIndex = source?.index
     const samples = source?.samples
-    if (!Number.isSafeInteger(recordingSegment) || Number(recordingSegment) <= 0 ||
-        !Number.isSafeInteger(chunkIndex) || Number(chunkIndex) <= 0 || !safeSamples(samples, true)) {
+    if (!safeSamples(recordingSegment) || !safeSamples(chunkIndex) || !safeSamples(samples, true)) {
       throw new Error('录音清单包含无效的片段范围')
     }
 
@@ -183,7 +186,7 @@ export async function buildNoteAsrRecordingPlaybackPlan(
     const chunk: RecordingChunk = {
       fileIndex, path: file.path, filename: file.path.split('/').at(-1) ?? '',
       sha256: file.sha256.toLowerCase(), sizeBytes: file.sizeBytes, samples,
-      recordingOffsetSamples, mediaType,
+      recordingSegment, chunkIndex, recordingOffsetSamples, mediaType,
     }
     recordingOffsetSamples += samples
     if (!Number.isSafeInteger(recordingOffsetSamples)) throw new Error('录音总样本数超出可定位范围')
@@ -192,18 +195,78 @@ export async function buildNoteAsrRecordingPlaybackPlan(
 
   if (!safeSamples(segment.recordingOffsetSamples, true) || !safeSamples(segment.sourceOffsetSamples, true) ||
       !safeSamples(segment.samples) || !Number.isSafeInteger(segment.sourceFileIndex) || segment.sourceFileIndex < 0 ||
-      segment.recordingId !== recording.id) {
+      !Number.isSafeInteger(segment.recordingSegment) || segment.recordingSegment <= 0 ||
+      !Number.isSafeInteger(segment.chunkIndex) || segment.chunkIndex <= 0 ||
+      !safeSamples(segment.timelineOffsetSamples, true) || segment.recordingId !== recording.id) {
     throw new Error('转写分片的录音内样本范围无效')
   }
   const startChunkIndex = chunks.findIndex((chunk) => chunk.fileIndex === segment.sourceFileIndex)
   const startChunk = chunks[startChunkIndex]
-  const sourceEndSamples = segment.sourceOffsetSamples + segment.samples
   const expectedRecordingOffset = startChunk
     ? startChunk.recordingOffsetSamples + segment.sourceOffsetSamples
     : Number.NaN
   if (!startChunk || startChunk.path !== segment.sourcePath || startChunk.sha256 !== segment.sourceSha256.toLowerCase() ||
-      !safeSamples(sourceEndSamples) || !safeSamples(expectedRecordingOffset, true) ||
-      segment.recordingOffsetSamples !== expectedRecordingOffset || sourceEndSamples > startChunk.samples) {
+      startChunk.recordingSegment !== segment.recordingSegment || startChunk.chunkIndex !== segment.chunkIndex ||
+      !safeSamples(expectedRecordingOffset, true) || segment.recordingOffsetSamples !== expectedRecordingOffset ||
+      segment.sourceOffsetSamples > startChunk.samples) {
+    throw new Error('转写分片位置与固定录音样本范围不一致')
+  }
+
+  const sourceSpans = segment.sourceSpans == null
+    ? [{
+      recordingSegment: segment.recordingSegment,
+      chunkIndex: segment.chunkIndex,
+      sourceFileIndex: segment.sourceFileIndex,
+      sourceFormat: startChunk.mediaType === 'audio/ogg' ? 'opus' : 'wav',
+      sourceOffsetSamples: segment.sourceOffsetSamples,
+      stepOffsetSamples: 0,
+      recordingOffsetSamples: segment.recordingOffsetSamples,
+      timelineOffsetSamples: segment.timelineOffsetSamples,
+      samples: segment.samples,
+      sourcePath: segment.sourcePath,
+      sourceSha256: segment.sourceSha256,
+    }]
+    : segment.sourceSpans
+  if (sourceSpans.length === 0) throw new Error('转写分片缺少可核对的原件范围')
+
+  let stepOffsetSamples = 0
+  let recordingEndSamples = segment.recordingOffsetSamples
+  let timelineEndSamples = segment.timelineOffsetSamples
+  const usedSourceFiles = new Set<number>()
+  for (const span of sourceSpans) {
+    const sourceChunkIndex = chunks.findIndex((chunk) => chunk.fileIndex === span.sourceFileIndex)
+    const sourceChunk = chunks[sourceChunkIndex]
+    const expectedFormat = sourceChunk?.mediaType === 'audio/ogg' ? 'opus' : 'wav'
+    if (!sourceChunk || usedSourceFiles.has(span.sourceFileIndex) ||
+        !Number.isSafeInteger(span.recordingSegment) || span.recordingSegment !== sourceChunk.recordingSegment ||
+        !Number.isSafeInteger(span.chunkIndex) || span.chunkIndex !== sourceChunk.chunkIndex ||
+        !Number.isSafeInteger(span.sourceOffsetSamples) || span.sourceOffsetSamples < 0 ||
+        !safeSamples(span.samples) || span.sourceOffsetSamples > sourceChunk.samples ||
+        span.samples > sourceChunk.samples - span.sourceOffsetSamples ||
+        !Number.isSafeInteger(span.stepOffsetSamples) || span.stepOffsetSamples !== stepOffsetSamples ||
+        !safeSamples(span.recordingOffsetSamples, true) || span.recordingOffsetSamples !== recordingEndSamples ||
+        !safeSamples(span.timelineOffsetSamples, true) || span.timelineOffsetSamples !== timelineEndSamples ||
+        span.sourceFormat !== expectedFormat || span.sourcePath !== sourceChunk.path ||
+        !validSha256(span.sourceSha256) || span.sourceSha256.toLowerCase() !== sourceChunk.sha256) {
+      throw new Error('转写分片位置与固定录音样本范围不一致')
+    }
+    if (span.sourceFileIndex === segment.sourceFileIndex && stepOffsetSamples === 0 &&
+        (span.sourceOffsetSamples !== segment.sourceOffsetSamples ||
+          span.recordingOffsetSamples !== segment.recordingOffsetSamples)) {
+      throw new Error('转写分片起点与固定录音样本范围不一致')
+    }
+    usedSourceFiles.add(span.sourceFileIndex)
+    stepOffsetSamples += span.samples
+    recordingEndSamples += span.samples
+    timelineEndSamples += span.samples
+    if (!Number.isSafeInteger(stepOffsetSamples) || !Number.isSafeInteger(recordingEndSamples) ||
+        !Number.isSafeInteger(timelineEndSamples)) {
+      throw new Error('转写分片范围超出可定位范围')
+    }
+  }
+  if (stepOffsetSamples !== segment.samples || sourceSpans[0]?.sourceFileIndex !== segment.sourceFileIndex ||
+      sourceSpans[0]?.sourceOffsetSamples !== segment.sourceOffsetSamples ||
+      sourceSpans[0]?.recordingOffsetSamples !== segment.recordingOffsetSamples) {
     throw new Error('转写分片位置与固定录音样本范围不一致')
   }
 
@@ -273,12 +336,13 @@ async function sha256Blob(blob: Blob): Promise<string> {
   return [...digest].map((part) => part.toString(16).padStart(2, '0')).join('')
 }
 
-export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverBinding, requestKey, showVersionDetails = true, onClose }: {
+export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverBinding, requestKey, startSamples, showVersionDetails = true, onClose }: {
   task: NoteAsrTask
   segment: NoteAsrSegment
   recordingNumber: number
   serverBinding: string
   requestKey: number
+  startSamples?: number
   showVersionDetails?: boolean
   onClose: () => void
 }) {
@@ -320,14 +384,19 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
   }), [task.inputSha256, task.manifestSha256, task.noteId, task.sampleRate, task.versionId])
   const playbackSegment = useMemo<PlaybackSegment>(() => ({
     recordingId: segment.recordingId,
+    recordingSegment: segment.recordingSegment,
+    chunkIndex: segment.chunkIndex,
     recordingOffsetSamples: segment.recordingOffsetSamples,
+    timelineOffsetSamples: segment.timelineOffsetSamples,
     sourceOffsetSamples: segment.sourceOffsetSamples,
     sourceFileIndex: segment.sourceFileIndex,
     sourcePath: segment.sourcePath,
     sourceSha256: segment.sourceSha256,
+    sourceSpans: segment.sourceSpans,
     samples: segment.samples,
-  }), [segment.recordingId, segment.recordingOffsetSamples, segment.samples, segment.sourceFileIndex,
-    segment.sourceOffsetSamples, segment.sourcePath, segment.sourceSha256])
+  }), [segment.chunkIndex, segment.recordingId, segment.recordingOffsetSamples, segment.recordingSegment,
+    segment.samples, segment.sourceFileIndex, segment.sourceOffsetSamples, segment.sourcePath,
+    segment.sourceSha256, segment.sourceSpans, segment.timelineOffsetSamples])
 
   const clearAudioSlot = useCallback((slot: AudioSlot) => {
     const audio = audioRefs.current[slot]
@@ -567,7 +636,18 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
         if (!isCurrent()) return
         planRef.current = playbackPlan
         setPlan(playbackPlan)
-        await loadChunk(playbackPlan.startChunkIndex, playbackPlan.startOffsetSamples, true)
+        const requestedSamples = Number.isSafeInteger(startSamples) ? startSamples! : segment.recordingOffsetSamples
+        const segmentStart = segment.recordingOffsetSamples
+        const segmentEnd = segmentStart + segment.samples
+        const targetSamples = Math.max(segmentStart, Math.min(segmentEnd - 1, requestedSamples))
+        const targetChunkIndex = playbackPlan.chunks.findIndex((chunk) =>
+          targetSamples >= chunk.recordingOffsetSamples && targetSamples < chunk.recordingOffsetSamples + chunk.samples)
+        const targetChunk = playbackPlan.chunks[targetChunkIndex]
+        if (targetChunk) {
+          await loadChunk(targetChunkIndex, targetSamples - targetChunk.recordingOffsetSamples, true)
+        } else {
+          await loadChunk(playbackPlan.startChunkIndex, playbackPlan.startOffsetSamples, true)
+        }
       } catch (failure) {
         if (!isCurrent()) return
         setIsLoading(false)
@@ -587,7 +667,7 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
       clearAudioSlot(0)
       clearAudioSlot(1)
     }
-  }, [cancelPrefetch, clearAudioSlot, loadChunk, playbackSegment, playbackTask, requestKey, retry, serverBinding, showVersionDetails])
+  }, [cancelPrefetch, clearAudioSlot, loadChunk, playbackSegment, playbackTask, requestKey, retry, segment.recordingOffsetSamples, segment.samples, serverBinding, showVersionDetails, startSamples])
 
   const togglePlayback = async () => {
     const audio = audioRefs.current[activeAudioSlotRef.current]
@@ -766,5 +846,132 @@ export function NoteAsrRecordingPlayer({ task, segment, recordingNumber, serverB
           <span>{formatSampleTimestamp(plan.totalSamples, plan.sampleRate)}</span></span>
       </label>
     </div>}
+  </section>
+}
+
+export function NoteRecordingMarkerPlayer({
+  noteId,
+  versionId,
+  recordingId,
+  offsetSamples,
+  recordingNumber,
+  serverBinding,
+  requestKey,
+  showVersionDetails = false,
+  onClose,
+}: {
+  noteId: string
+  versionId: string
+  recordingId: string
+  offsetSamples: number
+  recordingNumber: number
+  serverBinding: string
+  requestKey: number
+  showVersionDetails?: boolean
+  onClose: () => void
+}) {
+  const [playback, setPlayback] = useState<{ task: NoteAsrTask; segment: NoteAsrSegment } | null>(null)
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let current = true
+    setPlayback(null)
+    setError('')
+
+    const prepare = async () => {
+      try {
+        const material = await aiApi.noteAsrVersion(versionId, controller.signal)
+        if (!current) return
+        if (canonicalServerBinding() !== serverBinding || material.upload.noteId !== noteId ||
+            material.upload.versionId !== versionId || material.upload.phase === 'Uploading') {
+          throw new Error('录音材料与当前笔记版本不一致')
+        }
+        const inputHash = await sha256Hex(new TextEncoder().encode(material.inputJson))
+        const manifestHash = await sha256Hex(new TextEncoder().encode(material.manifestJson))
+        const input = jsonObject(JSON.parse(material.inputJson))
+        const manifest = jsonObject(JSON.parse(material.manifestJson))
+        if (!input || !manifest || manifest.inputSha256 !== inputHash) {
+          throw new Error('固定材料摘要无法核对')
+        }
+        const matches = (Array.isArray(input.recordings) ? input.recordings : [])
+          .map(jsonObject).filter((recording) => recording?.id === recordingId)
+        if (matches.length !== 1) throw new Error('固定材料中找不到这条录音')
+        const recording = matches[0]!
+        const manifestFiles = Array.isArray(manifest.files) ? manifest.files.map(jsonObject) : []
+        const chunks = Array.isArray(recording.chunks) ? recording.chunks.map(jsonObject)
+          .filter((chunk): chunk is JsonObject => chunk !== null)
+          .sort((left, right) => Number(left.segment) - Number(right.segment) || Number(left.index) - Number(right.index)) : []
+        let cumulativeSamples = 0
+        let target: { chunk: JsonObject; fileIndex: number; file: JsonObject; startSamples: number } | null = null
+        for (const chunk of chunks) {
+          if (!chunk || !safeSamples(chunk.samples, true)) throw new Error('录音片段范围无效')
+          const match = manifestFiles.flatMap((file, fileIndex) =>
+            file?.kind === 'AudioChunk' && file.recordingId === recordingId &&
+              file.segment === chunk.segment && file.chunkIndex === chunk.index ? [{ file, fileIndex }] : [])
+          if (match.length !== 1) throw new Error('录音片段与固定材料清单不一致')
+          if (Number(chunk.samples) > 0 && offsetSamples < cumulativeSamples + Number(chunk.samples)) {
+            target = { chunk, fileIndex: match[0]!.fileIndex, file: match[0]!.file, startSamples: cumulativeSamples }
+            break
+          }
+          cumulativeSamples += Number(chunk.samples)
+        }
+        if (!target && chunks.length > 0 && offsetSamples === cumulativeSamples) {
+          const chunk = chunks.at(-1)
+          if (chunk && safeSamples(chunk.samples, true) && Number(chunk.samples) > 0) {
+            const match = manifestFiles.flatMap((file, fileIndex) =>
+              file?.kind === 'AudioChunk' && file.recordingId === recordingId &&
+                file.segment === chunk.segment && file.chunkIndex === chunk.index ? [{ file, fileIndex }] : [])
+            if (match.length === 1) {
+              target = { chunk, fileIndex: match[0]!.fileIndex, file: match[0]!.file,
+                startSamples: Math.max(0, cumulativeSamples - Number(chunk.samples)) }
+            }
+          }
+        }
+        if (!target || !validSha256(target.file.sha256) || typeof target.file.path !== 'string') {
+          throw new Error('标记位置超出可播放的固定录音范围')
+        }
+        const sample = Math.min(offsetSamples, target.startSamples + Number(target.chunk.samples) - 1)
+        const task = {
+          noteId, versionId, sampleRate: RECORDING_SAMPLE_RATE_HZ,
+          inputSha256: inputHash, manifestSha256: manifestHash,
+        } as unknown as NoteAsrTask
+        const segment = {
+          recordingId,
+          recordingOffsetSamples: sample,
+          sourceOffsetSamples: sample - target.startSamples,
+          sourceFileIndex: target.fileIndex,
+          sourcePath: target.file.path,
+          sourceSha256: target.file.sha256.toLowerCase(),
+          samples: 1,
+        } as NoteAsrSegment
+        if (current) setPlayback({ task, segment })
+      } catch (failure) {
+        if (current && !controller.signal.aborted) setError(errorText(failure))
+      }
+    }
+    void prepare()
+    return () => {
+      current = false
+      controller.abort()
+    }
+  }, [noteId, offsetSamples, recordingId, retry, serverBinding, versionId])
+
+  if (playback) return <NoteAsrRecordingPlayer
+    task={playback.task}
+    segment={playback.segment}
+    recordingNumber={recordingNumber}
+    serverBinding={serverBinding}
+    requestKey={requestKey}
+    showVersionDetails={showVersionDetails}
+    onClose={onClose}
+  />
+  return <section className="space-y-2 rounded-ctl border border-primary/30 bg-primary/5 p-3" aria-label="录音标记回放">
+    {error
+      ? <div className="flex flex-wrap items-center gap-2"><p role="alert" className="text-sm text-text-2">{error}</p>
+        <Button size="sm" variant="secondary" onClick={() => setRetry((value) => value + 1)}>重试</Button>
+        <Button size="sm" variant="ghost" onClick={onClose}>关闭</Button></div>
+      : <p role="status" className="text-sm text-text-2">正在核对固定录音并定位到标记…</p>}
   </section>
 }

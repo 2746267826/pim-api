@@ -244,7 +244,6 @@ internal sealed class NoteAsrAdaptiveTranscription
     private static bool CanSplit(NoteAsrAdaptiveOutcome outcome) => outcome is
         NoteAsrAdaptiveOutcome.Truncated or
         NoteAsrAdaptiveOutcome.LengthLimit or
-        NoteAsrAdaptiveOutcome.Empty or
         NoteAsrAdaptiveOutcome.Repetition or
         NoteAsrAdaptiveOutcome.ProvenProviderFailure;
 

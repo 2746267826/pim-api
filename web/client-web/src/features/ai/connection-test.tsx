@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Button, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, InlineAlert, Label, Select, StatusBadge } from '@/components/ui'
-import { aiApi, type ConnectionTestResult, type Model, type Capability } from './api'
+import { aiApi, type ConnectionTestExecutionMode, type ConnectionTestResult, type Model, type Capability } from './api'
 import { createAiRequestId } from './request-id'
 
 const capabilityNames: Record<Capability, string> = {
   Text: '文本',
   Vision: '视觉',
   Transcription: '语音转写',
+  AudioUnderstanding: '音频理解',
 }
 
 export const connectionTestStatusNames: Record<ConnectionTestResult['status'], string> = {
@@ -24,37 +25,43 @@ const probeNames: Record<string, string> = {
   'text-minimal': '最小文本请求',
   'vision-32x32-png': '最小合成图片请求',
   'asr-speech-mp3': '内置短语音转写请求',
+  'audio-understanding-wav-3s': '约3秒内置合成语音理解请求',
+  'asr-batch-single-audio': '单音频 Batch 转写请求',
 }
 
 const pendingIdentityPrefix = 'pim.ai.connectionTest.pending.v1/'
 const pendingIdentityMessage = '测试请求标识已保留；请用同一标识核对，不要改用其他标识。'
 
-function pendingIdentityKey(modelId: string, revision: string, capability: Capability) {
-  return `${pendingIdentityPrefix}${modelId}/${revision}/${capability}`
+function pendingIdentityKey(modelId: string, revision: string, capability: Capability,
+  executionMode: ConnectionTestExecutionMode) {
+  return pendingIdentityPrefix + modelId + '/' + revision + '/' + capability + '/' + executionMode
 }
 
-function readPendingIdentity(modelId: string, revision: string, capability: Capability) {
+function readPendingIdentity(modelId: string, revision: string, capability: Capability,
+  executionMode: ConnectionTestExecutionMode) {
   try {
     if (typeof window === 'undefined') return null
-    return window.sessionStorage.getItem(pendingIdentityKey(modelId, revision, capability)) || null
+    return window.sessionStorage.getItem(pendingIdentityKey(modelId, revision, capability, executionMode)) || null
   } catch {
     return null
   }
 }
 
-function rememberPendingIdentity(modelId: string, revision: string, capability: Capability, requestId: string) {
+function rememberPendingIdentity(modelId: string, revision: string, capability: Capability,
+  executionMode: ConnectionTestExecutionMode, requestId: string) {
   try {
     if (typeof window === 'undefined') return
-    window.sessionStorage.setItem(pendingIdentityKey(modelId, revision, capability), requestId)
+    window.sessionStorage.setItem(pendingIdentityKey(modelId, revision, capability, executionMode), requestId)
   } catch {
     return
   }
 }
 
-function forgetPendingIdentity(modelId: string, revision: string, capability: Capability) {
+function forgetPendingIdentity(modelId: string, revision: string, capability: Capability,
+  executionMode: ConnectionTestExecutionMode) {
   try {
     if (typeof window === 'undefined') return
-    window.sessionStorage.removeItem(pendingIdentityKey(modelId, revision, capability))
+    window.sessionStorage.removeItem(pendingIdentityKey(modelId, revision, capability, executionMode))
   } catch {
     return
   }
@@ -72,6 +79,11 @@ function tone(result: ConnectionTestResult | null) {
   return 'crit' as const
 }
 
+function statusName(result: ConnectionTestResult) {
+  if (result.status === 'Running' && result.executionMode === 'Batch') return 'Batch 已受理，等待结果'
+  return connectionTestStatusNames[result.status]
+}
+
 /**
  * Tests a saved model revision. The browser never sees or sends the API key, and saving a model
  * does not trigger a test automatically: every provider attempt is an explicit admin action.
@@ -83,8 +95,10 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
 }) {
   const testable = model.capabilities.filter((capability) => capability in capabilityNames)
   const initialCapability = testable[0] ?? 'Text'
-  const initialPending = readPendingIdentity(model.id, model.revision, initialCapability)
+  const initialExecutionMode: ConnectionTestExecutionMode = 'Normal'
+  const initialPending = readPendingIdentity(model.id, model.revision, initialCapability, initialExecutionMode)
   const [capability, setCapability] = useState<Capability>(initialCapability)
+  const [executionMode, setExecutionMode] = useState<ConnectionTestExecutionMode>(initialExecutionMode)
   const [confirmed, setConfirmed] = useState(false)
   const [requestId, setRequestId] = useState(() => initialPending ?? createAiRequestId())
   const [busy, setBusy] = useState(false)
@@ -95,24 +109,24 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
 
   useEffect(() => {
     let active = true
-    const pending = readPendingIdentity(model.id, model.revision, capability)
+    const pending = readPendingIdentity(model.id, model.revision, capability, executionMode)
     setLoadingLatest(true)
     setResult(null)
     if (pending) {
       setRequestId(pending)
       setAttempted(true)
       setError(pendingIdentityMessage)
-      void aiApi.connectionTestLatest(model.id, model.revision, capability, pending)
+      void aiApi.connectionTestLatest(model.id, model.revision, capability, pending, executionMode)
         .then((latest) => {
           if (!active || !latest) return
           if (latest.clientRequestId !== pending || latest.modelRevision !== model.revision ||
-            latest.capability !== capability) {
+            latest.capability !== capability || latest.executionMode !== executionMode) {
             setError('核对结果与本次请求标识不一致，已拒绝显示其他请求或修订的结果；请保留原请求标识后再核对。')
             return
           }
           setResult(latest)
           setError('')
-          if (!keepsPendingIdentity(latest)) forgetPendingIdentity(model.id, model.revision, capability)
+          if (!keepsPendingIdentity(latest)) forgetPendingIdentity(model.id, model.revision, capability, executionMode)
         })
         .catch((failure: unknown) => {
           if (active) setError(failure instanceof Error
@@ -124,7 +138,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
     }
     setAttempted(false)
     setError('')
-    void aiApi.connectionTestLatest(model.id, model.revision, capability)
+    void aiApi.connectionTestLatest(model.id, model.revision, capability, undefined, executionMode)
       .then((latest) => {
         if (!active || !latest) return
         setResult(latest)
@@ -137,7 +151,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
       })
       .finally(() => { if (active) setLoadingLatest(false) })
     return () => { active = false }
-  }, [capability, model.id, model.revision])
+  }, [capability, executionMode, model.id, model.revision])
 
   async function test(id: string) {
     if (busy || !confirmed) return
@@ -147,12 +161,13 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
         clientRequestId: id,
         expectedRevision: model.revision,
         capability,
+        executionMode,
       })
       setResult(value)
-      if (keepsPendingIdentity(value)) rememberPendingIdentity(model.id, model.revision, capability, id)
-      else forgetPendingIdentity(model.id, model.revision, capability)
+      if (keepsPendingIdentity(value)) rememberPendingIdentity(model.id, model.revision, capability, executionMode, id)
+      else forgetPendingIdentity(model.id, model.revision, capability, executionMode)
     } catch (failure) {
-      rememberPendingIdentity(model.id, model.revision, capability, id)
+      rememberPendingIdentity(model.id, model.revision, capability, executionMode, id)
       setError(failure instanceof Error
         ? `${failure.message}。测试请求标识已保留；若结果未确认，请用同一标识重试核对，不要改用其他标识。`
         : '测试失败，请刷新核对；不会自动再次发送。')
@@ -165,21 +180,22 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
     if (busy) return
     setBusy(true); setError('')
     try {
-      const latest = await aiApi.connectionTestLatest(model.id, model.revision, capability, requestIdentity)
+      const latest = await aiApi.connectionTestLatest(model.id, model.revision, capability,
+        requestIdentity, executionMode)
       if (!latest) {
         setResult(null)
         setError('尚无本次请求的测试结果；原请求可能仍在处理或被服务端拒绝。请保留原请求标识，稍后再核对。')
         return
       }
       if (latest.clientRequestId !== requestIdentity || latest.modelRevision !== model.revision ||
-        latest.capability !== capability) {
+        latest.capability !== capability || latest.executionMode !== executionMode) {
         setResult(null)
         setError('核对结果与本次请求标识不一致，已拒绝显示其他请求或修订的结果；请保留原请求标识后再核对。')
         return
       }
       setResult(latest)
-      if (keepsPendingIdentity(latest)) rememberPendingIdentity(model.id, model.revision, capability, requestIdentity)
-      else forgetPendingIdentity(model.id, model.revision, capability)
+      if (keepsPendingIdentity(latest)) rememberPendingIdentity(model.id, model.revision, capability, executionMode, requestIdentity)
+      else forgetPendingIdentity(model.id, model.revision, capability, executionMode)
     } catch (failure) {
       setError(failure instanceof Error ? `核对失败：${failure.message}` : '核对失败，请稍后重试。')
     } finally {
@@ -188,7 +204,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
   }
 
   function restart() {
-    forgetPendingIdentity(model.id, model.revision, capability)
+    forgetPendingIdentity(model.id, model.revision, capability, executionMode)
     setRequestId(createAiRequestId())
     setResult(null)
     setError('')
@@ -214,6 +230,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
             options={testable.map((value) => ({ value, label: capabilityNames[value] }))}
             onValueChange={(value) => {
               setCapability(value as Capability)
+              setExecutionMode('Normal')
               setRequestId(createAiRequestId())
               setConfirmed(false)
               setAttempted(false)
@@ -222,8 +239,25 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
             }} />
           {!testable.length && <p role="alert" className="mt-1 text-xs text-text-3">该配置没有可测试能力，请先编辑并保存能力。</p>}
         </div>
+        {capability === 'Transcription' && Boolean(model.asrBatchBaseUrl) && <div>
+          <Label htmlFor="ai-connection-test-execution-mode">执行方式</Label>
+          <Select id="ai-connection-test-execution-mode" ariaLabel="执行方式" value={executionMode}
+            disabled={busy || loadingLatest || (attempted && !result)}
+            options={[
+              { value: 'Normal', label: '普通请求（默认）' },
+              { value: 'Batch', label: '单项 Batch（先受理，完成后核对）' },
+            ]}
+            onValueChange={(value) => {
+              setExecutionMode(value as ConnectionTestExecutionMode)
+              setRequestId(createAiRequestId())
+              setConfirmed(false)
+              setAttempted(false)
+              setResult(null)
+              setError('')
+            }} />
+        </div>}
         <InlineAlert tone="warn" title="可能产生服务商费用">
-          测试会实际请求服务商：文本发送最小提示，视觉发送 32×32 合成图片，语音转写发送内置短语音并核对可读转写。
+          测试会实际请求服务商：文本发送最小提示，视觉发送 32×32 合成图片，音频理解发送约3秒合成语音并核对物体与位置，语音转写发送内置短语音并核对可读转写。
           只有服务商返回可解析且与样例匹配的结果才会显示成功；超时或失败仍可能已计费。
         </InlineAlert>
         <label className="flex items-start gap-2 text-xs leading-5 text-text-2">
@@ -236,7 +270,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
         {error && <p role="alert" className="rounded-ctl bg-warn-soft p-3 text-xs leading-5 text-text-2">{error}</p>}
         {result && <div className="space-y-2 rounded-ctl border border-border p-3 text-xs leading-5 text-text-2">
           <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge dot={false} tone={tone(result)}>{connectionTestStatusNames[result.status]}</StatusBadge>
+            <StatusBadge dot={false} tone={tone(result)}>{statusName(result)}</StatusBadge>
             <span>{probeNames[result.probe] ?? result.probe}</span>
             <span>{result.durationMs} ms</span>
             {result.replayed && <span>· 已有记录</span>}
@@ -254,7 +288,7 @@ export function ConnectionTestDialog({ model, close, onShowLog }: {
         <Button type="button" variant="secondary" disabled={busy} onClick={close}>关闭</Button>
         {result
           ? <div className="flex flex-wrap gap-2">
-              {result.status === 'Running' && <Button type="button" variant="secondary" loading={busy}
+              {(result.status === 'Running' || result.status === 'Unknown') && <Button type="button" variant="secondary" loading={busy}
                 onClick={() => void check(result.clientRequestId)}>核对最新结果</Button>}
               <Button type="button" variant="primary" loading={busy} onClick={restart}>重新测试（新请求）</Button>
             </div>

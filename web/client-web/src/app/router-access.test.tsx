@@ -124,7 +124,7 @@ it('registers the complete route table from the mainline baseline', () => {
     ])
   }
   expect(paths(router.routes).sort()).toEqual([
-    '/setup', '/login', '/first-admin', '/', '<index>',
+    '/login', '/first-admin', '/', '<index>',
     'today', 'search', 'calendar', 'calendar-styles',
     'workbench', 'tasks', 'confirmations', 'pc-tracker',
     'pc-tracker/browser', 'mobile-records', 'location-history', 'quick-notes',
@@ -133,6 +133,7 @@ it('registers the complete route table from the mainline baseline', () => {
     'status', 'diagnostics', 'diagnostics/client', 'settings', 'settings/server',
     'settings/storage', 'settings/microsoft', 'settings/google', 'settings/data-reliability',
     'settings/account', 'settings/note-processing', 'settings/sync', 'settings/ai',
+    'settings/ai/my-calls', 'settings/ai/my-calls/:requestId', 'settings/ai/requests/:requestId',
     'settings/users', 'settings/mcp', 'settings/calendar-data', 'settings/recycle-bin',
     'settings/pc-data', 'app-knowledge-base', 'app-knowledge-base/categories', 'endpoint-shell',
     'exhibition', 'devices', 'devices/:deviceId', 'sync',

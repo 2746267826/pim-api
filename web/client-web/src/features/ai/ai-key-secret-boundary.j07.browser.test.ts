@@ -500,6 +500,16 @@ it.skipIf(!browserPath)('J07 API Key 输入不回显，留空保留旧值，地�
               if (method !== 'GET') return false
               await ok([])
               return true
+            case '/api/v1/notifications/stream':
+              if (method !== 'GET') return false
+              // AppShell 在登录后自动建立应用级 SSE；返回带长重试间隔的流，
+              // 避免测试期间重复重连，同时保留所有 API 请求审计与阻断断言。
+              await route.fulfill({
+                status: 200,
+                contentType: 'text/event-stream',
+                body: 'retry: 60000\n\n',
+              })
+              return true
             default:
               return false
           }

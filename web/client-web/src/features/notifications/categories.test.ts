@@ -15,6 +15,7 @@ describe('notification categories', () => {
       .toBe('notes.organizing_review')
     expect(NOTIFICATION_CATEGORY_KEYS.uploadsAttentionDigest)
       .toBe('uploads.attention_digest')
+    expect(NOTIFICATION_CATEGORY_KEYS.aiUsageLimitReminder).toBe('ai.usage.limit_reminder')
   })
 
   it('maps event types that have a precise Q06 category key', () => {
@@ -32,6 +33,15 @@ describe('notification categories', () => {
     expect(notificationCategoryLabel('calendar.task.completed')).toBe('任务完成')
     expect(notificationCategoryLabel('notes.transcription_attention')).toBe('转写需处理')
     expect(notificationCategoryLabel('unknown.category')).toBe('unknown.category')
+  })
+
+  it('labels and filters AI usage reminders by their stable category key', () => {
+    expect(notificationCategoryKey('ai.usage.limit_reminder')).toBe('ai.usage.limit_reminder')
+    expect(notificationCategoryLabel('ai.usage.limit_reminder')).toBe('AI 用量提醒')
+    expect(filterNotificationsByCategory([
+      { id: 'ai-1', type: 'ai.usage.limit_reminder' },
+      { id: 'note-1', type: 'note.derived.completed' },
+    ], 'ai.usage.limit_reminder').map((item) => item.id)).toEqual(['ai-1'])
   })
 
   it('filters notification items by category key without changing their order', () => {

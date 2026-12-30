@@ -662,6 +662,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(16)")
                         .HasColumnName("id");
 
+                    b.Property<int>("CallContentRetentionDays")
+                        .HasColumnType("integer")
+                        .HasColumnName("call_content_retention_days")
+                        .HasDefaultValue(30);
+
                     b.Property<Guid?>("CalendarPlanningModelId")
                         .HasColumnType("uuid")
                         .HasColumnName("calendar_planning_model_id");
@@ -3239,6 +3244,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasMaxLength(300)
                         .HasColumnType("character varying(300)")
                         .HasColumnName("last_error_message");
+
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("provider_message_id");
+
+                    b.Property<DateTimeOffset?>("ProviderAcceptedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("provider_accepted_at");
 
                     b.Property<string>("LockedBy")
                         .HasMaxLength(64)

@@ -8,6 +8,7 @@ export interface InkPoint {
 export interface InkStrokeStyle {
   color: string
   width: number
+  pressureEnabled?: boolean
   [key: string]: unknown
 }
 
@@ -38,7 +39,13 @@ export const THICK_WIDTH = 6
 export const DEFAULT_STROKE_WIDTH = 2.5
 export const MAX_STROKES = 10_000
 export const MAX_POINTS = 50_000
+/** Maximum coordinate space used by interactive rendering. Raw document dimensions remain intact. */
+export const MAX_INK_RENDER_DIMENSION = 1_048_576
 export const ERASER_RADIUS = 12
+
+export function safeInkRenderDimension(value: number): number {
+  return Math.max(1, Math.min(Number.isFinite(value) ? value : 1, MAX_INK_RENDER_DIMENSION))
+}
 
 const EPSILON = 1e-9
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -50,7 +57,8 @@ export function parseInkDocument(
 ): InkDocument {
   const width = finiteNumber(value.width, '画布宽度')
   const height = finiteNumber(value.height, '画布高度')
-  if (width < 80 || width > 2048 || height < 80 || height > 4096) {
+  if (width < 80 || width > MAX_INK_RENDER_DIMENSION ||
+    height < 80 || height > MAX_INK_RENDER_DIMENSION) {
     throw new Error('画布尺寸超出 schema-v1 范围')
   }
   if (!Array.isArray(value.strokes) || value.strokes.length > MAX_STROKES) {
@@ -81,15 +89,18 @@ export function parseInkDocument(
     const inlineColor = rawStroke.color === undefined
       ? undefined
       : normalizeColor(rawStroke.color)
+    const inlinePressure = optionalBoolean(rawStroke.pressureEnabled, '笔迹压感模式无效')
 
     let strokeWidth = inlineWidth ?? DEFAULT_STROKE_WIDTH
     let strokeColor = inlineColor ?? LEGACY_INK_COLOR
+    let pressureEnabled = inlinePressure
     let strokeStyle: InkStrokeStyle | undefined
     if (rawStrokeStyles !== undefined) {
       const rawStyle = rawStrokeStyles[index]
       if (!isRecord(rawStyle)) throw new Error('笔迹样式必须与笔画一一对应')
       const styleColor = normalizeColor(rawStyle.color)
       const styleWidth = finiteNumber(rawStyle.width, '笔画宽度')
+      const stylePressure = optionalBoolean(rawStyle.pressureEnabled, '笔迹样式压感模式无效')
       if (styleWidth < 0.5 || styleWidth > 24) throw new Error('笔画宽度超出 schema-v1 范围')
       if (inlineColor !== undefined && inlineColor !== styleColor) {
         throw new Error('笔迹颜色与样式数组不一致')
@@ -97,11 +108,18 @@ export function parseInkDocument(
       if (inlineWidth !== undefined && Math.abs(inlineWidth - styleWidth) > EPSILON) {
         throw new Error('笔画宽度与样式数组不一致')
       }
+      if (inlinePressure !== undefined && stylePressure !== undefined && inlinePressure !== stylePressure) {
+        throw new Error('笔迹压感模式与样式数组不一致')
+      }
       strokeColor = styleColor
       strokeWidth = styleWidth
+      pressureEnabled = stylePressure ?? inlinePressure
       strokeStyle = { ...rawStyle, color: styleColor, width: styleWidth }
     }
-    strokeStyles.push(strokeStyle ?? { color: strokeColor, width: strokeWidth })
+    strokeStyles.push({
+      ...(strokeStyle ?? { color: strokeColor, width: strokeWidth }),
+      ...(pressureEnabled === undefined ? {} : { pressureEnabled }),
+    })
 
     pointCount += rawStroke.points.length
     if (pointCount > MAX_POINTS) throw new Error('笔迹点数超过 Web 编辑上限')
@@ -115,7 +133,13 @@ export function parseInkDocument(
       }
       return { ...rawPoint, x, y, pressure }
     })
-    return { ...rawStroke, points, width: strokeWidth, color: strokeColor }
+    return {
+      ...rawStroke,
+      points,
+      width: strokeWidth,
+      color: strokeColor,
+      ...(pressureEnabled === undefined ? {} : { pressureEnabled }),
+    }
   })
 
   const usedIds = new Set<string>()
@@ -147,6 +171,12 @@ export function parseInkDocument(
   }
 }
 
+function optionalBoolean(value: unknown, label: string): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'boolean') throw new Error(label)
+  return value
+}
+
 export function replaceInkStrokes(
   ink: InkDocument,
   strokes: InkStroke[],
@@ -159,9 +189,19 @@ export function replaceInkStrokes(
   const nextStyles = strokeStyles ?? strokes.map((stroke, index) => {
     const existing = ink.strokeStyles[index]
     if (existing) {
-      return { ...existing, color: stroke.color, width: stroke.width }
+      const pressureEnabled = stroke.pressureEnabled ?? existing.pressureEnabled
+      return {
+        ...existing,
+        color: stroke.color,
+        width: stroke.width,
+        ...(pressureEnabled === undefined ? {} : { pressureEnabled }),
+      }
     }
-    return { color: stroke.color, width: stroke.width }
+    return {
+      color: stroke.color,
+      width: stroke.width,
+      ...(stroke.pressureEnabled === undefined ? {} : { pressureEnabled: stroke.pressureEnabled }),
+    }
   })
   if (nextStyles.length !== strokes.length) {
     throw new Error('笔迹样式无效：数量必须与笔画一致')
@@ -196,10 +236,9 @@ export function eraseInk(
       } while (usedIds.has(strokeId))
       usedIds.add(strokeId)
     }
-    const hitRadius = radius + stroke.width / 2
     const strokeStyle = ink.strokeStyles[strokeIndex] ?? { color: stroke.color, width: stroke.width }
     if (mode === 'whole') {
-      if (!strokeTouchesPath(stroke, eraserSegments, hitRadius)) {
+      if (!strokeTouchesPath(stroke, eraserSegments, radius)) {
         nextStrokes.push(stroke)
         nextIds.push(strokeId)
         nextStyles.push(strokeStyle)
@@ -209,7 +248,7 @@ export function eraseInk(
       return
     }
 
-    const pieces = splitStroke(stroke, eraserSegments, hitRadius)
+    const pieces = splitStroke(stroke, eraserSegments, radius)
     if (pieces.length === 1 && samePoints(pieces[0]!, stroke.points)) {
       nextStrokes.push(stroke)
       nextIds.push(strokeId)
@@ -226,6 +265,12 @@ export function eraseInk(
 
   if (!changed) return { ink, changed: false }
   return { ink: replaceInkStrokes(ink, nextStrokes, nextIds, nextStyles), changed: true }
+}
+
+export function inkStrokeRadius(stroke: InkStroke, pressure: number): number {
+  if (!stroke.pressureEnabled) return stroke.width / 2
+  const normalizedPressure = Math.max(0, Math.min(1, pressure))
+  return stroke.width * (0.4 + 1.2 * normalizedPressure) / 2
 }
 
 export function createStrokeId(): string {
@@ -247,12 +292,13 @@ export function createStrokeId(): string {
 function splitStroke(
   stroke: InkStroke,
   eraserSegments: EraserSegment[],
-  radius: number,
+  eraserRadius: number,
 ): InkPoint[][] {
   const points = stroke.points
   if (points.length === 1) {
     return points.some((point) => eraserSegments.some(([start, end]) =>
-      distanceSquaredToSegment(point, start, end) <= radius * radius))
+      distanceSquaredToSegment(point, start, end) <=
+        (eraserRadius + inkStrokeRadius(stroke, point.pressure)) ** 2))
       ? []
       : [[points[0]!]]
   }
@@ -262,6 +308,10 @@ function splitStroke(
   for (let index = 1; index < points.length; index++) {
     const start = points[index - 1]!
     const end = points[index]!
+    const radius = eraserRadius + Math.max(
+      inkStrokeRadius(stroke, start.pressure),
+      inkStrokeRadius(stroke, end.pressure),
+    )
     const erased = erasableIntervals(start, end, eraserSegments, radius)
     const kept = complementIntervals(erased)
     for (const [from, to] of kept) {
@@ -287,13 +337,20 @@ function splitStroke(
 
 type EraserSegment = [InkPoint, InkPoint]
 
-function strokeTouchesPath(stroke: InkStroke, eraserSegments: EraserSegment[], radius: number) {
+function strokeTouchesPath(stroke: InkStroke, eraserSegments: EraserSegment[], eraserRadius: number) {
   if (stroke.points.length === 1) {
+    const radius = eraserRadius + inkStrokeRadius(stroke, stroke.points[0]!.pressure)
     return eraserSegments.some(([start, end]) =>
       distanceSquaredToSegment(stroke.points[0]!, start, end) <= radius * radius)
   }
   for (let index = 1; index < stroke.points.length; index++) {
-    if (erasableIntervals(stroke.points[index - 1]!, stroke.points[index]!, eraserSegments, radius).length) {
+    const start = stroke.points[index - 1]!
+    const end = stroke.points[index]!
+    const radius = eraserRadius + Math.max(
+      inkStrokeRadius(stroke, start.pressure),
+      inkStrokeRadius(stroke, end.pressure),
+    )
+    if (erasableIntervals(start, end, eraserSegments, radius).length) {
       return true
     }
   }
