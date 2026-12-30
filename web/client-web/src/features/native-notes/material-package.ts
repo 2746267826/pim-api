@@ -126,6 +126,11 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
         throw new Error('照片块 placement 无效')
       }
       const placement: PhotoPlacement = placementValue
+      const displayWidth = raw.displayWidth === undefined ? undefined : raw.displayWidth
+      if (displayWidth !== undefined &&
+          (typeof displayWidth !== 'number' || !Number.isFinite(displayWidth) || displayWidth < 80 || displayWidth > 2048)) {
+        throw new Error('照片显示宽度超出范围')
+      }
       const path = `assets/${raw.assetId}.${photoExtension(raw.mimeType)}`
       const bytes = requireEntry(entryMap, path)
       if (!bytes.length || bytes.length > MAX_PHOTO_BYTES || await sha256Hex(bytes) !== raw.sha256) {
@@ -133,7 +138,43 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
       }
       if (!hasImageSignature(bytes, raw.mimeType)) throw new Error(`照片文件签名与 MIME 不匹配：${path}`)
       expectedPaths.add(path)
-      const photo = { id: raw.id, kind: 'photo' as const, assetId: raw.assetId, mimeType: raw.mimeType, bytes, placement }
+      const hasOriginal = raw.originalAssetId !== undefined || raw.originalMimeType !== undefined ||
+        raw.originalSha256 !== undefined
+      let original: Pick<MaterialDraftBlock & { kind: 'photo' },
+        'originalAssetId' | 'originalMimeType' | 'originalSha256' | 'originalBytes'> = {}
+      if (hasOriginal) {
+        if (!isUuid(raw.originalAssetId) || typeof raw.originalMimeType !== 'string' ||
+            !isPhotoMime(raw.originalMimeType) || typeof raw.originalSha256 !== 'string' ||
+            !HASH_PATTERN.test(raw.originalSha256)) {
+          throw new Error('照片块的原图信息不完整或格式无效')
+        }
+        const originalPath = `originals/${raw.originalAssetId}.${photoExtension(raw.originalMimeType)}`
+        const originalBytes = requireEntry(entryMap, originalPath)
+        if (!originalBytes.length || originalBytes.length > MAX_PHOTO_BYTES ||
+            await sha256Hex(originalBytes) !== raw.originalSha256) {
+          throw new Error(`照片原图为空、超限或摘要不匹配：${originalPath}`)
+        }
+        if (!hasImageSignature(originalBytes, raw.originalMimeType)) {
+          throw new Error(`照片原图签名与 MIME 不匹配：${originalPath}`)
+        }
+        expectedPaths.add(originalPath)
+        original = {
+          originalAssetId: raw.originalAssetId,
+          originalMimeType: raw.originalMimeType,
+          originalSha256: raw.originalSha256,
+          originalBytes,
+        }
+      }
+      const photo = {
+        id: raw.id,
+        kind: 'photo' as const,
+        assetId: raw.assetId,
+        mimeType: raw.mimeType,
+        bytes,
+        placement,
+        ...(displayWidth === undefined ? {} : { displayWidth }),
+        ...original,
+      }
       blocks.push(photo)
       if (placement === 'inline') rendered.push(`![照片](${path})`)
       continue
@@ -142,10 +183,32 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
       const ink = raw.ink
       if (!isRecord(ink)) throw new Error('手写向量不符合 Android schema-v1 尺寸或笔画结构')
       const normalizedInk = parseInkDocument(ink, (index) => deriveStrokeId(String(raw.id), index))
+      const previewUnavailable = raw.previewUnavailable === true
+      if (raw.previewUnavailable !== undefined && typeof raw.previewUnavailable !== 'boolean') {
+        throw new Error('手写预览状态无效')
+      }
       // Keep numeric lexemes: Kotlin Float serialization may emit 320.0 where JS emits 320.
-      const rawInk = findObjectPropertyRaw(rawBlocks[blockIndex]!, 'ink')
-      const inkVectorSha = await sha256Hex(textEncoder.encode(compactJson(rawInk)))
+      const rawInk = compactJson(findObjectPropertyRaw(rawBlocks[blockIndex]!, 'ink'))
+      const inkVectorSha = await sha256Hex(textEncoder.encode(rawInk))
       const path = `assets/${raw.id}-${inkVectorSha}.png`
+      if (previewUnavailable) {
+        blocks.push({
+          id: raw.id,
+          kind: 'ink',
+          ink: normalizedInk,
+          sha256: inkVectorSha,
+          fileIndex: -1,
+          bytes: new Uint8Array(),
+          path,
+          rawInkJson: rawInk,
+          recoveryError: '手写预览暂不可用',
+          recoveryStage: 'preview',
+          recoveryReadOnly: false,
+          source: { ...raw, previewUnavailable: true },
+        })
+        rendered.push('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）')
+        continue
+      }
       const entry = entries.find((candidate) => candidate.path.toLowerCase() === path.toLowerCase())
       if (!entry) throw new Error('手写块缺少与原始向量 SHA-256 匹配的 PNG 预览')
       const bytes = requireEntry(entryMap, entry.path)
@@ -153,7 +216,7 @@ export async function importAndroidNotePackage(archive: Uint8Array): Promise<Imp
         throw new Error(`手写预览为空、超限或不是 PNG：${entry.path}`)
       }
       expectedPaths.add(entry.path)
-      const inkBlock = { id: raw.id, kind: 'ink' as const, ink: normalizedInk, bytes }
+      const inkBlock = { id: raw.id, kind: 'ink' as const, ink: normalizedInk, bytes, source: { ...raw } }
       blocks.push(inkBlock)
       rendered.push(`![手写卡片](${entry.path})\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->`)
       continue
@@ -230,7 +293,7 @@ function inspectZip(bytes: Uint8Array): ZipEntryInfo[] {
       ? MAX_METADATA_BYTES
       : path === 'document.md'
         ? MAX_DOCUMENT_BYTES
-        : isAndroidPhotoPath(path)
+        : isAndroidPhotoPath(path) || isAndroidPhotoOriginalPath(path)
           ? MAX_PHOTO_BYTES
           : MAX_INK_PREVIEW_BYTES
     if (size > limit) throw new Error(`ZIP 文件项超过解压上限：${path}`)
@@ -460,11 +523,16 @@ function isAndroidPackagePath(path: string) {
 }
 
 function isSupportedAndroidPackagePath(path: string) {
-  return path === 'note.json' || path === 'document.md' || isAndroidPhotoPath(path) || isAndroidInkPreviewPath(path)
+  return path === 'note.json' || path === 'document.md' || isAndroidPhotoPath(path) ||
+    isAndroidPhotoOriginalPath(path) || isAndroidInkPreviewPath(path)
 }
 
 function isAndroidPhotoPath(path: string) {
   return /^assets\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/i.test(path)
+}
+
+function isAndroidPhotoOriginalPath(path: string) {
+  return /^originals\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.(?:jpg|png|webp)$/i.test(path)
 }
 
 function isAndroidInkPreviewPath(path: string) {

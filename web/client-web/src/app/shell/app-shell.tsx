@@ -16,6 +16,7 @@ import { CalendarVisibilityProvider } from '@/features/calendar/calendar-visibil
 import { GlobalEditorsProvider } from './global-editors'
 import { useAuth } from '@/features/auth/auth-context'
 import { configureDiagnosticQueue, diagnosticQueue } from '@/features/diagnostics/queue'
+import { useNotificationRealtime } from '@/features/notifications/use-notification-realtime'
 
 /** 页脚：本地版本 / API 版本 / "有可用更新"标记 / 当前服务器 */
 function AppFooter() {
@@ -45,6 +46,11 @@ export function AppShell() {
   const { collapsed, toggle } = useSidebarCollapsed()
   const { user, browserSession } = useAuth()
   const [apiBase, setApiBase] = useState(() => getApiBase())
+  useNotificationRealtime({
+    userId: user?.id ?? null,
+    browserSession,
+    apiBase,
+  })
 
   // 全局滚动活动跟踪（延迟轮询依赖）
   useEffect(() => installScrollTracking(), [])

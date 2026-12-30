@@ -285,4 +285,18 @@ public sealed class McpToolContractTests
         Assert.DoesNotContain("expectedRevision",
             McpToolTable.TryGet("retry_native_note_processing")!.Required);
     }
+
+    [Fact]
+    public void Contract_NativeNoteSuggestionConfirmExposesExplicitSeparateChoice()
+    {
+        var confirm = McpToolExecutor.ToolContract.Single(
+            t => t.Name == "confirm_native_note_suggestion");
+        var properties = confirm.InputSchema.GetProperty("properties");
+        Assert.Equal("boolean", properties.GetProperty("createSeparate")
+            .GetProperty("type").GetString());
+        Assert.DoesNotContain("createSeparate",
+            confirm.InputSchema.GetProperty("required").EnumerateArray()
+                .Select(item => item.GetString()));
+        Assert.Contains("createSeparate=true", confirm.Description, StringComparison.Ordinal);
+    }
 }

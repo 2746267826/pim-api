@@ -428,7 +428,7 @@ internal static class NoteDerivedPrompts
     internal const string AudioBatchPurpose = "note.derived.audio-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v6";
+    internal const string PromptVersion = "note-derived-prompts-v7";
 
     internal static string PromptVersionForPlan(string planVersion) =>
         planVersion switch
@@ -436,6 +436,7 @@ internal static class NoteDerivedPrompts
             "note-derived-v2" => "note-derived-prompts-v2",
             "note-derived-v3" => "note-derived-prompts-v4",
             "note-derived-v4" => "note-derived-prompts-v5",
+            "note-derived-v5" => "note-derived-prompts-v6",
             _ => PromptVersion
         };
 
@@ -503,8 +504,8 @@ internal static class NoteDerivedPrompts
         if (input.StructuredOutput)
         {
             text.AppendLine("输出 JSON 对象，字段严格为 title、tags、summaryMarkdown、recommendations。title 是 1-500 字的简洁标题建议；tags 是最多 20 个短标签组成的数组；summaryMarkdown 是完整可读的 Markdown 总结；recommendations 是最多 10 条的数组。");
-            text.AppendLine("每条 recommendation 严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
-            text.AppendLine("每条 recommendation 必须显式包含全部九个字段，description、due、start、end、timeZoneId 可用 null 表示缺少信息。sourceReference 必须是本次输入的原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从总结或分析文字生成来源引用。应用会在固定源正文中核验引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。");
+            text.AppendLine("每条 recommendation 严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference、actionReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
+            text.AppendLine("每条 recommendation 必须显式包含全部十个字段，description、due、start、end、timeZoneId、sourceReference、actionReference 可用 null 表示缺少或无法可靠核对的信息。非空 sourceReference 必须是本次输入的原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从总结或分析文字生成来源引用。actionReference 必须是 sourceReference 中逐字连续出现且唯一指向本条具体行动的最短子短句。同一来源短句下多个同类行动必须使用不同且唯一的 actionReference；无法唯一指认或 sourceReference 为空时填 null。应用会在固定原始语料中核验来源与行动引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。");
         }
         else
         {
@@ -543,8 +544,8 @@ internal static class NoteDerivedPrompts
         if (input.StructuredOutput && includeRecommendations)
         {
             text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules、recommendations。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");
-            text.AppendLine("recommendations 是最多 10 条的数组，每条严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
-            text.AppendLine("每条 recommendation 必须显式包含全部九个字段，description、due、start、end、timeZoneId 可用 null 表示缺少信息。sourceReference 必须是本次输入原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从完整记录或分析文字生成来源引用。应用会在固定源正文中核验引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。没有有来源支持的事项时返回空数组。");
+            text.AppendLine("recommendations 是最多 10 条的数组，每条严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference、actionReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
+            text.AppendLine("每条 recommendation 必须显式包含全部十个字段，description、due、start、end、timeZoneId、sourceReference、actionReference 可用 null 表示缺少或无法可靠核对的信息。非空 sourceReference 必须是本次输入原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从完整记录或分析文字生成来源引用。actionReference 必须是 sourceReference 中逐字连续出现且唯一指向本条具体行动的最短子短句。同一来源短句下多个同类行动必须使用不同且唯一的 actionReference；无法唯一指认或 sourceReference 为空时填 null。应用会在固定原始语料中核验来源与行动引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。没有有来源支持的事项时返回空数组。");
         }
         else if (input.StructuredOutput)
             text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");

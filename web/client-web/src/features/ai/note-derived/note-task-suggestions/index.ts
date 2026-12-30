@@ -4,6 +4,7 @@ export type {
   ConfirmNoteTaskSuggestion,
   DismissNoteTaskSuggestion,
   NoteTaskSuggestion,
+  NoteTaskSuggestionDerivedImport,
   NoteTaskSuggestionExtraction,
   NoteTaskSuggestionList,
   NoteTaskSuggestionStatus,

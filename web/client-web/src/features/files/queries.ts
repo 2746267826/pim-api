@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { fixedIntervalMs } from '@/lib/polling'
+import { getJSON, setJSON, STORAGE_KEYS } from '@/lib/storage'
 import { filesApi } from './api'
+import type { StorageSnapshot } from './types'
 import { uploadEngine, type TransferItem } from './upload-engine'
 
 export const filesKeys = {
   providers: ['files', 'providers'] as const,
   capacity: (providerId: string) => ['files', 'capacity', providerId] as const,
+  storage: (providerId: string, server: string, userId: string) =>
+    ['files', 'storage', server, userId, providerId] as const,
   items: (providerId: string, path: string, q: string, sort: string, order: string) =>
     ['files', 'items', providerId, path, q, sort, order] as const,
   search: (q: string, providerId?: string) => ['files', 'search', providerId ?? 'all', q] as const,
@@ -14,6 +18,37 @@ export const filesKeys = {
   shares: (id: string) => ['files', 'shares', id] as const,
   allShares: ['files', 'all-shares'] as const,
   snapshots: (id: string) => ['files', 'snapshots', id] as const,
+}
+
+export function storageSnapshotCacheKey(server: string, userId: string, providerId: string): string {
+  return STORAGE_KEYS.fileStorageSnapshotPrefix +
+    [server, userId, providerId].map((part) => encodeURIComponent(part)).join('.')
+}
+
+export function storageSnapshotQuery(providerId: string, server: string, userId: string) {
+  const cacheKey = storageSnapshotCacheKey(server, userId, providerId)
+  return {
+    queryKey: filesKeys.storage(providerId, server, userId),
+    queryFn: async () => {
+      const lastConfirmed = getJSON<StorageSnapshot | undefined>(cacheKey, undefined)
+      const snapshot = await filesApi.storage(providerId)
+      if (snapshot.state === 'connected') {
+        setJSON(cacheKey, snapshot)
+        return snapshot
+      }
+      if ((snapshot.state === 'error' || snapshot.state === 'incomplete') && lastConfirmed?.state === 'connected') {
+        return {
+          ...lastConfirmed,
+          state: 'stale',
+          verificationIssue: snapshot.verificationIssue ?? '当前容量读取未完成，保留上次成功核对的数据。',
+        }
+      }
+      return snapshot
+    },
+    initialData: getJSON<StorageSnapshot | undefined>(cacheKey, undefined),
+    staleTime: 0,
+    refetchOnMount: 'always' as const,
+  }
 }
 
 export function useProviders() {

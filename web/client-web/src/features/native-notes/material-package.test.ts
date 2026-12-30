@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { Zip, ZipDeflate, unzipSync, zipSync } from 'fflate'
-import { buildMaterialBundle, jsonValuesEqual, sha256Hex, type MaterialBundle } from './material-model'
+import { buildMaterialBundle, isExistingInkBlock, jsonValuesEqual, sha256Hex, type MaterialBundle } from './material-model'
 import {
   assertAndroidNotePackageSize,
   exportAndroidNotePackage,
@@ -14,6 +14,7 @@ const versionId = '22222222-2222-4222-8222-222222222222'
 const markdownId = '33333333-3333-4333-8333-333333333333'
 const photoBlockId = '44444444-4444-4444-8444-444444444444'
 const assetId = '55555555-5555-4555-8555-555555555555'
+const originalAssetId = '88888888-8888-4888-8888-888888888888'
 const inkId = '66666666-6666-4666-8666-666666666666'
 const inkStrokeId = '77777777-7777-4777-8777-777777777777'
 
@@ -192,6 +193,132 @@ describe('Android schema-v1 note package', () => {
       placement: 'materialOnly',
     })
     expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].bytes).toEqual(photoBytes)
+  })
+
+  it('round-trips a derived photo together with its original image bytes', async () => {
+    const displayBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7])
+    const originalBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 9])
+    const bundle = await buildMaterialBundle({
+      versionId,
+      noteId,
+      baseVersionId: null,
+      revision: 4,
+      title: '保留照片原图',
+      noteCreatedAtMillis: 10,
+      createdAtMillis: 20,
+      blocks: [
+        { id: markdownId, kind: 'markdown', text: '裁剪后的正文照片' },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId,
+          mimeType: 'image/png',
+          bytes: displayBytes,
+          displayWidth: 120,
+          originalAssetId,
+          originalMimeType: 'image/webp',
+          originalBytes,
+        },
+      ],
+    })
+    const archive = await exportAndroidNotePackage(bundle)
+    const entries = unzipSync(archive)
+    const originalPath = `originals/${originalAssetId}.webp`
+    expect(entries[originalPath]).toEqual(originalBytes)
+
+    const imported = await importAndroidNotePackage(archive)
+    expect(imported.blocks[1]).toMatchObject({
+      kind: 'photo',
+      id: photoBlockId,
+      assetId,
+      displayWidth: 120,
+      originalAssetId,
+      originalMimeType: 'image/webp',
+    })
+    expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].bytes).toEqual(displayBytes)
+    expect(imported.blocks[1]?.kind === 'photo' && imported.blocks[1].originalBytes).toEqual(originalBytes)
+  })
+
+  it('round-trips an ink block whose preview is unavailable without inventing a PNG', async () => {
+    const ink = { width: 320.0, height: 240.0, strokes: [] }
+    const note = {
+      schemaVersion: 1,
+      id: noteId,
+      revision: 1,
+      title: '缺失手写预览',
+      createdAtMillis: 1,
+      blocks: [{ id: inkId, kind: 'ink', ink, previewUnavailable: true }],
+    }
+    const noteJson = JSON.stringify(note)
+    const archive = zipSync({
+      'note.json': new TextEncoder().encode(noteJson),
+      'document.md': new TextEncoder().encode('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）'),
+    }, { level: 0, mtime: new Date('1980-01-01T00:00:00Z') })
+
+    const imported = await importAndroidNotePackage(archive)
+    const importedBlock = imported.blocks[0]
+    expect(importedBlock).toMatchObject({
+      kind: 'ink',
+      fileIndex: -1,
+      recoveryStage: 'preview',
+      recoveryReadOnly: false,
+      source: { previewUnavailable: true },
+    })
+    if (!importedBlock || !isExistingInkBlock(importedBlock)) {
+      throw new Error('预期导入缺少预览的手写块仍保留原稿身份')
+    }
+    expect(importedBlock.bytes).toEqual(new Uint8Array())
+    expect(importedBlock.rawInkJson).toBe(JSON.stringify(ink))
+
+    const rebuilt = await buildMaterialBundle({
+      versionId: '99999999-9999-4999-8999-999999999999',
+      noteId,
+      baseVersionId: null,
+      revision: 2,
+      title: imported.title,
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: imported.blocks,
+    })
+    expect(rebuilt.files.filter((file) => file.kind === 'InkPreview')).toHaveLength(0)
+    expect(JSON.parse(rebuilt.inputJson).note.blocks[0]).toMatchObject({
+      ink,
+      previewUnavailable: true,
+    })
+    await expect(exportAndroidNotePackage(rebuilt)).resolves.toBeInstanceOf(Uint8Array)
+  })
+
+  it('keeps the ink hash aligned when Android formats the raw ink JSON', async () => {
+    const inkJson = `{
+      \"width\": 320.0,
+      \"height\": 240.0,
+      \"strokes\": []
+    }`
+    const noteJson = '{"schemaVersion":1,"id":"' + noteId + '","revision":0,"title":"D04","createdAtMillis":1,"blocks":[{"id":"' + inkId + '","kind":"ink","ink":' + inkJson + ',"previewUnavailable":true}]}'
+    const archive = zipSync({
+      'note.json': new TextEncoder().encode(noteJson),
+      'document.md': new TextEncoder().encode('手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）'),
+    }, { level: 0, mtime: new Date('1980-01-01T00:00:00Z') })
+    const imported = await importAndroidNotePackage(archive)
+    const block = imported.blocks[0]
+
+    expect(block?.kind).toBe('ink')
+    if (!block || !isExistingInkBlock(block)) {
+      throw new Error('预期原稿向量以 ExistingInkBlock 返回')
+    }
+    expect(block.rawInkJson).toBe('{\"width\":320.0,\"height\":240.0,\"strokes\":[]}')
+    const rebuilt = await buildMaterialBundle({
+      versionId: '99999999-9999-4999-8999-999999999999',
+      noteId,
+      baseVersionId: null,
+      revision: 2,
+      title: imported.title,
+      noteCreatedAtMillis: 1,
+      createdAtMillis: 2,
+      blocks: imported.blocks,
+    })
+
+    await expect(exportAndroidNotePackage(rebuilt)).resolves.toBeInstanceOf(Uint8Array)
   })
 
   it('round-trips an exported package through unzip, note.json decode, rezip, and import', async () => {

@@ -2038,6 +2038,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = confirmRequestId.ToString("D"),
             suggestionId = confirmTarget.SuggestionId.ToString("D"),
             expectedRevision = confirmTarget.Revision.ToString("D"),
+            createSeparate = true,
         };
         var confirmed = await host.CallAsync(host.McpAWrite,
             "confirm_native_note_suggestion", confirmArgs);
@@ -2052,6 +2053,17 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("replayed").GetBoolean());
         Assert.Equal(taskId, confirmedReplay.Payload.GetProperty("data")
             .GetProperty("result").GetProperty("taskId").GetGuid());
+        var changedConfirmChoice = await host.CallAsync(host.McpAWrite,
+            "confirm_native_note_suggestion", new
+            {
+                noteId,
+                requestId = confirmRequestId.ToString("D"),
+                suggestionId = confirmTarget.SuggestionId.ToString("D"),
+                expectedRevision = confirmTarget.Revision.ToString("D"),
+                createSeparate = false,
+            });
+        Assert.True(changedConfirmChoice.IsError);
+        Assert.Equal(409, changedConfirmChoice.Payload.GetProperty("code").GetInt32());
 
         var ownerBCannotConfirm = await host.CallAsync(host.McpBWrite,
             "confirm_native_note_suggestion", new
@@ -3046,7 +3058,7 @@ public sealed class NativeNoteMcpRealDbTests
                 SourceContentSha256 = new string('0', 64),
                 SourceInputSha256 = new string('0', 64),
                 SourceManifestSha256 = new string('0', 64),
-                SourceContentMarkdown = "# 测试",
+                SourceContentMarkdown = $"# 测试\n\n{title}。",
                 ModelProfileId = Guid.NewGuid(),
                 ModelRevision = Guid.NewGuid(),
                 ModelEndpoint = "http://127.0.0.1/unused",
@@ -3069,6 +3081,10 @@ public sealed class NativeNoteMcpRealDbTests
                 SourceManifestSha256 = extraction.SourceManifestSha256,
                 Title = title,
                 Kind = NoteTaskSuggestionKinds.Task,
+                SourceReference = title,
+                ActionReference = title,
+                StableItemKey = NoteTaskSuggestionService.StableItemKeyFor(
+                    noteId, NoteTaskSuggestionKinds.Task, title, title),
                 Description = "真实 HTTP + PostgreSQL 测试建议",
                 Priority = 5,
                 Status = NoteTaskSuggestionStatuses.Draft,

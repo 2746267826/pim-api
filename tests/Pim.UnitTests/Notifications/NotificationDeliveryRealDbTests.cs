@@ -29,8 +29,8 @@ public sealed class NotificationDeliveryRealDbTests
                 db, user, fake, clock, endpoint, "device-idempotent");
         }
 
-        var draft = NotificationEventDrafts.TaskCompleted(
-            Guid.NewGuid(), clock.UtcNow, "幂等任务");
+        var draft = NotificationEventDrafts.NoteDerivedCompleted(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
         {
             var writer = NotificationTestSupport.NewWriter(db, clock);
@@ -68,13 +68,13 @@ public sealed class NotificationDeliveryRealDbTests
     }
 
     [SkippableFact]
-    public async Task RetryableFailure_BacksOff_ThenDelivers()
+    public async Task RetryableFailure_BacksOff_ThenProviderAccepts()
     {
         var (temp, clock, user, fake) = await NewDatabaseAsync();
         await using var _ = temp;
         fake.Results.Enqueue(PushSendResult.Retryable("test_retry"));
         fake.Results.Enqueue(PushSendResult.Retryable("test_retry"));
-        fake.Results.Enqueue(PushSendResult.Delivered());
+        fake.Results.Enqueue(PushSendResult.Accepted("provider-message-42"));
         var deliveryId = await PrepareOneDeliveryAsync(temp, clock, user, fake);
 
         await using var db = NotificationTestSupport.NewDbContext(temp.ConnectionString);
@@ -88,19 +88,31 @@ public sealed class NotificationDeliveryRealDbTests
 
         clock.Advance(TimeSpan.FromMinutes(5));
         await worker.DeliverOnceAsync(CancellationToken.None);
-        assertRetryingOrDelivered(await NotificationTestSupport.ReadDeliveryAsync(
+        assertRetryingOrProviderAccepted(await NotificationTestSupport.ReadDeliveryAsync(
             temp.ConnectionString, deliveryId));
 
         clock.Advance(TimeSpan.FromMinutes(5));
         await worker.DeliverOnceAsync(CancellationToken.None);
         var final = await NotificationTestSupport.ReadDeliveryAsync(temp.ConnectionString, deliveryId);
-        Assert.Equal(NotificationDeliveryStatuses.Delivered, final.Status);
+        Assert.Equal(NotificationDeliveryStatuses.ProviderAccepted, final.Status);
+        Assert.Equal("provider-message-42", final.ProviderMessageId);
+        Assert.NotNull(final.ProviderAcceptedAt);
+        Assert.Null(final.DeliveredAt);
+        await using (var verificationDb = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            Assert.Empty(await verificationDb.NotificationEventDeviceStates
+                .IgnoreQueryFilters()
+                .Where(state => state.EventId == final.EventId &&
+                                state.DeviceId == final.DeviceId &&
+                                state.DeliveredAt != null)
+                .ToListAsync());
+        }
         Assert.Equal(3, final.AttemptCount);
         Assert.Equal(3, fake.Calls);
 
-        static void assertRetryingOrDelivered(NotificationDeliveryEntity delivery) =>
+        static void assertRetryingOrProviderAccepted(NotificationDeliveryEntity delivery) =>
             Assert.True(delivery.Status is NotificationDeliveryStatuses.Retrying
-                or NotificationDeliveryStatuses.Delivered);
+                or NotificationDeliveryStatuses.ProviderAccepted);
     }
 
     [SkippableFact]
@@ -126,7 +138,7 @@ public sealed class NotificationDeliveryRealDbTests
         Assert.NotNull(dead.DeadLetteredAt);
         Assert.Equal("多次重试仍未送达，已进入死信", dead.LastErrorMessage);
 
-        fake.Results.Enqueue(PushSendResult.Delivered());
+        fake.Results.Enqueue(PushSendResult.Accepted());
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
         {
             var query = new NotificationQueryService(
@@ -142,11 +154,11 @@ public sealed class NotificationDeliveryRealDbTests
             var worker = NotificationTestSupport.NewWorker(db, fake, clock, maxAttempts: 2);
             await worker.DeliverOnceAsync(CancellationToken.None);
         }
-        var delivered = await NotificationTestSupport.ReadDeliveryAsync(
+        var accepted = await NotificationTestSupport.ReadDeliveryAsync(
             temp.ConnectionString, deliveryId);
-        Assert.Equal(NotificationDeliveryStatuses.Delivered, delivered.Status);
-        Assert.Equal(1, delivered.AttemptCount);
-        Assert.Null(delivered.DeadLetteredAt);
+        Assert.Equal(NotificationDeliveryStatuses.ProviderAccepted, accepted.Status);
+        Assert.Equal(1, accepted.AttemptCount);
+        Assert.Null(accepted.DeadLetteredAt);
         Assert.Equal(3, fake.Calls);
     }
 
@@ -159,7 +171,7 @@ public sealed class NotificationDeliveryRealDbTests
         fake.Handler = async (_, _, ct) =>
         {
             await Task.Delay(250, ct);
-            return PushSendResult.Delivered();
+            return PushSendResult.Accepted();
         };
 
         await using var firstDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
@@ -172,7 +184,7 @@ public sealed class NotificationDeliveryRealDbTests
 
         Assert.Equal(1, fake.Calls);
         Assert.Equal(
-            NotificationDeliveryStatuses.Delivered,
+            NotificationDeliveryStatuses.ProviderAccepted,
             (await NotificationTestSupport.ReadDeliveryAsync(
                 temp.ConnectionString, deliveryId)).Status);
     }
@@ -194,8 +206,8 @@ public sealed class NotificationDeliveryRealDbTests
                 NotificationEnqueueOutcome.Enqueued,
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
-                    NotificationEventDrafts.TaskCompleted(
-                        Guid.NewGuid(), clock.UtcNow, "全部已读投递"),
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
             await NotificationTestSupport.NewWorker(db, fake, clock)
                 .FanoutOnceAsync(CancellationToken.None);
@@ -247,8 +259,8 @@ public sealed class NotificationDeliveryRealDbTests
                 NotificationEnqueueOutcome.Enqueued,
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
-                    NotificationEventDrafts.TaskCompleted(
-                        Guid.NewGuid(), clock.UtcNow, "先已读后 fanout"),
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
         }
 
@@ -281,7 +293,7 @@ public sealed class NotificationDeliveryRealDbTests
         {
             sendStarted.TrySetResult(true);
             await releaseSend.Task.WaitAsync(ct);
-            return PushSendResult.Delivered();
+            return PushSendResult.Accepted();
         };
 
         await using var workerDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
@@ -301,7 +313,7 @@ public sealed class NotificationDeliveryRealDbTests
         Assert.Equal(1, result.Updated);
         Assert.Equal(1, fake.Calls);
         Assert.Equal(
-            NotificationDeliveryStatuses.Delivered,
+            NotificationDeliveryStatuses.ProviderAccepted,
             (await NotificationTestSupport.ReadDeliveryAsync(
                 temp.ConnectionString, deliveryId)).Status);
     }
@@ -319,7 +331,7 @@ public sealed class NotificationDeliveryRealDbTests
                 db,
                 new FixedCurrentUser(user),
                 NotificationTestSupport.Secrets,
-                fake,
+                [fake],
                 Microsoft.Extensions.Options.Options.Create(new WebPushOptions
                 {
                     AllowedEndpointHosts = ["fcm.googleapis.com"]
@@ -360,7 +372,7 @@ public sealed class NotificationDeliveryRealDbTests
         {
             sendStarted.TrySetResult(true);
             await releaseSend.Task.WaitAsync(ct);
-            return PushSendResult.Delivered();
+            return PushSendResult.Accepted();
         };
 
         await using var workerDb = NotificationTestSupport.NewDbContext(temp.ConnectionString);
@@ -373,7 +385,7 @@ public sealed class NotificationDeliveryRealDbTests
             revokeDb,
             new FixedCurrentUser(user),
             NotificationTestSupport.Secrets,
-            fake,
+            [fake],
             Microsoft.Extensions.Options.Options.Create(new WebPushOptions
             {
                 AllowedEndpointHosts = ["fcm.googleapis.com"]
@@ -395,7 +407,7 @@ public sealed class NotificationDeliveryRealDbTests
         Assert.Equal(1, revoked.Revoked);
         Assert.Equal(1, fake.Calls);
         Assert.Equal(
-            NotificationDeliveryStatuses.Delivered,
+            NotificationDeliveryStatuses.ProviderAccepted,
             (await NotificationTestSupport.ReadDeliveryAsync(
                 temp.ConnectionString, deliveryId)).Status);
     }
@@ -443,14 +455,14 @@ public sealed class NotificationDeliveryRealDbTests
             var preferences = new NotificationPreferenceService(
                 db, new FixedCurrentUser(user), clock);
             var updated = await preferences.UpdateAsync(
-                new UpdateNotificationPreferencesRequest(null, null, false, null, null, null),
+                new UpdateNotificationPreferencesRequest(null, null, null, null, false, null),
                 "device-a",
                 CancellationToken.None);
-            Assert.False(updated.TaskCompleted);
+            Assert.False(updated.NoteDerivedCompleted);
             Assert.True((await preferences.GetAsync("device-b", CancellationToken.None))
-                .TaskCompleted);
+                .NoteDerivedCompleted);
             Assert.True((await preferences.GetAsync(null, CancellationToken.None))
-                .TaskCompleted);
+                .NoteDerivedCompleted);
         }
 
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
@@ -459,8 +471,8 @@ public sealed class NotificationDeliveryRealDbTests
                 NotificationEnqueueOutcome.Enqueued,
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
-                    NotificationEventDrafts.TaskCompleted(
-                        Guid.NewGuid(), clock.UtcNow, "设备偏好任务"),
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
 
             // 事件创建时 A 已关闭；即使在 fanout 前重新打开，也不能补推关闭期间产生的旧事件。
@@ -482,6 +494,84 @@ public sealed class NotificationDeliveryRealDbTests
                 .ToListAsync());
             Assert.Equal(deviceBSubscriptionId, delivery.SubscriptionId);
         }
+        Assert.Equal(0, fake.Calls);
+    }
+
+    [SkippableFact]
+    public async Task CalendarTaskCompleted_StaysInInbox_AndNeverFansOutToSystemPush()
+    {
+        var (temp, clock, user, fake) = await NewDatabaseAsync();
+        await using var databaseScope = temp;
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            _ = await NotificationTestSupport.SubscribeAsync(
+                db, user, fake, clock, deviceId: "calendar-task-device");
+            Assert.Equal(
+                NotificationEnqueueOutcome.Enqueued,
+                await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
+                    user,
+                    NotificationEventDrafts.TaskCompleted(
+                        Guid.NewGuid(), clock.UtcNow, "范围外任务"),
+                    CancellationToken.None));
+            var notification = await db.NotificationEvents.IgnoreQueryFilters().SingleAsync();
+            Assert.True(notification.InAppVisible);
+            Assert.False(notification.PushEligible);
+            Assert.Equal("Completed", notification.FanoutStatus);
+            await NotificationTestSupport.NewWorker(db, fake, clock)
+                .FanoutOnceAsync(CancellationToken.None);
+            Assert.Empty(await db.NotificationDeliveries.IgnoreQueryFilters().ToListAsync());
+        }
+
+        Assert.Equal(0, fake.Calls);
+    }
+
+    [SkippableFact]
+    public async Task CalendarTaskCompleted_PreviouslyQueuedDeliveryIsSuppressedBeforeSend()
+    {
+        var (temp, clock, user, fake) = await NewDatabaseAsync();
+        await using var databaseScope = temp;
+        var eventId = Guid.NewGuid();
+        var deviceId = "legacy-calendar-task-device";
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            var subscription = await NotificationTestSupport.SubscribeAsync(
+                db, user, fake, clock, deviceId: deviceId);
+            _ = await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
+                user,
+                NotificationEventDrafts.TaskCompleted(
+                    eventId, clock.UtcNow, "历史待发任务"),
+                CancellationToken.None);
+            var notification = await db.NotificationEvents
+                .IgnoreQueryFilters()
+                .SingleAsync(item => item.UserId == user);
+            db.NotificationDeliveries.Add(new NotificationDeliveryEntity
+            {
+                EventId = notification.Id,
+                Event = notification,
+                SubscriptionId = subscription.Id,
+                UserId = user,
+                Channel = NotificationChannels.WebPush,
+                DeviceId = deviceId,
+                Status = NotificationDeliveryStatuses.Pending,
+                NextAttemptAt = clock.UtcNow,
+                CreatedAt = clock.UtcNow,
+                UpdatedAt = clock.UtcNow
+            });
+            await db.SaveChangesAsync();
+        }
+
+        await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            await NotificationTestSupport.NewWorker(db, fake, clock)
+                .DeliverOnceAsync(CancellationToken.None);
+            var delivery = await db.NotificationDeliveries
+                .IgnoreQueryFilters()
+                .SingleAsync();
+            Assert.Equal(NotificationDeliveryStatuses.Suppressed, delivery.Status);
+            Assert.Equal("event_type_out_of_scope", delivery.LastErrorCode);
+            Assert.Null(delivery.DeliveredAt);
+        }
+
         Assert.Equal(0, fake.Calls);
     }
 
@@ -554,7 +644,7 @@ public sealed class NotificationDeliveryRealDbTests
                 await NotificationTestSupport.NewWriter(db, clock).TryEnqueueAsync(
                     user,
                     NotificationEventDrafts.NoteDerivedAttention(
-                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
         }
 
@@ -577,11 +667,11 @@ public sealed class NotificationDeliveryRealDbTests
         var query = new NotificationQueryService(
             verify, new FixedCurrentUser(user), clock);
         var list = await query.ListAsync(20, null, CancellationToken.None, "device-attention");
-        Assert.Single(list.Items);
-        Assert.Equal(1, list.UnreadCount);
+        Assert.Empty(list.Items);
+        Assert.Equal(0, list.UnreadCount);
         var stream = await query.ReadStreamBatchAsync(
             user, 0, 20, CancellationToken.None, "device-attention");
-        Assert.Single(stream);
+        Assert.Empty(stream);
     }
 
     [SkippableFact]
@@ -595,7 +685,7 @@ public sealed class NotificationDeliveryRealDbTests
         {
             categoryKey = message.CategoryKey;
             eventType = message.EventType;
-            return Task.FromResult(PushSendResult.Delivered());
+            return Task.FromResult(PushSendResult.Accepted());
         };
         await using (var db = NotificationTestSupport.NewDbContext(temp.ConnectionString))
         {
@@ -626,7 +716,7 @@ public sealed class NotificationDeliveryRealDbTests
         fake.Handler = async (_, _, ct) =>
         {
             await Task.Delay(Timeout.InfiniteTimeSpan, ct);
-            return PushSendResult.Delivered();
+            return PushSendResult.Accepted();
         };
         var deliveryId = await PrepareOneDeliveryAsync(temp, clock, user, fake);
 
@@ -722,7 +812,7 @@ public sealed class NotificationDeliveryRealDbTests
         await currentWorker.DeliverClaimedAsync([currentClaim], CancellationToken.None);
         Assert.Equal(1, fake.Calls);
         Assert.Equal(
-            NotificationDeliveryStatuses.Delivered,
+            NotificationDeliveryStatuses.ProviderAccepted,
             (await NotificationTestSupport.ReadDeliveryAsync(
                 temp.ConnectionString, deliveryId)).Status);
     }
@@ -787,6 +877,9 @@ public sealed class NotificationDeliveryRealDbTests
                 new NoteDerivedStore(
                     Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage }),
                     clock),
+                NotificationTestSupport.DerivedReceiptVerifier(),
+                new NoteMaterialUploadStore(
+                    Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage })),
                 Options.Create(new NoteMaterialUploadOptions { StorageRoot = storage }),
                 clock,
                 NullLogger<NotificationEventScanner>.Instance);
@@ -880,8 +973,8 @@ public sealed class NotificationDeliveryRealDbTests
                 NotificationEnqueueOutcome.Enqueued,
                 await writer.TryEnqueueAsync(
                     user,
-                    NotificationEventDrafts.TaskCompleted(
-                        Guid.NewGuid(), clock.UtcNow, "投递任务"),
+                    NotificationEventDrafts.NoteDerivedCompleted(
+                        Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
                     CancellationToken.None));
             await NotificationTestSupport.NewWorker(db, fake, clock)
                 .FanoutOnceAsync(CancellationToken.None);

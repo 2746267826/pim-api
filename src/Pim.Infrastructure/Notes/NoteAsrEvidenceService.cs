@@ -93,7 +93,7 @@ public sealed class NoteAsrEvidenceService(PimDbContext db, NoteAsrTaskStore tas
         var hasProviderAudioAudit = step.ProviderAudioSha256 is { } providerAudioSha256 &&
             NoteMaterialManifestValidator.IsDigest(providerAudioSha256) &&
             !string.IsNullOrWhiteSpace(step.DecoderVersion) &&
-            step.ProviderAudioFormat == NoteAsrPlan.ProviderAudioFormat;
+            NoteAsrPlan.IsProviderAudioFormat(step.ProviderAudioFormat);
         var hasAdaptiveAudioAudit = NoteAsrAcceptedEvidence.AdaptiveCoverageMatches(coverageJson, step);
         if (NoteAsrPlan.RequiresSourceAudit(step) && !hasProviderAudioAudit && !hasAdaptiveAudioAudit)
             throw new DomainException(40901, "ASR 分片缺少已生成 Provider 音频的来源审计");

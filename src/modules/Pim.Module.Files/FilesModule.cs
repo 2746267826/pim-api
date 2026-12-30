@@ -38,9 +38,14 @@ public sealed class FilesModule : IModule
         services.AddScoped<FileProviderBindingService>();
         services.AddScoped<ManagedStorageCapacityService>();
         services.Configure<ManagedBinaryOptions>(configuration.GetSection("ManagedStorage"));
+        if (configuration["ManagedStorage:MaxUserBytes"] is null &&
+            configuration.GetValue<long?>("NativeNotes:MaxUserReservedBytes") is long legacyLimit && legacyLimit > 0)
+            services.Configure<ManagedBinaryOptions>(options => options.MaxUserBytes = legacyLimit);
         services.AddSingleton<ManagedBinaryStore>();
         services.AddSingleton<LocalFileStore>();
         services.AddScoped<LocalFileGrants>();
+        services.AddSingleton<FileProviderStorageSnapshotCache>();
+        services.AddScoped<FileProviderStorageService>();
         services.AddScoped<IFileProvider, LocalFileProvider>();
         services.AddScoped<FileOperationService>();
         services.AddScoped<FileSearchService>();
@@ -126,8 +131,15 @@ public sealed class FilesModule : IModule
         .Produces<ApiResponse<string>>(500);
 
         group.MapGet("/providers/{id:guid}/capacity", GetCapacityAsync)
-        .WithDescription("仅返回当前用户内置存储的 managed-blob-objects 快照，不包含旧 .part、未接收预留、目录/数据库元数据、服务器分享副本或物理卷可用量。")
         .Produces<ApiResponse<ManagedStorageCapacityDto>>(200)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(404)
+        .Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/providers/{id:guid}/storage", async (Guid id, [FromServices] FileProviderStorageService storage, CancellationToken ct) =>
+            Results.Ok(ApiResponse<StorageSnapshotDto>.Ok(await storage.GetAsync(id, ct))))
+        .WithDescription("当前登录用户指定文件来源的已用量、来源额度、尚未接收预留、计量范围和最后成功刷新时间。")
+        .Produces<ApiResponse<StorageSnapshotDto>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(404)
         .Produces<ApiResponse<string>>(500);

@@ -358,6 +358,8 @@ public sealed class LocalFileSyncRecycleRaceRealDbTests : IDisposable
         public FileProviderAuthorizationMode AuthorizationMode => local.AuthorizationMode;
         public bool SupportsIncrementalSync => local.SupportsIncrementalSync;
         public bool SupportsSharing => local.SupportsSharing;
+        public IStorageUsageProvider? CreateStorageReader(FileProviderContext context) =>
+            local.CreateStorageReader(context);
 
         public async Task<IFileProviderSession> OpenSessionAsync(FileProviderContext context, CancellationToken ct = default)
             => new Session(await local.OpenSessionAsync(context, ct), this);

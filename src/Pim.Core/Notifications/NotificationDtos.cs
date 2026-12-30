@@ -18,7 +18,6 @@ public static class NotificationEventTypes
     [
         TaskCompleted,
         CalendarReminderDue,
-        NoteTranscriptionCompleted,
         NoteTranscriptionAttention,
         NoteDerivedCompleted,
         NoteDerivedAttention,
@@ -102,6 +101,8 @@ public static class NotificationCategories
 public static class NotificationChannels
 {
     public const string WebPush = "WebPush";
+    public const string Fcm = "FCM";
+    public const string Wns = "WNS";
 }
 
 public static class NotificationDeliveryStatuses
@@ -109,6 +110,7 @@ public static class NotificationDeliveryStatuses
     public const string Pending = "Pending";
     public const string Processing = "Processing";
     public const string Retrying = "Retrying";
+    public const string ProviderAccepted = "ProviderAccepted";
     public const string Delivered = "Delivered";
     public const string DeadLetter = "DeadLetter";
     public const string Suppressed = "Suppressed";
@@ -116,7 +118,7 @@ public static class NotificationDeliveryStatuses
 
     public static readonly string[] All =
     [
-        Pending, Processing, Retrying, Delivered, DeadLetter, Suppressed, Skipped
+        Pending, Processing, Retrying, ProviderAccepted, Delivered, DeadLetter, Suppressed, Skipped
     ];
 }
 
@@ -157,7 +159,7 @@ public sealed record CreateNotificationSubscriptionRequest(
     string DeviceId,
     string Channel,
     string Endpoint,
-    NotificationSubscriptionKeysDto Keys);
+    NotificationSubscriptionKeysDto? Keys = null);
 
 public sealed record RevokeCurrentNotificationSubscriptionRequest(
     string? DeviceId,
@@ -178,6 +180,8 @@ public sealed record NotificationSubscriptionDto(
 public sealed record NotificationCapabilitiesDto(
     bool WebPushConfigured,
     string? WebPushPublicKey,
+    bool FcmConfigured,
+    bool WnsConfigured,
     bool SseEnabled,
     IReadOnlyList<string> EventTypes);
 
@@ -194,7 +198,12 @@ public sealed record NotificationDto(
     string? CategoryKey = null,
     bool IsDismissed = false,
     bool IsInvalidated = false,
-    DateTimeOffset? ResolvedAt = null);
+    DateTimeOffset? ResolvedAt = null,
+    Guid? SourceNoteId = null,
+    Guid? SourceRunId = null,
+    Guid? SourceVersionId = null,
+    Guid? SourceObjectId = null,
+    bool IsDeviceSuppressed = false);
 
 public sealed record NotificationListResponse(
     IReadOnlyList<NotificationDto> Items,
@@ -224,6 +233,10 @@ public sealed record NotificationReadAllResponse(int Updated);
 
 public sealed record NotificationDismissResponse(Guid Id, string DeviceId, DateTimeOffset DismissedAt);
 public sealed record NotificationClickedResponse(Guid Id, string DeviceId, DateTimeOffset ClickedAt);
+public sealed record NotificationLocalPostAcceptedResponse(
+    Guid Id,
+    string DeviceId,
+    DateTimeOffset LocalPostAcceptedAt);
 public sealed record NotificationResolveResponse(Guid Id, DateTimeOffset ResolvedAt);
 
 public sealed record NotificationTestResponse(bool Enqueued, string Message);

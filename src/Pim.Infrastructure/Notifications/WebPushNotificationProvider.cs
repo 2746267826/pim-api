@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Pim.Core.Notifications;
 
 namespace Pim.Infrastructure.Notifications;
 
@@ -27,6 +28,8 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
 
     public bool IsConfigured { get; }
 
+    public string Channel => NotificationChannels.WebPush;
+
     public string? PublicKey => IsConfigured ? _options.PublicKey : null;
 
     public async Task<PushSendResult> SendAsync(
@@ -49,6 +52,7 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
                 title = message.Title,
                 body = message.Body,
                 tag = message.NotificationId.ToString("N"),
+                silentUpdate = message.SilentUpdate,
                 data = new
                 {
                     url = string.IsNullOrWhiteSpace(message.DetailUrl)
@@ -57,7 +61,11 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
                     eventId = message.NotificationId.ToString("D"),
                     eventType = message.EventType,
                     categoryKey = message.CategoryKey,
-                    deviceId = message.DeviceId
+                    deviceId = message.DeviceId,
+                    notificationStatePath = $"/api/v1/notifications/{message.NotificationId:D}",
+                    markReadPath = $"/api/v1/notifications/{message.NotificationId:D}/read",
+                    noteId = message.SourceNoteId,
+                    runId = message.SourceRunId
                 }
             }, Json);
             body = WebPushCrypto.Encrypt(
@@ -90,7 +98,7 @@ public sealed class WebPushNotificationProvider : IWebPushTransport
             using var response = await _http.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (response.IsSuccessStatusCode)
-                return PushSendResult.Delivered();
+                return PushSendResult.Accepted(response.Headers.Location?.ToString());
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
                 return PushSendResult.Gone();
             if (response.StatusCode == HttpStatusCode.TooManyRequests)
