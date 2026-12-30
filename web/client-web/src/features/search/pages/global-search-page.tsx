@@ -914,7 +914,7 @@ export function GlobalSearchPage() {
         setRetryError({
           domain,
           message: domainResult.errorMessage ?? '索引重建失败，已保留最后一次成功索引',
-          code: domainResult.errorCode,
+          code: domainResult.errorCode ?? null,
           status: null,
           correlationId: domainResult.correlationId,
           requestId: domainResult.requestId ?? null,
