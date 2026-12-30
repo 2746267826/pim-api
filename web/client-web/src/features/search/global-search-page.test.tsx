@@ -688,19 +688,27 @@ describe('GlobalSearchPage', () => {
   })
 
   it('reindexes only the failed domain and keeps other domains from the prior snapshot', async () => {
+    const firstPageNotes = [
+      result('note', NOTE_ID, '旧第一页笔记', '/native-notes?note=' + NOTE_ID),
+      ...Array.from({ length: 19 }, (_, index) => result(
+        'note',
+        `88888888-8888-4888-8888-${String(index).padStart(12, '0')}`,
+        `旧第一页补充笔记 ${index}`,
+        `/native-notes?note=extra-${index}`,
+      )),
+    ]
     const first = {
       ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '旧第一页笔记', '/native-notes?note=' + NOTE_ID)], 2),
+        group('note', '笔记', firstPageNotes, 21),
         group('task', '任务', []),
         group('event', '日程', [], 1),
       ], 1, 2),
-      pageSize: 2,
-      totalCount: 3,
+      totalCount: 22,
       resultSetRevision: 'rs-before-reindex',
     }
     const secondFailed = {
       ...response([
-        group('note', '笔记', [result('note', TASK_ID, '旧第二页笔记', '/native-notes?note=' + TASK_ID)], 2),
+        group('note', '笔记', [result('note', TASK_ID, '旧第二页笔记', '/native-notes?note=' + TASK_ID)], 21),
         group('task', '任务', []),
         {
           domain: 'event' as const,
@@ -715,8 +723,7 @@ describe('GlobalSearchPage', () => {
           },
         },
       ], 2, 2),
-      pageSize: 2,
-      totalCount: 3,
+      totalCount: 22,
       resultSetRevision: 'rs-before-reindex',
     }
     const rebuiltEvents = {
@@ -736,7 +743,7 @@ describe('GlobalSearchPage', () => {
     expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
     expect(await screen.findByText('旧第二页笔记')).toBeTruthy()
     expect(await screen.findByText('日程服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText('已加载 2 / 3 条')).toBeTruthy()
+    expect(screen.getByText('已加载 21 / 22 条')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
@@ -754,9 +761,9 @@ describe('GlobalSearchPage', () => {
     expect(calls.map((call) => call.page)).toEqual([1, 2, 1])
     expect(calls[2]).toMatchObject({ page: 1, scope: 'event', refresh: 'none' })
     expect(calls[2]?.resultSetRevision).toBeUndefined()
-    expect(screen.getByText('已加载 3 / 3 条')).toBeTruthy()
+    expect(screen.getByText('已加载 22 / 22 条')).toBeTruthy()
     expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6')
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2')
   })
 
   it('discards a late automatic snapshot refresh after a domain retry starts', async () => {
