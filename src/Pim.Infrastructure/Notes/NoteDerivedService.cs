@@ -20,6 +20,7 @@ public sealed class NoteDerivedService(
     NoteDerivedJob job,
     NoteMaterialUploadStore materials,
     NoteAsrTaskStore asrTasks,
+    NoteAsrService asr,
     NoteDerivedSnapshotBuilder snapshots,
     PimDbContext db,
     ICurrentUserService user,
@@ -406,11 +407,134 @@ public sealed class NoteDerivedService(
         var owner = await RequireActiveOwnerAsync(ct);
         var artifact = await store.DescribeArtifactAsync(owner, artifactId, ct);
         await RequireActiveNoteAsync(owner, artifact.NoteId, "创建人工修订", ct);
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            request.ExpectedHeadVersionId is { } beforeVersionId)
+        {
+            return await SaveOverviewRevisionWithHistoryAsync(owner, artifact.NoteId, artifactId,
+                beforeVersionId, request, ct);
+        }
+
         var mutation = await store.AppendManualAsync(owner, artifactId, request, ct);
         return NoteResponsePrivacy.RedactMutation(mutation with
         {
             Artifact = await store.DescribeArtifactAsync(owner, mutation.Artifact.ArtifactId, ct)
         }, _includeDiagnostics);
+    }
+
+    private async Task<NoteDerivedMutationDto> SaveOverviewRevisionWithHistoryAsync(Guid owner,
+        Guid noteId, Guid artifactId, Guid beforeVersionId,
+        SaveNoteDerivedManualRevisionRequest request, CancellationToken ct)
+    {
+        return await asrTasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var history = await asr.ReconcileTranscriptEditHistoryLockedAsync(owner, noteId,
+                lockedCt);
+            var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(new
+            {
+                artifactId, request = request with { EditSessionId = null }
+            }, Json));
+            if (history.OperationReceipts.TryGetValue(request.RevisionId, out var receipt))
+            {
+                if (!string.Equals(receipt, fingerprint, StringComparison.Ordinal))
+                    throw new DomainException(40901, "概览编辑操作标识已绑定另一项笔记修改");
+                var replay = await store.AppendManualAsync(owner, artifactId, request, lockedCt);
+                return NoteResponsePrivacy.RedactMutation(replay with
+                {
+                    Artifact = await store.DescribeArtifactAsync(owner, replay.Artifact.ArtifactId,
+                        lockedCt)
+                }, _includeDiagnostics);
+            }
+
+            var pending = history.Pending.SingleOrDefault(item =>
+                item.OperationId == request.RevisionId);
+            if (pending is not null &&
+                (!string.Equals(pending.Fingerprint, fingerprint, StringComparison.Ordinal) ||
+                 pending.Action != "derived-edit"))
+                throw new DomainException(40901, "概览编辑操作标识已绑定另一项笔记修改");
+
+            if (pending is null)
+            {
+                var entry = new NoteAsrTranscriptEditHistoryEntry
+                {
+                    Kind = "derived",
+                    DerivedArtifactId = artifactId,
+                    BeforeVersionId = beforeVersionId,
+                    AfterVersionId = request.RevisionId,
+                    ResultIdentity = $"derived:{artifactId:D}:{request.RevisionId:D}",
+                    EditSessionId = request.EditSessionId,
+                    LastOperationId = request.RevisionId
+                };
+                var previous = history.UndoStack.LastOrDefault();
+                var coalesceEntryId = request.EditSessionId is { } sessionId &&
+                    previous is not null && previous.Kind == "derived" &&
+                    previous.DerivedArtifactId == artifactId &&
+                    previous.EditSessionId == sessionId &&
+                    previous.AfterVersionId == beforeVersionId
+                        ? previous.Id : (Guid?)null;
+                pending = new NoteAsrTranscriptEditHistoryPending
+                {
+                    OperationId = request.RevisionId,
+                    Fingerprint = fingerprint,
+                    Action = "derived-edit",
+                    Entry = entry,
+                    EntryId = entry.Id,
+                    CoalesceEntryId = coalesceEntryId
+                };
+                history.Pending.Add(pending);
+                await asrTasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+            }
+
+            var mutation = await store.AppendManualAsync(owner, artifactId, request, lockedCt);
+            if (mutation.IsHead)
+            {
+                CompleteOverviewEditHistory(history, pending);
+            }
+            else if (mutation.HasConflict)
+            {
+                history.Pending.Remove(pending);
+            }
+            else
+            {
+                // The version is already persisted and idempotently matched, but a later
+                // head change means the original history completion may have been lost.
+                // Record the receipt without appending an old operation after newer history.
+                CompleteOverviewEditReceipt(history, pending);
+            }
+            await asrTasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+            return NoteResponsePrivacy.RedactMutation(mutation with
+            {
+                Artifact = await store.DescribeArtifactAsync(owner, mutation.Artifact.ArtifactId,
+                    lockedCt)
+            }, _includeDiagnostics);
+        }, ct);
+    }
+
+    private static void CompleteOverviewEditHistory(
+        NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
+    {
+        CompleteOverviewEditReceipt(history, pending);
+        var entry = pending.Entry ?? throw new InvalidDataException(
+            "Overview edit history is missing its entry");
+        var coalesced = pending.CoalesceEntryId is { } entryId
+            ? history.UndoStack.SingleOrDefault(item => item.Id == entryId)
+            : null;
+        if (coalesced is null)
+            history.UndoStack.Add(entry);
+        else
+        {
+            coalesced.AfterVersionId = entry.AfterVersionId;
+            coalesced.ResultIdentity = entry.ResultIdentity;
+            coalesced.LastOperationId = entry.LastOperationId;
+            coalesced.UpdatedAt = DateTimeOffset.UtcNow;
+        }
+        history.RedoStack.Clear();
+    }
+
+    private static void CompleteOverviewEditReceipt(
+        NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
+    {
+        history.Pending.Remove(pending);
+        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
     }
 
     public async Task<NoteDerivedArtifactDto> SelectAsync(Guid artifactId,

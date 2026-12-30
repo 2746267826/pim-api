@@ -7,4 +7,5 @@ const NoteDerivedPage = lazyPage(() => import('@/features/ai/note-derived/note-d
 export const nativeNotesRoutes = [
   { path: 'native-notes', element: <NativeNotesPage /> },
   { path: 'native-notes/processing', element: <NoteDerivedPage /> },
+  { path: 'native-notes/:noteId/overview', element: <NoteDerivedPage /> },
 ] satisfies RouteObject[]

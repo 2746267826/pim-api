@@ -85,7 +85,174 @@ public sealed class NoteDerivedStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task NewGenerationPreservesChangedManualHead_AndAdvancesWhenContentMatches()
+    public async Task ManualOverviewRevisionPersistsStructuredFieldsAndRestoresHeadsByCas()
+    {
+        var store = Store;
+        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.IndependentAnalysis, default);
+        var generatedId = Guid.NewGuid();
+        var generatedModule = new NoteDerivedOverviewModuleDto(
+            "route", "text", "主线", "生成内容");
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(generatedId, "生成 Markdown", NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "生成结论",
+                OverviewIntroduction = "生成说明",
+                OverviewModules = [generatedModule]
+            }, default);
+        var current = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+
+        var manualId = Guid.NewGuid();
+        var manualModule = generatedModule with { ContentMarkdown = "人工内容" };
+        var mutation = await store.AppendManualAsync(_owner, artifact.ArtifactId,
+            new SaveNoteDerivedManualRevisionRequest(manualId, current.HeadRevision,
+                current.HeadVersionId, "客户端兼容正文", [manualModule], "人工结论", "人工说明",
+                Guid.NewGuid()), default);
+        var version = await store.GetVersionAsync(_owner, artifact.ArtifactId, manualId, default);
+
+        Assert.True(mutation.IsHead);
+        Assert.Equal("人工结论", version.OverviewHeadline);
+        Assert.Equal("人工说明", version.OverviewIntroduction);
+        Assert.Equal("route", Assert.Single(version.OverviewModules!).Key);
+        Assert.Equal(string.Join(Environment.NewLine, new[]
+        {
+            "# 人工结论", "", "人工说明", "", "## 主线", "", "人工内容"
+        }), version.ContentMarkdown);
+
+        var conflict = await Assert.ThrowsAsync<DomainException>(() =>
+            store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
+                generatedId, current.HeadRevision, generatedId, Guid.NewGuid(), default));
+        Assert.Equal(40901, conflict.ErrorCode);
+
+        var undoOperationId = Guid.NewGuid();
+        var undone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
+            manualId, mutation.Artifact.Revision, generatedId, undoOperationId, default);
+        Assert.Equal(generatedId, undone.HeadVersionId);
+        var replayedUndo = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
+            manualId, Guid.NewGuid(), generatedId, undoOperationId, default);
+        Assert.Equal(generatedId, replayedUndo.HeadVersionId);
+        var wrongOperation = await Assert.ThrowsAsync<DomainException>(() =>
+            store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId, generatedId,
+                replayedUndo.Revision, generatedId, Guid.NewGuid(), default));
+        Assert.Equal(40901, wrongOperation.ErrorCode);
+
+        var staleRevision = undone.Revision;
+        var movedAway = await store.SelectHeadAsync(_owner, artifact.ArtifactId,
+            new(undone.Revision, manualId), default);
+        Assert.Equal(manualId, movedAway.HeadVersionId);
+        var movedBack = await store.SelectHeadAsync(_owner, artifact.ArtifactId,
+            new(movedAway.Revision, generatedId), default);
+        Assert.Equal(generatedId, movedBack.HeadVersionId);
+        var staleCas = await Assert.ThrowsAsync<DomainException>(() =>
+            store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId, generatedId,
+                staleRevision, manualId, Guid.NewGuid(), default));
+        Assert.Equal(40901, staleCas.ErrorCode);
+        var afterStaleCas = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        Assert.Equal(generatedId, afterStaleCas.HeadVersionId);
+        var redone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
+            generatedId, afterStaleCas.HeadRevision, manualId, Guid.NewGuid(), default);
+        Assert.Equal(manualId, redone.HeadVersionId);
+    }
+
+    [Fact]
+    public async Task MarkdownOnlyOverviewRevisionPreservesParentStructureForLegacyClients()
+    {
+        var store = Store;
+        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.IndependentAnalysis, default);
+        var generatedId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(generatedId, "生成 Markdown", NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "旧结论",
+                OverviewIntroduction = "旧说明",
+                OverviewModules = [new("route", "text", "旧模块", "旧正文")]
+            }, default);
+        var current = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        const string markdown = "# 新结论\n\n新说明\n\n## 新模块\n\n新正文";
+
+        var mutation = await store.AppendManualAsync(_owner, artifact.ArtifactId,
+            new SaveNoteDerivedManualRevisionRequest(Guid.NewGuid(), current.HeadRevision,
+                current.HeadVersionId, markdown), default);
+        var version = await store.GetVersionAsync(_owner, artifact.ArtifactId, mutation.VersionId,
+            default);
+
+        Assert.Equal("旧结论", version.OverviewHeadline);
+        Assert.Equal("旧说明", version.OverviewIntroduction);
+        Assert.Equal("route", Assert.Single(version.OverviewModules!).Key);
+        Assert.Equal(markdown, version.ContentMarkdown);
+    }
+
+    [Fact]
+    public async Task RegenerationDoesNotAdoptWhenOnlyOverviewModuleIdentityWasEdited()
+    {
+        var store = Store;
+        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.IndependentAnalysis, default);
+        var generatedId = Guid.NewGuid();
+        var generatedModule = new NoteDerivedOverviewModuleDto(
+            "route", "text", "主线", "同一正文");
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(generatedId, "# 结论\n\n说明\n\n## 主线\n\n同一正文",
+                NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "结论",
+                OverviewIntroduction = "说明",
+                OverviewModules = [generatedModule]
+            }, default);
+        var current = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        var manualId = Guid.NewGuid();
+        await store.AppendManualAsync(_owner, artifact.ArtifactId,
+            new SaveNoteDerivedManualRevisionRequest(manualId, current.HeadRevision,
+                current.HeadVersionId, "客户端正文会被重建",
+                [generatedModule with { Key = "renamed-route" }], "结论", "说明", Guid.NewGuid()),
+            default);
+
+        var afterManual = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        var candidateId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(candidateId, "# 结论\n\n说明\n\n## 主线\n\n同一正文",
+                NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "结论",
+                OverviewIntroduction = "说明",
+                OverviewModules = [generatedModule]
+            }, default);
+
+        var final = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        Assert.Equal(afterManual.HeadVersionId, final.HeadVersionId);
+        Assert.Equal(manualId, final.HeadVersionId);
+    }
+
+    [Fact]
+    public async Task ManualOverviewChecksTheLengthOfRebuiltMarkdown()
+    {
+        var store = Store;
+        var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
+            NoteDerivedArtifactKind.IndependentAnalysis, default);
+        var generatedId = Guid.NewGuid();
+        await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
+            Draft(generatedId, "生成 Markdown", NoteDerivedArtifactKind.IndependentAnalysis) with
+            {
+                OverviewHeadline = "结论",
+                OverviewIntroduction = "说明"
+            }, default);
+        var current = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
+        var modules = Enumerable.Range(0, 20).Select(index =>
+            new NoteDerivedOverviewModuleDto($"module-{index}", "text", "模块",
+                new string('x', 50_000))).ToArray();
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => store.AppendManualAsync(
+            _owner, artifact.ArtifactId,
+            new SaveNoteDerivedManualRevisionRequest(Guid.NewGuid(), current.HeadRevision,
+                current.HeadVersionId, "短客户端正文", modules, "结论", "说明", Guid.NewGuid()),
+            default));
+
+        Assert.Equal(41301, error.ErrorCode);
+    }
+
+    [Fact]
+    public async Task NewGenerationPreservesChangedManualHead_EvenWhenContentMatches()
     {
         var store = Store;
         var artifact = await store.EnsureArtifactAsync(_owner, _noteId,
@@ -110,7 +277,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
         await store.AppendGeneratedAsync(_owner, artifact.ArtifactId,
             Draft(matching, "人工修改"), default);
         var adopted = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
-        Assert.Equal(matching, adopted.HeadVersionId);
+        Assert.Equal(manualId, adopted.HeadVersionId);
     }
 
     [Fact]

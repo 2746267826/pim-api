@@ -2424,17 +2424,24 @@ public sealed class NoteAsrTests : IAsyncLifetime
             $"{Route}/{task.TaskId}/segments/0/transcript",
             new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, task.Revision, "second edit", sessionId)));
 
-        var historyPath = $"{Route}/{task.TaskId}/transcript-history";
+        var historyPath = $"/api/v1/native-notes/{fixture.Request.NoteId}/edit-history";
         var history = await Data<NoteAsrTranscriptHistoryDto>(await _client.GetAsync(historyPath));
         Assert.True(history.CanUndo);
         Assert.False(history.CanRedo);
+        var undoOperationId = Guid.NewGuid();
         history = await Data<NoteAsrTranscriptHistoryDto>(await _client.PostAsJsonAsync(
             historyPath + "/undo",
-            new NoteAsrTranscriptHistoryOperationRequest(Guid.NewGuid(), _owner, history.Revision)));
+            new NoteAsrTranscriptHistoryOperationRequest(undoOperationId, _owner, history.Revision)));
+        Assert.Equal(undoOperationId, history.ConfirmedOperationId);
+        var confirmedUndo = await Data<NoteAsrTranscriptHistoryDto>(await _client.GetAsync(
+            historyPath + $"?operationId={undoOperationId:D}"));
+        Assert.Equal(undoOperationId, confirmedUndo.ConfirmedOperationId);
         Assert.Equal("machine text", (await Segments(task.TaskId)).Items[0].Transcript);
+        var redoOperationId = Guid.NewGuid();
         history = await Data<NoteAsrTranscriptHistoryDto>(await _client.PostAsJsonAsync(
             historyPath + "/redo",
-            new NoteAsrTranscriptHistoryOperationRequest(Guid.NewGuid(), _owner, history.Revision)));
+            new NoteAsrTranscriptHistoryOperationRequest(redoOperationId, _owner, history.Revision)));
+        Assert.Equal(redoOperationId, history.ConfirmedOperationId);
         Assert.Equal("second edit", (await Segments(task.TaskId)).Items[0].Transcript);
 
         task = await Get(task.TaskId);

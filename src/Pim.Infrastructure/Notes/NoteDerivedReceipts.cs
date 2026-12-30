@@ -953,6 +953,10 @@ internal static class NoteDerivedReceipts
                     requireRecommendations: version.Recommendations is not null);
                 return string.Equals(version.ContentMarkdown, overview.Markdown,
                            StringComparison.Ordinal) &&
+                       string.Equals(version.OverviewHeadline, overview.Headline,
+                           StringComparison.Ordinal) &&
+                       string.Equals(version.OverviewIntroduction, overview.Introduction,
+                           StringComparison.Ordinal) &&
                        (version.OverviewModules ?? []).SequenceEqual(overview.Modules) &&
                        (version.Recommendations is null
                            ? overview.Recommendations is null
@@ -973,6 +977,7 @@ internal static class NoteDerivedReceipts
         NoteDerivedStepKind.RecordSynthesis => version.TitleSuggestion is not null ||
             version.Recommendations is not null,
         NoteDerivedStepKind.AnalysisSynthesis => version.OverviewModules is { Count: > 0 } ||
+            version.OverviewHeadline is not null ||
             version.Recommendations is not null,
         _ => false
     };

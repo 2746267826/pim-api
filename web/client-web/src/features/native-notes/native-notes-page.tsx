@@ -1157,7 +1157,13 @@ function Workspace({
     const query = new URLSearchParams({ noteId: selectedSource.noteId })
     if (canViewVersions) query.set('versionId', selectedSource.versionId)
     query.set('action', action)
+    if (action === 'organize') query.set('view', 'summary')
     navigate(`/native-notes/processing?${query.toString()}`)
+  }
+
+  function openOverview() {
+    if (!selectedSource || editorDirty || blockNavigationWhilePromoting()) return
+    navigate(`/native-notes/${encodeURIComponent(selectedSource.noteId)}/overview?view=summary`)
   }
 
   function openNote(noteId: string) {
@@ -2294,6 +2300,9 @@ function Workspace({
             : <Button size="sm" variant="secondary" disabled={editorDirty} onClick={() => openProcessing('organize')}>
               <Sparkles className="size-4" aria-hidden />整理笔记
             </Button>}
+          <Button size="sm" variant="secondary" disabled={editorDirty} onClick={openOverview}>
+            <Sparkles className="size-4" aria-hidden />查看总结与概览
+          </Button>
           {editorDirty && <p className="w-full text-xs text-text-3">请先保存当前编辑，再开始处理；未保存内容不会发送。</p>}
         </section>}
         {selectedNoteId && <div ref={versionPanelRef} className="min-w-0">

@@ -181,6 +181,9 @@ internal sealed class NoteDerivedArtifactState
     public NoteDerivedArtifactKind Kind { get; set; }
     public Guid HeadRevision { get; set; } = Guid.NewGuid();
     public Guid? HeadVersionId { get; set; }
+    // Set only by a shared-history operation that successfully moved the head. Older
+    // artifact files omit this optional field and therefore remain readable.
+    public Guid? HeadOperationId { get; set; }
     public Guid? ModelBaselineVersionId { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -205,6 +208,9 @@ internal sealed class NoteDerivedVersionState
     public string? TitleSuggestion { get; set; }
     public List<string> Tags { get; set; } = [];
     public List<NoteDerivedOverviewModuleDto> OverviewModules { get; set; } = [];
+    public string? OverviewHeadline { get; set; }
+    public string? OverviewIntroduction { get; set; }
+    public string? OverviewFingerprint { get; set; }
     public List<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; }
     public required string ContentSha256 { get; set; }
     public required string InputSha256 { get; set; }
@@ -241,6 +247,8 @@ internal sealed record NoteDerivedVersionDraft(
     public string? TitleSuggestion { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];
     public IReadOnlyList<NoteDerivedOverviewModuleDto> OverviewModules { get; init; } = [];
+    public string? OverviewHeadline { get; init; }
+    public string? OverviewIntroduction { get; init; }
     public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
 }
 
