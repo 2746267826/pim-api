@@ -268,6 +268,8 @@ public sealed record NoteDerivedVersionDto(
     string? TitleSuggestion = null,
     IReadOnlyList<string>? Tags = null,
     IReadOnlyList<NoteDerivedOverviewModuleDto>? OverviewModules = null,
+    string? OverviewHeadline = null,
+    string? OverviewIntroduction = null,
     IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations = null);
 
 public sealed record NoteDerivedMutationDto(
@@ -280,7 +282,11 @@ public sealed record SaveNoteDerivedManualRevisionRequest(
     Guid RevisionId,
     Guid ExpectedHeadRevision,
     Guid? ExpectedHeadVersionId,
-    [property: Required, MaxLength(1_000_000)] string ContentMarkdown);
+    [property: Required, MaxLength(1_000_000)] string ContentMarkdown,
+    IReadOnlyList<NoteDerivedOverviewModuleDto>? OverviewModules = null,
+    [property: MaxLength(200)] string? OverviewHeadline = null,
+    [property: MaxLength(4_000)] string? OverviewIntroduction = null,
+    Guid? EditSessionId = null);
 
 public sealed record SelectNoteDerivedVersionRequest(
     Guid ExpectedHeadRevision,

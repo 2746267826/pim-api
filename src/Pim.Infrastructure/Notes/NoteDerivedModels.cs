@@ -205,6 +205,8 @@ internal sealed class NoteDerivedVersionState
     public string? TitleSuggestion { get; set; }
     public List<string> Tags { get; set; } = [];
     public List<NoteDerivedOverviewModuleDto> OverviewModules { get; set; } = [];
+    public string? OverviewHeadline { get; set; }
+    public string? OverviewIntroduction { get; set; }
     public List<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; }
     public required string ContentSha256 { get; set; }
     public required string InputSha256 { get; set; }
@@ -241,6 +243,8 @@ internal sealed record NoteDerivedVersionDraft(
     public string? TitleSuggestion { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];
     public IReadOnlyList<NoteDerivedOverviewModuleDto> OverviewModules { get; init; } = [];
+    public string? OverviewHeadline { get; init; }
+    public string? OverviewIntroduction { get; init; }
     public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
 }
 

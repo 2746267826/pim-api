@@ -18,8 +18,9 @@ namespace Pim.Infrastructure.Notes;
 
 public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadStore materials,
     PimDbContext db, ICurrentUserService user, AiAsrPresetRegistry presets, IConfiguration configuration,
-    ISecretProtector secrets, NoteAsrRoutingService routing)
+    ISecretProtector secrets, NoteAsrRoutingService routing, NoteDerivedStore? derived = null)
 {
+    private readonly NoteDerivedStore? _derived = derived;
     private Guid Owner => user.UserId ?? throw new DomainException(40101, "请先登录");
     private bool BackgroundProcessingAvailable => !(bool.TryParse(configuration["DisableHangfire"], out var disabled) && disabled)
         && !string.IsNullOrWhiteSpace(configuration.GetConnectionString("DefaultConnection"));
@@ -734,7 +735,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var fingerprint = SegmentOperationFingerprint("transcript", segmentIndex,
                 NoteMaterialManifestValidator.Hash(request.Transcript) + ":" +
                 request.EditSessionId?.ToString("N"));
-            var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+            var history = await ReconcileTranscriptEditHistoryLockedAsync(owner,
                 current.NoteId, lockedCt);
             if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
             if (current.Revision != request.ExpectedRevision)
@@ -771,7 +772,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var fingerprint = SegmentOperationFingerprint("transcript-sentence", segmentIndex,
                 sentenceId + ":" + NoteMaterialManifestValidator.Hash(request.Text) + ":" +
                 request.EditSessionId?.ToString("N"));
-            var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+            var history = await ReconcileTranscriptEditHistoryLockedAsync(owner,
                 current.NoteId, lockedCt);
             if (TryReplaySegmentOperation(current, request.OperationId, fingerprint, out _)) return current;
             if (current.Revision != request.ExpectedRevision)
@@ -911,19 +912,19 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     }
 
     public async Task<NoteAsrTranscriptHistoryDto> NoteEditHistoryAsync(Guid noteId,
-        CancellationToken ct)
+        CancellationToken ct, Guid? operationId = null)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         await RequireActiveNoteAsync(owner, noteId, "读取笔记编辑历史", ct);
         var history = await tasks.WithLockAsync(owner, async lockedCt =>
         {
             await materials.EnsureNoteActiveAsync(owner, noteId, lockedCt);
-            var current = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
+            var current = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
             if (current.Revision == Guid.Empty)
                 await tasks.SaveTranscriptEditHistoryLockedAsync(current, lockedCt);
             return current;
         }, ct);
-        return DescribeTranscriptEditHistory(history);
+        return DescribeTranscriptEditHistory(history, operationId);
     }
 
     public async Task<NoteAsrTranscriptHistoryDto> UndoTranscriptEditAsync(Guid id,
@@ -962,7 +963,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         return await tasks.WithLockAsync(owner, async lockedCt =>
         {
             await materials.EnsureNoteActiveAsync(owner, noteId, lockedCt);
-            var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
+            var history = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
             var action = redo ? "redo" : "undo";
             var fingerprint = SegmentOperationFingerprint("note-history-" + action, -1,
                 request.ExpectedHistoryRevision.ToString("N"));
@@ -970,7 +971,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             {
                 if (!string.Equals(receipt, fingerprint, StringComparison.Ordinal))
                     throw new DomainException(40901, "操作标识已绑定另一项笔记历史操作");
-                return DescribeTranscriptEditHistory(history);
+                return DescribeTranscriptEditHistory(history, request.OperationId);
             }
 
             var pending = history.Pending.SingleOrDefault(item => item.OperationId == request.OperationId);
@@ -980,8 +981,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                     pending.Action != (redo ? "material-redo" : "material-undo"))
                     throw new DomainException(40901, "操作标识已绑定另一项笔记历史操作");
                 await ApplyPendingMaterialHistoryAsync(owner, history, pending, lockedCt);
-                history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
-                return DescribeTranscriptEditHistory(history);
+                history = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
+                return DescribeTranscriptEditHistory(history, request.OperationId);
             }
 
             if (history.Revision != request.ExpectedHistoryRevision)
@@ -1020,8 +1021,44 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 history.Pending.Add(pending);
                 await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
                 await ApplyPendingMaterialHistoryAsync(owner, history, pending, lockedCt);
-                history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
-                return DescribeTranscriptEditHistory(history);
+                history = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
+                return DescribeTranscriptEditHistory(history, request.OperationId);
+            }
+
+            if (string.Equals(entry.Kind, "derived", StringComparison.Ordinal))
+            {
+                if (_derived is null || entry.DerivedArtifactId is not { } artifactId)
+                    throw new InvalidDataException("概览编辑历史缺少派生产物服务");
+                var expectedVersionId = redo ? entry.BeforeVersionId : entry.AfterVersionId;
+                var targetVersionId = redo ? entry.AfterVersionId : entry.BeforeVersionId;
+                if (expectedVersionId is null || targetVersionId is null)
+                    throw new DomainException(40901, "该概览历史没有可恢复版本");
+                var artifact = await _derived.DescribeArtifactAsync(owner, artifactId, lockedCt);
+                if (artifact.HeadVersionId != expectedVersionId)
+                {
+                    history.UndoStack.RemoveAll(item => item.Id == entry.Id);
+                    history.RedoStack.RemoveAll(item => item.Id == entry.Id);
+                    await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+                    throw new DomainException(40901, "当前概览版本已变化，旧笔记历史已清除，请刷新后继续");
+                }
+
+                var pendingDerived = new NoteAsrTranscriptEditHistoryPending
+                {
+                    OperationId = request.OperationId,
+                    Fingerprint = fingerprint,
+                    Action = redo ? "derived-redo" : "derived-undo",
+                    Entry = entry,
+                    EntryId = entry.Id,
+                    ExpectedVersionId = expectedVersionId,
+                    TargetVersionId = targetVersionId
+                };
+                history.Pending.Add(pendingDerived);
+                await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+                await _derived.SelectHeadForHistoryAsync(owner, artifactId,
+                    expectedVersionId.Value, targetVersionId.Value, lockedCt);
+                CompleteTranscriptEditHistoryMutation(history, pendingDerived);
+                await tasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+                return DescribeTranscriptEditHistory(history, request.OperationId);
             }
 
             var target = await tasks.ReadAsync(owner, entry.TaskId, lockedCt);
@@ -1057,8 +1094,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             step.LastDispositionOperationId = request.OperationId;
             target.SegmentOperations[request.OperationId] = fingerprint;
             await tasks.SaveCheckpointLockedAsync(target, lockedCt);
-            history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
-            return DescribeTranscriptEditHistory(history);
+            history = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, lockedCt);
+            return DescribeTranscriptEditHistory(history, request.OperationId);
         }, ct);
     }
 
@@ -1089,7 +1126,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 var completed = await materials.CompleteAsync(owner, versionId, makeCurrent: true,
                     ct: lockedCt, operationId: operationId);
                 if (pending is not null)
-                    _ = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                    _ = await ReconcileTranscriptEditHistoryLockedAsync(owner,
                         completed.NoteId, lockedCt);
                 return completed;
             }
@@ -1127,7 +1164,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 var promoted = await materials.PromoteAsync(owner, versionId,
                     expectedCurrentVersionId, lockedCt, operationId);
                 if (pending is not null)
-                    _ = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                    _ = await ReconcileTranscriptEditHistoryLockedAsync(owner,
                         promoted.NoteId, lockedCt);
                 return promoted;
             }
@@ -1165,7 +1202,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 var resolved = await materials.ResolveConflictAsync(owner, versionId,
                     expectedCurrentVersionId, lockedCt, operationId);
                 if (pending is not null)
-                    _ = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner,
+                    _ = await ReconcileTranscriptEditHistoryLockedAsync(owner,
                         resolved.NoteId, lockedCt);
                 return resolved;
             }
@@ -1183,7 +1220,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         Guid owner, Guid noteId, string action, Guid beforeVersionId, Guid targetVersionId,
         Guid operationId, string fingerprint, CancellationToken ct)
     {
-        var history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(owner, noteId, ct);
+        var history = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, ct);
         if (history.OperationReceipts.TryGetValue(operationId, out var receipt))
         {
             if (!string.Equals(receipt, fingerprint, StringComparison.Ordinal))
@@ -1309,12 +1346,12 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         await tasks.SaveTranscriptEditHistoryLockedAsync(history, ct);
 
         var saved = await tasks.SaveCheckpointLockedAsync(current, ct);
-        history = await ReadAndReconcileTranscriptEditHistoryLockedAsync(current.Owner,
+        history = await ReconcileTranscriptEditHistoryLockedAsync(current.Owner,
             current.NoteId, ct);
         return saved;
     }
 
-    private async Task<NoteAsrTranscriptEditHistory> ReadAndReconcileTranscriptEditHistoryLockedAsync(
+    internal async Task<NoteAsrTranscriptEditHistory> ReconcileTranscriptEditHistoryLockedAsync(
         Guid owner, Guid noteId, CancellationToken ct)
     {
         var history = await tasks.ReadTranscriptEditHistoryLockedAsync(owner, noteId, ct);
@@ -1324,6 +1361,52 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         var taskIds = await tasks.ListForNoteLockedAsync(owner, noteId, ct);
         foreach (var pending in history.Pending.ToArray())
         {
+            if (pending.Action == "derived-edit")
+            {
+                var entry = pending.Entry ?? throw new InvalidDataException(
+                    "Overview edit history is missing its entry");
+                if (_derived is null || entry.DerivedArtifactId is not { } artifactId ||
+                    entry.AfterVersionId is not { } afterVersionId)
+                    throw new InvalidDataException("Overview edit history is missing its derived version");
+                try
+                {
+                    var version = await _derived.GetVersionAsync(owner, artifactId, afterVersionId, ct);
+                    var artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);
+                    if (artifact.HeadVersionId == afterVersionId &&
+                        version.ParentVersionId == entry.BeforeVersionId && !version.HasConflict)
+                        CompleteTranscriptEditHistoryMutation(history, pending);
+                    else
+                        history.Pending.Remove(pending);
+                }
+                catch (DomainException error) when (error.ErrorCode == 40401)
+                {
+                    history.Pending.Remove(pending);
+                }
+                changed = true;
+                continue;
+            }
+
+            if (pending.Action is "derived-undo" or "derived-redo")
+            {
+                var entry = pending.Entry ?? throw new InvalidDataException(
+                    "Overview history operation is missing its entry");
+                if (_derived is null || entry.DerivedArtifactId is not { } artifactId ||
+                    pending.ExpectedVersionId is not { } expectedVersionId ||
+                    pending.TargetVersionId is not { } targetVersionId)
+                    throw new InvalidDataException("Overview history operation is missing its version identities");
+                var artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);
+                if (artifact.HeadVersionId == expectedVersionId)
+                    await _derived.SelectHeadForHistoryAsync(owner, artifactId,
+                        expectedVersionId, targetVersionId, ct);
+                artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);
+                if (artifact.HeadVersionId == targetVersionId)
+                    CompleteTranscriptEditHistoryMutation(history, pending);
+                else
+                    history.Pending.Remove(pending);
+                changed = true;
+                continue;
+            }
+
             if (pending.Action.StartsWith("material-", StringComparison.Ordinal))
             {
                 if (pending.ExpectedVersionId is not { } expectedVersionId ||
@@ -1401,6 +1484,22 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             }
             history.RedoStack.Clear();
         }
+        else if (pending.Action == "derived-edit" && pending.Entry is { } derivedEntry)
+        {
+            var coalesced = pending.CoalesceEntryId is { } entryId
+                ? history.UndoStack.SingleOrDefault(entry => entry.Id == entryId)
+                : null;
+            if (coalesced is null)
+                history.UndoStack.Add(derivedEntry);
+            else
+            {
+                coalesced.AfterVersionId = derivedEntry.AfterVersionId;
+                coalesced.ResultIdentity = derivedEntry.ResultIdentity;
+                coalesced.LastOperationId = derivedEntry.LastOperationId;
+                coalesced.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+            history.RedoStack.Clear();
+        }
         else if (pending.Action is "material-complete" or "material-promote" or "material-resolve")
         {
             history.UndoStack.Add(pending.Entry ?? throw new InvalidDataException(
@@ -1436,11 +1535,27 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             history.UndoStack.Add(pending.Entry ?? throw new InvalidDataException(
                 "Material history redo entry is missing"));
         }
+        else if (pending.Action == "derived-undo" && pending.EntryId is { } derivedUndoId &&
+            history.UndoStack.LastOrDefault()?.Id == derivedUndoId)
+        {
+            history.UndoStack.RemoveAt(history.UndoStack.Count - 1);
+            if (history.RedoStack.All(item => item.Id != derivedUndoId))
+                history.RedoStack.Add(pending.Entry ?? throw new InvalidDataException(
+                    "Derived history undo entry is missing"));
+        }
+        else if (pending.Action == "derived-redo" && pending.EntryId is { } derivedRedoId &&
+            history.RedoStack.LastOrDefault()?.Id == derivedRedoId)
+        {
+            history.RedoStack.RemoveAt(history.RedoStack.Count - 1);
+            history.UndoStack.Add(pending.Entry ?? throw new InvalidDataException(
+                "Derived history redo entry is missing"));
+        }
     }
 
     private static NoteAsrTranscriptHistoryDto DescribeTranscriptEditHistory(
-        NoteAsrTranscriptEditHistory history) =>
-        new(history.Revision, history.UndoStack.Count > 0, history.RedoStack.Count > 0);
+        NoteAsrTranscriptEditHistory history, Guid? operationId = null) =>
+        new(history.Revision, history.UndoStack.Count > 0, history.RedoStack.Count > 0,
+            operationId is { } id && history.OperationReceipts.ContainsKey(id) ? id : null);
 
     public async Task<NoteAsrTranscriptExportResult?> ExportTranscriptForVersionAsync(
         Guid versionId, CancellationToken ct)

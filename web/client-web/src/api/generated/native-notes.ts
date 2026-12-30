@@ -9658,7 +9658,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    operationId?: string;
+                };
                 header?: never;
                 path: {
                     noteId: string;
@@ -12934,6 +12936,8 @@ export interface components {
             canRedo: boolean;
             canUndo: boolean;
             /** Format: uuid */
+            confirmedOperationId?: string | null;
+            /** Format: uuid */
             revision: string;
         };
         NoteAsrTranscriptHistoryDtoApiResponse: {
@@ -13338,6 +13342,8 @@ export interface components {
             modelRevision?: string | null;
             /** Format: uuid */
             observedHeadVersionId?: string | null;
+            overviewHeadline?: string | null;
+            overviewIntroduction?: string | null;
             overviewModules?: components["schemas"]["NoteDerivedOverviewModuleDto"][] | null;
             /** Format: uuid */
             parentVersionId?: string | null;
@@ -14072,9 +14078,14 @@ export interface components {
         SaveNoteDerivedManualRevisionRequest: {
             contentMarkdown: string;
             /** Format: uuid */
+            editSessionId?: string | null;
+            /** Format: uuid */
             expectedHeadRevision: string;
             /** Format: uuid */
             expectedHeadVersionId?: string | null;
+            overviewHeadline?: string | null;
+            overviewIntroduction?: string | null;
+            overviewModules?: components["schemas"]["NoteDerivedOverviewModuleDto"][] | null;
             /** Format: uuid */
             revisionId: string;
         };
