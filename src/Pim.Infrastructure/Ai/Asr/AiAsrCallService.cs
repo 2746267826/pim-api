@@ -575,7 +575,18 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         var fingerprint = Hash(fingerprintJson);
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var old = await FindAsync(owner, request.ClientRequestId, ct);
-        if (old is not null) return await ReplayAsync(owner, old, fingerprint, ct);
+        AiRequestLogEntity? queuedReplay = null;
+        if (old is not null)
+        {
+            if (old.InputHash == fingerprint && old.Purpose == "ai.asr-call" &&
+                old.Status == "queued" && dispatchScheduler is not null &&
+                profile.ProviderConnectionId is { } connectionId &&
+                old.ProviderConnectionId == connectionId)
+                queuedReplay = await db.AiRequestLogs.SingleAsync(x =>
+                    x.Id == old.Id && x.UserId == owner, ct);
+            else
+                return await ReplayAsync(owner, old, fingerprint, ct);
+        }
         string? key = null; string? configurationError = null;
         if (runtime?.Enabled != true || !profile.Enabled ||
             (profile.Capabilities & AiModelCapabilityFlags.Transcription) == 0)
@@ -587,11 +598,12 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         }
         var gateEntered = false;
         AiProviderDispatchLease? dispatchLease = null;
+        var ownsDispatchLease = false;
         Guid? responseLogId = null;
         try
         {
             var now = DateTimeOffset.UtcNow;
-            var row = new AiRequestLogEntity { UserId = owner, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
+            var row = queuedReplay ?? new AiRequestLogEntity { UserId = owner, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
                 Module = taskId is null ? "system" : "notes", Purpose = "ai.asr-call",
                 SourceObjectType = taskId is null ? "ai-model" : "native-note-asr-task", SourceObjectId = (taskId ?? profile.Id).ToString(),
                 Provider = description.Id, Model = profile.Model, ModelProfileId = profile.Id, ModelProfileName = profile.Name,
@@ -607,35 +619,73 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 AttemptNumber = 1, MaxAttempts = 1,
                 ErrorCode = configurationError is null ? null : "configuration_unavailable", ErrorMessage = configurationError };
             responseLogId = row.Id;
-            var storedAudio = AiAsrMaterialService.Describe(row.Id, audio);
-            row.RequestMessagesJson = JsonSerializer.Serialize(new[] { new { kind = "audio-input", reference = $"pim-ai-audio:{storedAudio.Id:D}",
-                audio.Format, audio.Sha256, sizeBytes = audio.Bytes.Length, language = request.Language } }, Json);
-            row.RequestPayloadJson = JsonSerializer.Serialize(new { recordFormat = "sdk-asr-v1", presetId = description.Id, presetVersion = description.Version,
-                model = profile.Model, endpoint = operation, language = request.Language,
-                promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
-                promptTemplateRevision = prompt.TemplateRevision, stream = false,
-                noteAudioProvenance }, Json);
-            row.MetadataJson = Metadata(false, configurationError is null ? null : false, false, false, null, false);
-            db.AiRequestLogs.Add(row); db.AiCallAudio.Add(storedAudio);
-            try
+            AiCallAudioEntity storedAudio;
+            if (queuedReplay is not null)
             {
-                await db.SaveChangesAsync(ct);
+                storedAudio = await db.AiCallAudio.SingleOrDefaultAsync(x => x.LogId == row.Id, ct)
+                    ?? throw new DomainException(40901, "排队中的ASR调用缺少固定音频记录，未发送服务商");
+                if (storedAudio.Format != audio.Format || storedAudio.SizeBytes != audio.Bytes.Length ||
+                    storedAudio.Sha256 != audio.Sha256)
+                    throw new DomainException(40901, "排队中的ASR调用音频快照已变化，未发送服务商");
             }
-            catch (DbUpdateException)
+            else
             {
-                db.Entry(row).State = EntityState.Detached; db.Entry(storedAudio).State = EntityState.Detached;
-                var winner = await FindAsync(owner, request.ClientRequestId, ct); if (winner is null) throw;
-                return await ReplayAsync(owner, winner, fingerprint, ct);
+                storedAudio = AiAsrMaterialService.Describe(row.Id, audio);
+                row.RequestMessagesJson = JsonSerializer.Serialize(new[] { new { kind = "audio-input", reference = $"pim-ai-audio:{storedAudio.Id:D}",
+                    audio.Format, audio.Sha256, sizeBytes = audio.Bytes.Length, language = request.Language } }, Json);
+                row.RequestPayloadJson = JsonSerializer.Serialize(new { recordFormat = "sdk-asr-v1", presetId = description.Id, presetVersion = description.Version,
+                    model = profile.Model, endpoint = operation, language = request.Language,
+                    promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
+                    promptTemplateRevision = prompt.TemplateRevision, stream = false,
+                    noteAudioProvenance }, Json);
+                row.MetadataJson = Metadata(false, configurationError is null ? null : false, false, false, null, false);
+                db.AiRequestLogs.Add(row); db.AiCallAudio.Add(storedAudio);
+                try
+                {
+                    await db.SaveChangesAsync(ct);
+                }
+                catch (DbUpdateException)
+                {
+                    db.Entry(row).State = EntityState.Detached; db.Entry(storedAudio).State = EntityState.Detached;
+                    var winner = await FindAsync(owner, request.ClientRequestId, ct); if (winner is null) throw;
+                    return await ReplayAsync(owner, winner, fingerprint, ct);
+                }
             }
-            if (configurationError is not null) return Result(row, false);
+            if (configurationError is not null)
+            {
+                if (queuedReplay is not null && queuedReplay.ProviderConnectionId is { } queuedConnectionId)
+                {
+                    await dispatchScheduler!.CancelQueuedAsync(queuedConnectionId, queuedReplay.Id.ToString("N"));
+                    row.Status = "blocked";
+                    row.ErrorCode = "configuration_unavailable";
+                    row.ErrorMessage = configurationError;
+                    row.FinishedAt = DateTimeOffset.UtcNow;
+                    row.MetadataJson = Metadata(false, false, false, false, null, false);
+                    return await FinishAsync(row);
+                }
+                return Result(row, false);
+            }
             if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
             {
                 dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
                     row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
-                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
+                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct,
+                    cancelQueuedOnCancellation: taskId is null);
+                var startedAt = DateTimeOffset.UtcNow;
+                var claimed = await db.AiRequestLogs.Where(x => x.Id == row.Id && x.UserId == owner &&
+                        x.Purpose == "ai.asr-call" && x.Status == "queued")
+                    .ExecuteUpdateAsync(update => update
+                        .SetProperty(x => x.Status, "running")
+                        .SetProperty(x => x.ExecutionExpiresAt, startedAt.AddSeconds(profile.TimeoutSeconds + 60)), ct);
+                if (claimed != 1)
+                {
+                    var current = await FindAsync(owner, request.ClientRequestId, ct)
+                        ?? throw new DomainException(40901, "ASR调用状态已变化，未发送服务商");
+                    return await ReplayAsync(owner, current, fingerprint, ct);
+                }
+                ownsDispatchLease = true;
                 row.Status = "running";
-                row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(profile.TimeoutSeconds + 60);
-                await db.SaveChangesAsync(ct);
+                row.ExecutionExpiresAt = startedAt.AddSeconds(profile.TimeoutSeconds + 60);
             }
             else if (!gate.TryEnter(asr: true))
             {
@@ -694,6 +744,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     outcomeKnown = true;
                 }
             }
+
             catch (AiProviderSendRejectedException)
             {
                 row.Status = "blocked";
@@ -852,7 +903,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         }
         finally
         {
-            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (dispatchLease is not null && ownsDispatchLease)
+                await dispatchScheduler!.ReleaseAsync(dispatchLease);
             if (gateEntered) gate.Exit(asr: true);
         }
 
@@ -872,6 +924,17 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             transportRetries = 0, destinationConsent = request.Consent,
             abortSource = currentAbortSource, outcomeKnown = currentOutcomeKnown,
             gatewayStatus = (int?)null, upstreamStatus = currentUpstreamStatus }, Json);
+    }
+
+    internal async Task CancelQueuedForOwnerAsync(Guid owner, Guid taskId, Guid requestId,
+        CancellationToken ct)
+    {
+        if (dispatchScheduler is null) return;
+        var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.UserId == owner && x.ClientRequestId == requestId && x.Purpose == "ai.asr-call" &&
+            x.SourceObjectType == "native-note-asr-task" && x.SourceObjectId == taskId.ToString(), ct);
+        if (row is not { Status: "queued", ProviderConnectionId: { } connectionId }) return;
+        await dispatchScheduler.CancelQueuedAsync(connectionId, row.Id.ToString("N"));
     }
 
     private static long RequestBudgetBytes(int maxDecodedBytes) =>

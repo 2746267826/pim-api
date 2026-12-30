@@ -136,8 +136,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             {
                 attemptSnapshot = await db.NoteAsrAttempts.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.Id == routedAttempt && x.OwnerId == owner, ct);
-                if (attemptSnapshot is null || !CanDispatchAttempt(attemptSnapshot, owner, id, state)) return;
-                if (!await EnsureCloudConsentAsync(owner, attemptSnapshot, ct)) return;
+                if (attemptSnapshot is null || !AttemptIdentityMatches(attemptSnapshot, owner, id, state)) return;
             }
             if (state.AttemptId is { } routedAttemptId && await db.NoteAsrBatchJobs.AsNoTracking()
                     .AnyAsync(x => x.OwnerId == owner && x.AttemptId == routedAttemptId, ct))
@@ -168,24 +167,36 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 x => x.UserId == owner && x.ClientRequestId == requestId, ct);
             if (receipt is not null)
             {
-                if (receipt.Purpose != "ai.asr-call" || receipt.SourceObjectId != id.ToString())
+                if (receipt.Purpose != "ai.asr-call" ||
+                    receipt.SourceObjectType != "native-note-asr-task" ||
+                    receipt.SourceObjectId != id.ToString())
                 {
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (state.Route is null && receipt.Status == "running") return;
-                if (state.Route is null)
+                if (receipt.Status is not ("queued" or "running"))
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
-                    await RecordAsync(recovered, providerDispatchStarted: true);
+                    await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
                     if (recovered.Status is AiRequestStatus.Running or AiRequestStatus.Blocked) return;
                     continue;
                 }
             }
-            if (state.StopRequested)
+            var stopRequested = state.StopRequested || attemptSnapshot?.StopRequested == true;
+            if (receipt?.Status == "running") return;
+            if (stopRequested)
             {
-                await MarkAsync("Cancelled", "任务已停止，此片没有发送记录", false);
-                continue;
+                if (receipt?.Status == "queued")
+                    await calls.CancelQueuedForOwnerAsync(owner, id, requestId, ct);
+                await MarkAsync("Cancelled", receipt is null
+                    ? "任务已停止，此片没有发送记录"
+                    : "任务已停止，此片未继续发送服务商请求", false);
+                return;
+            }
+            if (attemptSnapshot is not null)
+            {
+                if (!CanDispatchAttempt(attemptSnapshot, owner, id, state)) return;
+                if (!await EnsureCloudConsentAsync(owner, attemptSnapshot, ct)) return;
             }
             if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
             {
@@ -322,9 +333,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 catch (OperationCanceledException) when (callCancellation.IsCancellationRequested &&
                     !ct.IsCancellationRequested && !providerDispatchStarted)
                 {
-                    // A stopped task may cancel a durable admission wait. The scheduler marks the
-                    // queued provider row cancelled, and this checkpoint closes the corresponding
-                    // step without treating an unstarted call as an unknown provider outcome.
+                    await calls.CancelQueuedForOwnerAsync(owner, id, requestId, CancellationToken.None);
                     await MarkAsync("Cancelled", "任务已停止，此片未发送", false);
                     return;
                 }
@@ -851,13 +860,17 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         }, linked.Token);
     }
 
-    private static bool CanDispatchAttempt(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,
+    private static bool AttemptIdentityMatches(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,
         NoteAsrState state) =>
         attempt.OwnerId == owner &&
         attempt.TaskId == taskId &&
         attempt.VersionId == state.Request.VersionId &&
         attempt.InputSha256 == state.InputSha256 &&
-        attempt.Route == state.Route &&
+        attempt.Route == state.Route;
+
+    private static bool CanDispatchAttempt(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,
+        NoteAsrState state) =>
+        AttemptIdentityMatches(attempt, owner, taskId, state) &&
         !attempt.StopRequested &&
         attempt.State is ("Queued" or "Running");
 
