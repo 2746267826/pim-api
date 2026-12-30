@@ -381,7 +381,7 @@ export async function refreshOnlySearchDomain(
   const totalCount = groups.reduce((count, group) => count + group.totalCount, 0)
   const pageSize = params.pageSize ?? 20
   const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / pageSize)
-  const pageCount = Math.max(1, totalPages)
+  const pageCount = Math.max(1, totalPages, previousPages.at(-1)?.page ?? 1)
   const generatedAt = refreshedPages[0]?.generatedAt ?? previousPages[0]?.generatedAt ?? new Date().toISOString()
   const revision = `client-retry-${requestId}`
 

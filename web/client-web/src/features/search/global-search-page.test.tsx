@@ -349,7 +349,7 @@ describe('GlobalSearchPage', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {
       page('/search?q=%E7%A0%94%E7%A9%B6')
-      expect(await screen.findByText('已断网 · 仅搜索本机缓存')).toBeTruthy()
+      expect(await screen.findByText('云端搜索失败 · 仅显示本机缓存')).toBeTruthy()
 
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
 

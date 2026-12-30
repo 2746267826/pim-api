@@ -191,6 +191,46 @@ function formatResultTime(item: SearchResult): string | null {
   }).format(date)
 }
 
+function resultHref(item: SearchResult, context: NoteSearchContext): string {
+  if (item.domain === 'note') return noteSearchHref(item, context)
+  if (item.domain !== 'event' || !item.eventOccurrence) return item.url
+
+  const url = new URL(item.url, 'http://pim.local')
+  url.searchParams.set('event', item.eventOccurrence.eventId)
+  if (item.eventOccurrence.recurrenceId) {
+    url.searchParams.set('occurrence', item.eventOccurrence.recurrenceId)
+  } else {
+    url.searchParams.delete('occurrence')
+  }
+  return `${url.pathname}${url.search}`
+}
+
+function localCacheSummary(cache: NonNullable<GlobalSearchResult['localCache']>): string {
+  const counts = [
+    cache.cachedNotes > 0 ? `${cache.cachedNotes} 篇笔记` : null,
+    cache.cachedTasks > 0 ? `${cache.cachedTasks} 个任务` : null,
+    cache.cachedEvents > 0 ? `${cache.cachedEvents} 个日程` : null,
+  ].filter((value): value is string => value !== null)
+  const summary = counts.length > 0 ? counts.join('、') : '0 条内容'
+  const pending = cache.pendingNotes > 0
+    ? `，其中 ${cache.pendingNotes} 篇含本机待同步改动`
+    : ''
+  return `本机已读取 ${summary}${pending}。`
+}
+
+function localCacheEmptyTitle(
+  scope: SearchScope,
+  cache: NonNullable<GlobalSearchResult['localCache']> | undefined,
+): string {
+  if (cache && (cache.cachedNotes + cache.cachedTasks + cache.cachedEvents) > 0) {
+    return '本机缓存没有匹配内容'
+  }
+  if (scope === 'note') return '本机还没有可搜索的笔记缓存'
+  if (scope === 'task') return '本机还没有可搜索的任务缓存'
+  if (scope === 'event') return '本机还没有可搜索的日程缓存'
+  return '本机还没有可搜索的内容缓存'
+}
+
 function errorDetails(error: unknown): {
   message: string
   code: string | null
@@ -331,7 +371,7 @@ function SearchResultCard({
   const editTimeUnknown = item.domain === 'note' && !time
   return (
     <Link
-      to={noteSearchHref(item, context)}
+      to={resultHref(item, context)}
       viewTransition
       data-search-result={resultDomAnchor(item)}
       data-search-return-anchor={resultAnchor(item)}
@@ -745,8 +785,15 @@ export function GlobalSearchPage() {
         resultSetRevision: undefined,
         refresh: 'auto',
       } satisfies GlobalSearchParams
-      const requestedPageCount = Math.max(previousPages.at(-1)?.page ?? 1, requestedPage)
-      const loadedPages = searchSource === 'cache'
+      const requestedPageCount = force
+        ? requestedPage
+        : Math.max(previousPages.at(-1)?.page ?? 1, requestedPage)
+      // A first-page network fallback is still a local snapshot even while the
+      // browser reports itself online. Rebuild that snapshot locally when its
+      // continuation expires instead of sending a client revision to the server.
+      const useLocalSnapshot = searchSource === 'cache' ||
+        previousPages[0]?.localCache?.mode === 'offline'
+      const loadedPages = useLocalSnapshot
         ? refreshCachedSearchPages(
           identity, searchParams, requestedPageCount,
           previousPages.flatMap((loaded) => loaded.items),
@@ -1212,12 +1259,7 @@ export function GlobalSearchPage() {
             >
               <div className="space-y-1">
                 <div>
-                  本机已读取 {offlineMeta?.cachedNotes ?? 0} 篇笔记、
-                  {offlineMeta?.cachedTasks ?? 0} 个任务和
-                  {offlineMeta?.cachedEvents ?? 0} 个日程
-                  {offlineMeta && offlineMeta.pendingNotes > 0
-                    ? `，其中 ${offlineMeta.pendingNotes} 篇含本机待同步改动`
-                    : ''}。
+                  {offlineMeta ? localCacheSummary(offlineMeta) : '本机还没有可搜索的内容缓存。'}
                 </div>
                 {offlineMeta?.unavailableDomains.length ? (
                   <div className="text-xs text-text-3">
@@ -1307,9 +1349,7 @@ export function GlobalSearchPage() {
           />
         ) : visibleGroups.length === 0 && offlineMode ? (
           <EmptyState
-            title={offlineMeta && (offlineMeta.cachedNotes + offlineMeta.cachedTasks + offlineMeta.cachedEvents) > 0
-              ? '本机缓存没有匹配内容'
-              : '本机还没有可搜索的内容缓存'}
+            title={localCacheEmptyTitle(scope, offlineMeta)}
             description={scope === 'task' || scope === 'event'
               ? '这不是云端无匹配：当前设备只搜索已经读取过的任务或日程内容。'
               : '这不是云端无匹配：当前设备只搜索账号和服务器对应的实际缓存内容。'}
