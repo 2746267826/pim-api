@@ -192,17 +192,7 @@ function formatResultTime(item: SearchResult): string | null {
 }
 
 function resultHref(item: SearchResult, context: NoteSearchContext): string {
-  if (item.domain === 'note') return noteSearchHref(item, context)
-  if (item.domain !== 'event' || !item.eventOccurrence) return item.url
-
-  const url = new URL(item.url, 'http://pim.local')
-  url.searchParams.set('event', item.eventOccurrence.eventId)
-  if (item.eventOccurrence.recurrenceId) {
-    url.searchParams.set('occurrence', item.eventOccurrence.recurrenceId)
-  } else {
-    url.searchParams.delete('occurrence')
-  }
-  return `${url.pathname}${url.search}`
+  return noteSearchHref(item, context)
 }
 
 function localCacheSummary(cache: NonNullable<GlobalSearchResult['localCache']>): string {

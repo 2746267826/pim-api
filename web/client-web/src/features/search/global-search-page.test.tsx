@@ -162,8 +162,20 @@ describe('GlobalSearchPage', () => {
       ], 1, 2))
       .mockResolvedValueOnce(response([
         group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 43),
-        group('task', '任务', [result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`)], 1),
-        group('event', '日程', [result('event', EVENT_ID, '研究日程', `/calendar?event=${EVENT_ID}`)], 1),
+        group('task', '任务', [{
+          ...result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`),
+          fieldLocations: [{ field: 'checklist', label: '清单', index: 2 }],
+        }], 1),
+        group('event', '日程', [{
+          ...result('event', EVENT_ID, '研究日程', `/calendar?event=${EVENT_ID}`),
+          fieldLocations: [{ field: 'participants', label: '参与人', sourceId: 'contact-1' }],
+          eventOccurrence: {
+            eventId: EVENT_ID,
+            recurrenceId: '2026-11-25T10:00:00Z',
+            seriesMasterId: EVENT_ID,
+            startsAt: '2026-11-25T10:00:00Z',
+          },
+        }], 1),
       ], 2, 2))
 
     page('/search?q=%E7%A0%94%E7%A9%B6&match=any&sort=recent_edited&page=2')
@@ -178,9 +190,9 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByRole('link', { name: /研究笔记/ }).getAttribute('href'))
       .toBe(`/native-notes?note=${NOTE_ID}&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=title`)
     expect(screen.getByRole('link', { name: /研究任务/ }).getAttribute('href'))
-      .toBe(`/tasks?task=${TASK_ID}`)
+      .toBe(`/tasks?task=${TASK_ID}&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=checklist&index=2`)
     expect(screen.getByRole('link', { name: /研究日程/ }).getAttribute('href'))
-      .toBe(`/calendar?event=${EVENT_ID}`)
+      .toBe(`/calendar?event=${EVENT_ID}&occurrence=2026-11-25T10%3A00%3A00Z&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=participants&sourceId=contact-1`)
 
     expect(searchApiMock.query).toHaveBeenCalledWith(
       {
