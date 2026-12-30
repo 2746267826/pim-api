@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Core.Exceptions;
 using Pim.Core.Modules;
@@ -124,8 +125,8 @@ internal sealed class SearchIndexCoordinator(
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await using var transaction = await db.Database.BeginTransactionAsync(
-            IsolationLevel.RepeatableRead, ct);
+        await using var transaction = await BeginTransactionIfRelationalAsync(
+            db, IsolationLevel.RepeatableRead, ct);
 
         var states = await db.SearchIndexStates.AsNoTracking()
             .Where(state => state.OwnerId == ownerId && request.Domains.Contains(state.Domain))
@@ -197,7 +198,7 @@ internal sealed class SearchIndexCoordinator(
             }
         }
 
-        await transaction.CommitAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return runs;
     }
 
@@ -316,12 +317,14 @@ internal sealed class SearchIndexCoordinator(
                 var documents = await provider.BuildIndexAsync(ownerId, ct);
                 ValidateDocuments(domain, documents);
 
-                await using var transaction = await db.Database.BeginTransactionAsync(ct);
+                await using var transaction = await BeginTransactionIfRelationalAsync(
+                    db, isolationLevel: null, ct: ct);
                 var latest = await db.SearchIndexStates.AsNoTracking().SingleOrDefaultAsync(
                     item => item.OwnerId == ownerId && item.Domain == domain, ct);
                 if (!OwnsRun(latest, claimedSearchIndexId, mode, attempt, requestId, correlationId))
                 {
-                    await transaction.RollbackAsync(CancellationToken.None);
+                    if (transaction is not null)
+                        await transaction.RollbackAsync(CancellationToken.None);
                     await MarkRunSupersededAsync(
                         ownerId, domain, run.Id, claimedSearchIndexId, mode, attempt,
                         requestId, correlationId, startedAt);
@@ -359,7 +362,7 @@ internal sealed class SearchIndexCoordinator(
                 run.CompletedAt = completedAt;
                 run.AffectedCount = affectedCount;
                 await db.SaveChangesAsync(ct);
-                await transaction.CommitAsync(ct);
+                if (transaction is not null) await transaction.CommitAsync(ct);
 
                 logger.LogInformation(
                     "Search index reindex completed with searchIndexId {searchIndexId}; domain {domain}; mode {mode}; attempt {attempt}; requestId {requestId}; correlationId {correlationId}; errorCode {errorCode}; errorMessage {errorMessage}; startedAt {startedAt}; completedAt {completedAt}; affectedCount {affectedCount}",
@@ -777,8 +780,8 @@ internal sealed class SearchIndexCoordinator(
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-        await using var transaction = await db.Database.BeginTransactionAsync(
-            IsolationLevel.RepeatableRead, ct);
+        await using var transaction = await BeginTransactionIfRelationalAsync(
+            db, IsolationLevel.RepeatableRead, ct);
 
         var snapshot = await db.SearchResultSnapshots.AsNoTracking().SingleOrDefaultAsync(
             row => row.OwnerId == ownerId && row.Revision == revision &&
@@ -806,8 +809,22 @@ internal sealed class SearchIndexCoordinator(
             domain => FailureFromState(
                 states.GetValueOrDefault(domain), correlationId),
             StringComparer.Ordinal);
-        await transaction.CommitAsync(ct);
+        if (transaction is not null) await transaction.CommitAsync(ct);
         return BuildPage(payload, request, snapshot.Revision, failures);
+    }
+
+    private static async Task<IDbContextTransaction?> BeginTransactionIfRelationalAsync(
+        PimDbContext db,
+        IsolationLevel? isolationLevel,
+        CancellationToken ct)
+    {
+        // EF's in-memory provider does not support transactions. Keep the transactional
+        // snapshot semantics for relational stores while allowing endpoint tests to exercise
+        // the same coordinator with an in-memory test database.
+        if (!db.Database.IsRelational()) return null;
+        return isolationLevel is { } level
+            ? await db.Database.BeginTransactionAsync(level, ct)
+            : await db.Database.BeginTransactionAsync(ct);
     }
 
     private async Task SaveSnapshotAsync(

@@ -372,7 +372,7 @@ public sealed class SearchProviderTests : IDisposable
 
         var derived = await SearchIndexAsync(provider, owner,
             new SearchProviderQuery("批次B", ["批次B"], SearchMatchMode.All));
-        AssertLocation(Assert.Single(derived), "summary", "完整记录");
+        AssertLocation(Assert.Single(derived), "summary", "总结");
 
         var transcript = await SearchIndexAsync(provider, owner,
             new SearchProviderQuery("课堂转写", ["课堂转写"], SearchMatchMode.All));
