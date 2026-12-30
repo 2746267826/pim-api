@@ -781,9 +781,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     throw new DomainException(40901, "Batch provider 音频来源与固定逻辑分片不一致");
                 var step = current.Steps[index];
                 if (step.ProviderAudioSha256 is { } priorSha && priorSha != digest.Sha256)
-                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch WAV 摘要发生变化，本片未发送");
+                    throw new DomainException(40901, "固定原件重建的 Batch Provider 音频摘要发生变化，本片未发送");
                 if (step.DecoderVersion is { } priorDecoder && priorDecoder != digest.DecoderVersion)
-                    throw new DomainException(40901, "固定 Ogg 原件重建的 Batch WAV 解码器版本发生变化，本片未发送");
+                    throw new DomainException(40901, "固定原件重建的 Batch Provider 音频版本发生变化，本片未发送");
                 if (step.ProviderAudioFormat is { } priorFormat && priorFormat != digest.Format)
                     throw new DomainException(40901, "固定 Ogg 原件重建的 Batch Provider 音频格式发生变化，本片未发送");
                 step.ProviderAudioFormat = digest.Format;
@@ -1064,7 +1064,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         catch (Exception error) when (error is DomainException or IOException or InvalidDataException)
         {
             await PersistFailedAsync(job, "batch_audio_audit_persist_failed",
-                "Batch Provider WAV 来源审计未能持久化；未上传输入文件，也未调用供应商");
+                "Batch Provider 音频来源审计未能持久化；未上传输入文件，也未调用供应商");
             return Describe(job);
         }
         catch (OperationCanceledException)
