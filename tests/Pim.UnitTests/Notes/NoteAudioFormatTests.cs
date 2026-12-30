@@ -180,6 +180,31 @@ public sealed class NoteAudioFormatTests
     }
 
     [Fact]
+    public void Provider_audio_identity_preserves_a_complete_single_file_ogg()
+    {
+        var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus")), 960_000));
+
+        Assert.Equal("ogg", NoteAsrProviderAudioReader.FormatForRange(step, 0, step.Samples));
+        Assert.Equal(NoteAsrPlan.OriginalOggProviderAudioDecoderVersion,
+            NoteAsrProviderAudioReader.DecoderVersionForRange(step, 0, step.Samples));
+        Assert.Null(NoteAsrProviderAudioReader.FormatForRange(step, 1, step.Samples - 1));
+    }
+
+    [Fact]
+    public void Provider_audio_identity_rejects_partial_cross_file_and_mixed_opus_ranges()
+    {
+        var crossFile = Assert.Single(NoteAsrPlan.Build(Version(
+            (480_000, "opus"), (480_000, "opus")), 960_000));
+        var mixed = Assert.Single(NoteAsrPlan.Build(Version(
+            (480_000, "opus"), (480_000, "wav")), 960_000));
+
+        Assert.Null(NoteAsrProviderAudioReader.FormatForRange(crossFile, 0, crossFile.Samples));
+        Assert.Null(NoteAsrProviderAudioReader.FormatForRange(mixed, 0, mixed.Samples));
+        Assert.Null(NoteAsrProviderAudioReader.FormatForRange(
+            Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus")), 960_000)), 0, 480_000));
+    }
+
+    [Fact]
     public void Ogg_validation_accepts_multipage_tags_streamed_at_structural_boundaries()
     {
         var vendorSplit = OggOpusTestData.OpusTags(new string('v', 300),
@@ -553,7 +578,7 @@ public sealed class NoteAudioFormatTests
     }
 
     [Fact]
-    public void Adaptive_evidence_audits_each_provider_wav_for_a_logical_multi_file_step()
+    public void Adaptive_evidence_rejects_partial_opus_ranges_that_would_need_wav_rewriting()
     {
         var step = Assert.Single(NoteAsrPlan.Build(Version(
             (240_000, "opus"), (240_000, "opus"), (240_000, "opus"), (240_000, "opus"))));
@@ -621,13 +646,6 @@ public sealed class NoteAudioFormatTests
             CoverageJson = coverageJson
         };
 
-        Assert.True(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
-        proof.CoverageJson = coverageJson.Replace("\"providerAudioFormat\":\"wav\",",
-            string.Empty, StringComparison.Ordinal);
-        Assert.False(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
-        proof.CoverageJson = coverageJson;
-
-        step.Current.Children[1].ProviderAudioSha256 = new string('d', 64);
         Assert.False(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
     }
 
@@ -637,11 +655,11 @@ public sealed class NoteAudioFormatTests
         var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
         var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
         var providerHash = new string('b', 64);
-        var decoderVersion = NoteAsrPlan.DecoderVersionFor(sourceSpans);
+        var decoderVersion = NoteAsrPlan.OriginalOggProviderAudioDecoderVersion;
         step.Current.Status = "Succeeded";
-        step.Current.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
-        step.Current.ProviderAudioSha256 = providerHash;
-        step.Current.DecoderVersion = decoderVersion;
+        step.ProviderAudioFormat = step.Current.ProviderAudioFormat = "ogg";
+        step.ProviderAudioSha256 = step.Current.ProviderAudioSha256 = providerHash;
+        step.DecoderVersion = step.Current.DecoderVersion = decoderVersion;
         step.Current.SourceSpans = sourceSpans.ToList();
         var text = "adaptive transcript";
         var coverage = JsonSerializer.Serialize(new
@@ -649,7 +667,7 @@ public sealed class NoteAudioFormatTests
             recordFormat = "adaptive-transcription-v1",
             sourceAuditVersion = 1,
             sourceSpans,
-            providerAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+            providerAudioFormat = "ogg",
             providerAudioSha256 = (string?)null,
             decoderVersion,
             rootRequestId = step.Current.RequestId,
@@ -693,17 +711,17 @@ public sealed class NoteAudioFormatTests
     public void Evidence_coverage_binds_the_generated_provider_format_to_the_fixed_step()
     {
         var step = Assert.Single(NoteAsrPlan.Build(Version((960_000, "opus"))));
-        step.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+        step.ProviderAudioFormat = "ogg";
         step.ProviderAudioSha256 = new string('b', 64);
-        step.DecoderVersion = NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step));
+        step.DecoderVersion = NoteAsrPlan.OriginalOggProviderAudioDecoderVersion;
 
         var coverage = NoteAsrSourceAudit.BindEvidenceCoverage("{}", step);
 
         Assert.True(NoteAsrSourceAudit.MatchesStep(coverage, step));
-        Assert.Contains("\"providerAudioFormat\":\"wav\"", coverage);
+        Assert.Contains("\"providerAudioFormat\":\"ogg\"", coverage);
         Assert.False(NoteAsrSourceAudit.MatchesStep(
-            coverage.Replace("\"providerAudioFormat\":\"wav\"",
-                "\"providerAudioFormat\":\"ogg\"", StringComparison.Ordinal), step));
+            coverage.Replace("\"providerAudioFormat\":\"ogg\"",
+                "\"providerAudioFormat\":\"wav\"", StringComparison.Ordinal), step));
     }
 
     [Fact]

@@ -643,6 +643,10 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
             !await legacyTasks.IsCurrentSegmentRetryAsync(state, ct))
             throw new DomainException(40901, "片段处置已变化，不能继续读取本片输入");
         var sources = NoteAsrPlan.SourcesOrLegacy(step);
+        // The Windows local worker contract remains audio/wav. It may receive a complete
+        // single-file Opus recording after PCM conversion, but never a partial or cross-file
+        // Opus range whose conversion would change the provider input boundary.
+        NoteAsrProviderAudioReader.EnsureLocalWavRangeIsSafe(step, 0, step.Samples);
         var bytes = await materials.ReadAudioRangeAsync(owner, attempt.VersionId, sources, 0,
             step.Samples, ct,
             NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall));
@@ -656,9 +660,9 @@ public sealed class NoteAsrRoutingService(PimDbContext db, ICurrentUserService u
                 throw new DomainException(40901, "ASR 任务已改变，不能继续读取本片输入");
             var currentStep = current.Steps[segmentIndex];
             if (currentStep.ProviderAudioSha256 is { } priorSha && priorSha != sliceSha)
-                throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 摘要发生变化，本片未发送");
+                throw new DomainException(40901, "固定原件重建的 Provider WAV 摘要发生变化，本片未发送");
             if (currentStep.DecoderVersion is { } priorDecoder && priorDecoder != decoderVersion)
-                throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 解码器版本发生变化，本片未发送");
+                throw new DomainException(40901, "固定原件重建的 Provider WAV 解码器版本发生变化，本片未发送");
             if (currentStep.ProviderAudioFormat is { } priorFormat &&
                 priorFormat != NoteAsrPlan.ProviderAudioFormat)
                 throw new DomainException(40901, "固定 Ogg 原件重建的 Provider 音频格式发生变化，本片未发送");
@@ -1880,9 +1884,11 @@ internal static class NoteAsrAcceptedEvidence
                 return false;
 
             var expectedSpans = NoteAsrPlan.ToSourceSpans(step, offset, samples);
-            var expectedDecoder = NoteAsrPlan.DecoderVersionFor(expectedSpans);
+            var expectedFormat = NoteAsrProviderAudioReader.FormatForRange(step, offset, samples);
+            var expectedDecoder = NoteAsrProviderAudioReader.DecoderVersionForRange(step, offset, samples);
             if (!NoteAsrSourceAudit.MatchesSourceSpans(sourceSpans, expectedSpans) ||
-                formatNode.GetString() != NoteAsrPlan.ProviderAudioFormat ||
+                expectedFormat is null || expectedDecoder is null ||
+                formatNode.GetString() != expectedFormat ||
                 decoderNode.GetString() != expectedDecoder ||
                 !persisted.TryGetValue(requestId, out var attempt) ||
                 attempt.ProviderAudioFormat != formatNode.GetString() ||

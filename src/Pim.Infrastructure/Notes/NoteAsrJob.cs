@@ -203,14 +203,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         executionEpoch, ct);
                     return;
                 }
-                byte[] bytes;
                 var sourceSpans = NoteAsrPlan.ToSourceSpans(step);
-                var decoderVersion = NoteAsrPlan.DecoderVersionFor(sourceSpans);
+                NoteAsrProviderAudio providerAudio;
                 try
                 {
-                    bytes = await materials.ReadAudioRangeAsync(owner, state.Request.VersionId,
-                        NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, ct,
-                        NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall));
+                    providerAudio = await NoteAsrProviderAudioReader.ReadAsync(owner,
+                        state.Request.VersionId, step, materials,
+                        NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall), ct);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception error) when (error is IOException or InvalidDataException or
@@ -220,6 +219,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         "本地音频输入读取失败，未发送至转写服务；请核对材料后显式重试", true);
                     return;
                 }
+                var bytes = providerAudio.Bytes;
+                var providerAudioFormat = providerAudio.Format;
+                var decoderVersion = providerAudio.DecoderVersion;
                 var providerAudioSha256 = Sha256(bytes);
                 await tasks.UpdateAsync(owner, id, current =>
                 {
@@ -227,16 +229,16 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         throw new StaleExecutionException();
                     var currentStep = current.Steps[step.Index];
                     if (currentStep.ProviderAudioSha256 is { } oldHash && oldHash != providerAudioSha256)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 摘要发生变化，本片未发送");
+                        throw new DomainException(40901, "固定原件重建的 Provider 音频摘要发生变化，本片未发送");
                     if (currentStep.DecoderVersion is { } oldDecoder && oldDecoder != decoderVersion)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Provider WAV 解码器版本发生变化，本片未发送");
+                        throw new DomainException(40901, "固定原件重建的 Provider 音频解码器版本发生变化，本片未发送");
                     if (currentStep.ProviderAudioFormat is { } oldFormat &&
-                        oldFormat != NoteAsrPlan.ProviderAudioFormat)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Provider 音频格式发生变化，本片未发送");
-                    currentStep.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                        oldFormat != providerAudioFormat)
+                        throw new DomainException(40901, "固定原件重建的 Provider 音频格式发生变化，本片未发送");
+                    currentStep.ProviderAudioFormat = providerAudioFormat;
                     currentStep.ProviderAudioSha256 = providerAudioSha256;
                     currentStep.DecoderVersion = decoderVersion;
-                    currentStep.Current.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                    currentStep.Current.ProviderAudioFormat = providerAudioFormat;
                     currentStep.Current.ProviderAudioSha256 = providerAudioSha256;
                     currentStep.Current.DecoderVersion = decoderVersion;
                 }, ct);
@@ -255,11 +257,12 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 var consent = state.Request.Consent
                     ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
                 var request = new AiAsrCallRequest(requestId, owner,
-                    new($"segment-{step.Index + 1:D5}.wav", "wav", Convert.ToBase64String(bytes)),
+                    new(NoteAsrProviderAudioReader.FileName($"segment-{step.Index + 1:D5}", providerAudioFormat),
+                        providerAudioFormat, Convert.ToBase64String(bytes)),
                     consent, state.Request.Language, consent.ModelId);
                 var audioProvenance = new NoteAsrAudioCallProvenance(state.Request.VersionId,
                     state.InputSha256, step.Index, step.RecordingOffset, step.TimelineOffset,
-                    step.SourceOffset, step.Samples, NoteAsrPlan.ProviderAudioFormat,
+                    step.SourceOffset, step.Samples, providerAudioFormat,
                     providerAudioSha256, decoderVersion, sourceSpans);
                 if (BeforeProviderCallForTests is { } beforeProviderCall) await beforeProviderCall(ct);
                 if (state.AttemptId is { } currentAttemptId)
@@ -427,17 +430,19 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     throw new DomainException(40901, "本地音频范围超出固定分片，本片未发送");
                 var sourceSpans = NoteAsrPlan.ToSourceSpans(rootStep, request.Range.OffsetSamples,
                     request.Range.Samples);
-                var bytes = await materials.ReadAudioRangeAsync(owner, rootState.Request.VersionId,
-                    NoteAsrPlan.SourcesOrLegacy(rootStep), request.Range.OffsetSamples,
-                    request.Range.Samples, token,
-                    NoteAsrPlan.BudgetOrDefault(rootState.SamplesPerCall));
+                var providerAudio = await NoteAsrProviderAudioReader.ReadAsync(owner,
+                    rootState.Request.VersionId, rootStep, materials,
+                    NoteAsrPlan.BudgetOrDefault(rootState.SamplesPerCall), token,
+                    request.Range.OffsetSamples, request.Range.Samples);
+                var bytes = providerAudio.Bytes;
                 var providerAudioSha256 = Sha256(bytes);
-                var decoderVersion = NoteAsrPlan.DecoderVersionFor(sourceSpans);
+                var decoderVersion = providerAudio.DecoderVersion;
+                var providerAudioFormat = providerAudio.Format;
                 var firstSource = sourceSpans[0];
                 var audioProvenance = new NoteAsrAudioCallProvenance(rootState.Request.VersionId,
                     rootState.InputSha256, rootStep.Index, firstSource.RecordingOffsetSamples,
                     firstSource.TimelineOffsetSamples, firstSource.SourceOffsetSamples,
-                    request.Range.Samples, NoteAsrPlan.ProviderAudioFormat,
+                    request.Range.Samples, providerAudioFormat,
                     providerAudioSha256, decoderVersion, sourceSpans);
                 current = await tasks.ReadAsync(owner, taskId, token);
                 if (current.StopRequested) throw new OperationCanceledException(token);
@@ -451,6 +456,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         throw new DomainException(40901, "任务执行快照或停止状态已变化");
                     if (!EpochMatches(state, rootStep.Index, executionEpoch))
                         throw new StaleExecutionException();
+                    var currentStep = state.Steps[rootStep.Index];
                     var attempt = LocateAttempt(state.Steps, rootStep.Index, request.ChildRequestId);
                     if (attempt is null)
                     {
@@ -472,15 +478,15 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     if (attempt.Status is not ("Queued" or "Running"))
                         throw new DomainException(40901, "Adaptive ASR attempt 已处于不可重发状态");
                     if (attempt.ProviderAudioSha256 is { } oldHash && oldHash != providerAudioSha256)
-                        throw new DomainException(40901, "固定 Ogg 原件重建的 Adaptive WAV 摘要发生变化，本片未发送");
+                        throw new DomainException(40901, "固定原件重建的 Adaptive Provider 音频摘要发生变化，本片未发送");
                     if (attempt.DecoderVersion is { } priorDecoder && priorDecoder != decoderVersion)
                         throw new DomainException(40901,
-                            "固定 Ogg 原件重建的 Adaptive 解码器版本发生变化，本片未发送");
+                            "固定原件重建的 Adaptive 解码器版本发生变化，本片未发送");
                     if (attempt.ProviderAudioFormat is { } priorFormat &&
-                        priorFormat != NoteAsrPlan.ProviderAudioFormat)
+                        priorFormat != providerAudioFormat)
                         throw new DomainException(40901,
-                            "固定 Ogg 原件重建的 Adaptive Provider 音频格式发生变化，本片未发送");
-                    attempt.ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat;
+                            "固定原件重建的 Adaptive Provider 音频格式发生变化，本片未发送");
+                    attempt.ProviderAudioFormat = providerAudioFormat;
                     attempt.ProviderAudioSha256 = providerAudioSha256;
                     attempt.DecoderVersion = decoderVersion;
                     if (attempt.SourceSpans.Count > 0 &&
@@ -488,6 +494,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         throw new DomainException(40901,
                             "固定 Ogg 原件重建的 Adaptive 来源范围发生变化，本片未发送");
                     attempt.SourceSpans = sourceSpans.ToList();
+                    if (request.Depth == 0 && request.Range.OffsetSamples == 0 &&
+                        request.Range.Samples == rootStep.Samples)
+                    {
+                        currentStep.ProviderAudioFormat = providerAudioFormat;
+                        currentStep.ProviderAudioSha256 = providerAudioSha256;
+                        currentStep.DecoderVersion = decoderVersion;
+                    }
                     attempt.Status = "Running";
                     attempt.ErrorMessage = null;
                 }, token);
@@ -592,7 +605,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var consent = rootState.Request.Consent
             ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
         var callRequest = new AiAsrCallRequest(request.ChildRequestId, owner,
-            new($"segment-{rootStep.Index + 1:D5}-{SafeBranch(request.Branch)}.wav", "wav",
+            new(NoteAsrProviderAudioReader.FileName(
+                    $"segment-{rootStep.Index + 1:D5}-{SafeBranch(request.Branch)}",
+                    prepared.Provenance.ProviderAudioFormat),
+                prepared.Provenance.ProviderAudioFormat,
                 Convert.ToBase64String(bytes)), consent, rootState.Request.Language,
             consent.ModelId, prompt);
         AiTextCallResultDto result;
@@ -719,8 +735,14 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 success.Request.ChildRequestId);
             var expected = NoteAsrPlan.ToSourceSpans(step, success.Request.Range.OffsetSamples,
                 success.Request.Range.Samples);
-            if (child is null || child.ProviderAudioFormat != NoteAsrPlan.ProviderAudioFormat ||
+            var expectedFormat = NoteAsrProviderAudioReader.FormatForRange(step,
+                success.Request.Range.OffsetSamples, success.Request.Range.Samples);
+            var expectedDecoder = NoteAsrProviderAudioReader.DecoderVersionForRange(step,
+                success.Request.Range.OffsetSamples, success.Request.Range.Samples);
+            if (child is null || expectedFormat is null || expectedDecoder is null ||
+                child.ProviderAudioFormat != expectedFormat ||
                 child.ProviderAudioSha256 is null || child.DecoderVersion is null ||
+                child.DecoderVersion != expectedDecoder ||
                 !child.SourceSpans.SequenceEqual(expected))
                 throw new InvalidDataException(
                     "Adaptive ASR child is missing a verifiable source-audio fingerprint");
