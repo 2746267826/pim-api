@@ -35,6 +35,7 @@ public sealed class SearchIndexDocumentEntity
     public DateTimeOffset IndexedAt { get; set; }
 }
 
+[PrimaryKey(nameof(Id))]
 public sealed class SearchIndexRunEntity
 {
     public Guid Id { get; set; }
