@@ -34,7 +34,7 @@ export interface NoteSearchContext {
 export interface SearchFieldTarget {
   field: string
   index: number | null
-  sourceId: string | null
+  sourceId?: string | null
 }
 
 export const NOTE_SEARCH_FIELD_LABELS: Record<string, string> = {
@@ -165,11 +165,13 @@ export function parseSearchFieldTarget(params: URLSearchParams): SearchFieldTarg
   if (!field) return null
   const rawIndex = params.get('index')
   const parsedIndex = rawIndex == null || rawIndex.trim() === '' ? Number.NaN : Number(rawIndex)
-  return {
+  const target: SearchFieldTarget = {
     field,
     index: Number.isInteger(parsedIndex) && parsedIndex >= 1 ? parsedIndex : null,
-    sourceId: params.get('sourceId'),
   }
+  const sourceId = params.get('sourceId')
+  if (sourceId !== null) target.sourceId = sourceId
+  return target
 }
 
 function searchResultLocation(item: SearchResult): SearchFieldLocation | null {

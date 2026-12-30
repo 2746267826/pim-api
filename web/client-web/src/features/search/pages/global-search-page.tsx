@@ -724,13 +724,13 @@ export function GlobalSearchPage() {
     if (page !== nextPage) updateParams({ page: nextPage })
   }
 
-  async function refreshSearchSnapshot() {
+  async function refreshSearchSnapshot(requestedPageOverride?: number) {
     if (!query || !search.data || search.isFetching ||
         retryDomain || snapshotReloadingRef.current) return
 
     const requestedGeneration = retryGeneration.current
     const requestedWindow = searchWindow
-    const requestedPage = page
+    const requestedPage = requestedPageOverride ?? page
     const previousPages = search.data.pages
     const controller = new AbortController()
     snapshotRefreshAbort.current?.abort()
@@ -908,7 +908,7 @@ export function GlobalSearchPage() {
 
   async function reloadAfterSnapshotConflict() {
     setSnapshotRefreshError(null)
-    await refreshSearchSnapshot()
+    await refreshSearchSnapshot(1)
   }
 
   const visibleGroups = groups.filter((group) =>

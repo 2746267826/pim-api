@@ -107,6 +107,16 @@ function requestParams(pageParam: SearchPageParam, params: GlobalSearchParams): 
   }
 }
 
+function firstPageParams(params: GlobalSearchParams): GlobalSearchParams {
+  const {
+    resultSetRevision: _resultSetRevision,
+    previousResultSetRevision: _previousResultSetRevision,
+    previousLoadedCount: _previousLoadedCount,
+    ...baseParams
+  } = params
+  return { ...baseParams, page: 1 }
+}
+
 function localSnapshotKey(identity: SearchIdentity, params: GlobalSearchParams): string {
   return JSON.stringify([
     identity.ownerId,
@@ -415,11 +425,7 @@ export async function fetchGlobalSearchPages(
     loadedItems: readonly SearchResult[]
   },
 ): Promise<GlobalSearchResult[]> {
-  const firstParams = {
-    ...params,
-    page: 1,
-    resultSetRevision: undefined,
-  }
+  const firstParams = firstPageParams(params)
   const drafts = params.scope === 'task' || params.scope === 'event'
     ? []
     : readPendingNoteDrafts(identity)
@@ -437,8 +443,6 @@ export async function fetchGlobalSearchPages(
         page,
         pageSize: serverPageSize,
         resultSetRevision: first.resultSetRevision,
-        previousResultSetRevision: undefined,
-        previousLoadedCount: undefined,
         refresh: 'none',
       }, { signal })
       if (next.resultSetRevision !== first.resultSetRevision) {
@@ -495,8 +499,10 @@ export async function fetchGlobalSearchPages(
   const first = await searchApi.query({
     ...firstParams,
     pageSize,
-    previousResultSetRevision: previousWindow?.revision,
-    previousLoadedCount: previousWindow?.loadedItemCount,
+    ...(previousWindow ? {
+      previousResultSetRevision: previousWindow.revision,
+      previousLoadedCount: previousWindow.loadedItemCount,
+    } : {}),
   }, { signal })
   const pages = [first]
   const retainedThroughPage = first.retainedThroughPage ?? 1
@@ -509,8 +515,6 @@ export async function fetchGlobalSearchPages(
     const next = await searchApi.query({
       ...firstParams,
       page,
-      previousResultSetRevision: undefined,
-      previousLoadedCount: undefined,
       pageSize,
       resultSetRevision: first.resultSetRevision,
       refresh: 'none',

@@ -273,12 +273,12 @@ export function EventDetailDialog({
               <>
                 <Row label="事件当地时间" searchField="occurrence" searchTarget={isSearchTarget('occurrence')}>
                   {event.timeZoneResolution === 'resolved' && event.timeZoneId && event.localStart && event.localEnd
-                    ? `${event.timeZoneId} · ${event.localStart.replace('T', ' ')}–${event.localEnd.replace('T', ' ')}`
-                    : `时区未知；按 ${event.displayTimeZoneId ?? CALENDAR_DISPLAY_TIME_ZONE} 显示 ${event.displayLocalStart?.replace('T', ' ') ?? '—'}–${event.displayLocalEnd?.replace('T', ' ') ?? '—'}`}
+                    ? `${event.timeZoneId} · ${event.localStart}–${event.localEnd}`
+                    : `时区未知；按 ${event.displayTimeZoneId ?? CALENDAR_DISPLAY_TIME_ZONE} 显示 ${event.displayLocalStart ?? '—'}–${event.displayLocalEnd ?? '—'}`}
                 </Row>
                 <Row label="北京时间">
                   {event.displayLocalStart && event.displayLocalEnd
-                    ? `${event.displayLocalStart.replace('T', ' ')}–${event.displayLocalEnd.replace('T', ' ')}`
+                    ? `${event.displayLocalStart}–${event.displayLocalEnd}`
                     : <Empty />}
                 </Row>
               </>
