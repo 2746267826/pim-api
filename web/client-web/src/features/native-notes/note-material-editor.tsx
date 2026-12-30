@@ -8,7 +8,9 @@ import { revealInScrollContainer } from '@/lib/scroll-container'
 import {
   buildMaterialBundle,
   createMaterialId,
+  hydrateInkMaterialBlock,
   hydrateParsedPhotos,
+  isExistingInkBlock,
   parseMaterialVersion,
   type MaterialBundle,
   type MaterialDraftBlock,
@@ -39,6 +41,10 @@ import {
 } from '@/features/search/note-result-target'
 import { useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { noteDraftRegistrations } from './note-draft-protection'
+import {
+  recordNativeNoteRecoveryFailure,
+  recordNativeNoteRecoveryRetrySuccess,
+} from './native-note-diagnostics'
 import {
   clearNoteDraft,
   clearNoteDraftForSnapshot,
@@ -453,7 +459,7 @@ function EmptyEditor({
       <p className="mt-2 text-sm leading-6 text-text-3">写好标题和内容后保存。未保存内容会作为本机草稿保留；保存遇到问题时可重试。</p>
       {drafts.length > 0 && onRecoverDraft && <section className="mt-6 w-full space-y-2 border-t border-divider pt-5 text-left" aria-labelledby="local-draft-heading">
         <h3 id="local-draft-heading" className="text-sm font-semibold text-text-1">本机未提交草稿</h3>
-        <p className="text-xs leading-5 text-text-3">这些内容只保存在当前浏览器，尚未保存到服务器。</p>
+        <p className="text-xs leading-5 text-text-3">这些内容保存在当前浏览器，尚未保存到服务器。</p>
         {drafts.map(({ draft }) => <button
           key={draft.binding.noteId}
           type="button"
@@ -572,6 +578,8 @@ function LoadedEditor({
   folderId,
 }: LoadedEditorProps) {
   const initialRestoredDraft = initialDraftGate.kind === 'restored' ? initialDraftGate.draft : null
+  const previewRepairPending = isCurrent && initialBlocks.some((block) =>
+    isExistingInkBlock(block) && block.previewNeedsSync === true)
   const [baseVersionId, setBaseVersionId] = useState(initialBaseVersionId)
   const [title, setTitle] = useState(initialTitle)
   const [blocks, setBlocks] = useState<MaterialDraftBlock[]>(initialBlocks)
@@ -586,8 +594,8 @@ function LoadedEditor({
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [storageConsent, setStorageConsent] = useState(false)
-  const [dirty, setDirty] = useState(Boolean(initialRestoredDraft))
-  const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft))
+  const [dirty, setDirty] = useState(Boolean(initialRestoredDraft) || previewRepairPending)
+  const [textDirty, setTextDirty] = useState(Boolean(initialRestoredDraft) || previewRepairPending)
   const [inkPending, setInkPending] = useState(false)
   const [continuousInkOpen, setContinuousInkOpen] = useState(false)
   const [hasEditorContent, setHasEditorContent] = useState(initialBlocks.some((block) =>
@@ -611,10 +619,11 @@ function LoadedEditor({
     baseVersionId,
     folderId: folderId ?? null,
   })
-  const draftDirtyRef = useRef(Boolean(initialRestoredDraft))
+  const draftDirtyRef = useRef(Boolean(initialRestoredDraft) || previewRepairPending)
   const draftGateRef = useRef<DraftGate>(initialDraftGate)
   const draftWritesBlockedRef = useRef(false)
   const draftDiscardEpochAtMountRef = useRef(draftScope ? noteDraftDiscardEpoch(draftScope) : 0)
+  const onLocalDraftChangeRef = useRef(onLocalDraftChange)
   const editGenerationRef = useRef(0)
   const continuousEditorRef = useRef<ContinuousMaterialEditorHandle>(null)
   const recordEdit = useCallback(() => {
@@ -667,6 +676,10 @@ function LoadedEditor({
   const mobileActionDockRef = useRef<HTMLDivElement>(null)
   const [keyboardInset, setKeyboardInset] = useState(0)
   const useSharedEditHistory = Boolean(baseVersionId && isCurrent && !dirty && !busy && !frozen)
+  const loadRecordingFile = useCallback(async (fileIndex: number, signal: AbortSignal) => {
+    if (!baseVersionId) throw new Error('当前笔记没有可读取的固定录音版本')
+    return api.fileBytes(baseVersionId, fileIndex, signal)
+  }, [api, baseVersionId])
   const editHistoryReadError = editHistoryActionError ||
     (editHistory.isError ? errorText(editHistory.error) : '')
   const targetNoticeRef = useRef<HTMLDivElement>(null)
@@ -1194,6 +1207,9 @@ function LoadedEditor({
   useLayoutEffect(() => {
     draftGateRef.current = draftGate
   }, [draftGate])
+  useLayoutEffect(() => {
+    onLocalDraftChangeRef.current = onLocalDraftChange
+  }, [onLocalDraftChange])
   const draftWritesEnabled = Boolean(
     draftScope && isUsableNoteDraftScope(draftScope) &&
     (draftGate.kind === 'none' || draftGate.kind === 'restored') &&
@@ -1230,8 +1246,8 @@ function LoadedEditor({
   }, [persistDraft])
   const persistOnUnmount = useCallback(() => {
     if (!draftScope) return
-    if (noteDraftDiscardEpoch(draftScope) !== draftDiscardEpochAtMountRef.current) return
     persistDraftRef.current(undefined, false, false)
+    onLocalDraftChangeRef.current?.()
   }, [draftScope])
 
   useEffect(() => {
@@ -1405,6 +1421,51 @@ function LoadedEditor({
     }
   }, [])
 
+  async function retryInkMaterial(blockId: string) {
+    const expectedVersionId = baseVersionId
+    if (!expectedVersionId) return undefined
+    const session = uploadSessionRef.current
+    if (!session || session.noteId !== noteId || session.baseVersionId !== expectedVersionId ||
+        session.controller.signal.aborted) return undefined
+    const currentBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
+    const startingBlock = currentBlocks.find((block) => block.id === blockId)
+    if (!startingBlock || !isExistingInkBlock(startingBlock)) return undefined
+    const startingHash = startingBlock.sha256
+    const startingInk = JSON.stringify(startingBlock.ink)
+    try {
+      const material = await api.version(expectedVersionId, session.controller.signal)
+      assertUploadSessionActive(session)
+      if (baseVersionId !== expectedVersionId) return undefined
+      const parsed = parseMaterialVersion(material)
+      const parsedBlock = parsed.blocks.find((block) => block.id === blockId)
+      if (!parsedBlock || parsedBlock.kind !== 'ink') {
+        throw new Error('当前固定版本中找不到这张手写卡片，未替换正文内容')
+      }
+      const recovered = await hydrateInkMaterialBlock(
+        parsedBlock,
+        (fileIndex) => api.fileBytes(expectedVersionId, fileIndex, session.controller.signal),
+      )
+      assertUploadSessionActive(session)
+      if (baseVersionId !== expectedVersionId) return undefined
+      const latestBlocks = continuousEditorRef.current?.getBlocks() ?? blocks
+      const latestBlock = latestBlocks.find((block) => block.id === blockId)
+      if (!latestBlock || !isExistingInkBlock(latestBlock) || latestBlock.sha256 !== startingHash ||
+          JSON.stringify(latestBlock.ink) !== startingInk) return undefined
+      if (!isExistingInkBlock(recovered) || !recovered.recoveryError) {
+        recordNativeNoteRecoveryRetrySuccess(blockId, 'restore-read')
+      }
+      return recovered
+    } catch (failure) {
+      if (!isUploadSessionActive(session) || (failure instanceof Error && failure.name === 'AbortError')) {
+        throw failure
+      }
+      recordNativeNoteRecoveryFailure(blockId, 'restore-read', failure instanceof Error
+        ? failure
+        : new Error('手写原稿恢复失败'))
+      throw failure
+    }
+  }
+
   const isUploadSessionActive = (session: EditorUploadSession) =>
     uploadSessionRef.current === session && !session.controller.signal.aborted
 
@@ -1475,7 +1536,6 @@ function LoadedEditor({
     }
     draftSnapshotRef.current = submittedSnapshot
     persistDraftRef.current(submittedSnapshot, true)
-    draftWritesBlockedRef.current = true
     const savedAt = Date.now()
     try {
       let batch = frozen
@@ -1495,7 +1555,7 @@ function LoadedEditor({
           recordings: preservedRecordings,
           preservedRecordings,
           preservedFiles,
-          preserveSourceFiles: Boolean(baseVersionId),
+          preserveSourceFiles: false,
           sourceInputJson,
           recordingMarkers,
         })
@@ -1517,30 +1577,10 @@ function LoadedEditor({
         setProgress,
       )
       assertUploadSessionActive(session)
-      const gate = draftGateRef.current
-      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
-      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
-        const cleared = clearNoteDraftForSnapshot(draftScope,
-          { title, blocks: saveBlocks, baseVersionId, folderId: folderId ?? null })
-        if (cleared.ok) {
-          markNoteDraftDiscarded(draftScope)
-          draftRevisionRef.current = 0
-          draftWritesBlockedRef.current = true
-          draftGateRef.current = { kind: 'none' }
-          setDraftWritesPaused(false)
-          setDraftGate({ kind: 'none' })
-          setDraftLocalSavedAt(null)
-          setDraftOmittedCount(0)
-          setDraftStorageError(null)
-          onLocalDraftChange?.()
-        } else {
-          setDraftStorageError(cleared.error)
-          setDraftWritesPaused(true)
-        }
-      } else {
-        draftWritesBlockedRef.current = false
+      if (upload.isCurrent) {
+        continuousEditorRef.current?.markInkPreviewsSynced(saveBlocks)
+        continuousEditorRef.current?.resetLocalHistory()
       }
-      draftDirtyRef.current = false
       // The confirmed server version is now the accepted content for this
       // account/server; keep the offline cache in step so a former pending hit
       // stays readable instead of falling back to a cloud miss.
@@ -1564,6 +1604,7 @@ function LoadedEditor({
           ...draftSnapshotRef.current,
           baseVersionId: nextBaseVersionId,
         }
+        draftSnapshotRef.current = currentSnapshot
         setBaseVersionId(nextBaseVersionId)
         setVersionId(createMaterialId())
         setFrozen(null)
@@ -1578,6 +1619,31 @@ function LoadedEditor({
         setBusy(false)
         return false
       }
+      const gate = draftGateRef.current
+      const draftSlotBelongsToThisEditor = gate.kind === 'none' || gate.kind === 'restored'
+      if (draftSlotBelongsToThisEditor && draftScope && isUsableNoteDraftScope(draftScope)) {
+        const cleared = clearNoteDraftForSnapshot(draftScope,
+          { title, blocks: saveBlocks, baseVersionId, folderId: folderId ?? null })
+        if (cleared.ok) {
+          markNoteDraftDiscarded(draftScope)
+          draftDiscardEpochAtMountRef.current = noteDraftDiscardEpoch(draftScope)
+          draftRevisionRef.current = 0
+          draftWritesBlockedRef.current = false
+          draftGateRef.current = { kind: 'none' }
+          setDraftWritesPaused(false)
+          setDraftGate({ kind: 'none' })
+          setDraftLocalSavedAt(null)
+          setDraftOmittedCount(0)
+          setDraftStorageError(null)
+          onLocalDraftChange?.()
+        } else {
+          setDraftStorageError(cleared.error)
+          setDraftWritesPaused(true)
+        }
+      } else {
+        draftWritesBlockedRef.current = false
+      }
+      draftDirtyRef.current = false
       setMessage(upload.hasConflict
         ? '内容已完整保存，但另一端也保存了修改；两份内容均已保留，请选择采用哪一份。'
         : '正文已同步。')
@@ -1660,7 +1726,7 @@ function LoadedEditor({
         recordings: preservedRecordings,
         preservedRecordings,
         preservedFiles,
-        preserveSourceFiles: Boolean(baseVersionId),
+        preserveSourceFiles: false,
         sourceInputJson,
       })
       assertUploadSessionActive(session)
@@ -1672,7 +1738,7 @@ function LoadedEditor({
       link.download = `${safePackageName(title)}.zip`
       link.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 1_000)
-      setMessage('已导出 Android schema-v1 笔记包，包含正文、原图、可编辑笔迹与 PNG 预览；不含录音。')
+      setMessage('已导出 Android schema-v1 笔记包，包含正文、原图和可编辑笔迹；按材料状态保留 PNG 预览，不含录音。')
     } catch (failure) {
       if (isUploadSessionActive(session)) setError(`${errorText(failure)}。未导出不完整笔记包。`)
     } finally {
@@ -1706,7 +1772,7 @@ function LoadedEditor({
       setMessage('已下载该固定版本的完整原始材料包。下载不修改材料，也不开放录音编辑。')
     } catch (failure) {
       if (isUploadSessionActive(session)) {
-        setError(`${errorText(failure)}。未创建下载；本机草稿保持不变。`)
+        setError(`${errorText(failure)}。未创建下载；当前页面内容保持不变。`)
       }
     } finally {
       if (isUploadSessionActive(session)) setDownloading(false)
@@ -1928,7 +1994,7 @@ function LoadedEditor({
       </div>
 
       <div className="space-y-3">
-        {baseVersionId && <InlineAlert tone="info">已有录音、照片和手写材料会完整保留。当前支持在光标处续写正文并插入录音、照片或手写；已有照片或手写原件不能替换或删除。</InlineAlert>}
+        {baseVersionId && <InlineAlert tone="info">已有录音材料会继续保留。照片可在正文中裁剪、圈画、复制、剪切、粘贴或删除；保存编辑结果时会保留原图。可编辑的手写卡片可继续修改。</InlineAlert>}
         <ContinuousMaterialEditor
           ref={continuousEditorRef}
           initialBlocks={blocks}
@@ -1943,7 +2009,10 @@ function LoadedEditor({
           onContentStateChange={setHasEditorContent}
           onInkEditorChange={setContinuousInkOpen}
           onInkPendingChange={setInkPending}
+          onRetryInk={baseVersionId ? retryInkMaterial : undefined}
           recordings={preservedRecordings}
+          recordingFiles={preservedFiles}
+          loadRecordingFile={loadRecordingFile}
           sharedHistoryCanUndo={editHistory.data?.canUndo ?? false}
           sharedHistoryCanRedo={editHistory.data?.canRedo ?? false}
           sharedHistoryEnabled={useSharedEditHistory}

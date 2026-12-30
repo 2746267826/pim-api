@@ -1002,9 +1002,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ClonePreservesAudioPhotoAndEditableInkWhileRequiringNewDocumentUpload()
+    public async Task ClonePreservesAudioPhotosOriginalsAndEditableInkWhileRequiringNewDocumentUpload()
     {
-        var original = Fixture.Create(audioSamples: 160_000);
+        var originalBytes = PhotoBytes().Concat(new byte[] { 0x44 }).ToArray();
+        var original = WithPhotoOriginal(Fixture.Create(audioSamples: 160_000), originalBytes);
         var store = Store();
         await store.BeginAsync(_user, original.Request);
         await UploadAll(store, original);
@@ -1021,6 +1022,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Empty(cloned.Files[0].UploadedParts);
         Assert.Empty(cloned.Files[1].UploadedParts);
         Assert.All(cloned.Files.Skip(2), file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+        Assert.Contains(cloned.Files, file => file.Kind == "PhotoOriginal");
         await UploadPart(store, next, 0, 0);
         await UploadPart(store, next, 1, 0);
         var complete = await store.CompleteAsync(_user, next.Request.VersionId);
@@ -1036,6 +1038,132 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         }
         Assert.Contains("\"kind\":\"ink\"", saved.InputJson);
         Assert.Contains("\"recordings\":[", saved.InputJson);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CloneAllowsEditedPhotoDisplayWhenOriginalSourceIsPreserved(bool sourceHasOriginal)
+    {
+        var existingOriginal = PhotoBytes().Concat(new byte[] { 0x44 }).ToArray();
+        var source = sourceHasOriginal
+            ? WithPhotoOriginal(Fixture.Create(), existingOriginal)
+            : Fixture.Create();
+        var expectedOriginalBytes = sourceHasOriginal ? existingOriginal : source.Content[2];
+        var next = ReplacePhotoDisplay(CloneFixture(source), PhotoBytes().Concat(new byte[] { 0x55 }).ToArray());
+        var store = Store();
+        await UploadVersion(store, source);
+
+        var cloned = await store.CloneAsync(_user, source.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(source.Request.VersionId, next.Request));
+        Assert.Equal(next.Request.VersionId, cloned.VersionId);
+        await UploadAll(store, next);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+
+        var originalFile = Assert.Single(completed.Files.Where(file => file.Kind == "PhotoOriginal"));
+        using var originalBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, originalFile.Index, originalBytes);
+        Assert.Equal(expectedOriginalBytes, originalBytes.ToArray());
+        var displayFile = Assert.Single(completed.Files.Where(file => file.Kind == "Photo"));
+        using var displayBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, displayFile.Index, displayBytes);
+        Assert.Equal(PhotoBytes().Concat(new byte[] { 0x55 }), displayBytes.ToArray());
+    }
+
+    [Fact]
+    public async Task CloneAllowsDeletingPhotoAndKeepsPriorOriginalRecoverable()
+    {
+        var originalPhotoBytes = PhotoBytes().Concat(new byte[] { 0x44 }).ToArray();
+        var source = WithPhotoOriginal(Fixture.Create(), originalPhotoBytes);
+        var next = RemovePhotoBlock(CloneFixture(source));
+        var store = Store();
+        await UploadVersion(store, source);
+
+        await store.CloneAsync(_user, source.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(source.Request.VersionId, next.Request));
+        await UploadAll(store, next);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+
+        Assert.True(completed.IsCurrent);
+        Assert.DoesNotContain(completed.Files, file => file.Kind is "Photo" or "PhotoOriginal");
+        var sourceVersion = await store.GetAsync(_user, source.Request.VersionId);
+        var retainedOriginal = Assert.Single(sourceVersion.Upload.Files.Where(file => file.Kind == "PhotoOriginal"));
+        using var output = new MemoryStream();
+        await store.ReadFileAsync(_user, source.Request.VersionId, retainedOriginal.Index, output);
+        Assert.Equal(originalPhotoBytes, output.ToArray());
+    }
+
+    [Fact]
+    public async Task CloneAllowsEditingHandwritingAndKeepsPriorVersionRecoverable()
+    {
+        var source = Fixture.Create();
+        var next = EditInkBlock(CloneFixture(source));
+        var store = Store();
+        await UploadVersion(store, source);
+
+        await store.CloneAsync(_user, source.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(source.Request.VersionId, next.Request));
+        await UploadAll(store, next);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+
+        Assert.True(completed.IsCurrent);
+        using var savedInput = JsonDocument.Parse((await store.GetAsync(_user, next.Request.VersionId)).InputJson);
+        var savedInk = savedInput.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Single(block => block.GetProperty("kind").GetString() == "ink")
+            .GetProperty("ink");
+        Assert.Equal(0.45, savedInk.GetProperty("strokes")[0].GetProperty("points")[0]
+            .GetProperty("pressure").GetDouble());
+        var sourceVersion = await store.GetAsync(_user, source.Request.VersionId);
+        var sourcePreview = Assert.Single(sourceVersion.Upload.Files.Where(file => file.Kind == "InkPreview"));
+        using var sourcePreviewBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, source.Request.VersionId, sourcePreview.Index, sourcePreviewBytes);
+        Assert.Equal(source.Content[sourcePreview.Index], sourcePreviewBytes.ToArray());
+        var savedPreview = Assert.Single(completed.Files.Where(file => file.Kind == "InkPreview"));
+        using var savedPreviewBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, next.Request.VersionId, savedPreview.Index, savedPreviewBytes);
+        Assert.Equal(next.Content[savedPreview.Index], savedPreviewBytes.ToArray());
+    }
+
+    [Fact]
+    public async Task CloneReusesSharedPhotoAndOriginalFilesWhenCopiedBodyBlockHasNoBlockId()
+    {
+        var source = WithPhotoOriginal(Fixture.Create(), PhotoBytes());
+        var store = Store();
+        await UploadVersion(store, source);
+
+        var next = CopyPhotoBlock(CloneFixture(source));
+        var cloned = await store.CloneAsync(_user, source.Request.VersionId,
+            new CloneNoteMaterialVersionRequest(source.Request.VersionId, next.Request));
+
+        Assert.All(cloned.Files.Where(file => file.Kind is "Photo" or "PhotoOriginal"),
+            file => Assert.Equal(file.PartCount, file.UploadedParts.Count));
+        await UploadPart(store, next, 0, 0);
+        await UploadPart(store, next, 1, 0);
+        var completed = await store.CompleteAsync(_user, next.Request.VersionId);
+        Assert.True(completed.IsCurrent);
+
+        var saved = await store.GetAsync(_user, next.Request.VersionId);
+        using var input = JsonDocument.Parse(saved.InputJson);
+        Assert.Equal(2, input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Count(block => block.GetProperty("kind").GetString() == "photo"));
+        Assert.Equal(1, saved.Upload.Files.Count(file => file.Kind == "Photo"));
+        Assert.Equal(1, saved.Upload.Files.Count(file => file.Kind == "PhotoOriginal"));
+    }
+
+    [Fact]
+    public async Task PhotoOriginalUploadMustMatchItsDeclaredImageSignature()
+    {
+        var original = WithPhotoOriginal(Fixture.Create(), new byte[] { 0x01, 0x02, 0x03 });
+        var store = Store();
+        await store.BeginAsync(_user, original.Request);
+        await UploadAll(store, original);
+
+        await Error(40001, () => store.CompleteAsync(_user, original.Request.VersionId));
+
+        var failed = await store.GetAsync(_user, original.Request.VersionId);
+        Assert.Equal("Uploading", failed.Upload.Phase);
+        Assert.Null(failed.Upload.CurrentVersionId);
     }
 
     [Fact]
@@ -1240,6 +1368,328 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             .ToArray();
         Assert.Contains("当前正文", persistedTexts);
         Assert.Contains("候选新增内容", persistedTexts);
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidateReusesPhotoOriginalsFromCurrentAndCandidateVersions()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var currentOriginal = PhotoBytes().Concat(new byte[] { 0x11 }).ToArray();
+        var current = WithPhotoOriginal(
+            NextVersion(baseVersion, 1, 2, "当前正文"), currentOriginal);
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidateDisplay = PhotoBytes().Concat(new byte[] { 0x22 }).ToArray();
+        var candidateOriginal = PhotoBytes().Concat(new byte[] { 0x33 }).ToArray();
+        var candidate = AddMaterialOnlyPhotoWithOriginal(
+            NextVersion(baseVersion, 2, 2, "基础正文"), candidateDisplay, candidateOriginal);
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+        Assert.Equal(current.Request.VersionId, conflict.CurrentVersionId);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var mergedInput = JsonDocument.Parse(merged.InputJson);
+        var photos = mergedInput.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "photo")
+            .ToArray();
+        Assert.Equal(2, photos.Length);
+
+        using var currentInput = JsonDocument.Parse(current.Request.InputJson);
+        var currentPhoto = currentInput.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Single(block => block.GetProperty("kind").GetString() == "photo");
+        using var candidateInput = JsonDocument.Parse(candidate.Request.InputJson);
+        var candidatePhoto = candidateInput.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Single(block => block.GetProperty("kind").GetString() == "photo" &&
+                block.TryGetProperty("placement", out var placement) &&
+                placement.GetString() == "materialOnly");
+
+        var currentOriginalPath = OriginalPhotoPath(currentPhoto);
+        var candidateOriginalPath = OriginalPhotoPath(candidatePhoto);
+        var candidatePhotoPath = $"assets/{candidatePhoto.GetProperty("assetId").GetString()}.png";
+        using var mergedManifest = JsonDocument.Parse(merged.ManifestJson);
+        var originalFiles = mergedManifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.GetProperty("kind").GetString() == "PhotoOriginal")
+            .ToArray();
+        Assert.Equal(2, originalFiles.Length);
+        Assert.Contains(originalFiles, file => file.GetProperty("path").GetString() == currentOriginalPath &&
+            file.GetProperty("blockId").GetString() == currentPhoto.GetProperty("id").GetString());
+        Assert.Contains(originalFiles, file => file.GetProperty("path").GetString() == candidateOriginalPath &&
+            file.GetProperty("blockId").GetString() == candidatePhoto.GetProperty("id").GetString());
+
+        await AssertMaterialBytesAsync(currentOriginalPath, currentOriginal);
+        await AssertMaterialBytesAsync(candidateOriginalPath, candidateOriginal);
+        await AssertMaterialBytesAsync(candidatePhotoPath, candidateDisplay);
+
+        async Task AssertMaterialBytesAsync(string path, byte[] expected)
+        {
+            var file = merged.Upload.Files.Single(item => item.Path == path);
+            using var output = new MemoryStream();
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, file.Index, output);
+            Assert.Equal(expected, output.ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidateSharesCopiedPhotoAndOriginalFilesAcrossBodyBlocks()
+    {
+        var baseVersion = WithPhotoOriginal(Fixture.Create(), PhotoBytes());
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = CopyPhotoBlock(NextVersion(baseVersion, 2, 2, "基础正文"));
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var photos = input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "photo").ToArray();
+        Assert.Equal(2, photos.Length);
+        Assert.Equal(photos[0].GetProperty("assetId").GetString(), photos[1].GetProperty("assetId").GetString());
+        Assert.Equal(photos[0].GetProperty("originalAssetId").GetString(),
+            photos[1].GetProperty("originalAssetId").GetString());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var files = manifest.RootElement.GetProperty("files").EnumerateArray().ToArray();
+        var display = Assert.Single(files.Where(file => file.GetProperty("kind").GetString() == "Photo"));
+        var original = Assert.Single(files.Where(file => file.GetProperty("kind").GetString() == "PhotoOriginal"));
+        Assert.Null(display.GetProperty("blockId").GetString());
+        Assert.Null(original.GetProperty("blockId").GetString());
+
+        var displayFile = merged.Upload.Files.Single(file => file.Path == PhotoPath(baseVersion));
+        using var displayBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, displayFile.Index, displayBytes);
+        Assert.Equal(baseVersion.Content[2], displayBytes.ToArray());
+
+        var originalPath = OriginalPhotoPath(photos[0]);
+        var originalFile = merged.Upload.Files.Single(file => file.Path == originalPath);
+        using var originalBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, originalFile.Index, originalBytes);
+        using var baseManifest = JsonDocument.Parse(baseVersion.Request.ManifestJson);
+        var originalSourceIndex = baseManifest.RootElement.GetProperty("files")
+            .EnumerateArray()
+            .Select((file, index) => (file, index))
+            .Single(item => item.file.GetProperty("path").GetString() == originalPath)
+            .index;
+        Assert.Equal(baseVersion.Content[originalSourceIndex], originalBytes.ToArray());
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidatePreservesUnavailableInkPreviewWithoutCreatingPreviewFile()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = MarkInkPreviewUnavailable(
+            RelabelPhotoBlockAndAppendMarkdown(NextVersion(baseVersion, 2, 2, "基础正文"), "候选新增内容"));
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var ink = input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Single(block => block.GetProperty("kind").GetString() == "ink");
+        Assert.True(ink.GetProperty("previewUnavailable").GetBoolean());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        Assert.DoesNotContain(manifest.RootElement.GetProperty("files").EnumerateArray(),
+            file => file.GetProperty("kind").GetString() == "InkPreview");
+        var markdownFile = merged.Upload.Files.Single(file => file.Kind == "Markdown");
+        using var markdownBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, markdownFile.Index, markdownBytes);
+        Assert.Contains("手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）",
+            Encoding.UTF8.GetString(markdownBytes.ToArray()));
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidateKeepsCurrentAudioBlockAndRecordingFiles()
+    {
+        var baseVersion = Fixture.Create();
+        var recordingId = RecordingId(baseVersion);
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = AddAudioBlock(NextVersion(baseVersion, 1, 2, "## 研究方法\n\n保留全部课堂材料。"), recordingId);
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var audio = Assert.Single(input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "audio"));
+        Assert.Equal(recordingId, Guid.Parse(audio.GetProperty("recordingId").GetString()!));
+        Assert.Contains("候选正文", input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "markdown")
+            .Select(block => block.GetProperty("text").GetString()));
+        Assert.Single(input.RootElement.GetProperty("recordings").EnumerateArray());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var recordingFiles = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.TryGetProperty("recordingId", out var id) &&
+                id.GetString() == recordingId.ToString("D"))
+            .ToArray();
+        Assert.Equal(2, recordingFiles.Length);
+        var markdownFile = merged.Upload.Files.Single(file => file.Kind == "Markdown");
+        using var markdown = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, markdownFile.Index, markdown);
+        Assert.Contains($"<!-- audio-block:{audio.GetProperty("id").GetString()}:{recordingId:D} -->",
+            Encoding.UTF8.GetString(markdown.ToArray()));
+
+        var currentVersion = await store.GetAsync(_user, current.Request.VersionId);
+        foreach (var source in currentVersion.Upload.Files.Where(file =>
+                     file.Kind is "RecordingManifest" or "AudioChunk"))
+        {
+            var target = merged.Upload.Files.Single(file => file.Path == source.Path);
+            using var sourceBytes = new MemoryStream();
+            using var targetBytes = new MemoryStream();
+            await store.ReadFileAsync(_user, current.Request.VersionId, source.Index, sourceBytes);
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, target.Index, targetBytes);
+            Assert.Equal(sourceBytes.ToArray(), targetBytes.ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidatePreservesLegacyRecordingsWithoutAudioBlock()
+    {
+        var baseVersion = Fixture.Create();
+        var recordingId = RecordingId(baseVersion);
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = NextVersion(baseVersion, 2, 2, "候选正文");
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        Assert.Contains(input.RootElement.GetProperty("recordings").EnumerateArray(), recording =>
+            recording.GetProperty("id").GetString() == recordingId.ToString("D"));
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var recordingFiles = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.TryGetProperty("recordingId", out var id) &&
+                id.GetString() == recordingId.ToString("D"))
+            .ToArray();
+        Assert.Equal(2, recordingFiles.Length);
+        Assert.Equal(2, merged.Upload.Files.Count(file =>
+            file.Kind is "RecordingManifest" or "AudioChunk"));
+    }
+
+    [Fact]
+    public async Task ConfirmingCompatibleCandidateAddsNewAudioBlockRecordingManifestAndChunks()
+    {
+        var baseVersion = Fixture.Create(recordingSamples: Array.Empty<int>());
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = NextVersion(baseVersion, 1, 2, "当前正文");
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var recordingId = Guid.NewGuid();
+        var candidate = AddRecordingAndAudioBlock(
+            NextVersion(baseVersion, 2, 2, "候选正文"), recordingId, 160);
+        await store.BeginAsync(_user, candidate.Request);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteAsync(_user, candidate.Request.VersionId);
+        Assert.Equal("Conflict", conflict.Phase);
+
+        await store.ResolveConflictAsync(_user, candidate.Request.VersionId, current.Request.VersionId);
+
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var audio = Assert.Single(input.RootElement.GetProperty("note").GetProperty("blocks")
+            .EnumerateArray().Where(block => block.GetProperty("kind").GetString() == "audio"));
+        Assert.Equal(recordingId, Guid.Parse(audio.GetProperty("recordingId").GetString()!));
+        var recordings = input.RootElement.GetProperty("recordings").EnumerateArray().ToArray();
+        Assert.Single(recordings);
+        Assert.Equal(recordingId.ToString("D"), recordings[0].GetProperty("id").GetString());
+
+        using var manifest = JsonDocument.Parse(merged.ManifestJson);
+        var recordingFiles = manifest.RootElement.GetProperty("files").EnumerateArray()
+            .Where(file => file.TryGetProperty("recordingId", out var id) &&
+                id.GetString() == recordingId.ToString("D"))
+            .ToArray();
+        Assert.Equal(2, recordingFiles.Length);
+        Assert.Equal(2, merged.Upload.Files.Count(file =>
+            file.Kind is "RecordingManifest" or "AudioChunk"));
+        var markdownFile = merged.Upload.Files.Single(file => file.Kind == "Markdown");
+        using var markdown = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, markdownFile.Index, markdown);
+        Assert.Contains($"<!-- audio-block:{audio.GetProperty("id").GetString()}:{recordingId:D} -->",
+            Encoding.UTF8.GetString(markdown.ToArray()));
+
+        var candidateVersion = await store.GetAsync(_user, candidate.Request.VersionId);
+        foreach (var source in candidateVersion.Upload.Files.Where(file =>
+                     file.Kind is "RecordingManifest" or "AudioChunk"))
+        {
+            var target = merged.Upload.Files.Single(file => file.Path == source.Path);
+            using var sourceBytes = new MemoryStream();
+            using var targetBytes = new MemoryStream();
+            await store.ReadFileAsync(_user, candidate.Request.VersionId, source.Index, sourceBytes);
+            await store.ReadFileAsync(_user, merged.Upload.VersionId, target.Index, targetBytes);
+            Assert.Equal(sourceBytes.ToArray(), targetBytes.ToArray());
+        }
     }
 
     [Fact]
@@ -2524,6 +2974,460 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         {
             InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
         }, content);
+    }
+
+    private static Fixture CopyPhotoBlock(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var blocks = input["note"]!["blocks"]!.AsArray();
+        var photo = blocks.Single(block => block!["kind"]!.GetValue<string>() == "photo")!
+            .AsObject().DeepClone().AsObject();
+        photo["id"] = Guid.NewGuid().ToString("D");
+        blocks.Add(photo);
+
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var photoPath = PhotoPath(fixture);
+        var markdownBytes = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(fixture.Content[1]) +
+            $"\n\n![照片]({photoPath})");
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        files[1]!["sha256"] = Hash(markdownBytes);
+        files[1]!["sizeBytes"] = markdownBytes.LongLength;
+        foreach (var file in files.Where(file =>
+                     file!["kind"]!.GetValue<string>() is "Photo" or "PhotoOriginal"))
+            file!["blockId"] = null;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[1] = markdownBytes;
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture ReplacePhotoDisplay(Fixture fixture, byte[] displayBytes)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var photo = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        var blockId = photo["id"]!.GetValue<string>();
+        var previousAssetId = photo["assetId"]!.GetValue<string>();
+        var previousMimeType = photo["mimeType"]!.GetValue<string>();
+        var previousExtension = previousMimeType switch
+        {
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => throw new InvalidOperationException("Unsupported photo MIME type in fixture"),
+        };
+        var previousSha256 = photo["sha256"]!.GetValue<string>();
+        var previousPhotoPath = PhotoPath(fixture);
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var photoIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Photo").index;
+        var originalPhotoBytes = fixture.Content[photoIndex].ToArray();
+        var hasOriginal = photo.ContainsKey("originalAssetId");
+        if (!hasOriginal)
+        {
+            photo["originalAssetId"] = previousAssetId;
+            photo["originalMimeType"] = previousMimeType;
+            photo["originalSha256"] = previousSha256;
+            files.Add(new JsonObject
+            {
+                ["path"] = $"originals/{previousAssetId}.{previousExtension}",
+                ["kind"] = "PhotoOriginal",
+                ["sha256"] = previousSha256,
+                ["sizeBytes"] = originalPhotoBytes.LongLength,
+                ["blockId"] = blockId,
+            });
+        }
+
+        var nextAssetId = Guid.NewGuid().ToString("D");
+        var nextPhotoPath = $"assets/{nextAssetId}.png";
+        photo["assetId"] = nextAssetId;
+        photo["mimeType"] = "image/png";
+        photo["sha256"] = Hash(displayBytes);
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        files[photoIndex]!["path"] = nextPhotoPath;
+        files[photoIndex]!["sha256"] = Hash(displayBytes);
+        files[photoIndex]!["sizeBytes"] = displayBytes.LongLength;
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        var markdownBytes = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(fixture.Content[markdownIndex])
+            .Replace(previousPhotoPath, nextPhotoPath, StringComparison.Ordinal));
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        files[markdownIndex]!["sha256"] = Hash(markdownBytes);
+        files[markdownIndex]!["sizeBytes"] = markdownBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[markdownIndex] = markdownBytes;
+        content[photoIndex] = displayBytes.ToArray();
+        if (!hasOriginal) content.Add(originalPhotoBytes);
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture RemovePhotoBlock(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var blocks = input["note"]!["blocks"]!.AsArray();
+        var photo = blocks.Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        var photoIndex = blocks.IndexOf(photo);
+        blocks.RemoveAt(photoIndex);
+        var photoBlockId = photo["id"]!.GetValue<string>();
+        var photoAssetId = photo["assetId"]!.GetValue<string>();
+        var photoPath = $"assets/{photoAssetId}.png";
+        var inputJson = input.ToJsonString(Json);
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        content[0] = noteBytes;
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var manifestFiles = manifest["files"]!.AsArray();
+        manifestFiles[0]!["sha256"] = Hash(noteBytes);
+        manifestFiles[0]!["sizeBytes"] = noteBytes.LongLength;
+        var markdownIndex = manifestFiles.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        content[markdownIndex] = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(content[markdownIndex])
+            .Replace($"\n\n![照片]({photoPath})", string.Empty, StringComparison.Ordinal));
+        manifestFiles[markdownIndex]!["sha256"] = Hash(content[markdownIndex]);
+        manifestFiles[markdownIndex]!["sizeBytes"] = content[markdownIndex].LongLength;
+        var removedIndices = manifestFiles.Select((file, index) => (file, index))
+            .Where(item => item.file!["blockId"]?.GetValue<string>() == photoBlockId &&
+                (item.file!["kind"]!.GetValue<string>() is "Photo" or "PhotoOriginal"))
+            .Select(item => item.index).OrderByDescending(index => index).ToArray();
+        foreach (var index in removedIndices)
+        {
+            manifestFiles.RemoveAt(index);
+            content.RemoveAt(index);
+        }
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture EditInkBlock(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var blocks = input["note"]!["blocks"]!.AsArray();
+        var inkBlock = blocks.Single(block => block!["kind"]!.GetValue<string>() == "ink")!.AsObject();
+        var inkBlockId = inkBlock["id"]!.GetValue<string>();
+        var ink = new JsonObject
+        {
+            ["width"] = 320.0,
+            ["height"] = 180.0,
+            ["strokes"] = new JsonArray(new JsonObject
+            {
+                ["color"] = "#b8373c",
+                ["width"] = 2.5,
+                ["points"] = new JsonArray(new JsonObject
+                { ["x"] = 20.0, ["y"] = 30.0, ["pressure"] = 0.45 },
+                new JsonObject { ["x"] = 25.0, ["y"] = 35.0, ["pressure"] = 0.8 }),
+            }),
+            ["strokeIds"] = new JsonArray(Guid.NewGuid().ToString("D")),
+            ["strokeStyles"] = new JsonArray(new JsonObject
+            { ["color"] = "#b8373c", ["width"] = 2.5 }),
+        };
+        inkBlock["ink"] = ink;
+        var inkJson = ink.ToJsonString(Json);
+        var inkHash = Hash(Encoding.UTF8.GetBytes(inkJson));
+        var nextInkPath = $"assets/{inkBlockId}-{inkHash}.png";
+        var inputJson = input.ToJsonString(Json);
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(content[0]);
+        files[0]!["sizeBytes"] = content[0].LongLength;
+        var inkFileIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "InkPreview").index;
+        var oldInkPath = files[inkFileIndex]!["path"]!.GetValue<string>();
+        content[inkFileIndex] = PhotoBytes().Concat(new byte[] { 0x66 }).ToArray();
+        files[inkFileIndex]!["path"] = nextInkPath;
+        files[inkFileIndex]!["sha256"] = Hash(content[inkFileIndex]);
+        files[inkFileIndex]!["sizeBytes"] = content[inkFileIndex].LongLength;
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        content[markdownIndex] = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(content[markdownIndex])
+            .Replace(oldInkPath, nextInkPath, StringComparison.Ordinal));
+        files[markdownIndex]!["sha256"] = Hash(content[markdownIndex]);
+        files[markdownIndex]!["sizeBytes"] = content[markdownIndex].LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture MarkInkPreviewUnavailable(Fixture fixture)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var inkBlock = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "ink")!.AsObject();
+        inkBlock["previewUnavailable"] = true;
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var inkFileIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "InkPreview").index;
+        var oldInkPath = files[inkFileIndex]!["path"]!.GetValue<string>();
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        var markdownText = Encoding.UTF8.GetString(fixture.Content[markdownIndex])
+            .Replace("![手写卡片](" + oldInkPath + ")\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->",
+                "手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）", StringComparison.Ordinal);
+        var markdownBytes = Encoding.UTF8.GetBytes(markdownText);
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        files[markdownIndex]!["sha256"] = Hash(markdownBytes);
+        files[markdownIndex]!["sizeBytes"] = markdownBytes.LongLength;
+        files.RemoveAt(inkFileIndex);
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[markdownIndex] = markdownBytes;
+        content.RemoveAt(inkFileIndex);
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture WithPhotoOriginal(Fixture fixture, byte[] originalBytes)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var photo = input["note"]!["blocks"]!.AsArray()
+            .Single(block => block!["kind"]!.GetValue<string>() == "photo")!.AsObject();
+        var originalAssetId = Guid.NewGuid();
+        photo["originalAssetId"] = originalAssetId.ToString("D");
+        photo["originalMimeType"] = "image/png";
+        photo["originalSha256"] = Hash(originalBytes);
+
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        files.Add(new JsonObject
+        {
+            ["path"] = $"originals/{originalAssetId:D}.png",
+            ["kind"] = "PhotoOriginal",
+            ["sha256"] = Hash(originalBytes),
+            ["sizeBytes"] = originalBytes.LongLength,
+            ["blockId"] = photo["id"]!.GetValue<string>(),
+        });
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content.Add(originalBytes.ToArray());
+        return new(fixture.Request with
+        {
+            InputJson = inputJson,
+            ManifestJson = manifest.ToJsonString(Json),
+        }, content);
+    }
+
+    private static Fixture AddMaterialOnlyPhotoWithOriginal(
+        Fixture fixture, byte[] displayBytes, byte[] originalBytes)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var blocks = input["note"]!["blocks"]!.AsArray();
+        var blockId = Guid.NewGuid();
+        var assetId = Guid.NewGuid();
+        var originalAssetId = Guid.NewGuid();
+        blocks.Add(new JsonObject
+        {
+            ["id"] = blockId.ToString("D"),
+            ["kind"] = "photo",
+            ["assetId"] = assetId.ToString("D"),
+            ["mimeType"] = "image/png",
+            ["sha256"] = Hash(displayBytes),
+            ["placement"] = "materialOnly",
+            ["originalAssetId"] = originalAssetId.ToString("D"),
+            ["originalMimeType"] = "image/png",
+            ["originalSha256"] = Hash(originalBytes),
+        });
+
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        files.Add(new JsonObject
+        {
+            ["path"] = $"assets/{assetId:D}.png",
+            ["kind"] = "Photo",
+            ["sha256"] = Hash(displayBytes),
+            ["sizeBytes"] = displayBytes.LongLength,
+            ["blockId"] = blockId.ToString("D"),
+        });
+        files.Add(new JsonObject
+        {
+            ["path"] = $"originals/{originalAssetId:D}.png",
+            ["kind"] = "PhotoOriginal",
+            ["sha256"] = Hash(originalBytes),
+            ["sizeBytes"] = originalBytes.LongLength,
+            ["blockId"] = blockId.ToString("D"),
+        });
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content.Add(displayBytes.ToArray());
+        content.Add(originalBytes.ToArray());
+        return new(fixture.Request with
+        {
+            InputJson = inputJson,
+            ManifestJson = manifest.ToJsonString(Json),
+        }, content);
+    }
+
+    private static Guid RecordingId(Fixture fixture)
+    {
+        using var input = JsonDocument.Parse(fixture.Request.InputJson);
+        return Guid.Parse(input.RootElement.GetProperty("recordings")[0]
+            .GetProperty("id").GetString()!);
+    }
+
+    private static Fixture AddAudioBlock(Fixture fixture, Guid recordingId)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var blocks = input["note"]!["blocks"]!.AsArray();
+        var blockId = Guid.NewGuid();
+        blocks.Add(new JsonObject
+        {
+            ["id"] = blockId.ToString("D"),
+            ["kind"] = "audio",
+            ["recordingId"] = recordingId.ToString("D"),
+        });
+
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(input["note"]!.ToJsonString(Json));
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        files[0]!["sha256"] = Hash(noteBytes);
+        files[0]!["sizeBytes"] = noteBytes.LongLength;
+        var markdownIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file!["kind"]!.GetValue<string>() == "Markdown").index;
+        var markdownBytes = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(fixture.Content[markdownIndex]) +
+            $"\n\n<!-- audio-block:{blockId:D}:{recordingId:D} -->");
+        files[markdownIndex]!["sha256"] = Hash(markdownBytes);
+        files[markdownIndex]!["sizeBytes"] = markdownBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[0] = noteBytes;
+        content[markdownIndex] = markdownBytes;
+        return fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+    }
+
+    private static Fixture AddRecordingAndAudioBlock(Fixture fixture, Guid recordingId, int samples)
+    {
+        var input = JsonNode.Parse(fixture.Request.InputJson)!.AsObject();
+        var recordingJson = JsonSerializer.Serialize(new
+        {
+            id = recordingId.ToString("D"), schemaVersion = 1, createdAtMillis = 1L,
+            noteId = fixture.Request.NoteId.ToString("D"), phase = "Completed", currentSegment = 1,
+            problem = (string?)null, chunks = new[] { new { segment = 1, index = 1, samples } },
+        }, Json);
+        input["recordings"]!.AsArray().Add(JsonNode.Parse(recordingJson));
+        var inputWithRecordingJson = input.ToJsonString(Json);
+        var manifest = JsonNode.Parse(fixture.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var recordingManifestBytes = Encoding.UTF8.GetBytes(recordingJson);
+        var audioBytes = WavBytes(samples);
+        var prefix = $"recordings/{recordingId:D}";
+        files.Add(new JsonObject
+        {
+            ["path"] = $"{prefix}/manifest.json",
+            ["kind"] = "RecordingManifest",
+            ["sha256"] = Hash(recordingManifestBytes),
+            ["sizeBytes"] = recordingManifestBytes.LongLength,
+            ["recordingId"] = recordingId.ToString("D"),
+        });
+        files.Add(new JsonObject
+        {
+            ["path"] = $"{prefix}/s0001-c000001.wav",
+            ["kind"] = "AudioChunk",
+            ["sha256"] = Hash(audioBytes),
+            ["sizeBytes"] = audioBytes.LongLength,
+            ["recordingId"] = recordingId.ToString("D"),
+            ["segment"] = 1,
+            ["chunkIndex"] = 1,
+            ["samples"] = samples,
+        });
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputWithRecordingJson));
+        var content = fixture.Content.Select(bytes => bytes.ToArray()).ToList();
+        content.Add(recordingManifestBytes);
+        content.Add(audioBytes);
+        var withRecording = fixture with
+        {
+            Request = fixture.Request with
+            {
+                InputJson = inputWithRecordingJson,
+                ManifestJson = manifest.ToJsonString(Json),
+            },
+            Content = content,
+        };
+        return AddAudioBlock(withRecording, recordingId);
+    }
+
+    private static string OriginalPhotoPath(JsonElement photo)
+    {
+        var originalAssetId = photo.GetProperty("originalAssetId").GetString();
+        var extension = photo.GetProperty("originalMimeType").GetString() switch
+        {
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => throw new InvalidOperationException("Unsupported photo original MIME type"),
+        };
+        return $"originals/{originalAssetId}.{extension}";
     }
 
     private static string PhotoBlockId(Fixture fixture)

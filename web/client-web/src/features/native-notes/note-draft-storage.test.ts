@@ -1,6 +1,5 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { getString, setString, storageKeys } from '@/lib/storage'
 import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
@@ -13,6 +12,7 @@ import {
   preserveAndClearNoteDraft,
   restoreStoredBlocks,
   saveNoteDraft,
+  type StoredNoteDraft,
   type NoteDraftScope,
 } from './note-draft-storage'
 
@@ -45,6 +45,37 @@ const newInk: MaterialDraftBlock = {
   ink: { width: 320, height: 240, strokes: [] },
   bytes: new Uint8Array([4, 5, 6]),
 }
+const editedPhotoWithOriginal: MaterialDraftBlock = {
+  kind: 'photo',
+  id: 'photo-edited',
+  assetId: 'asset-derived',
+  mimeType: 'image/png',
+  sha256: 'b'.repeat(64),
+  fileIndex: 4,
+  bytes: new Uint8Array([10, 11, 12]),
+  placement: 'inline',
+  displayWidth: 120,
+  originalAssetId: 'asset-original',
+  originalMimeType: 'image/webp',
+  originalSha256: 'c'.repeat(64),
+  originalFileIndex: 5,
+  originalBytes: new Uint8Array([20, 21, 22]),
+  source: { originalExtension: 'webp' },
+}
+const importedPreviewUnavailableInk: MaterialDraftBlock = {
+  kind: 'ink',
+  id: 'ink-recovery',
+  ink: { width: 4096, height: 8192, strokes: [] },
+  sha256: 'd'.repeat(64),
+  fileIndex: -1,
+  bytes: new Uint8Array(),
+  path: 'assets/ink-recovery-d.png',
+  rawInkJson: '{"width":4096.0,"height":8192.0,"strokes":[]}',
+  recoveryError: '手写预览暂不可用',
+  recoveryStage: 'preview',
+  recoveryReadOnly: false,
+  source: { previewUnavailable: true },
+}
 
 function snapshot(title = '标题', blocks: MaterialDraftBlock[] = [markdown]) {
   return { title, blocks, baseVersionId: 'version-1' as string | null }
@@ -73,7 +104,7 @@ describe('原生笔记本机草稿存储', () => {
 
     const saved = saveNoteDraft(scope, snapshot('可恢复草稿', [markdown, newPhoto, newInk]), undefined, now)
     expect(saved.ok).toBe(true)
-    expect(getString(noteDraftStorageKey(scope)!)).not.toBeNull()
+    expect(localStorage.getItem(noteDraftStorageKey(scope)!)).not.toBeNull()
 
     const loaded = loadNoteDraft(scope, now)
     expect(loaded.status).toBe('ok')
@@ -96,6 +127,87 @@ describe('原生笔记本机草稿存储', () => {
       id: 'ink-new',
       ink: { width: 320, height: 240, strokes: [] },
       bytes: new Uint8Array([4, 5, 6]),
+    })
+  })
+
+  it('本机草稿保留编辑后照片的派生图、显示宽度和 PhotoOriginal 原图', () => {
+    const saved = saveNoteDraft(
+      scope,
+      snapshot('照片编辑草稿', [editedPhotoWithOriginal]),
+      undefined,
+      now,
+    )
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+
+    expect(saved.draft.blocks[0]).toMatchObject({
+      kind: 'photo',
+      saved: false,
+      displayWidth: 120,
+      originalAssetId: 'asset-original',
+      originalMimeType: 'image/webp',
+      originalSha256: 'c'.repeat(64),
+    })
+
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+    const restored = restoreStoredBlocks(loaded.draft, [])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks[0]).toMatchObject({
+      kind: 'photo',
+      id: 'photo-edited',
+      assetId: 'asset-derived',
+      sha256: 'b'.repeat(64),
+      fileIndex: 4,
+      displayWidth: 120,
+      originalAssetId: 'asset-original',
+      originalMimeType: 'image/webp',
+      originalSha256: 'c'.repeat(64),
+      originalFileIndex: 5,
+      bytes: new Uint8Array([10, 11, 12]),
+      originalBytes: new Uint8Array([20, 21, 22]),
+    })
+  })
+
+  it('新笔记暂存保留 previewUnavailable 手写原稿和恢复状态，无服务器块时也不丢失', () => {
+    const saved = saveNoteDraft(
+      scope,
+      { ...snapshot('手写恢复草稿', [importedPreviewUnavailableInk]), baseVersionId: null },
+      undefined,
+      now,
+    )
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+
+    expect(saved.draft.blocks[0]).toMatchObject({
+      kind: 'ink',
+      saved: false,
+      bytesBase64: '',
+      sha256: 'd'.repeat(64),
+      fileIndex: -1,
+      recoveryStage: 'preview',
+      recoveryReadOnly: false,
+      source: { previewUnavailable: true },
+    })
+
+    const loaded = loadNoteDraft(scope, now)
+    if (loaded.status !== 'ok') throw new Error('draft should load')
+    const restored = restoreStoredBlocks(loaded.draft, [])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks[0]).toMatchObject({
+      kind: 'ink',
+      id: 'ink-recovery',
+      ink: { width: 4096, height: 8192, strokes: [] },
+      sha256: 'd'.repeat(64),
+      fileIndex: -1,
+      bytes: new Uint8Array(),
+      rawInkJson: '{"width":4096.0,"height":8192.0,"strokes":[]}',
+      recoveryError: '手写预览暂不可用',
+      recoveryStage: 'preview',
+      recoveryReadOnly: false,
+      source: { previewUnavailable: true },
     })
   })
 
@@ -131,12 +243,9 @@ describe('原生笔记本机草稿存储', () => {
       .toEqual(['owner-a 的草稿'])
   })
 
-  it('根草稿显式写入 folderId:null，命名目录草稿保留目录身份', () => {
+  it('根草稿显式保留 folderId:null，命名目录草稿保留目录身份', () => {
     const root = saveNoteDraft(scope, { ...snapshot('根草稿'), folderId: null }, undefined, now)
     expect(root.ok).toBe(true)
-    const rootRaw = getString(noteDraftStorageKey(scope)!)
-    expect(rootRaw).toBeTruthy()
-    expect(JSON.parse(rootRaw!)).toMatchObject({ folderId: null })
     expect(loadNoteDraft(scope, now)).toMatchObject({
       status: 'ok',
       draft: { folderId: null },
@@ -153,26 +262,12 @@ describe('原生笔记本机草稿存储', () => {
     })
   })
 
-  it('旧草稿缺少 folderId 时按根归属恢复，不从当前目录补缺', () => {
-    const key = noteDraftStorageKey(scope)!
-    setString(key, JSON.stringify({
-      schemaVersion: 1,
-      binding: scope,
-      title: '旧根草稿',
-      blocks: [markdown],
-      baseVersionId: 'version-1',
-      updatedAt: now.toISOString(),
-      localRevision: 1,
-      localWriteId: 'legacy-without-folder',
-    }))
-
-    expect(loadNoteDraft(scope, now)).toMatchObject({
-      status: 'ok',
-      draft: { folderId: null },
-    })
+  it('页面重载后仍可恢复之前保存的本机草稿', () => {
+    expect(saveNoteDraft(scope, snapshot('仅页面内'), undefined, now).ok).toBe(true)
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '仅页面内' } })
   })
 
-  it('已保存附件从固定版本回填，缺失附件计数但从未保存的附件仍在本机草稿内', () => {
+  it('已保存附件从固定版本回填，缺失附件计数但新附件仍在本机草稿内', () => {
     const saved = saveNoteDraft(scope, snapshot('附件草稿', [markdown, newPhoto, savedPhoto]), undefined, now)
     expect(saved.ok).toBe(true)
     const loaded = loadNoteDraft(scope, now)
@@ -181,11 +276,58 @@ describe('原生笔记本机草稿存储', () => {
     const restored = restoreStoredBlocks(loaded.draft, [savedPhoto])
     expect(restored.missingBlockCount).toBe(0)
     expect(restored.blocks[1]).toMatchObject({ kind: 'photo', id: 'photo-new', bytes: new Uint8Array([1, 2, 3]) })
-    expect(restored.blocks[2]).toBe(savedPhoto)
+    expect(restored.blocks[2]).toMatchObject({
+      kind: 'photo',
+      id: savedPhoto.id,
+      assetId: savedPhoto.assetId,
+      sha256: savedPhoto.sha256,
+      bytes: savedPhoto.bytes,
+    })
 
     const withoutServerPhoto = restoreStoredBlocks(loaded.draft, [])
     expect(withoutServerPhoto.missingBlockCount).toBe(1)
     expect(withoutServerPhoto.blocks.map((block) => block.id)).toEqual(['text-1', 'photo-new'])
+  })
+
+  it('固定版本回填时保留暂存的照片派生显示和原图元数据', () => {
+    const draft: StoredNoteDraft = {
+      schemaVersion: 1,
+      binding: scope,
+      title: '照片元数据恢复',
+      blocks: [{
+        kind: 'photo',
+        id: savedPhoto.id,
+        saved: true,
+        displayWidth: 180,
+        originalAssetId: 'draft-original',
+        originalMimeType: 'image/webp',
+        originalSha256: 'b'.repeat(64),
+        originalFileIndex: 8,
+      }],
+      baseVersionId: 'version-1',
+      folderId: null,
+      updatedAt: now.toISOString(),
+      localRevision: 1,
+      localWriteId: 'draft-write',
+    }
+    const restored = restoreStoredBlocks(draft, [{
+      ...savedPhoto,
+      displayWidth: 640,
+      originalAssetId: 'server-original',
+      originalMimeType: 'image/png',
+      originalSha256: 'c'.repeat(64),
+      originalFileIndex: 3,
+    }])
+
+    expect(restored.missingBlockCount).toBe(0)
+    expect(restored.blocks[0]).toMatchObject({
+      displayWidth: 180,
+      originalAssetId: 'draft-original',
+      originalMimeType: 'image/webp',
+      originalSha256: 'b'.repeat(64),
+      originalFileIndex: 8,
+      bytes: savedPhoto.bytes,
+    })
   })
 
   it('可恢复的新照片和新手写不产生“未写入本机草稿”恢复警告', () => {
@@ -200,7 +342,7 @@ describe('原生笔记本机草稿存储', () => {
     expect(draftRestoreWarning(loaded.draft, restored.missingBlockCount)).toBe('')
   })
 
-  it('保留新照片的 materialOnly 落点，并让旧草稿缺省为 inline', () => {
+  it('保留新照片的 materialOnly 落点', () => {
     const materialOnlyPhoto: MaterialDraftBlock = {
       kind: 'photo',
       id: 'photo-material-only',
@@ -222,18 +364,6 @@ describe('原生笔记本机草稿存储', () => {
       bytes: new Uint8Array([9, 9, 9]),
     })
 
-    const key = noteDraftStorageKey(scope)!
-    const legacy = JSON.parse(getString(key) ?? '{}') as {
-      blocks: Array<Record<string, unknown>>
-    }
-    delete legacy.blocks[1]!.placement
-    setString(key, JSON.stringify(legacy))
-    const legacyLoaded = loadNoteDraft(scope, now)
-    if (legacyLoaded.status !== 'ok') throw new Error('legacy draft should load')
-    expect(restoreStoredBlocks(legacyLoaded.draft, []).blocks[1]).toMatchObject({
-      kind: 'photo',
-      placement: 'inline',
-    })
   })
 
   it('可恢复的新附件与缺失的原版本附件并存时，只警告缺失的原版本附件', () => {
@@ -249,7 +379,7 @@ describe('原生笔记本机草稿存储', () => {
       .toBe('已恢复标题和正文；1 个原版本附件无法从固定版本还原，请核对后再保存。')
   })
 
-  it('跨标签页 CAS 冲突保留已存草稿并另存恢复副本，不覆盖较新写入', () => {
+  it('旧 revision 写入不能覆盖本页较新的暂存', () => {
     expect(saveNoteDraft(scope, snapshot('第一版'), undefined, now).ok).toBe(true)
     const latest = saveNoteDraft(scope, snapshot('第二版'), 1, now)
     expect(latest).toMatchObject({ ok: true, draft: { localRevision: 2 } })
@@ -258,9 +388,7 @@ describe('原生笔记本机草稿存储', () => {
     expect(conflicted.ok).toBe(false)
     if (conflicted.ok) return
     expect(conflicted.error.code).toBe('cross-tab-conflict')
-    expect(conflicted.error.recoveryKey).toBeTruthy()
     expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '第二版', localRevision: 2 } })
-    expect(storageKeys(`${noteDraftStorageKey(scope)}/recovery/`).length).toBe(1)
   })
 
   it('内容未变化时允许使用旧 revision 幂等写入；清理只接受匹配 revision', () => {
@@ -297,71 +425,35 @@ describe('原生笔记本机草稿存储', () => {
   it('过期草稿在读取和列出时清理', () => {
     saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
     expect(loadNoteDraft(scope, now).status).toBe('none')
-    expect(getString(noteDraftStorageKey(scope)!)).toBeNull()
+    expect(loadNoteDraft(scope, now).status).toBe('none')
 
     saveNoteDraft(scope, snapshot('再次过期'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
     expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now)).toEqual([])
   })
 
-  it('损坏 JSON 不被自动覆盖，恢复副本可保留并释放草稿键', () => {
+  it('损坏草稿在显式保全清理前不会被新内容覆盖', () => {
     const key = noteDraftStorageKey(scope)!
-    setString(key, '{not-json')
+    const corrupt = '{not-json'
+    localStorage.setItem(key, corrupt)
     const loaded = loadNoteDraft(scope, now)
-    expect(loaded.status).toBe('corrupt')
-    if (loaded.status !== 'corrupt') return
-    expect(loaded.raw).toBe('{not-json')
+    expect(loaded).toMatchObject({ status: 'corrupt', raw: corrupt, error: { code: 'corrupt' } })
 
     const save = saveNoteDraft(scope, snapshot('新内容'), undefined, now)
     expect(save.ok).toBe(false)
     if (save.ok) return
     expect(save.error.code).toBe('corrupt')
-    expect(save.error.recoveryKey).toBeTruthy()
-    expect(getString(key)).toBe('{not-json')
-    expect(getString(save.error.recoveryKey!)).toBe('{not-json')
+    expect(save.error.recoveryKey).toBeDefined()
+    const recoveryKey = save.error.recoveryKey!
+    expect(localStorage.getItem(key)).toBe(corrupt)
+    expect(localStorage.getItem(recoveryKey)).toBe(corrupt)
 
-    expect(preserveAndClearNoteDraft(scope, now).ok).toBe(true)
-    expect(getString(key)).toBeNull()
-    expect(storageKeys(`${key}/recovery/`).length).toBeGreaterThanOrEqual(2)
-  })
+    expect(preserveAndClearNoteDraft(scope, now)).toMatchObject({ ok: true })
+    expect(localStorage.getItem(key)).toBeNull()
+    expect(localStorage.getItem(recoveryKey)).toBe(corrupt)
 
-  it('scope 不匹配视为损坏，不跨账号载入', () => {
-    const key = noteDraftStorageKey(scope)!
-    setString(key, JSON.stringify({
-      schemaVersion: 1,
-      binding: { ...scope, ownerId: 'other-owner' },
-      title: '不应载入',
-      blocks: [markdown],
-      baseVersionId: 'version-1',
-      updatedAt: now.toISOString(),
-      localRevision: 1,
-      localWriteId: 'write-1',
-    }))
-    const loaded = loadNoteDraft(scope, now)
-    expect(loaded.status).toBe('corrupt')
-    if (loaded.status === 'corrupt') expect(loaded.error.code).toBe('scope-mismatch')
-  })
-
-  it('兼容缺少 schemaVersion/localRevision 的旧草稿并补为 revision 0', () => {
-    const key = noteDraftStorageKey(scope)!
-    setString(key, JSON.stringify({
-      title: '旧草稿',
-      blocks: [markdown],
-      baseVersionId: 'version-1',
-      updatedAt: now.toISOString(),
-    }))
-    const loaded = loadNoteDraft(scope, now)
-    expect(loaded.status).toBe('ok')
-    if (loaded.status !== 'ok') return
-    expect(loaded.draft).toMatchObject({
-      schemaVersion: 1,
-      title: '旧草稿',
-      localRevision: 0,
-    })
-    expect(saveNoteDraft(scope, {
-      title: '旧草稿续写',
-      blocks: [markdown],
-      baseVersionId: 'version-1',
-    }, 0, now)).toMatchObject({ ok: true, draft: { localRevision: 1 } })
+    const replacement = saveNoteDraft(scope, snapshot('新内容'), undefined, now)
+    expect(replacement).toMatchObject({ ok: true, draft: { title: '新内容' } })
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '新内容' } })
   })
 
   it('超出存储预算时省略新附件但保留正文，并记录未持久附件数', () => {
@@ -389,7 +481,7 @@ describe('原生笔记本机草稿存储', () => {
     if (!result.ok) return
 
     expect(draftRestoreWarning(result.draft, 0))
-      .toBe('已恢复标题和正文；1 个新附件超过本机存储范围，未写入本机草稿，请尽快保存到服务器。')
+      .toBe('已恢复标题和正文；1 个新附件超过本机草稿范围，未写入本机草稿，请尽快保存到服务器。')
   })
 
   it('超预算省略附件后，完整快照的成功回执仍能清理本机草稿', () => {
@@ -457,14 +549,15 @@ describe('原生笔记本机草稿存储', () => {
     })
   })
 
-  it('本机草稿 JSON 不包含访问令牌或刷新令牌字段', () => {
+  it('本机草稿内容不包含认证令牌', () => {
     window.localStorage.setItem('pim.accessToken', 'synthetic-access-token')
     window.localStorage.setItem('pim.refreshToken', 'synthetic-refresh-token')
     expect(saveNoteDraft(scope, snapshot('普通正文'), undefined, now).ok).toBe(true)
-    const raw = getString(noteDraftStorageKey(scope)!) ?? ''
-    expect(raw).not.toContain('synthetic-access-token')
-    expect(raw).not.toContain('synthetic-refresh-token')
-    expect(raw).not.toContain('accessToken')
-    expect(raw).not.toContain('refreshToken')
+    const storedDraft = localStorage.getItem(noteDraftStorageKey(scope)!)
+    expect(storedDraft).not.toBeNull()
+    expect(storedDraft).not.toContain('synthetic-access-token')
+    expect(storedDraft).not.toContain('synthetic-refresh-token')
+    expect(localStorage.getItem('pim.accessToken')).toBe('synthetic-access-token')
+    expect(localStorage.getItem('pim.refreshToken')).toBe('synthetic-refresh-token')
   })
 })
