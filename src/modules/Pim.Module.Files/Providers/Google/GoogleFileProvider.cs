@@ -52,6 +52,9 @@ public sealed class GoogleFileProvider(IServiceProvider services) : IFileProvide
 
     public bool SupportsSharing => true;
 
+    public IStorageUsageProvider? CreateStorageReader(FileProviderContext context) =>
+        new GoogleStorageReader(services, context);
+
     public async Task<IFileProviderSession> OpenSessionAsync(
         FileProviderContext context,
         CancellationToken ct = default)
