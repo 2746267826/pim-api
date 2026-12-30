@@ -639,7 +639,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
             }
             var isHead = artifact.HeadVersionId == existing.VersionId;
             return new(await DescribeArtifactAsync(owner, artifact, ct), existing.VersionId,
-                existing.HasConflict || !isHead, isHead);
+                existing.HasConflict, isHead);
         }
 
         if (artifact.HeadVersionId is null)
