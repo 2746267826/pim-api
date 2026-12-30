@@ -595,11 +595,16 @@ export function useGlobalSearchWithSource(
     },
     initialPageParam: { page: 1, revision: null } as SearchPageParam,
     getNextPageParam: (last): SearchPageParam | undefined => {
-      if (last.page >= last.totalPages) return undefined
-      if (!last.resultSetRevision) return undefined
+      const calculatedTotalPages = last.pageSize > 0
+        ? Math.ceil(last.totalCount / last.pageSize)
+        : 0
+      const totalPages = Math.max(last.totalPages, calculatedTotalPages)
+      if (last.page >= totalPages) return undefined
+      const revision = last.resultSetRevision ?? last.serverResultSetRevision
+      if (!revision) return undefined
       return {
         page: last.page + 1,
-        revision: last.resultSetRevision,
+        revision,
       }
     },
     // Search-window refreshes rebuild the loaded prefix under one fresh result
