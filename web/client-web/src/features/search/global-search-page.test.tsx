@@ -290,6 +290,49 @@ describe('GlobalSearchPage', () => {
     }
   })
 
+  it('rebuilds an expired offline snapshot from the local cache before continuing pagination', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    onlineManager.setOnline(false)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      for (let index = 0; index < 25; index += 1) {
+        cacheNoteContent({
+          ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          serverBinding: 'https://192.0.2.10:5858',
+        }, {
+          noteId: `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`,
+          versionId: `offline-${index}`,
+          title: `离线研究笔记 ${index}`,
+          blocks: [{ kind: 'markdown', text: '研究 本机缓存' }],
+        })
+      }
+
+      page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+      expect(await screen.findByText('离线研究笔记 0')).toBeTruthy()
+      expect(screen.getByText('已加载 20 / 25 条')).toBeTruthy()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1)
+      })
+      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+      expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
+      expect(screen.getByRole('button', { name: '重新加载搜索结果' })).toBeTruthy()
+      expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+
+      await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+      expect(await screen.findByText('离线研究笔记 0')).toBeTruthy()
+      expect(screen.getByRole('button', { name: '加载更多搜索结果' })).toBeTruthy()
+      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+      expect(await screen.findByText('离线研究笔记 20')).toBeTruthy()
+      expect(screen.getByText('已加载 25 / 25 条')).toBeTruthy()
+      expect(searchApiMock.query).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      onlineManager.setOnline(true)
+      online.mockRestore()
+    }
+  })
+
   it('does not send a client-only cache revision when a server refresh follows a network fallback', async () => {
     const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true)
     searchApiMock.query
@@ -1376,7 +1419,7 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
-  it('re-enables later pages after a failed domain recovers with its full total', async () => {
+  it('rebuilds every page after a failed domain recovers with its full total', async () => {
     const hit = (id: string, title: string) => result(
       'note',
       id,
@@ -1399,16 +1442,28 @@ describe('GlobalSearchPage', () => {
         },
       },
     ], 1, 0)
-    const recoveredFirst = response([
-      group('note', '笔记', [hit(NOTE_ID, '研究笔记')], 45),
-    ], 1, 3)
-    const second = response([
-      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '研究第二篇')], 45),
-    ], 2, 3)
+    const recoveredRevision = 'rs-recovered-note-domain'
+    const recoveredItems = Array.from({ length: 45 }, (_, index) => hit(
+      `88888888-8888-4888-8888-${String(index).padStart(12, '0')}`,
+      `研究笔记 ${index + 1}`,
+    ))
+    const recoveredFirst = {
+      ...response([group('note', '笔记', recoveredItems.slice(0, 20), 45)], 1, 3),
+      resultSetRevision: recoveredRevision,
+    }
+    const recoveredSecond = {
+      ...response([group('note', '笔记', recoveredItems.slice(20, 40), 45)], 2, 3),
+      resultSetRevision: recoveredRevision,
+    }
+    const recoveredThird = {
+      ...response([group('note', '笔记', recoveredItems.slice(40), 45)], 3, 3),
+      resultSetRevision: recoveredRevision,
+    }
     searchApiMock.query
       .mockResolvedValueOnce(collapsedFirst)
       .mockResolvedValueOnce(recoveredFirst)
-      .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(recoveredSecond)
+      .mockResolvedValueOnce(recoveredThird)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
 
@@ -1417,8 +1472,9 @@ describe('GlobalSearchPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
-    expect(await screen.findByText('研究笔记')).toBeTruthy()
-    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
+    expect(await screen.findByText('研究笔记 1')).toBeTruthy()
+    expect(await screen.findByText('研究笔记 45')).toBeTruthy()
+    expect(screen.getByText('已加载 45 / 45 条')).toBeTruthy()
     expect(searchApiMock.reindex).toHaveBeenCalledWith(
       'note',
       'incremental',
@@ -1426,19 +1482,19 @@ describe('GlobalSearchPage', () => {
     )
     expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({ page: 1, refresh: 'none' })
     expect(searchApiMock.query.mock.calls[1]?.[0].resultSetRevision).toBeUndefined()
-    const loadMore = await screen.findByRole('button', { name: '加载更多搜索结果' })
-    await userEvent.click(loadMore)
-
-    expect(await screen.findByText('研究第二篇')).toBeTruthy()
-    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1, 1, 2])
+      .toEqual([1, 1, 2, 3])
     expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({
       page: 2,
-      resultSetRevision: 'rs-response-default',
+      resultSetRevision: recoveredRevision,
+    })
+    expect(searchApiMock.query.mock.calls[3]?.[0]).toMatchObject({
+      page: 3,
+      resultSetRevision: recoveredRevision,
     })
     await waitFor(() => expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2'))
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=3'))
   })
 
   it('shows the server correlation id when the aggregate request fails', async () => {
@@ -1757,12 +1813,19 @@ describe('GlobalSearchPage', () => {
     )
     const taskRange = (start: number, count: number, label: string) =>
       Array.from({ length: count }, (_, index) => taskAt(start + index, label))
+    const noteRange = (start: number, count: number, label: string) =>
+      Array.from({ length: count }, (_, index) => result(
+        'note',
+        '88888888-8888-4888-8888-' + String(start + index).padStart(12, '0'),
+        label + ' ' + (start + index),
+        '/native-notes?note=' + (start + index),
+      ))
     const oldRevision = 'rs-before-reindex-three-pages'
     const newRevision = 'rs-after-reindex-three-pages'
     const first = {
       ...response([
-        group('note', '笔记', [], 1),
-        group('task', '任务', taskRange(0, 20, '旧任务'), 59),
+        group('note', '笔记', [result('note', NOTE_ID, '旧笔记', '/native-notes?note=' + NOTE_ID)], 1),
+        group('task', '任务', taskRange(0, 19, '旧任务'), 59),
         group('event', '日程', []),
       ], 1, 3),
       totalCount: 60,
@@ -1771,7 +1834,7 @@ describe('GlobalSearchPage', () => {
     const second = {
       ...response([
         group('note', '笔记', [], 1),
-        group('task', '任务', taskRange(20, 20, '旧任务'), 59),
+        group('task', '任务', taskRange(19, 20, '旧任务'), 59),
         group('event', '日程', []),
       ], 2, 3),
       totalCount: 60,
@@ -1791,7 +1854,7 @@ describe('GlobalSearchPage', () => {
             retryable: true,
           },
         },
-        group('task', '任务', taskRange(40, 20, '旧任务'), 59),
+        group('task', '任务', taskRange(39, 20, '旧任务'), 59),
         group('event', '日程', []),
       ], 3, 3),
       totalCount: 60,
@@ -1799,29 +1862,29 @@ describe('GlobalSearchPage', () => {
     }
     const refreshedFirst = {
       ...response([
-        group('note', '笔记', [], 1),
-        group('task', '任务', taskRange(100, 20, '新任务'), 59),
+        group('note', '笔记', noteRange(0, 20, '重建后的笔记'), 45),
+        group('task', '任务', []),
         group('event', '日程', []),
       ], 1, 3),
-      totalCount: 60,
+      totalCount: 45,
       resultSetRevision: newRevision,
     }
     const refreshedSecond = {
       ...response([
-        group('note', '笔记', [], 1),
-        group('task', '任务', taskRange(120, 20, '新任务'), 59),
+        group('note', '笔记', noteRange(20, 20, '重建后的笔记'), 45),
+        group('task', '任务', []),
         group('event', '日程', []),
       ], 2, 3),
-      totalCount: 60,
+      totalCount: 45,
       resultSetRevision: newRevision,
     }
     const refreshedThird = {
       ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '重建后的第三页笔记', '/native-notes?note=' + NOTE_ID)], 1),
-        group('task', '任务', taskRange(140, 19, '新任务'), 59),
+        group('note', '笔记', noteRange(40, 5, '重建后的笔记'), 45),
+        group('task', '任务', []),
         group('event', '日程', []),
       ], 3, 3),
-      totalCount: 60,
+      totalCount: 45,
       resultSetRevision: newRevision,
     }
     searchApiMock.query
@@ -1834,16 +1897,18 @@ describe('GlobalSearchPage', () => {
 
     page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3')
 
-    expect(await screen.findByText('旧任务 59')).toBeTruthy()
+    expect(await screen.findByText('旧任务 58')).toBeTruthy()
+    expect(screen.getByText('旧笔记')).toBeTruthy()
     expect(await screen.findByText('第三页笔记服务暂时不可用')).toBeTruthy()
     expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
-    expect(await screen.findByText('重建后的第三页笔记')).toBeTruthy()
-    expect(await screen.findByText('新任务 158')).toBeTruthy()
-    expect(screen.queryByText('旧任务 0')).toBeNull()
-    expect(screen.queryByText('旧任务 59')).toBeNull()
+    expect(await screen.findByText('重建后的笔记 44')).toBeTruthy()
+    expect(screen.getByText('重建后的笔记 0')).toBeTruthy()
+    expect(screen.getByText('旧任务 0')).toBeTruthy()
+    expect(screen.getByText('旧任务 58')).toBeTruthy()
+    expect(screen.queryByText('旧笔记')).toBeNull()
     expect(screen.queryByText('第三页笔记服务暂时不可用')).toBeNull()
     expect(searchApiMock.reindex).toHaveBeenCalledWith(
       'note',
@@ -1864,9 +1929,9 @@ describe('GlobalSearchPage', () => {
       refresh: 'none',
       resultSetRevision: newRevision,
     })
-    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
+    expect(screen.getByText('已加载 104 / 104 条')).toBeTruthy()
     expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3')
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=6')
   })
 
   it('rejects an incomplete refreshed snapshot without falling back to revisionless paging', async () => {

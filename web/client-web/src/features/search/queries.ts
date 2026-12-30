@@ -231,6 +231,38 @@ function buildLocalSearch(identity: SearchIdentity, params: GlobalSearchParams):
   return pageFromSnapshot(snapshot, params)
 }
 
+export function refreshCachedSearchPages(
+  identity: SearchIdentity,
+  params: GlobalSearchParams,
+  requestedPageCount: number,
+  previouslyLoadedItems: readonly SearchResult[],
+): GlobalSearchResult[] {
+  const first = buildLocalSearch(identity, {
+    ...params,
+    page: 1,
+    resultSetRevision: undefined,
+  })
+  const snapshot = localSearchSnapshots.get(localSnapshotKey(identity, params))
+  if (!snapshot || snapshot.revision !== first.resultSetRevision) {
+    throw new ApiError('本机搜索快照刷新失败，请重试', 40901, 409)
+  }
+
+  const pageSize = params.pageSize ?? 20
+  const newPositions = new Map(snapshot.items.map((item, index) => [resultIdentity(item), index]))
+  const retainedThroughPage = previouslyLoadedItems.reduce((lastPage, item) => {
+    const index = newPositions.get(resultIdentity(item))
+    return index === undefined ? lastPage : Math.max(lastPage, Math.floor(index / pageSize) + 1)
+  }, 1)
+  const pageCount = Math.max(1, Math.min(
+    Math.max(requestedPageCount, retainedThroughPage), Math.max(1, snapshot.totalPages)))
+  return Array.from({ length: pageCount }, (_, index) =>
+    buildLocalSearch(identity, {
+      ...params,
+      page: index + 1,
+      resultSetRevision: first.resultSetRevision,
+    }))
+}
+
 function resultIdentity(item: GlobalSearchResult['items'][number]): string {
   return [item.domain, item.type, item.id, item.eventOccurrence?.recurrenceId ?? ''].join('|')
 }

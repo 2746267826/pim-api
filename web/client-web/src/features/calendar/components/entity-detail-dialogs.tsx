@@ -91,7 +91,7 @@ function useSearchFieldFocus(
         ? candidates.find((element) => element.dataset.searchIndex == null) ?? candidates[0]
         : candidates.find((element) => element.dataset.searchIndex === String(index)) ?? candidates[0]
     if (!target) return
-    target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    target.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
     target.focus({ preventScroll: true })
   }, [domain, entityId, focusRevision, index, sourceId, targetField])
 
@@ -100,6 +100,14 @@ function useSearchFieldFocus(
     && (sourceId
       ? searchSourceId === sourceId
       : index == null ? searchIndex == null : searchIndex === index)
+}
+
+function focusInitialSearchTarget(event: Event) {
+  event.preventDefault()
+  const content = event.currentTarget
+  if (!(content instanceof HTMLElement)) return
+  content.querySelector<HTMLElement>('[data-search-field][tabindex="-1"]')
+    ?.focus({ preventScroll: true })
 }
 
 function compareChecklistIds(left: string, right: string): number {
@@ -229,7 +237,7 @@ export function EventDetailDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent
         className="max-w-[600px]"
-        onOpenAutoFocus={searchField ? (event) => event.preventDefault() : undefined}
+        onOpenAutoFocus={searchField ? focusInitialSearchTarget : undefined}
       >
         <DialogHeader title="日程详情" description={calendarName} />
         <DialogBody data-search-detail="event" className="max-h-[62dvh] overflow-y-auto">
@@ -528,7 +536,7 @@ export function TaskDetailDialog({
     <Dialog open onOpenChange={(o) => !o && onClose()}>
       <DialogContent
         className="max-w-[600px]"
-        onOpenAutoFocus={searchField ? (event) => event.preventDefault() : undefined}
+        onOpenAutoFocus={searchField ? focusInitialSearchTarget : undefined}
       >
         <DialogHeader title="任务详情" description={taskBookName} />
         <DialogBody data-search-detail="task" className="max-h-[62dvh] overflow-y-auto">

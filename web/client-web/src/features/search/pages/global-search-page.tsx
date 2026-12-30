@@ -22,6 +22,7 @@ import {
 import {
   completeSearchWindow,
   fetchGlobalSearchPages,
+  refreshCachedSearchPages,
   refreshOnlySearchDomain,
   searchKeys,
   useGlobalSearchWithSource,
@@ -724,7 +725,7 @@ export function GlobalSearchPage() {
   }
 
   async function refreshSearchSnapshot() {
-    if (searchSource !== 'server' || !query || !search.data || search.isFetching ||
+    if (!query || !search.data || search.isFetching ||
         retryDomain || snapshotReloadingRef.current) return
 
     const requestedGeneration = retryGeneration.current
@@ -745,14 +746,18 @@ export function GlobalSearchPage() {
         refresh: 'auto',
       } satisfies GlobalSearchParams
       const requestedPageCount = Math.max(previousPages.at(-1)?.page ?? 1, requestedPage)
-      const previousRevision = previousPages[0]?.serverResultSetRevision
-      const loadedPages = await fetchGlobalSearchPages(
-        identity, firstParams, controller.signal, requestedPageCount,
-        previousRevision ? {
-          revision: previousRevision,
-          loadedItemCount: previousPages.reduce((count, loaded) => count + loaded.items.length, 0),
-          loadedItems: previousPages.flatMap((loaded) => loaded.items),
-        } : undefined)
+      const loadedPages = searchSource === 'cache'
+        ? refreshCachedSearchPages(
+          identity, searchParams, requestedPageCount,
+          previousPages.flatMap((loaded) => loaded.items),
+        )
+        : await fetchGlobalSearchPages(
+          identity, firstParams, controller.signal, requestedPageCount,
+          previousPages[0]?.serverResultSetRevision ? {
+            revision: previousPages[0].serverResultSetRevision,
+            loadedItemCount: previousPages.reduce((count, loaded) => count + loaded.items.length, 0),
+            loadedItems: previousPages.flatMap((loaded) => loaded.items),
+          } : undefined)
       const refreshedPages = loadedPages.map((loaded, index) => ({
         ...loaded,
         clientPageRequestId: 'refresh-' + requestedGeneration + '-' + (index + 1),

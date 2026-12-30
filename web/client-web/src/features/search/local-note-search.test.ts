@@ -240,7 +240,7 @@ describe('local note search cache', () => {
       baseVersionId: 'version-1',
     })
     expect(buildLocalNoteSearch(SCOPE, params('新原文')).groups[0]?.items[0]?.sourceState)
-      .toBe('pending')
+      .toBe('pending_sync')
 
     clearNoteDraft(DRAFT_SCOPE)
     cacheNoteContent(SCOPE, {

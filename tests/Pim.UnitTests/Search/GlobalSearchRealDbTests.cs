@@ -271,6 +271,16 @@ public sealed class GlobalSearchRealDbTests
         return (noteId, versionId);
     }
 
+    private static string ReadRevision(JsonElement data)
+    {
+        var value = data.GetProperty("resultSetRevision");
+        Assert.Equal(JsonValueKind.String, value.ValueKind);
+        var revision = value.GetString()!;
+        Assert.Equal(64, revision.Length);
+        Assert.All(revision, character => Assert.True(Uri.IsHexDigit(character)));
+        return revision;
+    }
+
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 
