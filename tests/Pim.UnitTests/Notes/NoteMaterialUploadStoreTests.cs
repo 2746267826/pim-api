@@ -442,6 +442,53 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task Batch_jsonl_uses_original_ogg_and_rejects_a_wav_replacement()
+    {
+        var fixture = Fixture.Create(audioSamples: 1_600, audio: TinyOpus(), audioFormat: "opus");
+        var store = Store();
+        await store.BeginAsync(_user, fixture.Request);
+        await UploadAll(store, fixture);
+        await store.CompleteAsync(_user, fixture.Request.VersionId);
+        var version = await store.GetAsync(_user, fixture.Request.VersionId);
+        var steps = NoteAsrPlan.Build(version, NoteAsrPlan.SamplesPerCall);
+        var ids = new[] { NoteAsrBatchJsonlReader.CustomId(0) };
+        const string prompt = "逐字转写，保留时间轴。";
+
+        await using var generated = await NoteAsrBatchJsonlReader.GenerateFromPlanAsync(
+            _user, fixture.Request.VersionId, steps, NoteAsrPlan.SamplesPerCall, "zh",
+            "mimo-v2.6-flash", prompt, store, 4 * 1024 * 1024, ids, [0], 8192,
+            CancellationToken.None);
+        Assert.Equal("ogg", generated.ProviderAudio[0].Format);
+        Assert.Equal(NoteAsrPlan.OriginalOggProviderAudioDecoderVersion,
+            generated.ProviderAudio[0].DecoderVersion);
+
+        using var reader = new StreamReader(generated.Content, Encoding.UTF8, leaveOpen: true);
+        var line = await reader.ReadLineAsync() ?? throw new InvalidDataException("缺少 Batch JSONL");
+        using (var document = JsonDocument.Parse(line))
+        {
+            var audio = document.RootElement.GetProperty("body").GetProperty("messages")[0]
+                .GetProperty("content")[0].GetProperty("input_audio");
+            Assert.Equal("ogg", audio.GetProperty("format").GetString());
+            Assert.StartsWith("data:audio/ogg;base64,", audio.GetProperty("data").GetString(),
+                StringComparison.Ordinal);
+        }
+
+        generated.Content.Position = 0;
+        var original = await new StreamReader(generated.Content, Encoding.UTF8, leaveOpen: true)
+            .ReadLineAsync() ?? throw new InvalidDataException("缺少 Batch JSONL");
+        var relabelled = original
+            .Replace("data:audio/ogg;base64,", "data:audio/wav;base64,", StringComparison.Ordinal)
+            .Replace("\"format\":\"ogg\"", "\"format\":\"wav\"",
+                StringComparison.Ordinal);
+        await using var input = new MemoryStream(Encoding.UTF8.GetBytes(relabelled + "\n"));
+        var error = await Assert.ThrowsAsync<DomainException>(() => NoteAsrBatchJsonlReader.ReadAsync(
+            input, input.Length, _user, fixture.Request.VersionId, steps, NoteAsrPlan.SamplesPerCall,
+            "zh", "mimo-v2.6-flash", prompt, store, 4 * 1024 * 1024, ids, 8192,
+            CancellationToken.None));
+        Assert.Equal(40301, error.ErrorCode);
+    }
+
+    [Fact]
     public async Task MixedVersionResumesAfterReopeningAndRoundTripsAudioLargerThanFourMb()
     {
         var fixture = Fixture.Create(audioSamples: 16_000 * 180);
