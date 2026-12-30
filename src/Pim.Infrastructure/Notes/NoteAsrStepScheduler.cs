@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Pim.Core.Exceptions;
+using Pim.Core.Notes;
 using Pim.Infrastructure.Data;
 
 namespace Pim.Infrastructure.Notes;

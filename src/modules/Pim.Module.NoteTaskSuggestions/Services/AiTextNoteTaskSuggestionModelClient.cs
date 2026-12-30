@@ -15,17 +15,23 @@ internal sealed class AiTextNoteTaskSuggestionModelClient(
     public async Task<NoteTaskSuggestionModelResult> ExtractAsync(
         Guid owner, NoteTaskSuggestionExtractionEntity extraction, CancellationToken ct)
     {
+        var modelId = extraction.ModelProfileId ??
+            throw new InvalidDataException("文本模型提取记录缺少模型标识");
+        var modelRevision = extraction.ModelRevision ??
+            throw new InvalidDataException("文本模型提取记录缺少模型修订");
+        var endpoint = extraction.ModelEndpoint ??
+            throw new InvalidDataException("文本模型提取记录缺少服务地址");
         var consent = new AiVisionDestinationConsent(
-            extraction.ModelProfileId,
-            extraction.ModelRevision,
-            extraction.ModelEndpoint,
+            modelId,
+            modelRevision,
+            endpoint,
             Confirmed: true);
         var request = new AiTextCallRequest(
             extraction.Id,
             owner,
             NoteTaskSuggestionPrompt.BuildUserPrompt(extraction.SourceContentMarkdown),
             NoteTaskSuggestionPrompt.SystemPrompt,
-            extraction.ModelProfileId);
+            modelId);
 
         var result = await calls.CallForOwnerAsync(
             owner,
@@ -58,6 +64,11 @@ internal sealed class AiTextNoteTaskSuggestionModelClient(
                         log.Status == "running"), ct);
             if (!allowed) throw new AiProviderSendRejectedException();
             ct.ThrowIfCancellationRequested();
+            var receipt = await db.AiRequestLogs.SingleOrDefaultAsync(x =>
+                x.UserId == owner && x.ClientRequestId == extraction.Id && x.Status == "running", ct);
+            if (receipt is null) throw new AiProviderSendRejectedException();
+            await AiPricingService.MarkSentAsync(db, receipt, DateTimeOffset.UtcNow, ct,
+                providerAttempted: true);
             response = dispatch();
         }
         catch (DomainException error) when (error.ErrorCode is 40401 or 40901)

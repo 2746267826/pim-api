@@ -151,7 +151,10 @@ public sealed class NoteSearchProvider(
                 UpdatedAt: updatedAt,
                 CreatedAt: createdAt,
                 SortKey: $"{Domain}|{group.Key:D}",
-                HasConflict: hasConflict));
+                HasConflict: hasConflict,
+                IsPinned: display.Source.IsPinned,
+                IsFavorite: display.Source.IsFavorite,
+                FolderPath: display.Source.FolderPath));
         }
 
         return new SearchProviderResponse(Domain, matches.Count, matches);
@@ -202,10 +205,13 @@ public sealed class NoteSearchProvider(
         {
             try
             {
-                foreach (var step in task.Steps.Where(step => step.Current.Status == "Succeeded" &&
-                             !step.NoContentMarked && step.DisplayedTranscript is not null))
+                foreach (var step in task.Steps.Where(step => !step.NoContentMarked &&
+                             !step.AwaitingExplicitRetranscription && step.DisplayedTranscript is not null))
+                {
+                    NoteAsrTranscriptProjection.EnsureCurrent(step);
                     AddTranscript(task.NoteId, task.Request.TaskId, task.Request.VersionId,
-                        step.Index, step.DisplayedEvidenceId, step.DisplayedTranscript!);
+                        step.Index, step.DisplayedEvidenceId, NoteAsrTranscriptProjection.EffectiveText(step));
+                }
                 if (task.AttemptId is { } attemptId &&
                     attempts.TryGetValue(attemptId, out var attempt))
                 {
@@ -218,8 +224,11 @@ public sealed class NoteSearchProvider(
                         var step = task.Steps[segmentIndex];
                         if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
                             step.DisplayedTranscript is not null) continue;
+                        step.DisplayedTranscript = proof.ResultText;
+                        step.DisplayedCoverageJson = proof.CoverageJson;
+                        NoteAsrTranscriptProjection.EnsureCurrent(step);
                         AddTranscript(task.NoteId, task.Request.TaskId, task.Request.VersionId,
-                            segmentIndex, proof.Id, proof.ResultText);
+                            segmentIndex, proof.Id, NoteAsrTranscriptProjection.EffectiveText(step));
                     }
                     continue;
                 }
@@ -419,6 +428,8 @@ public sealed class NoteSearchProvider(
                     titleNode.ValueKind == JsonValueKind.String
             ? titleNode.GetString() ?? "未命名笔记"
             : "未命名笔记";
+        if (source.IsCurrent && !string.IsNullOrWhiteSpace(source.CurrentTitle))
+            title = source.CurrentTitle;
         var fields = new List<SearchField>
         {
             new("title", "标题", title, 70)

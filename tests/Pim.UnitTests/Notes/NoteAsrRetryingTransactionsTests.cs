@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -590,6 +591,7 @@ public sealed class NoteAsrRetryingTransactionsTests
                 BaseAddress = baseAddress,
                 Timeout = Timeout.InfiniteTimeSpan
             };
+            http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             return new Lease(http, new MimoBatchClient(http,
                 new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(5), AudioBatchEnabled: true)));
         }

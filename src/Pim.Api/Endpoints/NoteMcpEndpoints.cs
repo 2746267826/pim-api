@@ -265,7 +265,7 @@ public static class NoteMcpEndpoints
                 request.RequestId,
                 noteId,
                 "confirm_native_note_suggestion",
-                new { noteId, suggestionId, request.ExpectedRevision },
+                new { noteId, suggestionId, request.ExpectedRevision, request.CreateSeparate },
                 async lockedCt =>
                 {
                     var note = await service.GetAsync(noteId, includeResults: false,
@@ -276,7 +276,10 @@ public static class NoteMcpEndpoints
                     if (existing.NoteId != noteId)
                         throw new DomainException(40401, "建议不存在或不属于当前笔记");
                     var confirmed = await suggestions.ConfirmAsync(suggestionId,
-                        new ConfirmNoteTaskSuggestionRequest(request.RequestId, request.ExpectedRevision),
+                        new ConfirmNoteTaskSuggestionRequest(
+                            request.RequestId,
+                            request.ExpectedRevision,
+                            request.CreateSeparate),
                         lockedCt);
                     return new NativeNoteMcpOperationResultDto<NativeNoteMcpSuggestionDto>(
                         new NativeNoteMcpReceiptDto(

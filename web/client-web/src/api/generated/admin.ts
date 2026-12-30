@@ -434,10 +434,261 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/users/{id}/storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AccountStorageAdminDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["StorageQuotaChange"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StorageQuotaOperationDtoApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{id}/storage/operations/{operationId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    operationId: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StorageQuotaOperationDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AccountStorageAdminDto: {
+            accountName: string;
+            usage: components["schemas"]["AccountStorageUsage"];
+            /** Format: uuid */
+            userId: string;
+        };
+        AccountStorageAdminDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["AccountStorageAdminDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        AccountStorageUsage: {
+            /** Format: int64 */
+            readonly allocatableBytes?: number | null;
+            breakdown: components["schemas"]["StorageUsageBreakdown"];
+            /** Format: int32 */
+            objectCount: number;
+            /** Format: int32 */
+            objectQuota: number;
+            /** Format: int64 */
+            quotaBytes?: number | null;
+            /** Format: date-time */
+            refreshedAt: string;
+            /** Format: int64 */
+            readonly remainingBytes?: number | null;
+            /** Format: int64 */
+            reservedBytes: number;
+            /** Format: int32 */
+            revision: number;
+            /** Format: int64 */
+            usedBytes: number;
+            verificationIssue?: string | null;
+        };
         AdminUserDto: {
             /** Format: date-time */
             createdAt: string;
@@ -508,6 +759,39 @@ export interface components {
         ResetPasswordRequest: {
             newPassword: string;
         };
+        StorageQuotaChange: {
+            confirmPause: boolean;
+            /** Format: int32 */
+            expectedObjectCount: number;
+            /** Format: int32 */
+            expectedObjectQuota: number;
+            /** Format: int64 */
+            expectedQuotaBytes?: number | null;
+            /** Format: int64 */
+            expectedReservedBytes: number;
+            /** Format: int32 */
+            expectedRevision: number;
+            /** Format: int64 */
+            expectedUsedBytes: number;
+            /** Format: uuid */
+            operationId: string;
+            /** Format: int64 */
+            quotaBytes?: number | null;
+            unlimited: boolean;
+        };
+        StorageQuotaOperationDto: {
+            operationApplied: boolean;
+            usage: components["schemas"]["AccountStorageUsage"];
+        };
+        StorageQuotaOperationDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["StorageQuotaOperationDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        StorageUsageBreakdown: SharedComponents["schemas"]["StorageUsageBreakdown"];
         StringApiResponse: SharedComponents["schemas"]["StringApiResponse"];
         UpdateUserRoleRequest: {
             /** @enum {string} */

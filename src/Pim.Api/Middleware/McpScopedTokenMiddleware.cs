@@ -36,6 +36,7 @@ public sealed class McpScopedTokenMiddleware
             }
             var allowed = McpToolCatalog.IsWrite(tool)
                 ? McpWriteEndpointMap.IsAllowedForTool(tool, method, path)
+                    || McpReadEndpointMap.IsAllowedForTool(tool, method, path)
                 : McpReadEndpointPolicy.IsReadAllowed(tool, method, path);
             if (!allowed)
             {

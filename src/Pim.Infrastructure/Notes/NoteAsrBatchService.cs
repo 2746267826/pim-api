@@ -33,6 +33,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private const string BatchDispatchGroup = "native-note-asr-batch";
     private const string TaskCheckpointPendingCode = "batch_task_checkpoint_pending";
     private const string TaskCheckpointPendingSuffix = "；任务进度写回待后台修复";
+    private const string IntentSnapshotUnreadableReason = "Batch 执行意图快照无法解析，任务执行代次尚未核验";
 
     private Guid Owner => user.UserId ?? throw new DomainException(40101, "请先登录");
     internal Func<CancellationToken, Task>? BeforeFreezeForTests { get; set; }
@@ -441,7 +442,17 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         await RequireCurrentRouteConsentAsync(owner, attempt.ConfigRevision, attempt.ConsentVersion, ct);
         var (profile, _, _) = await AuthorizedProfileAsync(modelId, modelRevision, ct);
         if (submissionState.Request.ParentTaskId is not null)
+        {
             await ImportInheritedEvidenceAsync(owner, attempt, submissionState.Steps.Count, submissionIndexes, ct);
+            // Inherited evidence import can persist provider-audio audit fields and advance the
+            // task revision. Use that checkpoint for the later audit write and final scope gates.
+            submissionState = await tasks.ReadAsync(owner, attempt.TaskId, ct);
+            submissionIndexes = retryIndexes.Where(index =>
+                !submissionState.Steps[index].NoContentMarked &&
+                !submissionState.Steps[index].AwaitingExplicitRetranscription).ToArray();
+            if (submissionIndexes.Length == 0)
+                throw new DomainException(40901, "当前 Batch 没有可提交的片段");
+        }
         await using var generated = await NoteAsrBatchJsonlReader.GenerateFromPlanAsync(owner, attempt.VersionId,
             submissionState.Steps, submissionState.SamplesPerCall, submissionState.Request.Language, attempt.Model,
             ValidateFrozenPrompt(attempt).Text, materials,
@@ -502,16 +513,35 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     step.NoContentPreviousError = source.NoContentPreviousError;
                     step.NoContentPreviousTranscriptManuallyModified =
                         source.NoContentPreviousTranscriptManuallyModified;
+                    step.NoContentPreviousTranscriptManuallyCleared =
+                        source.NoContentPreviousTranscriptManuallyCleared;
+                    step.NoContentPreviousTranscriptState = source.NoContentPreviousTranscriptState is { } previousState
+                        ? NoteAsrTranscriptProjection.CloneSnapshot(previousState) : null;
+                    step.NoContentPreviousTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                        source.NoContentPreviousTranscriptSentences);
+                    step.NoContentPreviousSentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                    step.NoContentPreviousSpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
                     step.NoContentOperationId = source.NoContentOperationId;
                     step.NoContentOriginTaskId = source.NoContentOriginTaskId ?? parent.Request.TaskId;
                     step.NoContentOriginOperationId = source.NoContentOriginOperationId ?? source.NoContentOperationId;
                     step.LastDispositionOperationId = source.LastDispositionOperationId;
-                    step.DisplayedTranscript = source.NoContentPreviousTranscript;
-                    step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
-                    step.DisplayedLogId = source.NoContentPreviousLogId;
-                    step.DisplayedReceiptKind = source.DisplayedReceiptKind;
-                    step.DisplayedProviderHandle = source.DisplayedProviderHandle;
-                    step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                    if (step.NoContentPreviousTranscriptState is { } restoredState)
+                        NoteAsrTranscriptProjection.Restore(step, restoredState);
+                    else
+                    {
+                        step.DisplayedTranscript = source.NoContentPreviousTranscript;
+                        step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+                        step.DisplayedLogId = source.NoContentPreviousLogId;
+                        step.DisplayedReceiptKind = source.DisplayedReceiptKind;
+                        step.DisplayedProviderHandle = source.DisplayedProviderHandle;
+                        step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                        step.TranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                        step.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+                    }
                     step.AwaitingExplicitRetranscription = false;
                     step.ExecutionEpoch = source.ExecutionEpoch;
                     step.Current.Status = "NoContent";
@@ -519,7 +549,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 }
                 else if (step.NoContentMarked && HasInheritedNoContentDisposition(current, step, parent, source))
                 {
-                    var hasTranscript = !string.IsNullOrWhiteSpace(source.NoContentPreviousTranscript);
+                    var hasTranscript = source.NoContentPreviousTranscript is not null;
                     var previous = step.Attempts.LastOrDefault(x => x.Status != "NoContent");
                     step.NoContentOriginTaskId ??= source.NoContentOriginTaskId ?? parent.Request.TaskId;
                     step.NoContentOriginOperationId ??= source.NoContentOriginOperationId ??
@@ -527,13 +557,27 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     step.NoContentMarked = false;
                     step.NoContentOperationId = null;
                     step.LastDispositionOperationId = source.LastDispositionOperationId;
-                    step.DisplayedTranscript = source.NoContentPreviousTranscript;
-                    step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
-                    step.DisplayedLogId = source.NoContentPreviousLogId;
-                    step.DisplayedReceiptKind = source.DisplayedReceiptKind;
-                    step.DisplayedProviderHandle = source.DisplayedProviderHandle;
-                    step.DisplayedCoverageJson = source.DisplayedCoverageJson;
-                    step.TranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+                    step.NoContentPreviousTranscriptState = source.NoContentPreviousTranscriptState is { } inheritedState
+                        ? NoteAsrTranscriptProjection.CloneSnapshot(inheritedState) : null;
+                    if (step.NoContentPreviousTranscriptState is { } restoredState)
+                        NoteAsrTranscriptProjection.Restore(step, restoredState);
+                    else
+                    {
+                        step.DisplayedTranscript = source.NoContentPreviousTranscript;
+                        step.DisplayedEvidenceId = source.NoContentPreviousEvidenceId;
+                        step.DisplayedLogId = source.NoContentPreviousLogId;
+                        step.DisplayedReceiptKind = source.DisplayedReceiptKind;
+                        step.DisplayedProviderHandle = source.DisplayedProviderHandle;
+                        step.DisplayedCoverageJson = source.DisplayedCoverageJson;
+                        step.TranscriptManuallyModified = source.NoContentPreviousTranscriptManuallyModified;
+                        step.TranscriptManuallyCleared = source.NoContentPreviousTranscriptManuallyCleared;
+                        step.TranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.MachineTranscriptSentences = NoteAsrTranscriptProjection.Clone(
+                            source.NoContentPreviousTranscriptSentences);
+                        step.SentenceTimelineIssue = source.NoContentPreviousSentenceTimelineIssue;
+                        step.SpeakerManuallyModified = source.NoContentPreviousSpeakerManuallyModified;
+                    }
                     step.AwaitingExplicitRetranscription = !hasTranscript;
                     step.ExecutionEpoch = source.ExecutionEpoch;
                     step.Attempts.Add(new NoteAsrAttempt
@@ -617,7 +661,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 parentFencingToken = row.FencingToken
             });
             await evidence.WriteForPersistedOwnerAsync(owner, child.Id, index, "inherited",
-                $"inherit:{row.Id:D}", row.ResultText, provenance, true, ct);
+                $"inherit:{row.Id:D}", row.ResultText, provenance, true, ct,
+                childState.Steps[index].ExecutionEpoch, bindExecutionEpoch: true);
         }
     }
 
@@ -639,6 +684,17 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
 
     private static string[] ExpectedCustomIds(int count) =>
         Enumerable.Range(0, count).Select(NoteAsrBatchJsonlReader.CustomId).ToArray();
+
+    private static bool BatchExecutionEpochMatches(NoteAsrState state, int segmentIndex,
+        IReadOnlyDictionary<int, Guid?>? executionEpochs)
+    {
+        if (segmentIndex < 0 || segmentIndex >= state.Steps.Count) return false;
+        var step = state.Steps[segmentIndex];
+        return executionEpochs is null
+            ? step.Attempts.Count == 1
+            : executionEpochs.TryGetValue(segmentIndex, out var expectedEpoch) &&
+              expectedEpoch == step.ExecutionEpoch;
+    }
 
     private async Task<NoteAsrState> RequireCanonicalTaskAsync(Guid owner, Guid taskId,
         Guid? attemptId, Guid? expectedRevision, CancellationToken ct)
@@ -765,13 +821,12 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 var parentIndex = cursor.SegmentRetry is { } retry
                     ? retry.SourceIndex
                     : FindMatchingStepIndex(parent, cursor, cursorIndex);
-                if (parent.StopRequested || parent.Request.VersionId != cursor.Request.VersionId ||
+                if (parent.Request.VersionId != cursor.Request.VersionId ||
                     parent.InputSha256 != cursor.InputSha256 || parent.ManifestSha256 != cursor.ManifestSha256 ||
                     parentIndex < 0 || parentIndex >= parent.Steps.Count ||
                     cursorIndex < 0 || cursorIndex >= cursor.Steps.Count ||
                     !parent.Steps[parentIndex].SameAudio(cursor.Steps[cursorIndex]) ||
-                    parent.Steps[parentIndex].NoContentMarked ||
-                    parent.Steps[parentIndex].AwaitingExplicitRetranscription) return false;
+                    parent.Steps[parentIndex].NoContentMarked) return false;
                 cursor = parent;
                 cursorIndex = parentIndex;
             }
@@ -843,8 +898,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         await db.Entry(job).ReloadAsync(ct);
         if (job.Status != "Creating" || job.BatchId is not null)
             return BatchSubmissionGate.JobChanged;
-        if (!await IsCurrentSubmissionScopeAsync(owner, observed, input, ct))
-            return BatchSubmissionGate.TaskScopeChanged;
         if (!await NoteAsrRouteConsentGuard.IsCurrentAsync(db, owner, attempt.ConfigRevision,
                 attempt.ConsentVersion, ct))
             return BatchSubmissionGate.RouteConsentChanged;
@@ -852,7 +905,10 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             x.Id == attempt.Id && x.OwnerId == owner && x.TaskId == observed.Request.TaskId &&
             x.FencingToken == attempt.FencingToken && x.ExecutionMode == NoteAsrExecutionMode.Batch &&
             x.State == "Running" && !x.StopRequested, ct);
-        return attemptCanDispatch ? BatchSubmissionGate.Ready : BatchSubmissionGate.AttemptStopped;
+        if (!attemptCanDispatch) return BatchSubmissionGate.AttemptStopped;
+        return await IsCurrentSubmissionScopeAsync(owner, observed, input, ct)
+            ? BatchSubmissionGate.Ready
+            : BatchSubmissionGate.TaskScopeChanged;
     }
 
     private Task<bool> BeginBatchProviderDispatchAsync(Guid owner, NoteAsrAttemptEntity attempt,
@@ -930,7 +986,11 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 TotalItems = input.CustomIds.Length
             };
             bind(job);
-            job.IntentJson = JsonSerializer.Serialize(intent with { ProviderHandle = job.Id.ToString("D") });
+            job.IntentJson = JsonSerializer.Serialize(intent with
+            {
+                ProviderHandle = job.Id.ToString("D"),
+                ExecutionEpochs = state.Steps.ToDictionary(step => step.Index, step => step.ExecutionEpoch)
+            });
             return job;
         }
 
@@ -1140,16 +1200,20 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                 return Describe(job);
             }
 
-            usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds, ct);
+            usageRows = await AiBatchUsage.SubmitAsync(db, job, profile, input.CustomIds,
+                input.RequestPayloads, apiKey, ct);
             Task<MimoBatchCreateOutcome>? createTask = null;
             createGate = await tasks.WithLockAsync<BatchSubmissionGate>(owner, async lockedCt =>
             {
                 var gate = await CheckBatchSubmissionGateAsync(owner, attempt, state, input, job, lockedCt);
                 if (gate != BatchSubmissionGate.Ready) return gate;
-                providerCreateInvoked = true;
                 createTask = createHttp.Client.CreateBatchAsync(job.InputFileId!,
                     MimoBatchDefaults.ChatCompletionsEndpoint, $"pim-{job.Id:N}", request.CompletionWindow,
-                    containsAudio: true, lockedCt);
+                    containsAudio: true, ct: lockedCt, beforeDispatch: async () =>
+                    {
+                        await AiBatchUsage.MarkCreateStartedAsync(db, usageRows, DateTimeOffset.UtcNow, lockedCt);
+                        providerCreateInvoked = true;
+                    });
                 return BatchSubmissionGate.Ready;
             }, ct);
             if (createGate != BatchSubmissionGate.Ready)
@@ -1161,16 +1225,18 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             }
 
             var created = await createTask!;
-            if (created is MimoBatchCreateOutcome.Unknown)
-                AiBatchUsage.FinishUnconfirmed(usageRows);
+            if (created is MimoBatchCreateOutcome.Known accepted)
+                await AiBatchUsage.MarkCreateAcceptedAsync(db, usageRows, accepted.ResponseBody, apiKey,
+                    CancellationToken.None);
+            else if (created is MimoBatchCreateOutcome.Unknown unknown)
+                await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
+                    CancellationToken.None, errorMessage: "Batch 创建结果未确认（" + unknown.Reason + "）；不得自动重发",
+                    secret: apiKey);
 
             try
             {
                 await sink.SaveAsync(created, intent with { ProviderHandle = job.Id.ToString("D") },
                     CancellationToken.None);
-                if (created is MimoBatchCreateOutcome.Unknown)
-                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
-                        CancellationToken.None);
             }
             catch (Exception saveError) when (saveError is not OutOfMemoryException)
             {
@@ -1186,8 +1252,6 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     job.LastErrorMessage = "Batch 创建结果未确认；不得自动重发";
                     job.UpdatedAt = DateTimeOffset.UtcNow;
                     await SaveBoundedAsync();
-                    await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
-                        CancellationToken.None);
                     await MarkBatchLeaseUnknownAsync(job);
                 }
             }
@@ -1214,7 +1278,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         {
             if (providerCreateInvoked && await PreservePostCreateStateAsync(job))
                 return Describe(job);
-            AiBatchUsage.FinishUnconfirmed(usageRows);
+            AiBatchUsage.FinishUnconfirmed(usageRows, rejected: !providerCreateInvoked);
             await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: !providerCreateInvoked,
                 CancellationToken.None);
             if (providerCreateInvoked)
@@ -1255,6 +1319,8 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             if (providerCreateInvoked && await PreservePostCreateStateAsync(job))
                 return Describe(job);
             AiBatchUsage.FinishUnconfirmed(usageRows);
+            await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false,
+                CancellationToken.None, errorMessage: "Batch 创建结果未确认；不得自动重发", secret: apiKey);
             await PersistUnknownAsync(job, "batch_create_unknown",
                 "Batch 创建结果未确认；不得自动重发，请平台侧按 attempt 人工核对");
             return Describe(job);
@@ -1601,6 +1667,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
     private async Task ImportAsync(NoteAsrBatchJobEntity job, string apiKey, CancellationToken ct)
     {
         var expected = JsonSerializer.Deserialize<string[]>(job.ExpectedCustomIdsJson) ?? [];
+        var intent = JsonSerializer.Deserialize<MimoBatchIntent>(job.IntentJson)
+            ?? throw new DomainException(40901, "Batch 执行意图无法恢复");
+        var executionEpochs = intent.ExecutionEpochs;
         using var http = clients.Create(new Uri(job.BaseUrl), apiKey);
         string? output = null;
         string? errors = null;
@@ -1608,20 +1677,24 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             output = await http.Client.DownloadOutputAsync(job.OutputFileId, ct);
         if (job.ErrorFileId is not null)
             errors = await http.Client.DownloadErrorAsync(job.ErrorFileId, ct);
-        var reconciliation = MimoBatchResultParser.Reconcile(expected, output, errors);
+        var reconciliation = MimoBatchResultParser.Reconcile(expected, output, errors, credential: apiKey);
         if (job.AttemptId is not { } attemptId || string.IsNullOrWhiteSpace(job.BatchId))
             throw new DomainException(40901, "Batch 结果缺少持久化 attempt 或 provider handle");
-        await AiBatchUsage.RecordAsync(db, job, reconciliation, usageLimits, ct);
+        await AiBatchUsage.RecordAsync(db, job, reconciliation, usageLimits, apiKey, ct);
         foreach (var item in reconciliation.Items.Where(x => x.Disposition == MimoBatchItemDisposition.AsrSucceeded))
         {
             var segmentIndex = SegmentIndex(item.CustomId);
             if (segmentIndex < 0 || string.IsNullOrWhiteSpace(item.Content))
                 throw new DomainException(40901, "Batch 成功条目未绑定固定分片或缺少转写文本");
+            Guid? executionEpoch = null;
+            if (executionEpochs is not null && !executionEpochs.TryGetValue(segmentIndex, out executionEpoch))
+                throw new DomainException(40901, "Batch 执行意图缺少分片执行身份");
             await evidence.WriteForPersistedOwnerAsync(job.OwnerId, attemptId, segmentIndex, "batch", job.BatchId,
-                item.Content, null, updateAttemptCounters: true, ct);
+                item.Content, BatchTranscriptCoverage(item.RawBody), updateAttemptCounters: true, ct, executionEpoch,
+                bindExecutionEpoch: executionEpochs is not null);
         }
         await evidence.FinalizeBatchForPersistedOwnerAsync(job.OwnerId, attemptId,
-            MimoBatchStatus.Normalize(job.StatusRaw) == MimoBatchStatusKind.Completed, ct);
+            MimoBatchStatus.Normalize(job.StatusRaw) == MimoBatchStatusKind.Completed, ct, executionEpochs);
         // Evidence writes own their retry transaction and clear this shared context. Reattach the
         // persisted job before recording import completion so the poll cannot return a stale row.
         if (db.Entry(job).State == EntityState.Detached)
@@ -1645,6 +1718,23 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             : -1;
     }
 
+    private static string? BatchTranscriptCoverage(string? rawBody)
+    {
+        if (string.IsNullOrWhiteSpace(rawBody)) return null;
+        try
+        {
+            using var document = JsonDocument.Parse(rawBody, new JsonDocumentOptions { MaxDepth = 64 });
+            var semantics = MimoMultimodalResponseParser.Inspect(document.RootElement);
+            return semantics.HasTranscript
+                ? MimoTranscriptParser.CreateCoverageJson(semantics.Text)
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     private async Task ImportTerminalIfReadyAsync(NoteAsrBatchJobEntity job, string apiKey, CancellationToken ct)
     {
         var providerStatus = MimoBatchStatus.Normalize(job.StatusRaw);
@@ -1653,7 +1743,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         if (job.OutputFileId is null && job.ErrorFileId is null)
         {
             var usageRows = await AiBatchUsage.Rows(db, job).AsNoTracking().ToListAsync(ct);
-            await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false, ct);
+            await AiBatchUsage.PersistUnconfirmedAsync(db, usageRows, rejected: false, ct,
+                submissionAccepted: true, errorMessage: "Batch 终态未提供结果文件，逐项结果仍未确认",
+                secret: ReadStoredCredential(job));
             job.LastErrorCode = "result_files_missing";
             job.LastErrorMessage = "Batch 已终态但未返回成功或错误文件句柄；保留状态等待人工核对";
             await PersistAttemptOutcomeAsync(job, "Failed", "result_files_missing",
@@ -2011,7 +2103,22 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         string code, string message)
     {
         if (job.AttemptId is not { } attemptId) return;
+        IReadOnlyDictionary<int, Guid?>? executionEpochs;
+        var intentSnapshotReadable = false;
+        try
+        {
+            var intent = string.IsNullOrWhiteSpace(job.IntentJson)
+                ? null
+                : JsonSerializer.Deserialize<MimoBatchIntent>(job.IntentJson);
+            executionEpochs = intent?.ExecutionEpochs;
+            intentSnapshotReadable = intent is not null;
+        }
+        catch (JsonException)
+        {
+            executionEpochs = null;
+        }
         var checkpointPersisted = false;
+        var checkpointPendingReason = "任务进度写回待后台修复";
         try
         {
             var current = await tasks.ReadAsync(job.OwnerId, job.TaskId, CancellationToken.None);
@@ -2019,12 +2126,18 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
             {
                 checkpointPersisted = true;
             }
+            else if (!intentSnapshotReadable)
+            {
+                checkpointPendingReason = IntentSnapshotUnreadableReason;
+            }
             else
             {
                 await tasks.UpdateLockedAsync(job.OwnerId, job.TaskId, state =>
                 {
                     foreach (var step in state.Steps)
                     {
+                        if (!BatchExecutionEpochMatches(state, step.Index, executionEpochs))
+                            continue;
                         if (step.NoContentMarked || step.AwaitingExplicitRetranscription ||
                             step.Current.Status is not ("Queued" or "Running"))
                             continue;
@@ -2050,7 +2163,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
         var persistedCode = checkpointPersisted ? code : TaskCheckpointPendingCode;
         var persistedMessage = checkpointPersisted
             ? message
-            : $"{message}；任务进度写回待后台修复";
+            : $"{message}；{checkpointPendingReason}";
         if (BeforeAttemptOutcomeSaveForTests?.Invoke(attemptId) is { } injected)
             throw injected;
         await db.NoteAsrAttempts
@@ -2127,7 +2240,7 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                                (job.Status == "Completed" || job.Status == "Failed" ||
                                 job.Status == "Expired" || job.Status == "Cancelled") &&
                                (attempt.State == "Queued" || attempt.State == "Creating" ||
-                                attempt.State == "Running")))
+                                attempt.State == "Running"))))
             .OrderBy(job => job.UpdatedAt).ThenBy(job => job.Id).Take(200).ToListAsync(ct);
         foreach (var job in jobs)
         {
@@ -2157,6 +2270,9 @@ public sealed class NoteAsrBatchService(PimDbContext db, ICurrentUserService use
                     message = attempt.LastErrorMessage ?? message;
                     if (message.EndsWith(TaskCheckpointPendingSuffix, StringComparison.Ordinal))
                         message = message[..^TaskCheckpointPendingSuffix.Length];
+                    var unreadableIntentSuffix = "；" + IntentSnapshotUnreadableReason;
+                    if (message.EndsWith(unreadableIntentSuffix, StringComparison.Ordinal))
+                        message = message[..^unreadableIntentSuffix.Length];
                 }
                 else if (job.Status == "Unknown" && job.BatchId is null &&
                          (job.InputFileId is null || job.LastErrorCode is "batch_upload_unknown" or

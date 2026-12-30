@@ -29,10 +29,18 @@ Android 和 Windows 从锁定的 API commit 获取模块和共享定义。Releas
 Apply `contract:<module>` labels to the PR before requesting review. Put one
 cross-repository work order such as `WO-20261208-01` in the title or description.
 Related PRs may share a module under the same work order. Use `contract:shared`
-for the shared definitions or routing map and `contract:fallback` for the
-catch-all. The API/Web contract owner prepares and reviews shared changes.
+for shared definitions and `contract:fallback` for the catch-all. The API/Web
+contract owner prepares and reviews shared changes. API routing changes use the
+module-level rules below.
+
+For API PRs that change `contract/routing.json`, the claim checker compares the
+base and head routing snapshots and claims each module whose path list changed.
+Changes to top-level routing fields, missing snapshots, or invalid routing
+documents fall back to `contract:shared`. Other repositories continue to claim
+`contract:shared` for routing changes.
 
 An open PR carries its claim until it is merged or closed. A conflicting open
-PR makes the claiming PR fail CI. If both PRs are already labelled when their
-checks run, both report the collision. Re-run the affected checks after resolving
-the overlap.
+PR makes the claiming PR fail CI. PRs with the same module claim conflict unless
+both carry the same single work order. If both PRs are already labelled when
+their checks run, both report the collision. Re-run the affected checks after
+resolving the overlap.

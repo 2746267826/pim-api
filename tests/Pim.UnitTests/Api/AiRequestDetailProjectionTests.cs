@@ -118,9 +118,13 @@ public sealed class AiRequestDetailProjectionTests(ITestOutputHelper output)
 
         using var audioOwnerClient = AuthRegistrationTestHost.Authed(factory, audioOwner.AccessToken);
         var ordinarySelf = await CallDetailAsync(audioOwnerClient, audio.Id);
-        Assert.Equal(HttpStatusCode.Forbidden, ordinarySelf.Status);
+        Assert.Equal(HttpStatusCode.OK, ordinarySelf.Status);
+        var ordinarySelfDetail = ordinarySelf.Envelope.GetProperty("data");
+        Assert.Equal(audio.UserId, ordinarySelfDetail.GetProperty("userId").GetGuid());
+        Assert.Equal(audio.RequestMessagesJson, ordinarySelfDetail.GetProperty("requestMessagesJson").GetString());
+        Assert.Equal(audio.ResponseText, ordinarySelfDetail.GetProperty("responseText").GetString());
         var ordinaryOther = await CallDetailAsync(audioOwnerClient, image.Id);
-        Assert.Equal(HttpStatusCode.Forbidden, ordinaryOther.Status);
+        Assert.Equal(HttpStatusCode.NotFound, ordinaryOther.Status);
         output.WriteLine(
             $"requester=ordinary owner, target=self / audio, HTTP={(int)ordinarySelf.Status}; "
             + $"target=other / image, HTTP={(int)ordinaryOther.Status}");
@@ -449,7 +453,7 @@ public sealed class AiRequestDetailSqlProjectionTests(ITestOutputHelper output)
                 Assert.DoesNotContain("requestMessagesJson", body, StringComparison.Ordinal);
             }
 
-            var crossCommands = recorder.ForAiRequestLogs();
+            var crossCommands = recorder.ForAiRequestLogs(log.Id);
             Assert.True(crossCommands.Count >= 1,
                 "cross-account detail must issue at least one ai_request_logs SELECT");
             foreach (var command in crossCommands)
@@ -488,7 +492,7 @@ public sealed class AiRequestDetailSqlProjectionTests(ITestOutputHelper output)
                 Assert.Equal(log.SourceObjectId, data.GetProperty("sourceObjectId").GetString());
             }
 
-            var ownerCommands = recorder.ForAiRequestLogs();
+            var ownerCommands = recorder.ForAiRequestLogs(log.Id);
             output.WriteLine(
                 $"owner ai_request_logs SELECT count: {ownerCommands.Count}");
             foreach (var command in ownerCommands)
@@ -670,13 +674,16 @@ public sealed class AiRequestDetailSqlProjectionTests(ITestOutputHelper output)
             }
         }
 
-        public List<RecordedCommand> ForAiRequestLogs()
+        public List<RecordedCommand> ForAiRequestLogs(Guid requestId)
         {
             lock (_gate)
             {
                 return _commands
                     .Where(c => c.Text.Contains("ai_request_logs", StringComparison.OrdinalIgnoreCase))
                     .Where(c => c.Text.TrimStart().StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+                    .Where(c => c.Text.Contains("WHERE a.id =", StringComparison.OrdinalIgnoreCase))
+                    .Where(c => c.Parameters.Any(parameter =>
+                        parameter.Contains(requestId.ToString(), StringComparison.OrdinalIgnoreCase)))
                     .ToList();
             }
         }

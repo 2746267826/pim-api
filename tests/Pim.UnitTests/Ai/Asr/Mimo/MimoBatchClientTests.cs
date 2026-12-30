@@ -76,6 +76,41 @@ public sealed class MimoBatchClientTests
     }
 
     [Fact]
+    public async Task Create_RunsDurableDispatchMarkerBeforeOneSdkRequest()
+    {
+        var markerCommitted = false;
+        var (client, handler) = Create((request, _) =>
+        {
+            Assert.True(markerCommitted);
+            Assert.Equal("Bearer synthetic-key", request.Headers.Authorization?.ToString());
+            return Task.FromResult(Json(HttpStatusCode.OK, BatchJson("batch-marker", "validating", null)));
+        });
+
+        var outcome = await client.CreateBatchAsync("file-1", "/v1/chat/completions", "marked",
+            beforeDispatch: () =>
+            {
+                markerCommitted = true;
+                return Task.CompletedTask;
+            });
+
+        Assert.IsType<MimoBatchCreateOutcome.Known>(outcome);
+        Assert.Single(handler.Requests);
+        Assert.Equal("/v1/batches", Assert.Single(handler.Requests).Path);
+    }
+
+    [Fact]
+    public async Task Create_DispatchMarkerFailurePreventsTheProviderRequest()
+    {
+        var (client, handler) = Create((_, _) => throw new InvalidOperationException("should not send"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.CreateBatchAsync("file-1", "/v1/chat/completions", "unmarked",
+                beforeDispatch: () => throw new InvalidOperationException("marker failed")));
+
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task CreateTimeout_ReturnsUnknownWithoutRetry()
     {
         var (client, handler) = Create(async (_, ct) =>

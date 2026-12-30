@@ -11,6 +11,7 @@ using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 
@@ -186,10 +187,6 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 await MarkAsync("Cancelled", "任务已停止，此片没有发送记录", false);
                 continue;
             }
-            // Preserve the legacy in-process ASR busy signal for callers that still occupy it.
-            // Provider-scheduled calls do not enter this gate, so the durable provider pool can
-            // still use its configured capacity when no legacy call is holding the gate.
-            if (gate?.IsAsrAtCapacity == true) return;
             if (!await db.Users.AsNoTracking().AnyAsync(x => x.Id == owner && x.IsActive, ct))
             {
                 await MarkAsync("Blocked", "发起账号已停用，任务已停止", true);
@@ -274,9 +271,11 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     await MarkAsync("Cancelled", "任务已停止，此片未发送", false);
                     return;
                 }
+                var consent = state.Request.Consent
+                    ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
                 var request = new AiAsrCallRequest(requestId, owner,
                     new($"segment-{step.Index + 1:D5}.wav", "wav", Convert.ToBase64String(bytes)),
-                    state.Request.Consent, state.Request.Language, state.Request.Consent.ModelId);
+                    consent, state.Request.Language, consent.ModelId);
                 var audioProvenance = new NoteAsrAudioCallProvenance(state.Request.VersionId,
                     state.InputSha256, step.Index, step.RecordingOffset, step.TimelineOffset,
                     step.SourceOffset, step.Samples, NoteAsrPlan.ProviderAudioFormat,
@@ -398,8 +397,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         if (isCurrentExecution && result.Status == AiRequestStatus.Succeeded)
                         {
                             var transcript = result.ResponseText ?? "";
-                            currentStep.ReceiveTranscript(transcript);
-                            currentStep.DisplayedLogId = result.LogId;
+                            var coverage = MimoTranscriptParser.CreateCoverageJson(transcript,
+                                currentStep.Samples / (double)NoteAsrPlan.SampleRate);
+                            currentStep.ReceiveTranscript(transcript, coverage, result.LogId, requestId,
+                                logId: result.LogId);
                         }
                         if (isCurrentExecution)
                             current.StopRequested |= result.Status == AiRequestStatus.Blocked &&
@@ -722,10 +723,12 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         var prompt = new AiAsrPromptSnapshot(routedAttempt.PromptRendered,
             rootState.Request.Language, routedAttempt.PromptSha256, routedAttempt.PromptRevision,
             routedAttempt.PromptTemplateSha256, routedAttempt.PromptTemplateRevision);
+        var consent = rootState.Request.Consent
+            ?? throw new DomainException(40901, "云端 ASR 缺少已确认的模型目标");
         var callRequest = new AiAsrCallRequest(request.ChildRequestId, owner,
             new($"segment-{rootStep.Index + 1:D5}-{SafeBranch(request.Branch)}.wav", "wav",
-                Convert.ToBase64String(bytes)), rootState.Request.Consent, rootState.Request.Language,
-            rootState.Request.Consent.ModelId, prompt);
+                Convert.ToBase64String(bytes)), consent, rootState.Request.Language,
+            consent.ModelId, prompt);
         AiTextCallResultDto result;
         try
         {
@@ -1020,11 +1023,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 target.LogId = rootLogId;
                 target.EvidenceId = evidenceId;
                 var targetStep = current.Steps[step.Index];
-                targetStep.ReceiveTranscript(transcript);
-                targetStep.DisplayedEvidenceId = evidenceId;
-                targetStep.DisplayedReceiptKind = "adaptive";
-                targetStep.DisplayedProviderHandle = providerHandle;
-                targetStep.DisplayedCoverageJson = coverage;
+                targetStep.ReceiveTranscript(transcript, coverage, evidenceId, targetStep.Current.RequestId,
+                    evidenceId, rootLogId, "adaptive", providerHandle);
                 current.CompletionAcknowledged = current.Steps.All(x => x.Current.Status is "Succeeded" or "NoContent");
                 await tasks.SaveCheckpointLockedAsync(current, lockedCt);
             }
@@ -1216,7 +1216,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 CultureInfo.InvariantCulture, out var end))
             return line;
         return string.Create(CultureInfo.InvariantCulture,
-            $"{start + offsetSeconds:0.###}-{end + offsetSeconds:0.###}{match.Groups["rest"].Value}");
+            $"{start + offsetSeconds:0.#########}-{end + offsetSeconds:0.#########}{match.Groups["rest"].Value}");
     }
 
     private static string Sha256(string value) =>

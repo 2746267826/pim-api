@@ -15,6 +15,9 @@ public static class AiModelEndpoints
         var group = endpoints.MapGroup("/api/v1/ai")
             .RequireAuthorization(new AuthorizeAttribute { Roles = "admin" })
             .RequireCurrentActiveAdmin();
+        var ownerGroup = endpoints.MapGroup("/api/v1/ai")
+            .RequireAuthorization()
+            .RequireCurrentActiveUser();
         group.MapGet("/asr-presets", ([FromServices] AiAsrPresetRegistry presets) =>
             Results.Ok(ApiResponse<IReadOnlyList<AiAsrPresetDto>>.Ok(presets.List())))
             .Produces<ApiResponse<IReadOnlyList<AiAsrPresetDto>>>(200).Produces(401).Produces(403);
@@ -47,16 +50,24 @@ public static class AiModelEndpoints
         group.MapGet("/asr-url-calls/{clientRequestId:guid}", async (Guid clientRequestId, [FromServices] AiAsrCallService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<AiAsrUrlCallResultDto>.Ok(await service.GetUrlAsync(clientRequestId, ct))))
             .Produces<ApiResponse<AiAsrUrlCallResultDto>>(200).Produces(401).Produces(403).Produces(404);
-        group.MapGet("/requests/{logId:guid}/audio", async (Guid logId, [FromServices] AiAsrMaterialService audio, CancellationToken ct) =>
+        ownerGroup.MapGet("/requests/{logId:guid}/audio", async (Guid logId, [FromServices] AiAsrMaterialService audio, CancellationToken ct) =>
             Results.Ok(ApiResponse<AiCallAudioDto?>.Ok(await audio.DescribeAsync(logId, ct))))
             .Produces<ApiResponse<AiCallAudioDto>>(200).Produces(401).Produces(403).Produces(404);
-        group.MapGet("/requests/{logId:guid}/audio/content", async (Guid logId, HttpResponse response,
+        ownerGroup.MapGet("/requests/{logId:guid}/audio/content", async (Guid logId, HttpResponse response,
             [FromServices] AiAsrMaterialService audio, CancellationToken ct) =>
         {
             var content = await audio.ReadAsync(logId, ct);
             response.Headers.CacheControl = "private, no-store"; response.Headers["X-Content-Type-Options"] = "nosniff";
             return Results.File(content.Bytes, content.ContentType);
         }).Produces(200, contentType: "audio/wav", additionalContentTypes: ["audio/mpeg"]).Produces(401).Produces(403).Produces(404).Produces(409);
+        ownerGroup.MapDelete("/requests/{logId:guid}/content", async (Guid logId,
+            [FromServices] AiRequestContentService content, CancellationToken ct) =>
+            Results.Ok(ApiResponse<bool>.Ok(await content.ClearOwnedContentAsync(logId, ct))))
+            .Produces<ApiResponse<bool>>(200).Produces(401).Produces(403).Produces(404).Produces(409).Produces(503);
+        ownerGroup.MapDelete("/my/requests/{logId:guid}/content", async (Guid logId,
+            [FromServices] AiRequestContentService content, CancellationToken ct) =>
+            Results.Ok(ApiResponse<bool>.Ok(await content.ClearOwnedContentAsync(logId, ct))))
+            .Produces<ApiResponse<bool>>(200).Produces(401).Produces(403).Produces(404).Produces(409).Produces(503);
         group.MapGet("/models", async ([FromServices] AiModelSettingsService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<AiModelDto>>.Ok(await service.ListAsync(ct))))
             .Produces<ApiResponse<IReadOnlyList<AiModelDto>>>(200).Produces(401).Produces(403);
@@ -92,12 +103,12 @@ public static class AiModelEndpoints
             .Produces<ApiResponse<IReadOnlyList<AiConnectionTestSummaryDto>>>(200)
             .Produces(401).Produces(403);
         group.MapGet("/models/{id:guid}/connection-tests/latest", async (Guid id, Guid revision,
-            AiModelCapability capability, Guid? clientRequestId,
+            AiModelCapability capability, Guid? clientRequestId, AiConnectionTestExecutionMode? executionMode,
             [FromServices] IAiConnectionTestService service, CancellationToken ct) =>
         {
             if (revision == Guid.Empty)
                 return Results.BadRequest(ApiResponse<string>.Error(40001, "必须指定模型配置修订"));
-            var result = await service.GetLatestAsync(id, revision, capability, ct, clientRequestId);
+            var result = await service.GetLatestAsync(id, revision, capability, ct, clientRequestId, executionMode);
             return result is null
                 ? Results.NotFound(ApiResponse<string>.Error(40401, "当前修订尚无该能力的测试记录"))
                 : Results.Ok(ApiResponse<AiConnectionTestResultDto>.Ok(result));
@@ -164,10 +175,10 @@ public static class AiModelEndpoints
         group.MapGet("/vision-calls/{clientRequestId:guid}", async (Guid clientRequestId, [FromServices] AiTextCallService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<AiTextCallResultDto>.Ok(await service.GetAsync(clientRequestId, ct))))
             .Produces<ApiResponse<AiTextCallResultDto>>(200).Produces(401).Produces(403).Produces(404);
-        group.MapGet("/requests/{logId:guid}/images", async (Guid logId, [FromServices] AiVisionMaterialService images, CancellationToken ct) =>
+        ownerGroup.MapGet("/requests/{logId:guid}/images", async (Guid logId, [FromServices] AiVisionMaterialService images, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<AiCallImageDto>>.Ok(await images.ListAsync(logId, ct))))
             .Produces<ApiResponse<IReadOnlyList<AiCallImageDto>>>(200).Produces(401).Produces(403).Produces(404);
-        group.MapGet("/requests/{logId:guid}/images/{imageId:guid}", async (Guid logId, Guid imageId, HttpResponse response,
+        ownerGroup.MapGet("/requests/{logId:guid}/images/{imageId:guid}", async (Guid logId, Guid imageId, HttpResponse response,
             [FromServices] AiVisionMaterialService images, CancellationToken ct) =>
         {
             // ReadAsync verifies current-user ownership before accessing the original file provider.

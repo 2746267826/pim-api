@@ -48,6 +48,8 @@ export const STORAGE_KEYS = {
   fileBrowserMemory: 'pim.fileBrowser',
   /** 文件页当前选中的网盘账号 id（多账号并存时记住选择） */
   fileAccountId: 'pim.fileAccountId',
+  /** 文件来源容量快照；动态键按服务端、账号和来源隔离。 */
+  fileStorageSnapshotPrefix: 'pim.fileStorageSnapshot.v1.',
   transferHistory: 'pim.transferHistory',
   transferHistoryClearEpoch: 'pim.transferHistoryClearEpoch',
   labelingCustomCategories: 'pim.labelingCategories',
@@ -57,6 +59,8 @@ export const STORAGE_KEYS = {
   calendarSkin: 'pim.calendarSkin',
   /** 手写画笔上次选择的颜色与粗细（本机偏好） */
   inkBrushPreference: 'pim.inkBrushPreference',
+  /** 手写卡片是否允许手指落墨（本机偏好） */
+  inkFingerWritingPreference: 'pim.inkFingerWritingPreference',
   /** 原生笔记未提交草稿；动态键按 owner / server / note 隔离。 */
   nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
   /** 原生笔记已实际读取内容的离线检索缓存；动态键按 owner / server 隔离。 */

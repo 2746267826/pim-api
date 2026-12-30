@@ -1967,6 +1967,8 @@ public sealed class NativeNoteMcpRealDbTests
                 null,
                 null),
             default);
+        var publishedArtifact = await host.DerivedStore.GetArtifactAsync(host.UserA,
+            artifact.ArtifactId, default);
 
         var adoptRequestId = Guid.NewGuid();
         var adoptArgs = new
@@ -1975,7 +1977,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = adoptRequestId.ToString("D"),
             artifactId = artifact.ArtifactId.ToString("D"),
             versionId = derivedVersionId.ToString("D"),
-            expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+            expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
         };
         var adopted = await host.CallAsync(host.McpAWrite, "adopt_native_note_result", adoptArgs);
         Assert.False(adopted.IsError, adopted.Payload.GetRawText());
@@ -2004,7 +2006,7 @@ public sealed class NativeNoteMcpRealDbTests
                 requestId = adoptRequestId.ToString("D"),
                 artifactId = artifact.ArtifactId.ToString("D"),
                 versionId = Guid.NewGuid().ToString("D"),
-                expectedHeadRevision = artifact.HeadRevision.ToString("D"),
+                expectedHeadRevision = publishedArtifact.HeadRevision.ToString("D"),
             });
         Assert.True(adoptConflict.IsError);
         Assert.Equal(409, adoptConflict.Payload.GetProperty("code").GetInt32());
@@ -2036,6 +2038,7 @@ public sealed class NativeNoteMcpRealDbTests
             requestId = confirmRequestId.ToString("D"),
             suggestionId = confirmTarget.SuggestionId.ToString("D"),
             expectedRevision = confirmTarget.Revision.ToString("D"),
+            createSeparate = true,
         };
         var confirmed = await host.CallAsync(host.McpAWrite,
             "confirm_native_note_suggestion", confirmArgs);
@@ -2050,6 +2053,17 @@ public sealed class NativeNoteMcpRealDbTests
             .GetProperty("replayed").GetBoolean());
         Assert.Equal(taskId, confirmedReplay.Payload.GetProperty("data")
             .GetProperty("result").GetProperty("taskId").GetGuid());
+        var changedConfirmChoice = await host.CallAsync(host.McpAWrite,
+            "confirm_native_note_suggestion", new
+            {
+                noteId,
+                requestId = confirmRequestId.ToString("D"),
+                suggestionId = confirmTarget.SuggestionId.ToString("D"),
+                expectedRevision = confirmTarget.Revision.ToString("D"),
+                createSeparate = false,
+            });
+        Assert.True(changedConfirmChoice.IsError);
+        Assert.Equal(409, changedConfirmChoice.Payload.GetProperty("code").GetInt32());
 
         var ownerBCannotConfirm = await host.CallAsync(host.McpBWrite,
             "confirm_native_note_suggestion", new
@@ -2942,7 +2956,8 @@ public sealed class NativeNoteMcpRealDbTests
                 new SaveAiModelRequest(
                     "native-note-mcp-text-" + Guid.NewGuid().ToString("N"),
                     "https://synthetic.invalid/v1", "native-note-test", true,
-                    [AiModelCapability.Text], 30, 1024, "synthetic-native-note-text-key")));
+                    [AiModelCapability.Text, AiModelCapability.AudioUnderstanding], 30, 1024,
+                    "synthetic-native-note-text-key")));
             var modelId = model.GetProperty("id").GetGuid();
             var settings = await SuccessAsync(await RestA.GetAsync("/api/v1/ai/model-settings"));
             await SuccessAsync(await RestA.PutAsJsonAsync("/api/v1/ai/model-settings",
@@ -3043,7 +3058,7 @@ public sealed class NativeNoteMcpRealDbTests
                 SourceContentSha256 = new string('0', 64),
                 SourceInputSha256 = new string('0', 64),
                 SourceManifestSha256 = new string('0', 64),
-                SourceContentMarkdown = "# 测试",
+                SourceContentMarkdown = $"# 测试\n\n{title}。",
                 ModelProfileId = Guid.NewGuid(),
                 ModelRevision = Guid.NewGuid(),
                 ModelEndpoint = "http://127.0.0.1/unused",
@@ -3066,6 +3081,10 @@ public sealed class NativeNoteMcpRealDbTests
                 SourceManifestSha256 = extraction.SourceManifestSha256,
                 Title = title,
                 Kind = NoteTaskSuggestionKinds.Task,
+                SourceReference = title,
+                ActionReference = title,
+                StableItemKey = NoteTaskSuggestionService.StableItemKeyFor(
+                    noteId, NoteTaskSuggestionKinds.Task, title, title),
                 Description = "真实 HTTP + PostgreSQL 测试建议",
                 Priority = 5,
                 Status = NoteTaskSuggestionStatuses.Draft,

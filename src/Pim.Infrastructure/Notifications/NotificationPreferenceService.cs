@@ -80,9 +80,24 @@ public sealed class NotificationPreferenceService(
         }
 
         ApplyDeviceUpdate(accountEntity, device, request, now);
-        await UpsertCategoryPreferencesAsync(
+        var disabledCategories = await UpsertCategoryPreferencesAsync(
             userId, normalizedDeviceId, accountEntity, device, request, now, ct);
         await db.SaveChangesAsync(ct);
+        var pushSuppressionReason = request.PushEnabled == false
+            ? "device_notifications_disabled"
+            : request.SystemPermissionGranted == false
+                ? "system_permission_disabled"
+                : null;
+        var suppressionReason = pushSuppressionReason ??
+            (request.InAppEnabled == false ? "in_app_disabled" : null);
+        await SuppressExistingDeviceEventsAsync(
+            userId,
+            normalizedDeviceId,
+            disabledCategories,
+            suppressionReason,
+            pushSuppressionReason is not null,
+            now,
+            ct);
         return MapDevice(await NotificationDevicePreferences.LoadAsync(
             db, userId, normalizedDeviceId, ct));
     }
@@ -139,7 +154,7 @@ public sealed class NotificationPreferenceService(
         account.Version = Guid.NewGuid();
     }
 
-    private async Task UpsertCategoryPreferencesAsync(
+    private async Task<IReadOnlyList<string>> UpsertCategoryPreferencesAsync(
         Guid userId,
         string deviceId,
         NotificationPreferenceEntity account,
@@ -169,7 +184,7 @@ public sealed class NotificationPreferenceService(
                 updates[item.Key] = item.Value;
             }
         }
-        if (updates.Count == 0) return;
+        if (updates.Count == 0) return [];
 
         var keys = updates.Keys.ToArray();
         var existing = await db.NotificationCategoryPreferences
@@ -217,6 +232,86 @@ public sealed class NotificationPreferenceService(
             UpdatedAt = now
         };
         account.DeviceOverridesJson = NotificationDevicePreferences.Write(overrides);
+        return updates.Where(item => !item.Value).Select(item => item.Key).ToArray();
+    }
+
+    private async Task SuppressExistingDeviceEventsAsync(
+        Guid userId,
+        string deviceId,
+        IReadOnlyCollection<string> disabledCategories,
+        string? suppressionReason,
+        bool suppressAllPushDeliveries,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
+        if (suppressionReason is null && disabledCategories.Count == 0) return;
+
+        var eventQuery = db.NotificationEvents
+            .IgnoreQueryFilters()
+            .Where(item => item.UserId == userId &&
+                           item.CreatedAt >= now.AddDays(-90) &&
+                           (item.ExpiresAt == null || item.ExpiresAt > now));
+        if (suppressionReason is null)
+            eventQuery = eventQuery.Where(item => disabledCategories.Contains(item.CategoryKey));
+        var eventInfos = await eventQuery
+            .Select(item => new { item.Id, item.CategoryKey })
+            .ToListAsync(ct);
+        if (eventInfos.Count == 0) return;
+        var eventIds = eventInfos.Select(item => item.Id).ToArray();
+
+        var existingStates = await db.NotificationEventDeviceStates
+            .IgnoreQueryFilters()
+            .Where(item => item.UserId == userId && item.DeviceId == deviceId &&
+                           eventIds.Contains(item.EventId))
+            .ToDictionaryAsync(item => item.EventId, ct);
+        foreach (var eventInfo in eventInfos)
+        {
+            if (!existingStates.TryGetValue(eventInfo.Id, out var state))
+            {
+                state = new NotificationEventDeviceStateEntity
+                {
+                    EventId = eventInfo.Id,
+                    UserId = userId,
+                    DeviceId = deviceId,
+                    CreatedAt = now
+                };
+                db.NotificationEventDeviceStates.Add(state);
+            }
+
+            state.SuppressedAt ??= now;
+            var requestedReason = disabledCategories.Contains(eventInfo.CategoryKey)
+                ? "category_disabled"
+                : suppressionReason;
+            if (state.SuppressionReason is null ||
+                state.SuppressionReason == "system_permission_disabled" &&
+                requestedReason != "system_permission_disabled")
+                state.SuppressionReason = requestedReason ?? "category_disabled";
+            state.UpdatedAt = now;
+        }
+        await db.SaveChangesAsync(ct);
+
+        var deliveryEventIds = suppressAllPushDeliveries
+            ? eventIds
+            : eventInfos
+                .Where(item => disabledCategories.Contains(item.CategoryKey))
+                .Select(item => item.Id)
+                .ToArray();
+        if (deliveryEventIds.Length == 0) return;
+
+        await db.NotificationDeliveries
+            .IgnoreQueryFilters()
+            .Where(item => item.UserId == userId && item.DeviceId == deviceId &&
+                           deliveryEventIds.Contains(item.EventId) &&
+                           (item.Status == NotificationDeliveryStatuses.Pending ||
+                            item.Status == NotificationDeliveryStatuses.Retrying ||
+                            item.Status == NotificationDeliveryStatuses.Processing))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, NotificationDeliveryStatuses.Suppressed)
+                .SetProperty(item => item.LastErrorCode, suppressionReason ?? "category_disabled")
+                .SetProperty(item => item.LastErrorMessage, "当前设备的通知偏好已关闭，事件保留在通知历史中")
+                .SetProperty(item => item.LockedUntil, (DateTimeOffset?)null)
+                .SetProperty(item => item.LockedBy, (string?)null)
+                .SetProperty(item => item.UpdatedAt, now), ct);
     }
 
     private static NotificationPreferenceDto MapAccount(

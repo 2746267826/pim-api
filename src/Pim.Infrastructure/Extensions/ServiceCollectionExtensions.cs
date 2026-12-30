@@ -59,6 +59,8 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ISystemStatusService, SystemStatusService>();
         services.AddScoped<IAiUsageService, AiUsageService>();
         services.AddScoped<AiModelSettingsService>();
+        services.AddScoped<AiRequestContentService>();
+        services.AddHostedService<AiRequestContentRetentionSweeper>();
         services.AddScoped<AiPricingService>();
         services.AddScoped<AiUsageLimitService>(sp => new AiUsageLimitService(
             sp.GetRequiredService<PimDbContext>(),
@@ -72,6 +74,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<AiAsrPresetRegistry>();
         services.AddScoped<AiTextCallService>();
         services.AddScoped<AiProviderDispatchScheduler>();
+        services.AddHostedService<AiProviderRequestRecoveryWorker>();
         services.AddScoped<IAiPurposeTextCallService>(sp => sp.GetRequiredService<AiTextCallService>());
         services.AddScoped<AiVisionMaterialService>();
         services.AddScoped<AiAsrMaterialService>();

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -113,6 +114,53 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         Assert.True(result.Diagnostics.ResponseBodyComplete);
         Assert.Equal("none", result.Diagnostics.AbortSource);
         Assert.Equal(1, preset.Calls);
+        var requestLog = await success.Db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.Id == result.LogId);
+        using (var payload = JsonDocument.Parse(requestLog.RequestPayloadJson))
+        {
+            Assert.Equal(ScriptedPreset.Model, payload.RootElement.GetProperty("model").GetString());
+            Assert.Contains("pim-ai-audio:", payload.RootElement.GetRawText());
+            Assert.Equal(preset.LastPromptText,
+                payload.RootElement.GetProperty("messages")[0].GetProperty("content")[1]
+                    .GetProperty("text").GetString());
+        }
+        using (var messages = JsonDocument.Parse(requestLog.RequestMessagesJson))
+        {
+            Assert.Equal("user", messages.RootElement[0].GetProperty("role").GetString());
+            Assert.Equal(preset.LastPromptText,
+                messages.RootElement[0].GetProperty("content")[1].GetProperty("text").GetString());
+        }
+        using (var metadata = JsonDocument.Parse(requestLog.MetadataJson))
+        {
+            Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+        }
+        Assert.DoesNotContain(success.Secrets.Unprotect(success.Profile.ApiKeySecret),
+            JsonSerializer.Serialize(requestLog), StringComparison.Ordinal);
+
+        await using var requestEcho = await InMemoryFixture.CreateAsync();
+        var requestEchoPreset = new ScriptedPreset { EchoCredentialInRequest = true };
+        var requestEchoService = requestEcho.Service(requestEcho.Owner, requestEchoPreset);
+        var requestEchoJob = await requestEchoService.SubmitAsync(requestEcho.Request(), CancellationToken.None);
+        await requestEchoService.ProcessAsync(requestEcho.Owner.UserId!.Value, requestEchoJob.ClientRequestId,
+            CancellationToken.None);
+        var requestEchoLog = await requestEcho.Db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.Id == requestEchoJob.LogId);
+        Assert.True(requestEchoLog.ContentRedacted);
+        Assert.DoesNotContain(requestEcho.Secrets.Unprotect(requestEcho.Profile.ApiKeySecret),
+            JsonSerializer.Serialize(requestEchoLog), StringComparison.Ordinal);
+
+        await using var echoedCredential = await InMemoryFixture.CreateAsync();
+        var echoPreset = new ScriptedPreset { EchoCredentialInResponse = true };
+        var echoService = echoedCredential.Service(echoedCredential.Owner, echoPreset);
+        var echoJob = await echoService.SubmitAsync(echoedCredential.Request(), CancellationToken.None);
+        await echoService.ProcessAsync(echoedCredential.Owner.UserId!.Value, echoJob.ClientRequestId,
+            CancellationToken.None);
+        var echoedLog = await echoedCredential.Db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.Id == echoJob.LogId);
+        Assert.True(echoedLog.ContentRedacted);
+        Assert.DoesNotContain(echoedCredential.Secrets.Unprotect(echoedCredential.Profile.ApiKeySecret),
+            JsonSerializer.Serialize(echoedLog), StringComparison.Ordinal);
 
         await using var timeout = await InMemoryFixture.CreateAsync();
         var timedOutPreset = new ScriptedPreset
@@ -624,6 +672,15 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             Assert.Equal("succeeded", job.Status);
             Assert.Equal(1, job.AttemptNumber);
             Assert.Null(job.ExecutionExpiresAt);
+            var audit = await check.AiRequestLogs.AsNoTracking().SingleAsync();
+            using var requestPayload = JsonDocument.Parse(audit.RequestPayloadJson);
+            Assert.Contains("pim-ai-audio:", requestPayload.RootElement.GetRawText());
+            Assert.Equal(preset.LastPromptText, requestPayload.RootElement
+                .GetProperty("messages")[0].GetProperty("content")[1]
+                .GetProperty("text").GetString());
+            using var metadata = JsonDocument.Parse(audit.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
         }
 
         // A fresh context and service represent process restart: result is read from durable rows.
@@ -677,6 +734,19 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         var running = worker.ProcessAsync(owner.UserId!.Value, accepted.ClientRequestId,
             CancellationToken.None);
         await preset.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await using (var requestCheck = new PimDbContext(PostgresOptions(database.ConnectionString)))
+        {
+            var sentLog = await requestCheck.AiRequestLogs.AsNoTracking().SingleAsync();
+            Assert.Contains("messages", sentLog.RequestPayloadJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("recordFormat", sentLog.RequestPayloadJson, StringComparison.Ordinal);
+            using var messages = JsonDocument.Parse(sentLog.RequestMessagesJson);
+            Assert.Equal(preset.LastPromptText, messages.RootElement[0].GetProperty("content")[1]
+                .GetProperty("text").GetString());
+            using var metadata = JsonDocument.Parse(sentLog.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        }
 
         await using (var recoveryDb = new PimDbContext(PostgresOptions(database.ConnectionString)))
         {
@@ -1102,11 +1172,14 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         public AiAsrPresetDto Descriptor => Dto;
         public int Calls { get; private set; }
         public AiModelConnection? LastConnection { get; private set; }
+        public string? LastPromptText { get; private set; }
         public Exception? Failure { get; init; }
         public TaskCompletionSource? Entered { get; init; }
         public TaskCompletionSource? Release { get; init; }
         public bool IgnoreCancellation { get; init; }
         public bool BlockUntilCancelled { get; init; }
+        public bool EchoCredentialInRequest { get; init; }
+        public bool EchoCredentialInResponse { get; init; }
 
         public string NormalizeEndpoint(string value) =>
             value.EndsWith('/') ? value : value + "/";
@@ -1117,13 +1190,41 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         }
 
         public string AuditRequest(byte[] sdkBody, AiModelConnection connection, AiAsrInput audio,
-            Guid audioId, string language, AiAsrPromptSnapshot? prompt = null) => "{}";
+            Guid audioId, string language, AiAsrPromptSnapshot? prompt = null)
+        {
+            if (!EchoCredentialInRequest) return Encoding.UTF8.GetString(sdkBody);
+            var request = JsonNode.Parse(sdkBody)!.AsObject();
+            request["credential_echo"] = connection.ApiKey;
+            return request.ToJsonString();
+        }
 
         public async Task<AiAsrProviderResult> TranscribeAsync(AiModelConnection connection,
             AiAsrInput audio, string language, CancellationToken ct,
             AiAsrPromptSnapshot? prompt = null)
         {
-            if (AiTextWireCapture.Current is { } wire) await wire.AttemptAsync();
+            LastPromptText = prompt?.Text;
+            if (AiTextWireCapture.Current is { } wire)
+            {
+                var requestBody = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    model = connection.Model,
+                    language,
+                    messages = new[]
+                    {
+                        new
+                        {
+                            role = "user",
+                            content = new object[]
+                            {
+                                new { type = "input_audio", audio = $"pim-ai-audio:{audio.Sha256}" },
+                                new { type = "text", text = prompt?.Text ?? "" }
+                            }
+                        }
+                    }
+                });
+                wire.Request(requestBody);
+                await wire.AttemptAsync();
+            }
             Calls++;
             LastConnection = connection;
             Entered?.TrySetResult();
@@ -1134,9 +1235,19 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             }
             if (BlockUntilCancelled) await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             if (Failure is not null) throw Failure;
-            const string raw = """
-                {"choices":[{"message":{"content":"完整后台转写"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":6,"total_tokens":10}}
-                """;
+            var raw = JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new
+                    {
+                        message = new { content = "完整后台转写" },
+                        finish_reason = "stop"
+                    }
+                },
+                usage = new { prompt_tokens = 4, completion_tokens = 6, total_tokens = 10 },
+                echoed_credential = EchoCredentialInResponse ? connection.ApiKey : null
+            });
             AiTextWireCapture.Current?.Response(Encoding.UTF8.GetBytes(raw));
             return new("完整后台转写", "stop", 4, 6, 10, raw, true, 0.2);
         }

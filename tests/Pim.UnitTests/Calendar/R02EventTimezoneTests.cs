@@ -510,16 +510,19 @@ public class R02EventTimezoneTests
     [Fact]
     public void Recurrence_OccurrenceStartingAtWindowEnd_IsExcluded()
     {
-        var start = new DateTimeOffset(2026, 1, 1, 9, 0, 0, TimeSpan.Zero);
-        var master = Recurring("FREQ=DAILY", start, start.AddHours(1));
+        var start = new DateTimeOffset(2026, 1, 3, 8, 0, 0, TimeSpan.Zero);
+        var rangeEnd = start.AddHours(1);
+        var master = Recurring("FREQ=HOURLY;COUNT=2", start, start.AddHours(1));
 
         var result = new RecurrenceService(NullLogger<RecurrenceService>.Instance)
             .ExpandEventsV2(
                 new[] { master },
-                new DateTimeOffset(2026, 1, 3, 9, 0, 0, TimeSpan.Zero),
-                new DateTimeOffset(2026, 1, 3, 9, 0, 0, TimeSpan.Zero));
+                start,
+                rangeEnd);
 
-        Assert.Empty(result);
+        var included = Assert.Single(result);
+        Assert.Equal(start, included.OccurrenceStart);
+        Assert.DoesNotContain(result, occurrence => occurrence.OccurrenceStart == rangeEnd);
     }
 
     [Fact]

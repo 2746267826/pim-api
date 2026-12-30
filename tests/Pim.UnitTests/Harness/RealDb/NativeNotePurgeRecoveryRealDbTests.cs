@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
@@ -60,6 +61,18 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
         var derivedTaskId = SeedDerivedTask(note);
         var asrLog = SeedAiLog(_temp.Db, "native-note-asr-task", asrTaskId);
         var derivedLog = SeedAiLog(_temp.Db, "native-note-derived-task", derivedTaskId);
+        var batchJobId = Guid.NewGuid();
+        _temp.Db.NoteAsrBatchJobs.Add(new NoteAsrBatchJobEntity
+        {
+            Id = batchJobId,
+            OwnerId = _user,
+            TaskId = asrTaskId,
+            Status = "Completed",
+            Model = "test-model",
+            BaseUrl = "https://provider.example/v1/",
+            ExpectedCustomIdsJson = "[\"segment-0\"]"
+        });
+        var batchLog = SeedAiLog(_temp.Db, "note-asr-batch", batchJobId);
         _temp.Db.AiCallImages.Add(new AiCallImageEntity
         {
             LogId = asrLog.Id,
@@ -107,10 +120,12 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
 
         await using (var verifyDb = new PimDbContext(dbOptions))
         {
-            Assert.NotNull(await verifyDb.AiRequestLogs.AsNoTracking()
-                .SingleOrDefaultAsync(row => row.Id == asrLog.Id));
-            Assert.NotNull(await verifyDb.AiRequestLogs.AsNoTracking()
-                .SingleOrDefaultAsync(row => row.Id == derivedLog.Id));
+            var unpurgedLogs = await verifyDb.AiRequestLogs.AsNoTracking()
+                .Where(row => row.Id == asrLog.Id || row.Id == derivedLog.Id || row.Id == batchLog.Id)
+                .ToListAsync();
+            Assert.Equal(3, unpurgedLogs.Count);
+            Assert.All(unpurgedLogs, row => Assert.Equal("private reply", row.ResponseText));
+            Assert.All(unpurgedLogs, row => Assert.False(AiRequestContentPurger.IsPurged(row.MetadataJson)));
             Assert.Equal(0, await verifyDb.AuditLogs.CountAsync(row =>
                 row.Action == "recycle_bin.note.purge"));
             var intent = await verifyDb.RecycleBinPurgeIntents.AsNoTracking()
@@ -126,7 +141,7 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
             Assert.Equal(1, intent.MaterialVersions);
             Assert.Equal(1, intent.AsrTasks);
             Assert.Equal(1, intent.DerivedTasks);
-            Assert.Equal(2, intent.AiCalls);
+            Assert.Equal(3, intent.AiCalls);
         }
 
         await using var retryDb = new PimDbContext(dbOptions);
@@ -142,15 +157,19 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
         Assert.Equal(1, result.MaterialVersions);
         Assert.Equal(1, result.AsrTasks);
         Assert.Equal(1, result.DerivedTasks);
-        Assert.Equal(2, result.AiCalls);
+        Assert.Equal(3, result.AiCalls);
         Assert.Equal(1, result.AiImages);
         Assert.Equal(1, result.AiAudio);
 
         await using var finalDb = new PimDbContext(dbOptions);
-        Assert.Null(await finalDb.AiRequestLogs.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.Id == asrLog.Id));
-        Assert.Null(await finalDb.AiRequestLogs.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.Id == derivedLog.Id));
+        AssertPurgedLog(await finalDb.AiRequestLogs.AsNoTracking()
+            .SingleAsync(row => row.Id == asrLog.Id));
+        AssertPurgedLog(await finalDb.AiRequestLogs.AsNoTracking()
+            .SingleAsync(row => row.Id == derivedLog.Id));
+        AssertPurgedLog(await finalDb.AiRequestLogs.AsNoTracking()
+            .SingleAsync(row => row.Id == batchLog.Id));
+        Assert.Null(await finalDb.NoteAsrBatchJobs.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.Id == batchJobId));
         Assert.Equal(0, await finalDb.AiCallImages.CountAsync());
         Assert.Equal(0, await finalDb.AiCallAudio.CountAsync());
         Assert.Equal(1, await finalDb.AuditLogs.CountAsync(row =>
@@ -211,8 +230,8 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
 
         Assert.Equal(1, result.MaterialVersions);
         Assert.Null(await materials.GetDeletedAsync(_user, note.NoteId));
-        Assert.Null(await db.AiRequestLogs.AsNoTracking()
-            .SingleOrDefaultAsync(row => row.Id == asrLog.Id));
+        AssertPurgedLog(await db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(row => row.Id == asrLog.Id));
         Assert.Equal(1, await db.AuditLogs.CountAsync(row =>
             row.Action == "recycle_bin.note.purge"
             && row.ResourceId == note.NoteId.ToString("D")));
@@ -487,11 +506,53 @@ public sealed class NativeNotePurgeRecoveryRealDbTests : IAsyncLifetime
             SourceObjectType = sourceType,
             SourceObjectId = sourceId.ToString("D"),
             Status = "succeeded",
+            StartedAt = Now.AddMinutes(-2),
+            InitiatedAt = Now.AddMinutes(-1),
+            FinishedAt = Now,
             Model = "test-model",
-            CorrelationId = Guid.NewGuid().ToString("N")
+            CorrelationId = Guid.NewGuid().ToString("N"),
+            RequestMessagesJson = "[{\"role\":\"user\",\"content\":\"private prompt\"}]",
+            RequestPayloadJson = "{\"messages\":[{\"role\":\"user\",\"content\":\"private prompt\"}]}",
+            ResponseRawJson = "{\"choices\":[{\"message\":{\"content\":\"private reply\"}}]}",
+            ResponseText = "private reply",
+            ParsedOutputJson = "{\"text\":\"private reply\"}",
+            PromptTokens = 17,
+            CompletionTokens = 23,
+            TotalTokens = 40,
+            EstimatedCost = 0.0012m,
+            Currency = "USD",
+            InputChars = 13,
+            OutputChars = 12,
+            InputHash = "input-hash",
+            OutputHash = "output-hash",
+            ErrorMessage = "private error detail",
+            MetadataJson = "{\"providerAttempted\":true,\"outcomeKnown\":true,\"requestBodyCaptured\":true,\"responseBodyComplete\":true,\"privatePrompt\":\"private prompt\"}"
         };
         db.AiRequestLogs.Add(log);
         return log;
+    }
+
+    private static void AssertPurgedLog(AiRequestLogEntity log)
+    {
+        Assert.Equal("succeeded", log.Status);
+        Assert.Equal(17, log.PromptTokens);
+        Assert.Equal(23, log.CompletionTokens);
+        Assert.Equal(40, log.TotalTokens);
+        Assert.Equal(0.0012m, log.EstimatedCost);
+        Assert.Equal("USD", log.Currency);
+        Assert.Equal("[]", log.RequestMessagesJson);
+        Assert.Equal("{}", log.RequestPayloadJson);
+        Assert.Equal("{}", log.ResponseRawJson);
+        Assert.Null(log.ResponseText);
+        Assert.Null(log.ParsedOutputJson);
+        Assert.Null(log.ErrorMessage);
+        Assert.Equal(0, log.InputChars);
+        Assert.Equal(0, log.OutputChars);
+        Assert.Equal(string.Empty, log.OutputHash);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.True(metadata.RootElement.GetProperty("contentPurged").GetBoolean());
+        Assert.DoesNotContain("private prompt", log.MetadataJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("private reply", log.MetadataJson, StringComparison.Ordinal);
     }
 
     private string AsrPath(Guid taskId) =>

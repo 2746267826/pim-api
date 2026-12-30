@@ -16,7 +16,10 @@ public sealed class WebPushProviderTests
     public async Task SendsEncryptedAes128GcmRequest_WithVerifiableVapidAuthorization()
     {
         var keys = TestKeys();
-        var handler = new RecordingHandler(HttpStatusCode.Created);
+        var handler = new RecordingHandler(HttpStatusCode.Created)
+        {
+            ResponseLocation = new Uri("https://fcm.googleapis.com/wp/messages/test-message-id")
+        };
         var provider = NewProvider(keys, handler);
         var (p256Dh, auth) = NotificationTestSupport.SubscriptionKeys();
 
@@ -26,14 +29,18 @@ public sealed class WebPushProviderTests
                 WebPushCrypto.Base64UrlDecode(p256Dh),
                 WebPushCrypto.Base64UrlDecode(auth)),
             new PushNotificationMessage(
-                "任务已完成",
-                "任务已标记为完成。",
-                "/tasks",
+                "整理已完成",
+                "笔记总结已就绪。",
+                "/native-notes/processing",
                 Guid.Parse("22222222-2222-4222-8222-222222222222"),
-                "calendar.task.completed"),
+                "note.derived.completed",
+                DeviceId: "web-summary-device"),
             CancellationToken.None);
 
-        Assert.Equal(PushSendOutcome.Delivered, result.Outcome);
+        Assert.Equal(PushSendOutcome.ProviderAccepted, result.Outcome);
+        Assert.Equal(
+            "https://fcm.googleapis.com/wp/messages/test-message-id",
+            result.ProviderMessageId);
         var request = Assert.Single(handler.Requests);
         Assert.Equal("https://fcm.googleapis.com/wp/test-endpoint", request.Uri.AbsoluteUri);
         Assert.Contains("aes128gcm", request.ContentEncoding);
@@ -310,6 +317,7 @@ public sealed class WebPushProviderTests
     private sealed class RecordingHandler(HttpStatusCode status) : HttpMessageHandler
     {
         public List<CapturedRequest> Requests { get; } = [];
+        public Uri? ResponseLocation { get; init; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -323,7 +331,9 @@ public sealed class WebPushProviderTests
                 request.Headers.Authorization?.ToString() ?? string.Empty,
                 request.Content?.Headers.ContentEncoding.ToArray() ?? [],
                 body));
-            return new HttpResponseMessage(status);
+            var response = new HttpResponseMessage(status);
+            response.Headers.Location = ResponseLocation;
+            return response;
         }
     }
 }

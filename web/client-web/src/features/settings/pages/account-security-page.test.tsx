@@ -26,12 +26,6 @@ const { postMock, notifySuccessMock, notifyErrorMock, getRefreshTokenMock, clear
 /** 存储里的「当前设备」refresh token：可在测试中途被"轮换" */
 let currentRefreshToken = 'STALE-token'
 
-const authState = { hostChannel: 'browser' as 'browser' | 'host' }
-
-vi.mock('@/features/auth/auth-context', () => ({
-  useAuth: () => authState,
-}))
-
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
   return {
@@ -72,7 +66,6 @@ describe('REQ-14 账号安全：修改密码', () => {
     getRefreshTokenMock.mockReset()
     clearTokensMock.mockReset()
     currentRefreshToken = 'STALE-token'
-    authState.hostChannel = 'browser'
   })
 
   afterEach(() => cleanup())
@@ -199,22 +192,4 @@ describe('REQ-14 账号安全：修改密码', () => {
     expect(notifyErrorMock).toHaveBeenCalledWith('修改密码失败，请稍后重试')
   })
 
-  it('AC-14.6 host 通道下不渲染可提交表单、明确提示走桌面客户端，且不发请求', async () => {
-    authState.hostChannel = 'host'
-    render(<AccountSecurityPage />)
-
-    /*
-     * AC-14.6 允许「隐藏入口」或「明确提示走桌面客户端」两种做法，本实现选择后者。
-     * 因此断言收紧为：**不渲染可提交表单**（避免用户提交空 refreshToken）+ 出现明确提示。
-     * 只断言"有提示"是不够的——提示与可提交表单同时在也会通过（review 指出）。
-     */
-    expect(screen.queryByLabelText('当前密码')).toBeNull()
-    expect(screen.queryByRole('button', { name: '修改密码' })).toBeNull()
-    // 用 queryAllByText：提示可能出现在标题与说明两处，单个 queryByText 会因多匹配抛错
-    expect(screen.queryAllByText(/桌面客户端/).length).toBeGreaterThan(0)
-
-    // 无论哪种，都不得因为提交空 refreshToken 而发出请求
-    expect(postMock).not.toHaveBeenCalled()
-    expect(getRefreshTokenMock).not.toHaveBeenCalled()
-  })
 })

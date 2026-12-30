@@ -13,7 +13,7 @@ namespace Pim.UnitTests.Notes;
 public sealed class NoteDerivedImageReadTests : IDisposable
 {
     private static readonly byte[] Png = Convert.FromBase64String(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8X8AAAAASUVORK5CYII=");
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
     private static readonly byte[] Webp = CreateWebp();
     private readonly string _root = Path.Combine(Path.GetTempPath(), "pim-derived-image-tests", Guid.NewGuid().ToString("N"));
     private readonly Guid _owner = Guid.NewGuid();

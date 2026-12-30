@@ -1708,6 +1708,7 @@ export interface paths {
                     originalEventId?: string;
                     clientOperationId?: string;
                     expectedEtag?: string;
+                    expectedUpdatedAt?: string;
                 };
                 header?: never;
                 path: {
@@ -7011,6 +7012,8 @@ export interface components {
             title: string;
             uid: string;
             undoAvailable?: boolean;
+            /** Format: date-time */
+            updatedAt?: string | null;
             userMessage?: string | null;
         };
         EventResponseApiResponse: {

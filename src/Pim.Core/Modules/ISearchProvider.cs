@@ -1,3 +1,6 @@
+using System.Text.Json.Serialization;
+using Pim.Core.Notes;
+
 namespace Pim.Core.Modules;
 
 public interface ISearchProvider
@@ -46,7 +49,11 @@ public record SearchResult(
     DateTimeOffset? UpdatedAt = null,
     DateTimeOffset? CreatedAt = null,
     string? SortKey = null,
-    bool HasConflict = false
+    bool HasConflict = false,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsPinned = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? IsFavorite = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<NativeNoteFolderPathSegmentDto>? FolderPath = null
 );
 
 public sealed record SearchFieldLocation(

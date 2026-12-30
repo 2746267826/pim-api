@@ -71,10 +71,10 @@ beforeEach(() => {
   })
   models = [
     model({ id: textAId, name: 'J02 文本甲' }),
-    model({ id: textBId, name: 'J02 文本乙' }),
-    model({ id: visionCId, name: 'J02 视觉丙', capabilities: ['Text', 'Vision'] }),
+    model({ id: textBId, name: 'J02 文本乙', capabilities: ['Text', 'AudioUnderstanding'] }),
+    model({ id: visionCId, name: 'J02 视觉丙', capabilities: ['Text', 'Vision', 'AudioUnderstanding'] }),
     model({ id: asrDId, name: 'J02 转写丁', capabilities: ['Transcription'] }),
-    model({ id: textEId, name: 'J02 文本戊' }),
+    model({ id: textEId, name: 'J02 文本戊', capabilities: ['Text', 'AudioUnderstanding'] }),
     model({ id: textFId, name: 'J02 文本己' }),
   ]
   serverSettings = {
@@ -185,7 +185,7 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
 
   it('保存采纳服务端回包：回包改写字段与新 revision 均被界面及下一次保存采纳', async () => {
     // 服务端回包与提交快照至少一字段不同：本次提交把文本默认改为甲，
-    // 服务端规范化回包却把笔记整理默认改写为视觉丙（合法 Text+Vision 模型），
+    // 服务端规范化回包却把笔记整理默认改写为视觉丙（合法 Text+Vision+AudioUnderstanding 模型），
     // 且返回独立新 revision rev2；第二次保存须同时携带 rev2 与回包的整理字段。
     const serverRewrittenNoteOrganizationModelId = visionCId
     const serverRewrittenNoteTodoModelId = textFId
@@ -253,6 +253,38 @@ describe('J02 管理员模型设置读回与保存消费边界', () => {
     await waitFor(() => expect(screen.getByRole('switch', { name: '启用 SDK 直连' }).getAttribute('aria-checked')).toBe('true'))
     expect(fixture.notifySuccess).toHaveBeenCalledTimes(2)
     expect(fixture.notifyError).not.toHaveBeenCalled()
+  })
+
+  it('旧的 Text-only 笔记整理默认仍可见并提供能力合规的替换入口', async () => {
+    serverSettings = { ...serverSettings, noteOrganizationModelId: textAId }
+    open()
+    await screen.findByRole('switch', { name: '启用 SDK 直连' })
+
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('J02 文本甲')
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent).toContain('当前配置不满足用途能力')
+
+    await userEvent.click(screen.getByRole('combobox', { name: '笔记整理默认模型' }))
+    await userEvent.click(await screen.findByRole('option', { name: 'J02 文本乙' }))
+    await waitFor(() => expect(fixture.api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      noteOrganizationModelId: textBId,
+    })))
+  })
+
+  it('旧的 Text-only 笔记整理默认不会阻塞其他设置保存', async () => {
+    serverSettings = { ...serverSettings, noteOrganizationModelId: textAId }
+    fixture.api.saveSettings.mockImplementation(async (body) => ({
+      ...serverSettings, enabled: body.enabled, revision: rev2,
+    }))
+    open()
+    await screen.findByRole('switch', { name: '启用 SDK 直连' })
+
+    await userEvent.click(screen.getByRole('switch', { name: '启用 SDK 直连' }))
+    await waitFor(() => expect(fixture.api.saveSettings).toHaveBeenCalledOnce())
+    const [body] = fixture.api.saveSettings.mock.calls[0]!
+    expect(body).not.toHaveProperty('noteOrganizationModelId')
+    expect(fixture.notifyError).not.toHaveBeenCalled()
+    expect(screen.getByRole('combobox', { name: '笔记整理默认模型' }).textContent)
+      .toContain('当前配置不满足用途能力')
   })
 
   it('保存冲突时提示错误并刷新到服务端现状，不把陈旧尝试冒充为已保存', async () => {

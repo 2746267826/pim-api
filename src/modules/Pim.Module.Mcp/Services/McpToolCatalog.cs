@@ -258,7 +258,7 @@ public static class McpToolCatalog
         AddW(tools, "native-notes", "extract_native_note_suggestions",
             "Queue task/calendar suggestion extraction from one fixed derived result version with explicit consent.");
         AddW(tools, "native-notes", "confirm_native_note_suggestion",
-            "Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent.");
+            "Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent. Set createSeparate=true only after the user explicitly chooses to create a separate item when source identity is unavailable or a duplicate candidate exists.");
         AddW(tools, "native-notes", "dismiss_native_note_suggestion",
             "Dismiss a draft task/calendar suggestion; requestId is idempotent.");
 
