@@ -1843,13 +1843,12 @@ internal static class NoteAsrAcceptedEvidence
             auditVersion.ValueKind != JsonValueKind.Number || !auditVersion.TryGetInt32(out var version) ||
             version != 1)
             return false;
-        var decoderVersion = step.DecoderVersion ??
-            NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step));
         if (!root.TryGetProperty("decoderVersion", out var rootDecoder) ||
-            rootDecoder.ValueKind != JsonValueKind.String || rootDecoder.GetString() != decoderVersion ||
+            rootDecoder.ValueKind != JsonValueKind.String ||
             !root.TryGetProperty("providerAudioFormat", out var rootFormat) ||
             rootFormat.ValueKind != JsonValueKind.String ||
-            rootFormat.GetString() != (step.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat) ||
+            !NoteAsrProviderAudioReader.MatchesPersistedAdaptiveProviderAudio(step, 0,
+                step.Samples, rootFormat.GetString(), rootDecoder.GetString()) ||
             !root.TryGetProperty("providerAudioSha256", out var rootAudioSha) ||
             rootAudioSha.ValueKind is not (JsonValueKind.Null or JsonValueKind.String) ||
             rootAudioSha.ValueKind == JsonValueKind.String &&
@@ -1884,16 +1883,13 @@ internal static class NoteAsrAcceptedEvidence
                 return false;
 
             var expectedSpans = NoteAsrPlan.ToSourceSpans(step, offset, samples);
-            var expectedFormat = NoteAsrProviderAudioReader.FormatForRange(step, offset, samples);
-            var expectedDecoder = NoteAsrProviderAudioReader.DecoderVersionForRange(step, offset, samples);
             if (!NoteAsrSourceAudit.MatchesSourceSpans(sourceSpans, expectedSpans) ||
-                expectedFormat is null || expectedDecoder is null ||
-                formatNode.GetString() != expectedFormat ||
-                decoderNode.GetString() != expectedDecoder ||
+                !NoteAsrProviderAudioReader.MatchesPersistedAdaptiveProviderAudio(step, offset,
+                    samples, formatNode.GetString(), decoderNode.GetString()) ||
                 !persisted.TryGetValue(requestId, out var attempt) ||
                 attempt.ProviderAudioFormat != formatNode.GetString() ||
                 attempt.ProviderAudioSha256 != shaNode.GetString() ||
-                attempt.DecoderVersion != expectedDecoder ||
+                attempt.DecoderVersion != decoderNode.GetString() ||
                 !attempt.SourceSpans.SequenceEqual(expectedSpans))
                 return false;
 

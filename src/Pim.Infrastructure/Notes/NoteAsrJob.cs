@@ -735,14 +735,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 success.Request.ChildRequestId);
             var expected = NoteAsrPlan.ToSourceSpans(step, success.Request.Range.OffsetSamples,
                 success.Request.Range.Samples);
-            var expectedFormat = NoteAsrProviderAudioReader.FormatForRange(step,
-                success.Request.Range.OffsetSamples, success.Request.Range.Samples);
-            var expectedDecoder = NoteAsrProviderAudioReader.DecoderVersionForRange(step,
-                success.Request.Range.OffsetSamples, success.Request.Range.Samples);
-            if (child is null || expectedFormat is null || expectedDecoder is null ||
-                child.ProviderAudioFormat != expectedFormat ||
+            if (child is null || !NoteAsrProviderAudioReader.MatchesPersistedAdaptiveProviderAudio(step,
+                    success.Request.Range.OffsetSamples, success.Request.Range.Samples,
+                    child.ProviderAudioFormat, child.DecoderVersion) ||
                 child.ProviderAudioSha256 is null || child.DecoderVersion is null ||
-                child.DecoderVersion != expectedDecoder ||
                 !child.SourceSpans.SequenceEqual(expected))
                 throw new InvalidDataException(
                     "Adaptive ASR child is missing a verifiable source-audio fingerprint");

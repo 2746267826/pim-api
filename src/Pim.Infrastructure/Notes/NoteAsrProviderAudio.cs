@@ -70,6 +70,22 @@ internal static class NoteAsrProviderAudioReader
             _ => null
         };
 
+    internal static bool MatchesPersistedAdaptiveProviderAudio(NoteAsrStep step,
+        long offsetSamples, long samples, string? format, string? decoderVersion)
+    {
+        var expectedFormat = FormatForRange(step, offsetSamples, samples);
+        var expectedDecoder = DecoderVersionForRange(step, offsetSamples, samples);
+        if (format == expectedFormat && decoderVersion == expectedDecoder &&
+            expectedFormat is not null && expectedDecoder is not null)
+            return true;
+
+        // Adaptive receipts created before original Ogg passthrough used WAV for every cloud
+        // range. This branch validates those persisted fingerprints only. ReadAsync continues to
+        // reject new partial or cross-file Opus requests instead of recreating that WAV payload.
+        return format == NoteAsrPlan.ProviderAudioFormat && decoderVersion ==
+            NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step, offsetSamples, samples));
+    }
+
     internal static async Task<byte[]> ReadPersistedAsync(Guid owner, Guid versionId,
         NoteAsrStep step, NoteMaterialUploadStore materials, long maxSamplesPerCall,
         CancellationToken ct)

@@ -188,6 +188,9 @@ public sealed class NoteAudioFormatTests
         Assert.Equal(NoteAsrPlan.OriginalOggProviderAudioDecoderVersion,
             NoteAsrProviderAudioReader.DecoderVersionForRange(step, 0, step.Samples));
         Assert.Null(NoteAsrProviderAudioReader.FormatForRange(step, 1, step.Samples - 1));
+        Assert.True(NoteAsrProviderAudioReader.MatchesPersistedAdaptiveProviderAudio(step, 0,
+            step.Samples, NoteAsrPlan.ProviderAudioFormat,
+            NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step))));
     }
 
     [Fact]
@@ -578,11 +581,12 @@ public sealed class NoteAudioFormatTests
     }
 
     [Fact]
-    public void Adaptive_evidence_rejects_partial_opus_ranges_that_would_need_wav_rewriting()
+    public void Adaptive_evidence_keeps_historical_wav_receipts_while_new_opus_ranges_fail_closed()
     {
         var step = Assert.Single(NoteAsrPlan.Build(Version(
             (240_000, "opus"), (240_000, "opus"), (240_000, "opus"), (240_000, "opus"))));
         Assert.Null(step.ProviderAudioSha256);
+        Assert.Null(NoteAsrProviderAudioReader.FormatForRange(step, 0, step.Samples));
         var rootSpans = NoteAsrPlan.ToSourceSpans(step);
         var decoderVersion = NoteAsrPlan.DecoderVersionFor(rootSpans);
         var childAudits = new List<object>();
@@ -646,6 +650,9 @@ public sealed class NoteAudioFormatTests
             CoverageJson = coverageJson
         };
 
+        Assert.True(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
+
+        step.Current.Children[0].ProviderAudioFormat = "ogg";
         Assert.False(NoteAsrAcceptedEvidence.MatchesStep(proof, step));
     }
 
