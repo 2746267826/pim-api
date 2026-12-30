@@ -493,6 +493,13 @@ public sealed class NoteDerivedService(
             {
                 history.Pending.Remove(pending);
             }
+            else
+            {
+                // The version is already persisted and idempotently matched, but a later
+                // head change means the original history completion may have been lost.
+                // Record the receipt without appending an old operation after newer history.
+                CompleteOverviewEditReceipt(history, pending);
+            }
             await asrTasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
             return NoteResponsePrivacy.RedactMutation(mutation with
             {
@@ -505,10 +512,9 @@ public sealed class NoteDerivedService(
     private static void CompleteOverviewEditHistory(
         NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
     {
+        CompleteOverviewEditReceipt(history, pending);
         var entry = pending.Entry ?? throw new InvalidDataException(
             "Overview edit history is missing its entry");
-        history.Pending.Remove(pending);
-        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
         var coalesced = pending.CoalesceEntryId is { } entryId
             ? history.UndoStack.SingleOrDefault(item => item.Id == entryId)
             : null;
@@ -522,6 +528,13 @@ public sealed class NoteDerivedService(
             coalesced.UpdatedAt = DateTimeOffset.UtcNow;
         }
         history.RedoStack.Clear();
+    }
+
+    private static void CompleteOverviewEditReceipt(
+        NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
+    {
+        history.Pending.Remove(pending);
+        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
     }
 
     public async Task<NoteDerivedArtifactDto> SelectAsync(Guid artifactId,

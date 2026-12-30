@@ -1364,6 +1364,7 @@ it('clears a confirmed overview save replay after another edit moved the head', 
   expect(screen.getByText('当前服务器版本已变化，草稿保持在本机。')).toBeTruthy()
   expect(screen.queryByRole('button', { name: '核对原保存' })).toBeNull()
   expect((screen.getByLabelText('结论') as HTMLInputElement).value).toBe('保留的本机结论')
+  await new Promise((resolve) => setTimeout(resolve, 750))
   expect(derived.saveManual).toHaveBeenCalledTimes(2)
 })
 

@@ -1374,6 +1374,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                     if (artifact.HeadVersionId == afterVersionId &&
                         version.ParentVersionId == entry.BeforeVersionId && !version.HasConflict)
                         CompleteTranscriptEditHistoryMutation(history, pending);
+                    else if (version.ParentVersionId == entry.BeforeVersionId && !version.HasConflict)
+                        CompleteTranscriptEditHistoryReceipt(history, pending);
                     else
                         history.Pending.Remove(pending);
                 }
@@ -1493,8 +1495,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     private static void CompleteTranscriptEditHistoryMutation(NoteAsrTranscriptEditHistory history,
         NoteAsrTranscriptEditHistoryPending pending)
     {
-        history.Pending.Remove(pending);
-        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
+        CompleteTranscriptEditHistoryReceipt(history, pending);
         if (pending.Action == "edit" && pending.Entry is { } newEntry)
         {
             var coalesced = pending.CoalesceEntryId is { } entryId
@@ -1578,6 +1579,13 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             history.UndoStack.Add(pending.Entry ?? throw new InvalidDataException(
                 "Derived history redo entry is missing"));
         }
+    }
+
+    private static void CompleteTranscriptEditHistoryReceipt(
+        NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
+    {
+        history.Pending.Remove(pending);
+        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
     }
 
     private static NoteAsrTranscriptHistoryDto DescribeTranscriptEditHistory(
