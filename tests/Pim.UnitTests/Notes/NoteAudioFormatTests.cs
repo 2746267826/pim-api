@@ -626,7 +626,7 @@ public sealed class NoteAudioFormatTests
             sourceAuditVersion = 1,
             sourceSpans = rootSpans,
             providerAudioFormat = NoteAsrPlan.ProviderAudioFormat,
-            providerAudioSha256 = (string?)null,
+            providerAudioSha256 = providerHash,
             decoderVersion,
             rootRequestId = step.Current.RequestId,
             executionEpoch = step.ExecutionEpoch,
