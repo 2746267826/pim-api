@@ -303,7 +303,6 @@ public sealed class NoteAsrCanonicalBatchTests
 
         var batchOptions = Options.Create(new NoteAsrBatchOptions
         {
-            AllowUnverifiedAudioBatch = true,
             MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
         });
         var serviceDb = NewDb(temp.ConnectionString, owner);
@@ -588,8 +587,7 @@ public sealed class NoteAsrCanonicalBatchTests
                 Timeout = Timeout.InfiniteTimeSpan
             };
             return new Lease(http, new MimoBatchClient(http,
-                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(2),
-                    AudioBatchEnabled: true)));
+                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(2))));
         }
 
         private sealed class Lease(HttpClient http, MimoBatchClient client) : IMimoBatchClientLease

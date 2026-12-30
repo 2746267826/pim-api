@@ -65,7 +65,15 @@ public sealed class NoteAsrTests : IAsyncLifetime
             var bytes = Convert.FromBase64String(comma);
             lock (_received) _received.Add(bytes);
             Assert.InRange(bytes.Length, 46, 1_920_044);
-            Assert.Equal(bytes.Length - 44, (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40)));
+            if (audio.GetProperty("format").GetString() == "ogg")
+            {
+                Assert.True(bytes.Length >= 4 && bytes[0] == (byte)'O' && bytes[1] == (byte)'g' &&
+                    bytes[2] == (byte)'g' && bytes[3] == (byte)'S');
+            }
+            else
+            {
+                Assert.Equal(bytes.Length - 44, (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40)));
+            }
             _started.TrySetResult(); if (_block) await _release.Task;
             if (call == _failCall) return Results.StatusCode(503);
             var truncated = (_truncateFirst && call == 1) || call == _truncateCall;
@@ -1721,7 +1729,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RoutedCloudOpusDecodeFailureBlocksBeforeProviderWithoutUnknownOrRunningAttempt()
+    public async Task RoutedCloudCompleteOpusUsesOriginalOggWithoutDecoder()
     {
         var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("多模态解码失败", _provider.Urls.Single() + "/v1/",
@@ -1744,22 +1752,20 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, start));
         await Run(task.TaskId);
 
-        Assert.Equal(0, _calls);
+        Assert.Equal(1, _calls);
         var view = await Get(task.TaskId);
-        Assert.True(view.StopRequested);
+        Assert.Equal("Succeeded", view.Phase);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
-        Assert.Equal("Blocked", segment.Status);
-        Assert.DoesNotContain("Unknown", segment.Status);
-        var blocked = Assert.Single(segment.Attempts);
-        Assert.Equal("Blocked", blocked.Status);
-        Assert.DoesNotContain(_root, blocked.ErrorMessage ?? "");
-        Assert.DoesNotContain("missing-ffmpeg", blocked.ErrorMessage ?? "");
+        Assert.Equal("Succeeded", segment.Status);
+        var attempt = Assert.Single(segment.Attempts);
+        Assert.Equal("ogg", attempt.ProviderAudioFormat);
+        Assert.Equal(fixture.Content[^1], Assert.Single(_received));
         using var scope = _factory.Services.CreateScope();
-        var attempt = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+        var persistedAttempt = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
             .NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == task.AttemptId);
-        Assert.Equal("Failed", attempt.State);
-        Assert.Equal(0, attempt.CompletedSegments);
-        Assert.Equal(1, attempt.FailedSegments);
+        Assert.Equal("Succeeded", persistedAttempt.State);
+        Assert.Equal(1, persistedAttempt.CompletedSegments);
+        Assert.Equal(0, persistedAttempt.FailedSegments);
     }
 
     [Fact]

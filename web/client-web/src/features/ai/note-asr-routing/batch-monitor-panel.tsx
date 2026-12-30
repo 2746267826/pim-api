@@ -111,12 +111,12 @@ export function BatchMonitorPanel({
       <div className="min-w-0">
         <h2 className="text-sm font-semibold text-text-1">{showVersionDetails ? 'MiMo Batch 长任务' : '批量转写任务'}</h2>
         <p className="mt-1 break-words text-xs text-text-3">{showVersionDetails
-          ? 'Batch 预览；音频上游尚未验收，需管理员显式启用。没有供应商任务标识时只做人工核对，禁止自动重建或自动重发。'
+          ? 'Batch 按同一固定录音内容提交，结果和费用按任务记录核对。没有供应商任务标识时只做人工核对，禁止自动重建或自动重发。'
           : '云端批量转写；缺少可核对记录时只做人工核对，禁止自动重建或自动重发。'}</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {jobs.length > boundedPageSize && <span className="text-xs text-text-3">第 {currentPage} / {totalPages} 页</span>}
-        <StatusBadge size="xs" tone="warn" dot={false}>{showVersionDetails ? '音频能力 NOT-VERIFIED' : '上游能力待验收'}</StatusBadge>
+        <StatusBadge size="xs" tone="ok" dot={false}>{showVersionDetails ? '固定音频已支持' : '批量转写'}</StatusBadge>
       </div>
     </div>
     {notice && <InlineAlert tone="info" title="操作状态">{notice}</InlineAlert>}

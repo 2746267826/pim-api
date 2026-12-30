@@ -73,7 +73,7 @@ internal static class NoteAsrBatchJsonlReader
                 {
                     if (step.Samples <= 0 || step.Samples > maxSamplesPerCall)
                         throw new DomainException(40901, "Batch 固定分片超出可信单片预算");
-                    var provider = await ReadProviderAudioAsync(owner, versionId, step, materials,
+                    var provider = await NoteAsrProviderAudioReader.ReadAsync(owner, versionId, step, materials,
                         maxSamplesPerCall, ct);
                     var audio = provider.Bytes;
                     var audioSha256 = Digest(audio);
@@ -190,7 +190,7 @@ internal static class NoteAsrBatchJsonlReader
                 if (segmentIndex < 0 || segmentIndex >= steps.Count)
                     throw new DomainException(40301, "Batch custom_id 不能超出当前账号的 attempt 分片范围");
                 var step = steps[segmentIndex];
-                var trustedProvider = await ReadProviderAudioAsync(owner, versionId, step, materials,
+                var trustedProvider = await NoteAsrProviderAudioReader.ReadAsync(owner, versionId, step, materials,
                     maxSamplesPerCall, ct);
                 var trusted = trustedProvider.Bytes;
                 if (parsed.Format != trustedProvider.Format)
@@ -378,39 +378,6 @@ internal static class NoteAsrBatchJsonlReader
             return false;
         }
     }
-
-    private static async Task<ProviderAudio> ReadProviderAudioAsync(Guid owner, Guid versionId,
-        NoteAsrStep step, NoteMaterialUploadStore materials, int maxSamplesPerCall,
-        CancellationToken ct)
-    {
-        var sources = NoteAsrPlan.SourcesOrLegacy(step);
-        if (sources.Count == 1 && sources[0].Format == NoteAudioFormat.Opus &&
-            sources[0].StepOffset == 0 && sources[0].SourceOffset == 0 &&
-            sources[0].Samples == step.Samples)
-        {
-            var source = sources[0];
-            var bytes = await materials.ReadAudioFileAsync(owner, versionId, source.FileIndex,
-                source.Path, source.Sha256, source.Format, source.Samples,
-                MimoAudioFormats.MaxDecodedBytes, ct);
-            try
-            {
-                NoteOggOpus.Validate(bytes, source.Samples, source.RequiresSourceAudit);
-            }
-            catch (DomainException error)
-            {
-                throw new DomainException(40901, $"固定 Ogg/Opus 材料校验失败，Batch 未发送: {error.Message}");
-            }
-            return new("ogg", bytes, NoteAsrPlan.OriginalOggProviderAudioDecoderVersion);
-        }
-        if (sources.Any(source => source.Format == NoteAudioFormat.Opus))
-            throw new DomainException(40901,
-                "Batch 不能把部分或跨文件的固定 Ogg/Opus 分片改写为 WAV，未发送；请按完整录音分片重试");
-        var wav = await materials.ReadAudioRangeAsync(owner, versionId, sources, 0, step.Samples, ct,
-            maxSamplesPerCall);
-        return new("wav", wav, "wav-pcm-slice-v1");
-    }
-
-    private sealed record ProviderAudio(string Format, byte[] Bytes, string DecoderVersion);
 
     private static int SegmentIndex(string customId)
     {
