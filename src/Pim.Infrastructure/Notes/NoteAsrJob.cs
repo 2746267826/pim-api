@@ -79,6 +79,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
     [AutomaticRetry(Attempts = 0)]
     public async Task RunAsync(Guid owner, Guid id, CancellationToken ct)
     {
+        using var taskLease = tasks.TryRunLease(owner, id);
+        if (taskLease is null) return;
         var initial = await tasks.ReadAsync(owner, id, ct);
         if (!await EnsureCanonicalAsync(owner, id, initial, ct)) return;
         foreach (var stepIndex in NoteAsrStepScheduler.DispatchableStepIndices(initial))
@@ -178,8 +180,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (receipt.Status is not ("queued" or "running") &&
-                    (attemptSnapshot is null || stopRequested))
+                if (receipt.Status is not ("queued" or "running") && attemptSnapshot is null)
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
                     await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
@@ -501,7 +502,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
 
     private async Task<HttpResponseMessage> DispatchIfActiveAsync(Guid owner,
         NoteAsrStepExecutionSnapshot execution, CancellationToken ct,
-        Func<Task<HttpResponseMessage>> dispatch)
+        Func<Task<HttpResponseMessage>> dispatch, Guid? adaptiveRequestId = null)
     {
         if (ct.IsCancellationRequested)
         {
@@ -523,13 +524,38 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     current.StopRequested || !await tasks.IsCurrentSegmentRetryAsync(current, lockedCt))
                     throw new AiProviderSendRejectedException();
                 var step = current.Steps[execution.Claim.StepIndex];
-                if (step.Current.Status == "Queued")
+                if (adaptiveRequestId is { } requestId)
                 {
-                    step.Current.Status = "Running";
-                    await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                    var adaptiveAttempt = LocateAttempt(current.Steps,
+                        execution.Claim.StepIndex, requestId);
+                    if (adaptiveAttempt?.Status != "Running")
+                        throw new AiProviderSendRejectedException();
+                    if (requestId == step.Current.RequestId)
+                    {
+                        if (step.Current.Status == "Queued")
+                        {
+                            step.Current.Status = "Running";
+                            await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                        }
+                        else if (step.Current.Status != "Running")
+                            throw new AiProviderSendRejectedException();
+                    }
+                    else if (step.Current.Status is not ("Queued" or "Running" or "Incomplete") &&
+                             !(step.Current.Status == "Succeeded" && step.Current.EvidenceId is null))
+                    {
+                        throw new AiProviderSendRejectedException();
+                    }
                 }
-                else if (step.Current.Status != "Running")
-                    throw new AiProviderSendRejectedException();
+                else
+                {
+                    if (step.Current.Status == "Queued")
+                    {
+                        step.Current.Status = "Running";
+                        await tasks.SaveCheckpointLockedAsync(current, lockedCt);
+                    }
+                    else if (step.Current.Status != "Running")
+                        throw new AiProviderSendRejectedException();
+                }
                 lockedCt.ThrowIfCancellationRequested();
                 return dispatch();
             }, ct);
@@ -826,7 +852,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                         {
                             providerDispatchStarted = true;
                             return dispatch();
-                        });
+                        }, request.ChildRequestId);
                     },
                     prepared.Provenance);
                 if (result.Status == AiRequestStatus.Blocked && !providerDispatchStarted &&

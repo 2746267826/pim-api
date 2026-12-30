@@ -2505,8 +2505,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             }
         }
 
-        if (state.AttemptId == existing.Id && !CanExecuteAttempt(existing) &&
-            !NoteAsrTaskStore.Active(state))
+        if (state.AttemptId == existing.Id && existing.State == "Succeeded" &&
+            !CanExecuteAttempt(existing) && !NoteAsrTaskStore.Active(state))
             return state;
 
         if (NoteAsrRoute.IsCloud(existing.Route) && CanExecuteAttempt(existing))
