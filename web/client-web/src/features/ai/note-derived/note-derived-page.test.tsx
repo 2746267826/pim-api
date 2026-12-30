@@ -1318,6 +1318,54 @@ it('preserves input typed while a manual save is awaiting its receipt', async ()
   expect(screen.getByText('有未保存修改')).toBeTruthy()
 })
 
+it('clears a confirmed overview save replay after another edit moved the head', async () => {
+  const movedHeadId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const movedArtifact: NoteDerivedArtifact = {
+    ...overviewArtifact,
+    revision: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    headVersionId: movedHeadId,
+    versions: [
+      { ...overviewArtifact.versions[0]!, isHead: false },
+      { ...overviewArtifact.versions[0]!, versionId: movedHeadId, isHead: true },
+    ],
+  }
+  let confirmedOperationId: string | null = null
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+  derived.editHistory.mockImplementation(async (_noteId: string, operationId?: string) => ({
+    revision: movedArtifact.revision,
+    canUndo: true,
+    canRedo: false,
+    confirmedOperationId: operationId === confirmedOperationId ? operationId : null,
+  }))
+  derived.saveManual
+    .mockRejectedValueOnce(new Error('synthetic lost response'))
+    .mockImplementation(async (_artifactId: string, body: { revisionId: string }) => ({
+      artifact: movedArtifact,
+      versionId: body.revisionId,
+      hasConflict: false,
+      isHead: false,
+    }))
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  const headline = await screen.findByLabelText('结论') as HTMLInputElement
+  await userEvent.clear(headline)
+  await userEvent.type(headline, '保留的本机结论')
+  await screen.findByRole('button', { name: '核对原保存' })
+
+  const request = derived.saveManual.mock.calls[0]?.[1] as { revisionId: string }
+  confirmedOperationId = request.revisionId
+  await userEvent.click(screen.getByRole('button', { name: '核对原保存' }))
+
+  await waitFor(() => expect(derived.editHistory).toHaveBeenCalledWith(noteId, request.revisionId))
+  expect(await screen.findByText('有未同步修改')).toBeTruthy()
+  expect(screen.getByText('当前服务器版本已变化，草稿保持在本机。')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '核对原保存' })).toBeNull()
+  expect((screen.getByLabelText('结论') as HTMLInputElement).value).toBe('保留的本机结论')
+  expect(derived.saveManual).toHaveBeenCalledTimes(2)
+})
+
 it('anchors the new overview module form to its add control', async () => {
   derived.artifacts.mockResolvedValue([overviewArtifact])
   derived.version.mockResolvedValue(overviewVersion)

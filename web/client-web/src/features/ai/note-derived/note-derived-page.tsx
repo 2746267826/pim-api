@@ -1438,8 +1438,13 @@ function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, sho
         }
       }
       if (!headApplied && !mutation.hasConflict) {
-        setMessage('人工版本已写入，但当前 head 尚未恢复；保存意图仍保留，可继续核对原操作。')
-        return
+        const history = await noteDerivedApi.editHistory(artifact.noteId, body.revisionId)
+        if (history.confirmedOperationId !== body.revisionId) {
+          setMessage('人工版本已写入，但当前 head 尚未恢复；保存意图仍保留，可继续核对原操作。')
+          return
+        }
+        blockedByConflictRef.current = true
+        setBlockedByConflict(true)
       }
       const pendingId = retryBody?.revisionId ?? body.revisionId
       const cleared = clearStoredIntent(latest.current, pendingId)

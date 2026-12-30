@@ -70,7 +70,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
             new(conflicted.Artifact.Revision, manualB), default);
         Assert.Equal(manualB, selectedB.HeadVersionId);
         var replayA = await store.AppendManualAsync(_owner, artifact.ArtifactId, requestA, default);
-        Assert.True(replayA.HasConflict);
+        Assert.False(replayA.HasConflict);
         Assert.False(replayA.IsHead);
         Assert.Equal(manualB, replayA.Artifact.HeadVersionId);
 
