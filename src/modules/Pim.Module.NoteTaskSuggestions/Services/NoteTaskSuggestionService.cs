@@ -954,7 +954,7 @@ internal sealed class NoteTaskSuggestionService(
                     var sameTitleTargetId = await FindExistingObjectWithSameTitleAsync(owner, entity, ct);
                     if (sameTitleTargetId is { } existingTargetId)
                         throw new DomainException(40901,
-                            $"发现标题相同的现有事项 {existingTargetId:D}；请先关联已有对象，或明确选择另建");
+                            $"发现标题相同的现有事项 {existingTargetId:D}，为避免重复创建，未重复创建；请先关联已有对象或明确选择另建");
                 }
 
                 if (entity.Kind == NoteTaskSuggestionKinds.Event)

@@ -5565,7 +5565,7 @@
   },
   {
     "name": "confirm_native_note_suggestion",
-    "description": "Requires write permission confirm_native_note_suggestion. Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent.",
+    "description": "Requires write permission confirm_native_note_suggestion. Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent. Set createSeparate=true to explicitly create separately when the source/action identity is not stable or a possible duplicate is detected.",
     "inputSchema": {
       "properties": {
         "noteId": {

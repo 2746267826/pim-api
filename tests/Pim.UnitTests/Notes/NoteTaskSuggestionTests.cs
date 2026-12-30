@@ -94,6 +94,7 @@ public sealed class NoteTaskSuggestionTests
     public async Task ImportUsesFrozenStructuredRecommendationsWithoutCallingTextModelAndReplaysByRequestId()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_structured_import");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         harness.Source.Recommendations =
         [
             new NoteDerivedTaskSuggestionDraft("Task", "补全测试覆盖", "核对结果", 5, null, null, null, null,
@@ -862,6 +863,7 @@ public sealed class NoteTaskSuggestionTests
             first.Id, new(Guid.NewGuid(), first.Revision), default);
         await harness.DeleteEventAsync(firstConfirmed.EventId!.Value);
 
+        harness.AdvanceSourceVersion();
         var reAdd = await harness.Service.StartExtractionAsync(harness.Request(), default);
         await harness.Job.RunAsync(harness.Owner, reAdd.Id, default);
         harness.Db.ChangeTracker.Clear();
@@ -869,9 +871,9 @@ public sealed class NoteTaskSuggestionTests
             .SingleAsync(x => x.ExtractionId == reAdd.Id);
         Assert.Equal(NoteTaskSuggestionStatuses.Draft, replacementDraft.Status);
 
-        var replacement = await harness.Service.ConfirmAsync(
+        var replacement = await harness.Service.CreateReplacementAsync(
             replacementDraft.Id,
-            new(Guid.NewGuid(), replacementDraft.Revision), default);
+            new(Guid.NewGuid(), replacementDraft.Revision, firstConfirmed.EventId!.Value), default);
         Assert.NotEqual(firstConfirmed.EventId, replacement.EventId);
 
         var activeReplay = await harness.Service.StartExtractionAsync(harness.Request(), default);
@@ -884,6 +886,7 @@ public sealed class NoteTaskSuggestionTests
         Assert.Equal(1, await harness.AdminDb.Set<EventEntity>().CountAsync());
 
         await harness.DeleteEventAsync(replacement.EventId!.Value);
+        harness.AdvanceSourceVersion();
         var deletedReplay = await harness.Service.StartExtractionAsync(harness.Request(), default);
         await harness.Job.RunAsync(harness.Owner, deletedReplay.Id, default);
         harness.Db.ChangeTracker.Clear();
@@ -1295,6 +1298,7 @@ public sealed class NoteTaskSuggestionTests
     public async Task LinkingExistingCreatesNoObjectAndExplicitSeparateCreateBypassesDuplicateGuard()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_link_existing");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         var originalSuggestion = await harness.CreateSuggestionAsync(
             sourceReference: "明天先补测试。", actionReference: "先补测试");
         var existing = await harness.Service.ConfirmAsync(
@@ -1302,7 +1306,9 @@ public sealed class NoteTaskSuggestionTests
             new(Guid.NewGuid(), originalSuggestion.Revision), default);
 
         harness.AdvanceSourceVersion();
-        var recommendation = await harness.CreateSuggestionAsync();
+        harness.Source.SourceReferenceCorpus = "明天完成另一项部署任务。";
+        var recommendation = await harness.CreateSuggestionAsync(
+            sourceReference: "明天完成另一项部署任务。", actionReference: "完成另一项部署任务");
         var linked = await harness.Service.LinkExistingAsync(recommendation.Id,
             new(Guid.NewGuid(), recommendation.Revision, existing.TaskId!.Value), default);
         Assert.Equal(existing.TaskId, linked.TaskId);
@@ -1311,7 +1317,9 @@ public sealed class NoteTaskSuggestionTests
         Assert.Equal(1, await harness.AdminDb.Set<TaskEntity>().CountAsync());
 
         harness.AdvanceSourceVersion();
-        var separate = await harness.CreateSuggestionAsync();
+        harness.Source.SourceReferenceCorpus = "明天提交发布检查。";
+        var separate = await harness.CreateSuggestionAsync(
+            sourceReference: "明天提交发布检查。", actionReference: "提交发布检查");
         var newTask = await harness.Service.ConfirmAsync(separate.Id,
             new(Guid.NewGuid(), separate.Revision, CreateSeparate: true), default);
         Assert.NotEqual(existing.TaskId, newTask.TaskId);
@@ -1571,6 +1579,7 @@ public sealed class NoteTaskSuggestionTests
     public async Task RecreatingDeletedLinkedObjectKeepsItsHistoricalAssociation()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_recreate");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         var suggestion = await harness.CreateSuggestionAsync(
             sourceReference: "明天先补测试。", actionReference: "先补测试");
         var original = await harness.Service.ConfirmAsync(
@@ -1596,6 +1605,7 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync(
             "test_note_task_suggestion_recreate_deleted_cross_version");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         var first = await harness.ExtractSuggestionAsync("先写测试", "明天先补测试。");
         var original = await harness.Service.ConfirmAsync(
             first.Id, new(Guid.NewGuid(), first.Revision), default);
@@ -1630,6 +1640,7 @@ public sealed class NoteTaskSuggestionTests
     {
         await using var harness = await Harness.CreateAsync(
             "test_note_task_suggestion_deleted_target_not_inherited");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
 
         var firstTask = await harness.ExtractSuggestionAsync(
             "先写测试", "明天先补测试。");
@@ -1669,6 +1680,7 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConfirmCreatesExistingTaskAndReplaysSameRequestIdempotently()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         var suggestion = await harness.CreateSuggestionAsync(
             sourceReference: "明天先补测试。", actionReference: "先补测试");
         var confirm = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), suggestion.Revision);
@@ -2587,6 +2599,7 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConcurrentSameConfirmCreatesOneTask()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_race");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         var suggestion = await harness.CreateSuggestionAsync(
             sourceReference: "明天先补测试。", actionReference: "先补测试");
         var request = new ConfirmNoteTaskSuggestionRequest(Guid.NewGuid(), suggestion.Revision);
@@ -2674,6 +2687,7 @@ public sealed class NoteTaskSuggestionTests
     public async Task ConfirmFailureRollsBackTaskAndSuggestionState()
     {
         await using var harness = await Harness.CreateAsync("test_note_task_suggestion_confirm_rollback");
+        harness.Source.SourceReferenceCorpus = "明天先补测试。";
         var suggestion = await harness.CreateSuggestionAsync(
             sourceReference: "明天先补测试。", actionReference: "先补测试");
         var stored = await harness.AdminDb.Set<NoteTaskSuggestionEntity>().SingleAsync(x => x.Id == suggestion.Id);
