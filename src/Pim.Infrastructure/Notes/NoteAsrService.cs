@@ -1413,10 +1413,18 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                 }
                 if (artifact.HeadVersionId == expectedVersionId)
                 {
-                    pending.ExpectedHeadRevision ??= artifact.Revision;
-                    if (artifact.Revision == pending.ExpectedHeadRevision)
+                    if (pending.ExpectedHeadRevision is not { } expectedHeadRevision)
+                    {
+                        // Legacy pending rows have no original CAS revision. Reusing the
+                        // current revision would turn an unverified old operation into a
+                        // fresh history mutation after the head had changed.
+                        history.Pending.Remove(pending);
+                        changed = true;
+                        continue;
+                    }
+                    if (artifact.Revision == expectedHeadRevision)
                         await _derived.SelectHeadForHistoryAsync(owner, artifactId,
-                            expectedVersionId, pending.ExpectedHeadRevision.Value, targetVersionId,
+                            expectedVersionId, expectedHeadRevision, targetVersionId,
                             pending.OperationId, ct);
                 }
                 artifact = await _derived.DescribeArtifactAsync(owner, artifactId, ct);

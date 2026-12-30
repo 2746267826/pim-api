@@ -1789,7 +1789,7 @@ describe('NativeNotesPage', () => {
     await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
     await userEvent.click(await screen.findByRole('button', { name: '整理笔记' }))
     expect(screen.getByText('处理页')).toBeTruthy()
-    expect(testRouter.state.location.search).toBe(`?noteId=${noteId}&versionId=${versionId}&action=organize`)
+    expect(testRouter.state.location.search).toBe(`?noteId=${noteId}&versionId=${versionId}&action=organize&view=summary`)
     expect(sessionStorage.getItem(`pim:native-notes:return-version:${authState.userId}:${window.location.origin}`)).toBe(noteId)
     await userEvent.click(screen.getByRole('button', { name: '返回笔记库' }))
     expect(await screen.findByRole('heading', { name: '继续写这篇笔记' })).toBeTruthy()
