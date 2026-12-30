@@ -242,7 +242,6 @@ public sealed class NoteAsrRetryingTransactionsTests
             new EfMimoBatchHandleSink(db), factory, new PassthroughSecrets(),
             Options.Create(new NoteAsrBatchOptions
             {
-                AllowUnverifiedAudioBatch = true,
                 MaxJsonlBytes = checked((int)MimoBatchDefaults.MaxJsonlBytes)
             }),
             presets: new AiAsrPresetRegistry([new MimoMultimodalPreset(_ => new HttpClient())]),
@@ -593,7 +592,7 @@ public sealed class NoteAsrRetryingTransactionsTests
             };
             http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             return new Lease(http, new MimoBatchClient(http,
-                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(5), AudioBatchEnabled: true)));
+                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(5))));
         }
 
         private sealed class Lease(HttpClient http, MimoBatchClient client) : IMimoBatchClientLease

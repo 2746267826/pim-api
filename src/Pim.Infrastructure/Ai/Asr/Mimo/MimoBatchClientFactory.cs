@@ -1,6 +1,4 @@
 using System.Net.Http.Headers;
-using Microsoft.Extensions.Options;
-using Pim.Core.Notes;
 
 namespace Pim.Infrastructure.Ai.Asr.Mimo;
 
@@ -15,8 +13,7 @@ public interface IMimoBatchClientLease : IDisposable
     MimoBatchClient Client { get; }
 }
 
-public sealed class MimoBatchClientFactory(AiProviderCircuitBreaker? breaker = null,
-    IOptions<NoteAsrBatchOptions>? options = null) : IMimoBatchClientFactory
+public sealed class MimoBatchClientFactory(AiProviderCircuitBreaker? breaker = null) : IMimoBatchClientFactory
 {
     public IMimoBatchClientLease Create(Uri baseAddress, string apiKey)
     {
@@ -34,8 +31,9 @@ public sealed class MimoBatchClientFactory(AiProviderCircuitBreaker? breaker = n
             pipeline = new AiProviderCircuitBreakerHandler(breaker) { InnerHandler = handler };
         var http = MimoBatchClient.CreateHttpClient(pipeline, baseAddress);
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-        return new Lease(http, new MimoBatchClient(http, new MimoBatchClientOptions(baseAddress,
-            TimeSpan.FromSeconds(60), AudioBatchEnabled: options?.Value.AllowUnverifiedAudioBatch == true)));
+        var client = new MimoBatchClient(http, new MimoBatchClientOptions(baseAddress,
+            TimeSpan.FromSeconds(60)));
+        return new Lease(http, client);
     }
 
     private sealed class Lease(HttpClient http, MimoBatchClient client) : IMimoBatchClientLease

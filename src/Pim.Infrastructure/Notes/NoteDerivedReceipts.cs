@@ -1051,11 +1051,15 @@ internal static class NoteDerivedReceipts
         var expectedOutput = Digest(logMachineText);
         CheckAsrLog(local, log, state, transcript, asrStep, stepKey);
         var audio = context.AudioByLogId.GetValueOrDefault(log.Id);
+        var expectedFormat = asrStep?.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat;
+        var expectedName = NoteAsrProviderAudioReader.FileName(
+            $"segment-{transcript.AsrSegmentIndex + 1:D5}", expectedFormat);
         if (audio is null)
             AddIssue(local, "asr_audio_missing",
                 "ASR 成功回执没有唯一可核验的原音频记录", stepKey);
-        else if (audio.LogId != log.Id || audio.Name != $"segment-{transcript.AsrSegmentIndex + 1:D5}.wav" ||
-                 audio.Format != "wav" || audio.SizeBytes != 44 + transcript.Samples * 2)
+        else if (audio.LogId != log.Id || audio.Name != expectedName ||
+                 audio.Format != expectedFormat || audio.SizeBytes <= 0 ||
+                 expectedFormat == "wav" && audio.SizeBytes != 44 + transcript.Samples * 2)
             AddIssue(local, "asr_audio_mismatch",
                 "ASR 音频记录的名称、格式或样本大小与固定片段不一致", stepKey);
         if (expectedInput is null)
@@ -1196,7 +1200,8 @@ internal static class NoteDerivedReceipts
             (NoteAsrPlan.RequiresSourceAudit(step) || step.ProviderAudioSha256 is not null ||
              step.DecoderVersion is not null || step.ProviderAudioFormat is not null);
         if (!hasSourceProvenance) return Hash(JsonSerializer.Serialize(request, Json));
-        if (step is null || step.ProviderAudioFormat != NoteAsrPlan.ProviderAudioFormat ||
+        var providerAudioFormat = step?.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat;
+        if (step is null || !NoteAsrPlan.IsProviderAudioFormat(providerAudioFormat) ||
             string.IsNullOrWhiteSpace(step.ProviderAudioSha256) ||
             step.ProviderAudioSha256 != audio.Sha256 ||
             !NoteMaterialManifestValidator.IsDigest(step.ProviderAudioSha256) ||
@@ -1209,7 +1214,7 @@ internal static class NoteDerivedReceipts
         var decoderVersion = step.DecoderVersion;
         var provenance = new NoteAsrAudioCallProvenance(asr.Request.VersionId, asr.InputSha256,
             step.Index, step.RecordingOffset, step.TimelineOffset, step.SourceOffset, step.Samples,
-            NoteAsrPlan.ProviderAudioFormat, providerAudioSha256, decoderVersion,
+            providerAudioFormat, providerAudioSha256, decoderVersion,
             NoteAsrPlan.ToSourceSpans(step));
         return Hash(JsonSerializer.Serialize(new { request, noteAudioProvenance = provenance }, Json));
     }
