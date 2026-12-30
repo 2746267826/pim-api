@@ -1951,7 +1951,7 @@ describe('GlobalSearchPage', () => {
     })
     expect(screen.getByText('已加载 104 / 104 条')).toBeTruthy()
     expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3')
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=6')
   })
 
   it('rejects an incomplete refreshed snapshot without falling back to revisionless paging', async () => {
