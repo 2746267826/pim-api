@@ -159,7 +159,7 @@ public static class NotificationEndpoints
             CancellationToken ct) =>
             Results.Ok(ApiResponse<NotificationLocalPostAcceptedResponse>.Ok(
                 await query.MarkLocalPostAcceptedAsync(id, deviceId, ct))))
-        .WithDescription("Records a client-reported local notification handoff acceptance after the platform notification framework accepts the handoff. This timestamp does not confirm operating-system rendering or human visibility. For notes.summary_ready, the server also marks the account notification as read and suppresses pending or retrying deliveries for other devices. For other categories, this endpoint records only the per-device receipt. The Web consumer separately calls the account read endpoint after display to preserve its existing behavior.")
+        .WithDescription("Records a client-reported local notification handoff acceptance after the platform notification framework accepts the handoff. This timestamp does not confirm operating-system rendering or human visibility. The receipt is stored per device and does not change delivered_at, click, or dismiss state. For notes.summary_ready reported by a server-classified Web device, the server also marks the account notification as read and suppresses pending or retrying deliveries for other devices. Android device receipts only record local_post_accepted_at and never mark the account notification as read. Other categories only record the per-device receipt, and the Web consumer separately calls the account read endpoint after display to preserve its existing behavior.")
         .Produces<ApiResponse<NotificationLocalPostAcceptedResponse>>(200)
         .Produces<ApiResponse<string>>(400)
         .Produces<ApiResponse<string>>(404)

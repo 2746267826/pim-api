@@ -151,6 +151,70 @@ public sealed class NotificationEndpointsE2ETests
     }
 
     [SkippableFact]
+    public async Task LocalPostAcceptedForAndroidSummary_RecordsReceiptWithoutReadingOrSuppressingDeliveries()
+    {
+        var (temp, factory) = await NewHostAsync();
+        await using var temporaryDatabase = temp;
+        using var applicationFactory = factory;
+        var user = Guid.NewGuid();
+        const string androidDeviceId = "summary-android-device";
+        const string webDeviceId = "summary-web-device";
+        var notificationId = await EnqueueWithTwoDeviceDeliveriesAsync(
+            temp,
+            user,
+            androidDeviceId,
+            webDeviceId,
+            NotificationEventDrafts.NoteDerivedCompleted(
+                Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()));
+        var client = Authed(applicationFactory, user);
+        _ = await ReadDataAsync(await client.PostAsync(
+            "/api/v1/notifications/subscriptions",
+            Json(JsonSerializer.Serialize(new
+            {
+                deviceId = androidDeviceId,
+                channel = "FCM",
+                endpoint = $"fcm-registration-token-{Guid.NewGuid():N}"
+            }))));
+        await using (var verifyPlatform = NotificationTestSupport.NewDbContext(temp.ConnectionString))
+        {
+            Assert.Equal("android", await verifyPlatform.NotificationDevicePreferences
+                .IgnoreQueryFilters()
+                .Where(item => item.UserId == user && item.DeviceId == androidDeviceId)
+                .Select(item => item.Platform)
+                .SingleAsync());
+        }
+
+        using var response = await SendWithDeviceAsync(
+            client,
+            HttpMethod.Post,
+            $"/api/v1/notifications/{notificationId:D}/local-post-accepted",
+            androidDeviceId,
+            "{}");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var receipt = await ReadDataAsync(response);
+        Assert.Equal(androidDeviceId, receipt.GetProperty("deviceId").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(
+            receipt.GetProperty("localPostAcceptedAt").GetString()));
+
+        await using var verify = NotificationTestSupport.NewDbContext(temp.ConnectionString);
+        var notification = await verify.NotificationEvents.IgnoreQueryFilters()
+            .SingleAsync(item => item.Id == notificationId);
+        Assert.Null(notification.ReadAt);
+        var state = await verify.NotificationEventDeviceStates.IgnoreQueryFilters()
+            .SingleAsync(item => item.EventId == notificationId && item.DeviceId == androidDeviceId);
+        Assert.NotNull(state.LocalPostAcceptedAt);
+        Assert.Null(state.DeliveredAt);
+        Assert.Null(state.ClickedAt);
+        Assert.Null(state.DismissedAt);
+        var deliveries = await verify.NotificationDeliveries.IgnoreQueryFilters()
+            .Where(delivery => delivery.EventId == notificationId)
+            .ToListAsync();
+        Assert.Equal(2, deliveries.Count);
+        Assert.All(deliveries, delivery =>
+            Assert.Equal(NotificationDeliveryStatuses.Pending, delivery.Status));
+    }
+
+    [SkippableFact]
     public async Task LocalPostAcceptedForNonSummary_RecordsOnlyTheCallingDeviceWithoutReadOrDeliverySuppression()
     {
         var (temp, factory) = await NewHostAsync();

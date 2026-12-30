@@ -360,7 +360,13 @@ public sealed class NotificationQueryService(
         var categoryKey = string.IsNullOrWhiteSpace(notification.CategoryKey)
             ? NotificationCategories.ForEventType(notification.EventType)
             : notification.CategoryKey;
-        if (categoryKey == NotificationCategoryKeys.NotesSummaryReady)
+        var isServerClassifiedWebDevice = categoryKey == NotificationCategoryKeys.NotesSummaryReady &&
+            await db.NotificationDevicePreferences
+                .AsNoTracking()
+                .AnyAsync(preference => preference.UserId == userId &&
+                                        preference.DeviceId == normalizedDeviceId &&
+                                        preference.Platform == "web", ct);
+        if (isServerClassifiedWebDevice)
             await MarkSummaryReadAndSuppressPendingAsync(notification, userId, now, ct);
 
         if (transaction is not null) await transaction.CommitAsync(ct);
