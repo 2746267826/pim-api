@@ -8,6 +8,7 @@ internal static class NoteAsrPlan
 {
     internal const int SampleRate = 16_000;
     internal const string ProviderAudioFormat = "wav";
+    internal const string OriginalOggProviderAudioDecoderVersion = "source-ogg-opus-v1";
     // New ASR plans use one-minute logical ranges. Samples, not rounded milliseconds, define coverage.
     internal const int SamplesPerCall = SampleRate * 60;
     // Legacy task files may retain their original wider range, but every read remains bounded.
@@ -233,6 +234,9 @@ internal static class NoteAsrPlan
         sources.Any(source => source.SourceFormat == "opus")
             ? NoteAudioDecoder.DecoderVersion
             : "wav-pcm-slice-v1";
+
+    internal static bool IsProviderAudioFormat(string? format) =>
+        format is "wav" or "ogg";
 
     private static NoteAudioFormat LegacyFormat(string path) =>
         System.IO.Path.GetExtension(path).Equals(".opus", StringComparison.OrdinalIgnoreCase)
