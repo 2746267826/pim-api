@@ -227,7 +227,10 @@ export function EventDetailDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-[600px]">
+      <DialogContent
+        className="max-w-[600px]"
+        onOpenAutoFocus={searchField ? (event) => event.preventDefault() : undefined}
+      >
         <DialogHeader title="日程详情" description={calendarName} />
         <DialogBody data-search-detail="event" className="max-h-[62dvh] overflow-y-auto">
           {/* 标题与状态 */}
@@ -523,7 +526,10 @@ export function TaskDetailDialog({
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="max-w-[600px]">
+      <DialogContent
+        className="max-w-[600px]"
+        onOpenAutoFocus={searchField ? (event) => event.preventDefault() : undefined}
+      >
         <DialogHeader title="任务详情" description={taskBookName} />
         <DialogBody data-search-detail="task" className="max-h-[62dvh] overflow-y-auto">
           <div className="mb-1 flex flex-wrap items-center gap-2">
