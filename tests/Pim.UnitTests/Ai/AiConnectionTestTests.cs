@@ -837,7 +837,7 @@ public sealed class AiConnectionTestTests : IDisposable
             http.DefaultRequestHeaders.Authorization =
                 new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", apiKey);
             return new BatchLease(http, new MimoBatchClient(http,
-                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(5), AudioBatchEnabled: true)));
+                new MimoBatchClientOptions(baseAddress, TimeSpan.FromSeconds(5))));
         }
 
         private sealed class BatchLease(HttpClient http, MimoBatchClient client) : IMimoBatchClientLease

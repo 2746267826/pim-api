@@ -647,7 +647,7 @@ public sealed class AiConnectionTestService(
                 uploadedFileId = uploaded.FileId;
                 var created = await clientLease.Client.CreateBatchAsync(uploaded.FileId,
                     MimoBatchDefaults.ChatCompletionsEndpoint, batchName,
-                    MimoBatchDefaults.CompletionWindow, containsAudio: true, ct, beforeDispatch: async () =>
+                    MimoBatchDefaults.CompletionWindow, ct, beforeDispatch: async () =>
                     {
                         var current = await db.AiModelProfiles.AsNoTracking()
                             .Where(item => item.Id == profile.Id)

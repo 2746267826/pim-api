@@ -392,9 +392,6 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
         if ((route is null || NoteAsrRoute.IsCloud(route.Route)) &&
             (!request.AcknowledgePossibleDuplicateCharge || consent?.Confirmed != true))
             throw new DomainException(40001, "云端单片重转需确认目标与可能计费");
-        if (route?.ExecutionMode == NoteAsrExecutionMode.Batch &&
-            !configuration.GetValue<bool>("NativeNotes:Batch:AllowUnverifiedAudioBatch"))
-            throw new DomainException(40901, "管理员尚未启用 Batch 音频转写");
         var childRequest = new StartNoteAsrRequest(request.RetryId, owner, source.Request.VersionId,
             route?.Route == NoteAsrRoute.Local ? null : consent, source.Request.Language, route,
             sourceTaskId, "segment-retranscription");

@@ -111,8 +111,7 @@ public sealed record MimoBatchIntent(Guid Owner, string MaterialVersion, string 
     Dictionary<int, Guid?>? ExecutionEpochs = null);
 
 public sealed record MimoBatchClientOptions(Uri BaseAddress, TimeSpan CreateTimeout,
-    long MaxResponseBytes = 64L * 1024 * 1024, long MaxJsonlBytes = MimoBatchDefaults.MaxJsonlBytes,
-    bool AudioBatchEnabled = false)
+    long MaxResponseBytes = 64L * 1024 * 1024, long MaxJsonlBytes = MimoBatchDefaults.MaxJsonlBytes)
 {
     public static MimoBatchClientOptions Default(Uri baseAddress) =>
         new(baseAddress, TimeSpan.FromSeconds(60));
