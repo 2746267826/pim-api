@@ -24,7 +24,8 @@ public sealed class NoteDerivedStructuredOutputTests
                   "start": null,
                   "end": null,
                   "timeZoneId": null,
-                  "sourceReference": "下周前复习梯度下降"
+                  "sourceReference": "下周前复习梯度下降",
+                  "actionReference": "复习梯度下降"
                 }
               ]
             }
@@ -38,8 +39,41 @@ public sealed class NoteDerivedStructuredOutputTests
         Assert.Equal(["课堂", "机器学习"], parsed.Tags);
         Assert.Equal("Task", suggestion.Kind);
         Assert.Equal("下周前复习梯度下降", suggestion.SourceReference);
+        Assert.Equal("复习梯度下降", suggestion.ActionReference);
         Assert.Empty(NoteDerivedStructuredOutput.ParseRecord(
             "{\"title\":\"空\",\"tags\":[],\"summaryMarkdown\":\"正文\",\"recommendations\":[]}").Recommendations);
+    }
+
+    [Fact]
+    public void LegacyRecommendationWithoutActionReferenceRemainsReadable()
+    {
+        const string response = """
+            {"title":"标题","tags":[],"summaryMarkdown":"正文","recommendations":[{
+            "kind":"Task","title":"旧推荐","description":null,"priority":5,
+            "due":null,"start":null,"end":null,"timeZoneId":null,
+            "sourceReference":"原始行动句"}]}
+            """;
+
+        var recommendation = Assert.Single(NoteDerivedStructuredOutput.ParseRecord(response).Recommendations);
+
+        Assert.Equal("原始行动句", recommendation.SourceReference);
+        Assert.Null(recommendation.ActionReference);
+    }
+
+    [Fact]
+    public void RecommendationWithoutReliableSourceReferenceRemainsReadableWithoutActionIdentity()
+    {
+        const string response = """
+            {"title":"标题","tags":[],"summaryMarkdown":"正文","recommendations":[{
+            "kind":"Task","title":"待人工核对的事项","description":null,"priority":5,
+            "due":null,"start":null,"end":null,"timeZoneId":null,
+            "sourceReference":null,"actionReference":null}]}
+            """;
+
+        var recommendation = Assert.Single(NoteDerivedStructuredOutput.ParseRecord(response).Recommendations);
+
+        Assert.Null(recommendation.SourceReference);
+        Assert.Null(recommendation.ActionReference);
     }
 
     [Fact]
@@ -58,9 +92,17 @@ public sealed class NoteDerivedStructuredOutputTests
             "end":"2026-12-26T10:00:00Z","timeZoneId":null,
             "sourceReference":"原句"}]}
             """;
+        const string actionWithoutSourceResponse = """
+            {"title":"标题","tags":[],"summaryMarkdown":"正文","recommendations":[{
+            "kind":"Task","title":"事项","description":null,"priority":5,
+            "due":null,"start":null,"end":null,"timeZoneId":null,
+            "sourceReference":null,"actionReference":"无法核验的行动"}]}
+            """;
 
         Assert.Throws<InvalidDataException>(() => NoteDerivedStructuredOutput.ParseRecord(stableKeyResponse));
         Assert.Throws<InvalidDataException>(() => NoteDerivedStructuredOutput.ParseRecord(invalidRangeResponse));
+        Assert.Throws<InvalidDataException>(() =>
+            NoteDerivedStructuredOutput.ParseRecord(actionWithoutSourceResponse));
     }
 
     [Fact]

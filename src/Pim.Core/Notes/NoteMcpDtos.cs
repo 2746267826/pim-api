@@ -247,7 +247,8 @@ public sealed record NativeNoteMcpAdoptDto(
 
 public sealed record NativeNoteMcpSuggestionConfirmRequest(
     Guid RequestId,
-    Guid ExpectedRevision);
+    Guid ExpectedRevision,
+    bool CreateSeparate = false);
 
 public sealed record NativeNoteMcpSuggestionDismissRequest(
     Guid RequestId,

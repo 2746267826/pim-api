@@ -48,6 +48,8 @@ export const STORAGE_KEYS = {
   fileBrowserMemory: 'pim.fileBrowser',
   /** 文件页当前选中的网盘账号 id（多账号并存时记住选择） */
   fileAccountId: 'pim.fileAccountId',
+  /** 文件来源容量快照；动态键按服务端、账号和来源隔离。 */
+  fileStorageSnapshotPrefix: 'pim.fileStorageSnapshot.v1.',
   transferHistory: 'pim.transferHistory',
   transferHistoryClearEpoch: 'pim.transferHistoryClearEpoch',
   labelingCustomCategories: 'pim.labelingCategories',

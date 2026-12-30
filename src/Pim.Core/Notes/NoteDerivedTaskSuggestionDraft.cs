@@ -9,4 +9,5 @@ public sealed record NoteDerivedTaskSuggestionDraft(
     string? Start,
     string? End,
     string? TimeZoneId,
-    string SourceReference);
+    string? SourceReference,
+    string? ActionReference = null);

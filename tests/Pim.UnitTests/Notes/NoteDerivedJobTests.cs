@@ -151,7 +151,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                             start = (string?)null,
                             end = (string?)null,
                             timeZoneId = (string?)null,
-                            sourceReference = "Successful ASR transcript for derived fixture"
+                            sourceReference = "Successful ASR transcript for derived fixture",
+                            actionReference = "Successful ASR transcript"
                         }
                     }
                 }));
@@ -2281,7 +2282,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 start = (string?)null,
                 end = (string?)null,
                 timeZoneId = (string?)null,
-                sourceReference = "Every source line must remain visible."
+                sourceReference = "Every source line must remain visible.",
+                actionReference = "Every source line must remain visible."
             }
         }
     });

@@ -1,6 +1,7 @@
 using System.Reflection;
 using Microsoft.OpenApi.Models;
 using Pim.Core.Ai;
+using Pim.Module.NoteTaskSuggestions.DTOs;
 using Swashbuckle.AspNetCore.SwaggerGen;
 
 namespace Pim.Api.Infrastructure.OpenApi;
@@ -33,7 +34,8 @@ public sealed class NullabilityRequiredSchemaFilter : ISchemaFilter
         (typeof(Pim.Core.Notes.ReprocessNoteAsrRequest),
             nameof(Pim.Core.Notes.ReprocessNoteAsrRequest.Consent)),
         (typeof(Pim.Core.Notes.NoteProcessingStatusDto),
-            nameof(Pim.Core.Notes.NoteProcessingStatusDto.Authorization))
+            nameof(Pim.Core.Notes.NoteProcessingStatusDto.Authorization)),
+        (typeof(NoteTaskSuggestionDto), nameof(NoteTaskSuggestionDto.LinkedObject))
     };
 
     // J03 uses one response DTO for the owner's complete detail and the active
