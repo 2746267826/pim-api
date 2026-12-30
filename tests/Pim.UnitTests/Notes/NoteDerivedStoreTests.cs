@@ -150,7 +150,7 @@ public sealed class NoteDerivedStoreTests : IDisposable
         var afterStaleCas = await store.GetArtifactAsync(_owner, artifact.ArtifactId, default);
         Assert.Equal(generatedId, afterStaleCas.HeadVersionId);
         var redone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-            generatedId, afterStaleCas.Revision, manualId, Guid.NewGuid(), default);
+            generatedId, afterStaleCas.HeadRevision, manualId, Guid.NewGuid(), default);
         Assert.Equal(manualId, redone.HeadVersionId);
     }
 
