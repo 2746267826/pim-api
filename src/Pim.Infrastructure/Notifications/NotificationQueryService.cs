@@ -347,14 +347,35 @@ public sealed class NotificationQueryService(
     {
         var userId = UserId;
         var normalizedDeviceId = NotificationDeviceId.NormalizeRequired(deviceId);
-        await using var transaction = db.Database.IsRelational()
-            ? await db.Database.BeginTransactionAsync(ct)
-            : null;
+        var now = clock.GetUtcNow();
+        if (!db.Database.IsRelational())
+            return await MarkLocalPostAcceptedInTransactionAsync(
+                id, userId, normalizedDeviceId, now, ct);
 
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            // Npgsql retries reject transactions started outside their execution strategy.
+            // Clear tracked state before a replay so a committed/unknown first attempt cannot
+            // leave stale notification or device-state entities in the next attempt.
+            db.ChangeTracker.Clear();
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var response = await MarkLocalPostAcceptedInTransactionAsync(
+                id, userId, normalizedDeviceId, now, ct);
+            await transaction.CommitAsync(ct);
+            return response;
+        });
+    }
+
+    private async Task<NotificationLocalPostAcceptedResponse> MarkLocalPostAcceptedInTransactionAsync(
+        Guid id,
+        Guid userId,
+        string normalizedDeviceId,
+        DateTimeOffset now,
+        CancellationToken ct)
+    {
         var notification = await db.NotificationEvents
             .SingleOrDefaultAsync(x => x.Id == id && x.UserId == userId, ct)
             ?? throw new DomainException(40401, "通知不存在");
-        var now = clock.GetUtcNow();
         var localPostAcceptedAt = await RecordLocalPostAcceptedAsync(
             notification.Id, userId, normalizedDeviceId, now, ct);
         var categoryKey = string.IsNullOrWhiteSpace(notification.CategoryKey)
@@ -369,7 +390,6 @@ public sealed class NotificationQueryService(
         if (isServerClassifiedWebDevice)
             await MarkSummaryReadAndSuppressPendingAsync(notification, userId, now, ct);
 
-        if (transaction is not null) await transaction.CommitAsync(ct);
         return new NotificationLocalPostAcceptedResponse(
             notification.Id, normalizedDeviceId, localPostAcceptedAt);
     }
