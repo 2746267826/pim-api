@@ -289,7 +289,7 @@ function mergeCompletePages(pages: readonly GlobalSearchResult[]): SearchGroup[]
         seen.set(group.domain, new Set())
       }
       target.label = group.label
-      target.totalCount = group.totalCount
+      if (!group.failure) target.totalCount = group.totalCount
       target.failure ??= group.failure
       const identities = seen.get(group.domain)!
       for (const item of group.items) {
@@ -560,7 +560,9 @@ export function useGlobalSearchWithSource(
             { ...request, refresh: 'none' },
             { signal },
           )
-          if (continued.resultSetRevision !== pageParam.revision) {
+          const expiredDomainFailure = continued.groups.some((group) =>
+            group.failure?.code === '40901')
+          if (continued.resultSetRevision !== pageParam.revision && !expiredDomainFailure) {
             throw new ApiError('搜索内容在读取分页快照期间发生变化，请重试', 40901, 409)
           }
           return {

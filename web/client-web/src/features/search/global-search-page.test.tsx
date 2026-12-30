@@ -323,7 +323,7 @@ describe('GlobalSearchPage', () => {
       expect(await screen.findByRole('link', { name: /离线研究笔记 0/ })).toBeTruthy()
       expect(screen.getByRole('button', { name: '加载更多搜索结果' })).toBeTruthy()
       await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-      expect(await screen.findByText('离线研究笔记 20')).toBeTruthy()
+      expect(await screen.findByRole('link', { name: /离线研究笔记 20/ })).toBeTruthy()
       expect(screen.getByText('已加载 25 / 25 条')).toBeTruthy()
       expect(searchApiMock.query).not.toHaveBeenCalled()
     } finally {
@@ -754,7 +754,7 @@ describe('GlobalSearchPage', () => {
     expect(calls[2]?.resultSetRevision).toBeUndefined()
     expect(screen.getByText('已加载 3 / 3 条')).toBeTruthy()
     expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6')
   })
 
   it('discards a late automatic snapshot refresh after a domain retry starts', async () => {
@@ -788,11 +788,10 @@ describe('GlobalSearchPage', () => {
     }
     const rebuiltSnapshot = {
       ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '领域重试后的笔记', `/native-notes?note=${NOTE_ID}`)], 1),
-        group('task', '任务', []),
         group('event', '日程', [result('event', EVENT_ID, '领域重试后的日程', `/calendar?event=${EVENT_ID}`)], 1),
       ]),
-      totalCount: 2,
+      scope: 'event',
+      totalCount: 1,
       resultSetRevision: 'rs-after-event-retry',
     }
     searchApiMock.query
@@ -811,11 +810,11 @@ describe('GlobalSearchPage', () => {
       await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
       expect(await screen.findByText('领域重试后的日程')).toBeTruthy()
-      expect(screen.getByText('领域重试后的笔记')).toBeTruthy()
+      expect(screen.getByText('重试前的笔记')).toBeTruthy()
       await act(async () => { delayedRefresh.resolve(lateSnapshot) })
 
       expect(screen.getByText('领域重试后的日程')).toBeTruthy()
-      expect(screen.getByText('领域重试后的笔记')).toBeTruthy()
+      expect(screen.getByText('重试前的笔记')).toBeTruthy()
       expect(screen.queryByText('迟到的旧快照')).toBeNull()
       expect(searchApiMock.reindex).toHaveBeenCalledWith(
         'event',

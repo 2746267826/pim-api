@@ -335,7 +335,7 @@ function mergePages(pages: GlobalSearchResult[]): MergedSearchGroups {
         merged.failure ??= group.failure
         failurePages[group.domain] ??= page.page
       }
-      merged.totalCount = group.totalCount
+      if (!group.failure) merged.totalCount = group.totalCount
       const identities = seen.get(group.domain)!
       for (const item of group.items) {
         const identity = itemIdentity(item)

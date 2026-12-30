@@ -98,7 +98,7 @@ function healthyGroup(domain: SearchGroup['domain']): SearchGroup {
 
 afterEach(() => {
   cleanup()
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   localStorage.clear()
   setApiBase('')
   authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
