@@ -2632,7 +2632,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task Batch_generation_fails_before_provider_with_safe_50303_when_opus_decoder_is_missing()
+    public async Task Batch_generation_uses_original_ogg_without_an_opus_decoder()
     {
         var fixture = OpusFixture();
         var store = Store();
@@ -2648,15 +2648,22 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             FfmpegPath = Path.Combine(_root, "missing-ffmpeg")
         };
 
-        var error = await Assert.ThrowsAsync<DomainException>(() =>
-            NoteAsrBatchJsonlReader.GenerateFromPlanAsync(_user, fixture.Request.VersionId, steps,
-                NoteAsrPlan.SamplesPerCall, "zh", "mimo-v2.6-flash", "逐字转写",
-                Store(options: broken), 4 * 1024 * 1024, ["seg-0"], [0], 4096,
-                CancellationToken.None));
+        await using var generated = await NoteAsrBatchJsonlReader.GenerateFromPlanAsync(
+            _user, fixture.Request.VersionId, steps, NoteAsrPlan.SamplesPerCall, "zh",
+            "mimo-v2.6-flash", "逐字转写", Store(options: broken), 4 * 1024 * 1024,
+            ["seg-0"], [0], 4096, CancellationToken.None);
 
-        Assert.Equal(50303, error.ErrorCode);
-        Assert.DoesNotContain(_root, error.Message);
-        Assert.DoesNotContain("missing-ffmpeg", error.Message);
+        Assert.Equal("ogg", generated.ProviderAudio[0].Format);
+        Assert.Equal(NoteAsrPlan.OriginalOggProviderAudioDecoderVersion,
+            generated.ProviderAudio[0].DecoderVersion);
+        generated.Content.Position = 0;
+        using var document = JsonDocument.Parse(await new StreamReader(generated.Content, Encoding.UTF8,
+            leaveOpen: true).ReadLineAsync() ?? throw new InvalidDataException("缺少 Batch JSONL"));
+        var audio = document.RootElement.GetProperty("body").GetProperty("messages")[0]
+            .GetProperty("content")[0].GetProperty("input_audio");
+        Assert.Equal("ogg", audio.GetProperty("format").GetString());
+        Assert.StartsWith("data:audio/ogg;base64,", audio.GetProperty("data").GetString(),
+            StringComparison.Ordinal);
     }
 
     [SkippableFact]

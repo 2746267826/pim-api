@@ -3616,7 +3616,7 @@ public sealed class NoteAsrBatchPersistenceTests
     }
 
     [SkippableFact]
-    public async Task Missing_ffmpeg_during_service_generation_keeps_child_queued_without_batch_or_provider()
+    public async Task Missing_ffmpeg_during_service_generation_uses_original_ogg_without_batch_decoder()
     {
         Skip.If(string.IsNullOrWhiteSpace(ConnectionString), "PIM_ASR516_PG is not configured");
         var (owner, material, profile) = await SeedRealBatchOwnerAsync(NoteAsrPlan.SampleRate,
@@ -3632,8 +3632,13 @@ public sealed class NoteAsrBatchPersistenceTests
         Assert.Equal("Succeeded", terminal.Phase);
 
         var childTaskId = Guid.NewGuid();
-        var factory = new SyntheticFactory((_, _) =>
-            throw new InvalidOperationException("missing FFmpeg must not call the provider"));
+        var factory = new SyntheticFactory((request, _) => Task.FromResult(
+            (request.Method.Method, request.Path) switch
+            {
+                ("POST", "/v1/files") => UploadOk(),
+                ("POST", "/v1/batches") => BatchOk("batch-ogg", total: source.TotalSegments),
+                _ => throw new InvalidOperationException("Unexpected Batch request " + request.Path)
+            })) { CaptureUploads = true };
         var options = new NoteMaterialUploadOptions
         {
             StorageRoot = StorageRoot(owner),
@@ -3645,15 +3650,24 @@ public sealed class NoteAsrBatchPersistenceTests
         {
             var service = NewService(db, owner, factory, noteAsr: RealNoteAsr(db, owner),
                 materialsOptions: options);
-            var error = await Assert.ThrowsAsync<DomainException>(() => service.StartFromTaskAsync(
+            var result = await service.StartFromTaskAsync(
                 ChildBatchRequest(owner, source.TaskId, terminal.Revision, childTaskId, routeConfig,
-                    profile, "consent-missing-ffmpeg"), CancellationToken.None));
-            Assert.Equal(50303, error.ErrorCode);
-            Assert.DoesNotContain(StorageRoot(owner), error.Message);
-            Assert.DoesNotContain("missing-ffmpeg", error.Message);
+                    profile, "consent-missing-ffmpeg"), CancellationToken.None);
+            Assert.Equal(source.TotalSegments, result.Job.TotalItems);
         }
-        Assert.Empty(factory.Requests);
-        await AssertChildQueuedWithoutBatchAsync(owner, childTaskId);
+        Assert.Equal(1, factory.UploadCalls);
+        Assert.Equal(1, factory.CreateCalls);
+        var jsonl = Assert.Single(factory.Requests.Where(x => x.Path == "/v1/files")).Jsonl;
+        Assert.NotNull(jsonl);
+        foreach (var line in jsonl!.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            using var document = JsonDocument.Parse(line);
+            var audio = document.RootElement.GetProperty("body").GetProperty("messages")[0]
+                .GetProperty("content")[0].GetProperty("input_audio");
+            Assert.Equal("ogg", audio.GetProperty("format").GetString());
+            Assert.StartsWith("data:audio/ogg;base64,", audio.GetProperty("data").GetString(),
+                StringComparison.Ordinal);
+        }
         await CleanupAsync(owner);
     }
 
