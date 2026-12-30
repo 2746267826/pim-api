@@ -381,7 +381,7 @@ export async function refreshOnlySearchDomain(
   const totalCount = groups.reduce((count, group) => count + group.totalCount, 0)
   const pageSize = params.pageSize ?? 20
   const totalPages = totalCount === 0 ? 0 : Math.ceil(totalCount / pageSize)
-  const pageCount = Math.max(1, totalPages, previousPages.at(-1)?.page ?? 1)
+  const pageCount = Math.max(1, totalPages)
   const generatedAt = refreshedPages[0]?.generatedAt ?? previousPages[0]?.generatedAt ?? new Date().toISOString()
   const revision = `client-retry-${requestId}`
 
@@ -537,7 +537,10 @@ export function useGlobalSearchWithSource(
 ) {
   return useInfiniteQuery({
     queryKey: searchKeys.global(identity.ownerId, identity.serverBinding, params, source),
-    networkMode: source === 'cache' ? 'always' : 'online',
+    // The query function owns offline fallback and must run even when TanStack
+    // Query considers the browser offline. Server failures are converted to a
+    // first-page local snapshot there, while append failures remain errors.
+    networkMode: 'always',
     queryFn: async ({ pageParam, signal }) => {
       const clientPageRequestId = beginSearchPageRequest()
       const request = requestParams(pageParam, params)

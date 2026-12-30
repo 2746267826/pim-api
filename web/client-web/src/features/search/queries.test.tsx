@@ -9,6 +9,7 @@ import { cacheTasks, replaceCachedTasks } from './local-calendar-search'
 import type { GlobalSearchParams, GlobalSearchResult, SearchGroup } from './types'
 import {
   fetchGlobalSearchPages,
+  refreshOnlySearchDomain,
   searchKeys,
   useGlobalSearch,
   useGlobalSearchWithSource,
@@ -478,4 +479,32 @@ describe('useGlobalSearch identity fence', () => {
     await waitFor(() => expect(hook.result.current.hasNextPage).toBe(false))
   })
 
+})
+
+describe('domain retry pagination', () => {
+  it('drops pages beyond the refreshed unified result count', async () => {
+    const identity = {
+      ownerId: authState.userId,
+      serverBinding: 'https://pim-cache.example',
+    }
+    const revision = 'g'.repeat(64)
+    const previousGroups: SearchGroup[] = [
+      { domain: 'note', label: '笔记', totalCount: 40, items: [] },
+      { domain: 'task', label: '任务', totalCount: 20, items: [] },
+      { domain: 'event', label: '日程', totalCount: 0, items: [] },
+    ]
+    const previousPages = [1, 2, 3].map((page) => ({
+      ...groupedResult(page, 3, previousGroups, revision),
+      totalCount: 60,
+    }))
+    searchApiMock.query.mockResolvedValueOnce(groupedResult(1, 1, [
+      { domain: 'note', label: '笔记', totalCount: 1, items: [] },
+    ], 'h'.repeat(64)))
+
+    const refreshed = await refreshOnlySearchDomain(
+      identity, params, 'note', previousPages, new AbortController().signal, 'retry-smaller-result-set')
+
+    expect(refreshed.map((page) => page.page)).toEqual([1, 2])
+    expect(refreshed.map((page) => page.totalCount)).toEqual([21, 21])
+  })
 })

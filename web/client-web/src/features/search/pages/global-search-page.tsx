@@ -261,6 +261,10 @@ function isExpiredGroupFailure(failure: SearchGroup['failure']): boolean {
   return failure?.code === '40901'
 }
 
+function isUnavailableLocalCache(failure: SearchGroup['failure']): boolean {
+  return failure?.code === 'OFFLINE_CACHE_UNAVAILABLE'
+}
+
 interface MergedSearchGroups {
   groups: SearchGroup[]
   failurePages: Partial<Record<SearchDomain, number>>
@@ -330,7 +334,6 @@ function mergePages(pages: GlobalSearchResult[]): MergedSearchGroups {
       if (group.failure) {
         merged.failure ??= group.failure
         failurePages[group.domain] ??= page.page
-        continue
       }
       merged.totalCount = group.totalCount
       const identities = seen.get(group.domain)!
@@ -667,7 +670,9 @@ export function GlobalSearchPage() {
 
   useEffect(() => {
     if (suppressDeepLinkRestoreRef.current) {
-      if (page <= loadedPage) suppressDeepLinkRestoreRef.current = false
+      if (!snapshotReloadingRef.current && page <= loadedPage) {
+        suppressDeepLinkRestoreRef.current = false
+      }
       return
     }
     if (!query
@@ -796,11 +801,10 @@ export function GlobalSearchPage() {
       const requestedPageCount = force
         ? requestedPage
         : Math.max(previousPages.at(-1)?.page ?? 1, requestedPage)
-      // A first-page network fallback is still a local snapshot even while the
-      // browser reports itself online. Rebuild that snapshot locally when its
-      // continuation expires instead of sending a client revision to the server.
-      const useLocalSnapshot = searchSource === 'cache' ||
-        previousPages[0]?.localCache?.mode === 'offline'
+      // Only an explicitly cache-only search can renew its snapshot from local
+      // content. An online search that previously fell back locally starts a new
+      // server snapshot without sending its client-only revision.
+      const useLocalSnapshot = searchSource === 'cache'
       const loadedPages = useLocalSnapshot
         ? refreshCachedSearchPages(
           identity, searchParams, requestedPageCount,
@@ -976,7 +980,8 @@ export function GlobalSearchPage() {
   }
 
   const visibleGroups = groups.filter((group) =>
-    group.items.length > 0 || group.failure || group.totalCount > 0)
+    group.items.length > 0 || group.totalCount > 0 ||
+    (group.failure !== undefined && !isUnavailableLocalCache(group.failure)))
   const effectiveTotal = groups.reduce((sum, group) => sum + group.totalCount, 0)
   const effectivePages = effectiveTotal === 0
     ? 0
@@ -993,7 +998,8 @@ export function GlobalSearchPage() {
   }), [lastLoadedPage, match, noteFieldsContextValue, query, scope, sort])
   const hasAnyResults = groups.some((group) => group.items.length > 0 || group.totalCount > 0)
   const allFailed = query.length > 0 && !search.isPending && !search.isError &&
-    groups.length > 0 && groups.every((group) => group.failure) && !hasAnyResults
+    groups.length > 0 && groups.every((group) =>
+      group.failure !== undefined && !isUnavailableLocalCache(group.failure)) && !hasAnyResults
   const globalError = !search.data && search.isError ? errorDetails(search.error) : null
   const appendError = search.isFetchNextPageError ? errorDetails(search.error) : null
   const snapshotConflict = search.isFetchNextPageError && search.data !== undefined &&

@@ -308,7 +308,7 @@ describe('GlobalSearchPage', () => {
       }
 
       page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
-      expect(await screen.findByText('离线研究笔记 0')).toBeTruthy()
+      expect(await screen.findByRole('link', { name: /离线研究笔记 0/ })).toBeTruthy()
       expect(screen.getByText('已加载 20 / 25 条')).toBeTruthy()
 
       await act(async () => {
@@ -320,7 +320,7 @@ describe('GlobalSearchPage', () => {
       expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
 
       await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
-      expect(await screen.findByText('离线研究笔记 0')).toBeTruthy()
+      expect(await screen.findByRole('link', { name: /离线研究笔记 0/ })).toBeTruthy()
       expect(screen.getByRole('button', { name: '加载更多搜索结果' })).toBeTruthy()
       await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
       expect(await screen.findByText('离线研究笔记 20')).toBeTruthy()
