@@ -121,12 +121,12 @@ public sealed class NoteDerivedStoreTests : IDisposable
 
         var conflict = await Assert.ThrowsAsync<DomainException>(() =>
             store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-                generatedId, current.Revision, generatedId, Guid.NewGuid(), default));
+                generatedId, current.HeadRevision, generatedId, Guid.NewGuid(), default));
         Assert.Equal(40901, conflict.ErrorCode);
 
         var undoOperationId = Guid.NewGuid();
         var undone = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
-            manualId, current.Revision, generatedId, undoOperationId, default);
+            manualId, mutation.Artifact.Revision, generatedId, undoOperationId, default);
         Assert.Equal(generatedId, undone.HeadVersionId);
         var replayedUndo = await store.SelectHeadForHistoryAsync(_owner, artifact.ArtifactId,
             manualId, Guid.NewGuid(), generatedId, undoOperationId, default);
