@@ -1,3 +1,4 @@
+using System.Reflection;
 using Microsoft.EntityFrameworkCore;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -30,6 +31,10 @@ public sealed class SearchIndexDocumentEntityModelTests
     private static void AssertPrimaryKey<TEntity>(PimDbContext db, params string[] propertyNames)
         where TEntity : class
     {
+        var annotation = typeof(TEntity).GetCustomAttribute<PrimaryKeyAttribute>();
+        Assert.NotNull(annotation);
+        Assert.Equal(propertyNames, annotation.PropertyNames);
+
         var entityType = db.Model.FindEntityType(typeof(TEntity));
         Assert.NotNull(entityType);
         var key = entityType.FindPrimaryKey();
