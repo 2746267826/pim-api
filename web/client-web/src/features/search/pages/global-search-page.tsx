@@ -584,6 +584,7 @@ export function GlobalSearchPage() {
   const [snapshotReloading, setSnapshotReloading] = useState(false)
   const [snapshotRefreshError, setSnapshotRefreshError] = useState<ReturnType<typeof errorDetails> | null>(null)
   const snapshotReloadingRef = useRef(false)
+  const suppressDeepLinkRestoreRef = useRef(false)
   const snapshotRefreshAbort = useRef<AbortController | null>(null)
   const refreshSnapshotRef = useRef<() => Promise<void>>(async () => {})
   const latestSearchWindow = useRef<SearchWindow | null>(null)
@@ -665,6 +666,10 @@ export function GlobalSearchPage() {
     loaded.groups.some((group) => isExpiredGroupFailure(group.failure)))
 
   useEffect(() => {
+    if (suppressDeepLinkRestoreRef.current) {
+      if (page <= loadedPage) suppressDeepLinkRestoreRef.current = false
+      return
+    }
     if (!query
       || pagingHeld
       || snapshotReloadingRef.current
@@ -772,6 +777,9 @@ export function GlobalSearchPage() {
     const requestedWindow = searchWindow
     const requestedPage = requestedPageOverride ?? page
     const previousPages = search.data.pages
+    const explicitFirstPageReload = force && requestedPageOverride === 1
+    let snapshotApplied = false
+    if (explicitFirstPageReload) suppressDeepLinkRestoreRef.current = true
     const controller = new AbortController()
     snapshotRefreshAbort.current?.abort()
     snapshotRefreshAbort.current = controller
@@ -830,13 +838,18 @@ export function GlobalSearchPage() {
           revision: index === 0 ? null : first.resultSetRevision ?? null,
         })),
       })
+      snapshotApplied = true
       setSnapshotRefreshError(null)
       if (page !== lastPage) updateParams({ page: lastPage })
     } catch (error) {
+      if (explicitFirstPageReload) suppressDeepLinkRestoreRef.current = false
       if (!controller.signal.aborted && isExpiredResultSetError(error)) {
         setSnapshotRefreshError(errorDetails(error))
       }
     } finally {
+      if (explicitFirstPageReload && !snapshotApplied) {
+        suppressDeepLinkRestoreRef.current = false
+      }
       if (snapshotRefreshAbort.current === controller) snapshotRefreshAbort.current = null
       if (requestedGeneration === retryGeneration.current) {
         snapshotReloadingRef.current = false
