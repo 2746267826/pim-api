@@ -1491,7 +1491,21 @@ public sealed class NoteAsrTests : IAsyncLifetime
                 x.ClientRequestId == requestId && x.Purpose == "ai.asr-call");
             var lease = await db.AiProviderDispatchLeases.SingleAsync(x => x.RequestLogId == receipt.Id);
             Assert.Equal("queued", receipt.Status);
+            Assert.Equal("ai.asr-call", receipt.Purpose);
+            Assert.Equal("native-note-asr-task", receipt.SourceObjectType);
+            Assert.Equal(task.TaskId.ToString(), receipt.SourceObjectId);
+            Assert.Equal(connectionId, receipt.ProviderConnectionId);
+            Assert.False(string.IsNullOrWhiteSpace(receipt.InputHash));
+            Assert.Equal(receipt.Id, lease.RequestLogId);
+            Assert.Equal(receipt.Id.ToString("N"), lease.RequestKey);
+            Assert.NotEqual(requestId.ToString("N"), lease.RequestKey);
             Assert.Equal("queued", lease.Status);
+            var storedAudio = await db.AiCallAudio.SingleAsync(x => x.LogId == receipt.Id);
+            Assert.Equal(state.Steps[0].Current.ProviderAudioFormat, storedAudio.Format);
+            Assert.Equal(state.Steps[0].Current.ProviderAudioSha256, storedAudio.Sha256);
+            Assert.True(storedAudio.SizeBytes > 0);
+            Assert.Equal("Queued", state.Steps[0].Current.Status);
+            Assert.Equal("Queued", state.Steps[0].Current.Attempts[0].Status);
 
             restarted = RunStepAs(_owner, task.TaskId, 0);
             await WaitForQueuedProviderLease(task.TaskId, TimeSpan.FromSeconds(10));
@@ -1502,6 +1516,9 @@ public sealed class NoteAsrTests : IAsyncLifetime
             await restarted;
             Assert.Equal(1, _calls);
             Assert.Equal("Succeeded", (await Segments(task.TaskId)).Items[0].Status);
+            var replayedLeases = await db.AiProviderDispatchLeases.AsNoTracking()
+                .Where(x => x.RequestLogId == receipt.Id).ToListAsync();
+            Assert.Equal(receipt.Id.ToString("N"), Assert.Single(replayedLeases).RequestKey);
         }
         finally
         {
@@ -1783,13 +1800,27 @@ public sealed class NoteAsrTests : IAsyncLifetime
             Assert.True(NoteAsrTaskStore.Active(window));
         }
 
-        await Run(task.TaskId);
+        await RunStepAs(_owner, task.TaskId, 0);
 
         Assert.Equal(1, _calls);
         Assert.Equal(stopRequested ? "Stopped" : "Succeeded", (await Get(task.TaskId)).Phase);
+        var recovered = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.Equal(stopRequested, recovered.StopRequested);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
         Assert.Equal("Succeeded", segment.Status);
         Assert.NotNull(segment.EvidenceId);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var attempt = await db.NoteAsrAttempts.AsNoTracking()
+                .SingleAsync(x => x.Id == task.AttemptId);
+            Assert.Equal(stopRequested, attempt.StopRequested);
+            var receiptId = recovered.Steps[0].Current.LogId;
+            Assert.NotNull(receiptId);
+            var receipt = await db.AiRequestLogs.AsNoTracking().SingleAsync(x =>
+                x.Id == receiptId && x.ClientRequestId == recovered.Steps[0].Current.RequestId);
+            Assert.Equal("succeeded", receipt.Status);
+        }
     }
 
     [Theory]

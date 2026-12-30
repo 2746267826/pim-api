@@ -391,9 +391,12 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             releaseSecondClaim.SetResult();
             var completedDelivery = await Task.WhenAny(first, second).WaitAsync(TimeSpan.FromSeconds(10));
             await completedDelivery;
+            Assert.Same(second, completedDelivery);
+            Assert.False(first.IsCompleted);
 
             var lease = await fixture.Db.AiProviderDispatchLeases.AsNoTracking()
                 .SingleAsync(x => x.RequestKey == accepted.ClientRequestId.ToString("N"));
+            Assert.Equal(accepted.LogId, lease.RequestLogId);
             Assert.Equal("running", lease.Status);
             Assert.Equal(1, preset.Calls);
 
