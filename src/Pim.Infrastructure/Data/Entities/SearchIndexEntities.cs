@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Pim.Infrastructure.Data.Entities;
 
+[PrimaryKey(nameof(OwnerId), nameof(Domain))]
 public sealed class SearchIndexStateEntity
 {
     public Guid OwnerId { get; set; }
@@ -51,6 +52,7 @@ public sealed class SearchIndexRunEntity
     public int AffectedCount { get; set; }
 }
 
+[PrimaryKey(nameof(Revision))]
 public sealed class SearchResultSnapshotEntity
 {
     public string Revision { get; set; } = string.Empty;

@@ -15,18 +15,27 @@ public sealed class SearchIndexDocumentEntityModelTests
             .Options;
         using var db = new CoreOnlyDbContext(options);
 
-        var entityType = db.Model.FindEntityType(typeof(SearchIndexDocumentEntity));
+        AssertPrimaryKey<SearchIndexStateEntity>(db,
+            nameof(SearchIndexStateEntity.OwnerId),
+            nameof(SearchIndexStateEntity.Domain));
+        AssertPrimaryKey<SearchIndexDocumentEntity>(db,
+            nameof(SearchIndexDocumentEntity.OwnerId),
+            nameof(SearchIndexDocumentEntity.Domain),
+            nameof(SearchIndexDocumentEntity.SearchIndexId),
+            nameof(SearchIndexDocumentEntity.DocumentId));
+        AssertPrimaryKey<SearchIndexRunEntity>(db, nameof(SearchIndexRunEntity.Id));
+        AssertPrimaryKey<SearchResultSnapshotEntity>(db, nameof(SearchResultSnapshotEntity.Revision));
+    }
+
+    private static void AssertPrimaryKey<TEntity>(PimDbContext db, params string[] propertyNames)
+        where TEntity : class
+    {
+        var entityType = db.Model.FindEntityType(typeof(TEntity));
         Assert.NotNull(entityType);
         var key = entityType.FindPrimaryKey();
         Assert.NotNull(key);
         Assert.Equal(
-            new[]
-            {
-                nameof(SearchIndexDocumentEntity.OwnerId),
-                nameof(SearchIndexDocumentEntity.Domain),
-                nameof(SearchIndexDocumentEntity.SearchIndexId),
-                nameof(SearchIndexDocumentEntity.DocumentId)
-            },
+            propertyNames,
             key.Properties.Select(property => property.Name).ToArray());
     }
 
