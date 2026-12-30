@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+
 namespace Pim.Infrastructure.Data.Entities;
 
 public sealed class SearchIndexStateEntity
@@ -20,6 +22,7 @@ public sealed class SearchIndexStateEntity
     public int Revision { get; set; }
 }
 
+[PrimaryKey(nameof(OwnerId), nameof(Domain), nameof(SearchIndexId), nameof(DocumentId))]
 public sealed class SearchIndexDocumentEntity
 {
     public Guid OwnerId { get; set; }
