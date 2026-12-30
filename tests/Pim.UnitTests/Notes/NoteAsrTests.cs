@@ -1769,7 +1769,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task LegacyCloudOpusDecodeFailureBlocksBeforeProviderWithoutLeakingDecoderDetails()
+    public async Task OrdinaryCloudCompleteOpusUsesOriginalOggWithoutDecoder()
     {
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(audioSamples: 1600,
             audio: OggOpusTestData.TinyOpus(), audioFormat: "opus");
@@ -1778,14 +1778,13 @@ public sealed class NoteAsrTests : IAsyncLifetime
 
         await Run(task.TaskId);
 
-        Assert.Equal(0, _calls);
-        Assert.True((await Get(task.TaskId)).StopRequested);
+        Assert.Equal(1, _calls);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
-        Assert.Equal("Blocked", segment.Status);
-        var blocked = Assert.Single(segment.Attempts);
-        Assert.Equal("Blocked", blocked.Status);
-        Assert.DoesNotContain(_root, blocked.ErrorMessage ?? "");
-        Assert.DoesNotContain("missing-ffmpeg", blocked.ErrorMessage ?? "");
+        Assert.Equal("Succeeded", segment.Status);
+        var attempt = Assert.Single(segment.Attempts);
+        Assert.Equal("ogg", attempt.ProviderAudioFormat);
+        Assert.Equal(fixture.Content[^1], Assert.Single(_received));
     }
 
     [Fact]
