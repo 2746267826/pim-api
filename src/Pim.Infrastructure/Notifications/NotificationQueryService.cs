@@ -379,7 +379,7 @@ public sealed class NotificationQueryService(
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO notification_event_device_states
-                    (id, event_id, user_id, device_id, delivered_at, created_at, updated_at)
+                    (id, event_id, user_id, device_id, local_post_accepted_at, created_at, updated_at)
                 VALUES ({Guid.NewGuid()}, {eventId}, {userId}, {deviceId}, {now}, {now}, {now})
                 ON CONFLICT (event_id, device_id) DO NOTHING
                 """, ct);
@@ -388,14 +388,16 @@ public sealed class NotificationQueryService(
                                 state.UserId == userId &&
                                 state.DeviceId == deviceId)
                 .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(state => state.DeliveredAt, state => state.DeliveredAt ?? now)
+                    .SetProperty(
+                        state => state.LocalPostAcceptedAt,
+                        state => state.LocalPostAcceptedAt ?? now)
                     .SetProperty(state => state.UpdatedAt, now), ct);
             return await db.NotificationEventDeviceStates
                 .AsNoTracking()
                 .Where(state => state.EventId == eventId &&
                                 state.UserId == userId &&
                                 state.DeviceId == deviceId)
-                .Select(state => state.DeliveredAt!.Value)
+                .Select(state => state.LocalPostAcceptedAt!.Value)
                 .SingleAsync(ct);
         }
 
@@ -410,18 +412,18 @@ public sealed class NotificationQueryService(
                 EventId = eventId,
                 UserId = userId,
                 DeviceId = deviceId,
-                DeliveredAt = now,
+                LocalPostAcceptedAt = now,
                 CreatedAt = now
             };
             db.NotificationEventDeviceStates.Add(state);
         }
         else
         {
-            state.DeliveredAt ??= now;
+            state.LocalPostAcceptedAt ??= now;
         }
         state.UpdatedAt = now;
         await db.SaveChangesAsync(ct);
-        return state.DeliveredAt!.Value;
+        return state.LocalPostAcceptedAt!.Value;
     }
 
     private async Task MarkSummaryReadAndSuppressPendingAsync(

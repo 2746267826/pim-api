@@ -3451,6 +3451,7 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<Guid>("UserId").HasColumnType("uuid").HasColumnName("user_id");
                     b.Property<string>("DeviceId").IsRequired().HasMaxLength(160).HasColumnType("character varying(160)").HasColumnName("device_id");
                     b.Property<DateTimeOffset?>("DeliveredAt").HasColumnType("timestamp with time zone").HasColumnName("delivered_at");
+                    b.Property<DateTimeOffset?>("LocalPostAcceptedAt").HasColumnType("timestamp with time zone").HasColumnName("local_post_accepted_at");
                     b.Property<DateTimeOffset?>("ClickedAt").HasColumnType("timestamp with time zone").HasColumnName("clicked_at");
                     b.Property<DateTimeOffset?>("DismissedAt").HasColumnType("timestamp with time zone").HasColumnName("dismissed_at");
                     b.Property<DateTimeOffset?>("SuppressedAt").HasColumnType("timestamp with time zone").HasColumnName("suppressed_at");

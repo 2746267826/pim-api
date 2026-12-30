@@ -1410,7 +1410,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Records a client-reported local notification handoff acceptance after the platform notification framework accepts the handoff. This timestamp does not confirm operating-system rendering or human visibility. For notes.summary_ready, the server also marks the account notification as read and suppresses pending or retrying deliveries for other devices. */
+        /** @description Records a client-reported local notification handoff acceptance after the platform notification framework accepts the handoff. This timestamp does not confirm operating-system rendering or human visibility. For notes.summary_ready, the server also marks the account notification as read and suppresses pending or retrying deliveries for other devices. For other categories, this endpoint records only the per-device receipt. The Web consumer separately calls the account read endpoint after display to preserve its existing behavior. */
         post: {
             parameters: {
                 query?: never;

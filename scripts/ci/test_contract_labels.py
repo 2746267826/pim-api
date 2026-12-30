@@ -102,6 +102,10 @@ class ModuleClaimsTests(unittest.TestCase):
                 ["contract/routing.json"], "pim-api", valid, {"modules": []}))
         self.assertEqual(
             {"shared"},
+            claims.changed_claims(
+                ["contract/routing.json"], "pim-api", valid, "invalid-json"))
+        self.assertEqual(
+            {"shared"},
             claims.changed_claims(["contract/routing.json"], "pim-api"))
 
     def test_non_api_routing_change_keeps_shared_claim(self):

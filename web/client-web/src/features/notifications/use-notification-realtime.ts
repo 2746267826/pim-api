@@ -48,6 +48,10 @@ export function useNotificationRealtime({
     let hasReportedConnectionError = false
     let lastCursor: number | null = null
     const pendingDisplayReports = new Map<string, Promise<boolean>>()
+    const pendingReconciliation = new Set<string>()
+    const acceptedReceipts = new Set<string>()
+    const retryAttempts = new Map<string, number>()
+    const retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
     const refreshNotificationQueries = async () => {
       await Promise.all([
@@ -56,37 +60,61 @@ export function useNotificationRealtime({
       ])
     }
 
-    const postLocalPostAcceptedWithRetry = async (eventId: string) => {
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-          await notificationApi.localPostAccepted(eventId, deviceId)
-          return
-        } catch (error) {
-          const status = (error as { status?: number } | null)?.status ?? 0
-          const transient = status === 0 || status === 408 || status === 429 || status >= 500
-          if (!transient || attempt === 2) throw error
-          await new Promise((resolve) => setTimeout(resolve, 200 * (attempt + 1)))
-        }
-      }
+    const isTransientFailure = (error: unknown) => {
+      const status = (error as { status?: number } | null)?.status ?? 0
+      return status === 0 || status === 408 || status === 429 || status >= 500
+    }
+
+    const forgetPendingReconciliation = (eventId: string) => {
+      pendingReconciliation.delete(eventId)
+      acceptedReceipts.delete(eventId)
+      retryAttempts.delete(eventId)
+      const timer = retryTimers.get(eventId)
+      if (timer !== undefined) clearTimeout(timer)
+      retryTimers.delete(eventId)
+    }
+
+    const scheduleReconciliationRetry = (eventId: string) => {
+      if (stopped || retryTimers.has(eventId)) return
+      const attempt = retryAttempts.get(eventId) ?? 0
+      retryAttempts.set(eventId, attempt + 1)
+      const delay = Math.min(30_000, 500 * 2 ** Math.min(attempt, 6))
+      const timer = setTimeout(() => {
+        retryTimers.delete(eventId)
+        void reportDisplayedNotification(eventId).then((reported) => {
+          if (reported) return closeOpenNotifications(eventId)
+        })
+      }, delay)
+      retryTimers.set(eventId, timer)
     }
 
     const reportDisplayedNotification = (eventId: string): Promise<boolean> => {
       const pending = pendingDisplayReports.get(eventId)
       if (pending) return pending
+      pendingReconciliation.add(eventId)
 
       const request = (async () => {
         try {
           const current = await notificationApi.get(eventId, deviceId)
-          await postLocalPostAcceptedWithRetry(eventId)
+          if (!acceptedReceipts.has(eventId)) {
+            await notificationApi.localPostAccepted(eventId, deviceId)
+            acceptedReceipts.add(eventId)
+          }
           if (!current.isRead && !current.isDismissed && !current.isInvalidated &&
               !current.resolvedAt && !current.isDeviceSuppressed &&
               current.categoryKey !== NOTIFICATION_CATEGORY_KEYS.notesSummaryReady) {
             await notificationApi.markRead(eventId)
           }
           await refreshNotificationQueries()
+          forgetPendingReconciliation(eventId)
           return true
         } catch (error) {
-          return (error as { status?: number } | null)?.status === 404
+          if ((error as { status?: number } | null)?.status === 404) {
+            forgetPendingReconciliation(eventId)
+            return true
+          }
+          if (isTransientFailure(error)) scheduleReconciliationRetry(eventId)
+          return false
         } finally {
           pendingDisplayReports.delete(eventId)
         }
@@ -110,7 +138,7 @@ export function useNotificationRealtime({
       }
     }
 
-    const withdrawReadNotifications = async () => {
+    const reconcileOpenNotifications = async () => {
       try {
         if (!('serviceWorker' in navigator)) return
         const registration = await navigator.serviceWorker.getRegistration()
@@ -126,6 +154,28 @@ export function useNotificationRealtime({
       }
     }
 
+    const retryPendingReconciliation = () => {
+      for (const eventId of pendingReconciliation) {
+        const timer = retryTimers.get(eventId)
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          retryTimers.delete(eventId)
+        }
+        void reportDisplayedNotification(eventId).then((reported) => {
+          if (reported) return closeOpenNotifications(eventId)
+        })
+      }
+    }
+
+    const handlePageResume = () => {
+      retryPendingReconciliation()
+      void reconcileOpenNotifications()
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') handlePageResume()
+    }
+
     const handleServiceWorkerMessage = (event: MessageEvent<unknown>) => {
       if (!isHandoffAcceptedNotificationMessage(event.data) || event.data.deviceId !== deviceId) return
       void reportDisplayedNotification(event.data.eventId).then((reported) => {
@@ -134,6 +184,8 @@ export function useNotificationRealtime({
     }
 
     navigator.serviceWorker?.addEventListener('message', handleServiceWorkerMessage)
+    window.addEventListener('pageshow', handlePageResume)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
 
     async function runStream() {
       while (!stopped && !controller.signal.aborted && !terminalUnauthorized) {
@@ -150,7 +202,11 @@ export function useNotificationRealtime({
             hasReportedConnectionError = false
             notifySuccess('通知实时连接已恢复')
           }
-          await Promise.all([refreshNotificationQueries(), withdrawReadNotifications()])
+          await Promise.all([
+            refreshNotificationQueries(),
+            reconcileOpenNotifications(),
+            Promise.resolve(retryPendingReconciliation()),
+          ])
           const reader = response.body.getReader()
           const decoder = new TextDecoder()
           while (!stopped) {
@@ -158,7 +214,11 @@ export function useNotificationRealtime({
             if (done) break
             for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
               if (frame.event === 'notification-sync') {
-                await Promise.all([refreshNotificationQueries(), withdrawReadNotifications()])
+                await Promise.all([
+                  refreshNotificationQueries(),
+                  reconcileOpenNotifications(),
+                  Promise.resolve(retryPendingReconciliation()),
+                ])
                 continue
               }
               if (frame.event !== 'notification') continue
@@ -195,7 +255,11 @@ export function useNotificationRealtime({
     return () => {
       stopped = true
       controller.abort()
+      for (const timer of retryTimers.values()) clearTimeout(timer)
+      retryTimers.clear()
       navigator.serviceWorker?.removeEventListener('message', handleServiceWorkerMessage)
+      window.removeEventListener('pageshow', handlePageResume)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
   }, [apiBase, browserSession, queryClient, userId])
 }
