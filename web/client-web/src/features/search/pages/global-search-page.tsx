@@ -257,7 +257,6 @@ function isUnavailableLocalCache(failure: SearchGroup['failure']): boolean {
 
 interface MergedSearchGroups {
   groups: SearchGroup[]
-  failurePages: Partial<Record<SearchDomain, number>>
 }
 
 interface RetryErrorEntry {
@@ -310,7 +309,6 @@ function mergePages(pages: GlobalSearchResult[]): MergedSearchGroups {
   const order: SearchDomain[] = []
   const groups = new Map<SearchDomain, SearchGroup>()
   const seen = new Map<SearchDomain, Set<string>>()
-  const failurePages: Partial<Record<SearchDomain, number>> = {}
   for (const page of pages) {
     for (const group of page.groups) {
       let merged = groups.get(group.domain)
@@ -323,7 +321,6 @@ function mergePages(pages: GlobalSearchResult[]): MergedSearchGroups {
       merged.label = group.label
       if (group.failure) {
         merged.failure ??= group.failure
-        failurePages[group.domain] ??= page.page
       }
       if (!group.failure) merged.totalCount = group.totalCount
       const identities = seen.get(group.domain)!
@@ -335,7 +332,7 @@ function mergePages(pages: GlobalSearchResult[]): MergedSearchGroups {
       }
     }
   }
-  return { groups: order.map((domain) => groups.get(domain)!), failurePages }
+  return { groups: order.map((domain) => groups.get(domain)!) }
 }
 
 function fieldLocationLabel(field: string, label: string, index: number | null | undefined): string {
@@ -652,7 +649,6 @@ export function GlobalSearchPage() {
   const visibleRetryError = retryError
   const merged = mergePages(pages)
   const groups = merged.groups
-  const failurePages = merged.failurePages
   const fetchNextPage = search.fetchNextPage
   const loadedPage = search.data?.pages.at(-1)?.page ?? 0
   const pagingHeld = pages.some((loaded) =>
@@ -830,7 +826,7 @@ export function GlobalSearchPage() {
       if (page !== lastPage) updateParams({ page: lastPage })
       queryClient.setQueryData<InfiniteData<GlobalSearchResult>>(queryKey, {
         pages: refreshedPages,
-        pageParams: refreshedPages.map((loaded, index) => ({
+        pageParams: refreshedPages.map((_, index) => ({
           page: index + 1,
           revision: index === 0 ? null : first.resultSetRevision ?? null,
         })),
@@ -921,7 +917,7 @@ export function GlobalSearchPage() {
           code: domainResult.errorCode,
           status: null,
           correlationId: domainResult.correlationId,
-          requestId: domainResult.requestId,
+          requestId: domainResult.requestId ?? null,
         })
         return
       }
@@ -940,7 +936,7 @@ export function GlobalSearchPage() {
         queryKey,
         {
           pages: refreshedPages,
-          pageParams: refreshedPages.map((loaded, index) => ({
+          pageParams: refreshedPages.map((_, index) => ({
             page: index + 1,
             revision: index === 0 ? null : first.resultSetRevision ?? null,
           })),

@@ -76,7 +76,7 @@ function event(): EventResponse {
     isException: false,
     createdAt: '2026-11-20T00:00:00Z',
     updatedAt: '2026-11-25T00:00:00Z',
-  } as EventResponse
+  } as unknown as EventResponse
 }
 
 beforeEach(() => {

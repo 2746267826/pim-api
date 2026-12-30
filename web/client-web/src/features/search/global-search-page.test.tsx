@@ -6,7 +6,6 @@ import {
   QueryClient,
   QueryClientProvider,
   onlineManager,
-  type InfiniteData,
 } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { ApiError } from '@/api/client'
@@ -16,7 +15,6 @@ import type {
   SearchGroup,
   SearchResult,
 } from './types'
-import { searchKeys } from './queries'
 import { GlobalSearchPage } from './pages/global-search-page'
 import { cacheNoteContent } from './local-note-search'
 import { saveNoteDraft } from '@/features/native-notes/note-draft-storage'

@@ -241,12 +241,12 @@ function buildLocalSearch(identity: SearchIdentity, params: GlobalSearchParams):
     }
     storeLocalSearchSnapshot(key, snapshot)
   } else {
-    const candidate = localSearchSnapshotsByRevision.get(params.resultSetRevision ?? '')?.snapshot
-    if (!candidate || candidate.revision !== params.resultSetRevision ||
-        Date.now() - candidate.createdAt > LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS) {
+    const entry = localSearchSnapshotsByRevision.get(params.resultSetRevision ?? '')
+    if (!entry || entry.key !== key || entry.snapshot.revision !== params.resultSetRevision ||
+        Date.now() - entry.snapshot.createdAt > LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS) {
       throw new ApiError('本机搜索结果已变化，请从第一页重新搜索', 40901, 409)
     }
-    snapshot = candidate
+    snapshot = entry.snapshot
   }
   if (!snapshot) throw new Error('本机搜索快照未建立')
   return pageFromSnapshot(snapshot, params)
@@ -323,11 +323,13 @@ async function completeExistingSearchSnapshot(
   const first = existingPages.find((page) => page.page === 1)
   if (!first) throw new Error('当前搜索快照缺少第一页')
   if (first.resultSetRevision?.startsWith('local-search-')) {
-    const snapshot = localSearchSnapshotsByRevision.get(first.resultSetRevision)?.snapshot
-    if (!snapshot || snapshot.revision !== first.resultSetRevision ||
-        Date.now() - snapshot.createdAt > LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS) {
+    const entry = localSearchSnapshotsByRevision.get(first.resultSetRevision)
+    if (!entry || entry.key !== localSnapshotKey(identity, params) ||
+        entry.snapshot.revision !== first.resultSetRevision ||
+        Date.now() - entry.snapshot.createdAt > LOCAL_SEARCH_SNAPSHOT_LIFETIME_MS) {
       throw new ApiError('本机搜索结果已变化，请从第一页重新搜索', 40901, 409)
     }
+    const snapshot = entry.snapshot
     const pageCount = Math.max(1, snapshot.totalPages)
     return Array.from({ length: pageCount }, (_, index) =>
       pageFromSnapshot(snapshot, { ...params, page: index + 1 }))
