@@ -257,7 +257,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 {
                     providerAudio = await NoteAsrProviderAudioReader.ReadAsync(owner,
                         state.Request.VersionId, step, materials,
-                        NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall), ct);
+                        NoteAsrPlan.BudgetOrDefault(state.SamplesPerCall), ct,
+                        preserveOriginalOgg: state.Route is not null);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception error) when (error is IOException or InvalidDataException or
@@ -292,7 +293,7 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 }, ct);
                 execution = execution with
                 {
-                    ProviderAudioFormat = NoteAsrPlan.ProviderAudioFormat,
+                    ProviderAudioFormat = providerAudioFormat,
                     ProviderAudioSha256 = providerAudioSha256,
                     DecoderVersion = decoderVersion
                 };
