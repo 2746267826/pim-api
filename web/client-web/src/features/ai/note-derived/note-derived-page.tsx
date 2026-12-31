@@ -874,7 +874,7 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
     }
     finally { setBusy(false) }
   }
-  if (!pending && (task.phase === 'Blocked' || !candidates.length)) return null
+  if (!pending && (!task.isCanonicalInitial || task.phase === 'Blocked' || !candidates.length)) return null
   return <div className="space-y-3 rounded-ctl border border-warn-border p-3">
     <h3 className="text-xs font-medium text-text-2">显式恢复</h3>
     {!pending && candidates.map((step) => <label key={step.key} className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" checked={selected.includes(step.key)}

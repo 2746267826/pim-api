@@ -1044,6 +1044,42 @@ it('offers a new organize flow when a blocked task still has queued steps', asyn
   expect(derived.retry).not.toHaveBeenCalled()
 })
 
+it('does not offer step recovery for a task outside the current processing chain', async () => {
+  auth.user.role = 'user'
+  const historicalTask: NoteDerivedTask = {
+    ...task,
+    phase: 'NeedsAttention',
+    isCanonicalInitial: false,
+    coverage: { ...coverage, complete: false },
+    issues: [{
+      code: 'provider_issue_code',
+      message: 'historical task diagnostic',
+      stepKey: 'internal-step-key',
+    }],
+  }
+  derived.tasks.mockResolvedValue([historicalTask])
+  derived.task.mockResolvedValue(historicalTask)
+  derived.steps.mockResolvedValue({ total: 1, offset: 0, items: [{
+    key: 'internal-step-key',
+    kind: 'RecordSynthesis' as never,
+    status: 'Failed',
+    dependsOn: [],
+    attempts: [],
+  }] })
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
+  await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+
+  expect(await screen.findByText('这条历史任务不能从这里恢复；请在笔记的当前材料中重新发起整理。')).toBeTruthy()
+  expect(screen.getByRole('link', { name: '调整整理方式' }).getAttribute('href'))
+    .toContain(`/native-notes/processing?noteId=${noteId}&action=organize`)
+  expect(screen.queryByRole('button', { name: '选择此步骤恢复' })).toBeNull()
+  expect(screen.queryByRole('heading', { name: '显式恢复' })).toBeNull()
+  expect(derived.retry).not.toHaveBeenCalled()
+})
+
 it('keeps raw derived phases and attempt diagnostics for admins', async () => {
   const rawTask: NoteDerivedTask = {
     ...task,
