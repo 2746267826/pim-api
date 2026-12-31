@@ -31,6 +31,7 @@ public sealed class McpWriteEndpointMapTests
         Assert.True(McpWriteEndpointMap.IsWriteEndpoint("POST", "/api/v1/calendar/tasks"));
         Assert.True(McpWriteEndpointMap.IsWriteEndpoint("DELETE", "/api/v1/calendar/events/some-guid"));
         Assert.True(McpWriteEndpointMap.IsWriteEndpoint("PUT", "/api/v1/calendar/events/some-guid"));
+        Assert.True(McpWriteEndpointMap.IsWriteEndpoint("PATCH", "/api/v1/calendar/events/some-guid"));
         Assert.True(McpWriteEndpointMap.IsWriteEndpoint("POST", "/api/v1/quick-notes"));
         Assert.True(McpWriteEndpointMap.IsWriteEndpoint("POST", "/api/v1/files/items/upload"));
         Assert.True(McpWriteEndpointMap.IsWriteEndpoint("DELETE", "/api/v1/mobile/analytics/goals/g1"));
@@ -55,17 +56,18 @@ public sealed class McpWriteEndpointMapTests
         // delete_task maps to DELETE /api/v1/calendar/tasks/{id}
         Assert.True(McpWriteEndpointMap.IsAllowedForTool("delete_task", "DELETE", "/api/v1/calendar/tasks/x"));
         Assert.False(McpWriteEndpointMap.IsAllowedForTool("delete_task", "GET", "/api/v1/calendar/tasks/x"));
-        // update_event maps to PUT /api/v1/calendar/events/{id}
+        // MCP update_event uses PATCH, while the scoped token preserves compatibility with legacy PUT callers.
+        Assert.True(McpWriteEndpointMap.IsAllowedForTool("update_event", "PATCH", "/api/v1/calendar/events/x"));
         Assert.True(McpWriteEndpointMap.IsAllowedForTool("update_event", "PUT", "/api/v1/calendar/events/x"));
         Assert.False(McpWriteEndpointMap.IsAllowedForTool("update_event", "PUT", "/api/v1/calendar/events/x/restore"));
     }
 
     [Fact]
-    public void UpdateEventScope_AllowsCurrentEventAndOccurrenceSnapshotReads()
+    public void UpdateEventDoesNotNeedReadScopeForSparsePatch()
     {
-        Assert.True(McpReadEndpointMap.IsAllowedForTool(
+        Assert.False(McpReadEndpointMap.IsAllowedForTool(
             "update_event", "GET", "/api/v1/calendar/events/event-id"));
-        Assert.True(McpReadEndpointMap.IsAllowedForTool(
+        Assert.False(McpReadEndpointMap.IsAllowedForTool(
             "update_event", "GET", "/api/v1/calendar/events"));
         Assert.False(McpReadEndpointMap.IsAllowedForTool(
             "update_event", "GET", "/api/v1/calendar/tasks/task-id"));

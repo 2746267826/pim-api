@@ -19,6 +19,7 @@ public static class McpWriteEndpointMap
 
         // Calendar events
         Add(map, "create_event", "POST", "/api/v1/calendar/events");
+        Add(map, "update_event", "PATCH", "/api/v1/calendar/events/{id}");
         Add(map, "update_event", "PUT", "/api/v1/calendar/events/{id}");
         Add(map, "delete_event", "DELETE", "/api/v1/calendar/events/{id}");
         Add(map, "restore_event", "POST", "/api/v1/calendar/events/{id}/restore");
