@@ -9,6 +9,30 @@
         ],
         "type": "string"
       },
+      "ApplyNoteTitleSuggestionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sourceVersionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "sourceVersionId",
+          "title"
+        ],
+        "type": "object"
+      },
       "BeginNoteMaterialUploadRequest": {
         "additionalProperties": false,
         "properties": {
@@ -133,6 +157,9 @@
       "ConfirmNoteTaskSuggestionRequest": {
         "additionalProperties": false,
         "properties": {
+          "createSeparate": {
+            "type": "boolean"
+          },
           "expectedRevision": {
             "format": "uuid",
             "type": "string"
@@ -167,6 +194,28 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "CreateNativeNoteRecordingMarkerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "offsetSamples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sessionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "offsetSamples",
+          "sessionId",
+          "text"
         ],
         "type": "object"
       },
@@ -224,6 +273,68 @@
         },
         "type": "object"
       },
+      "ImportNoteDerivedRecommendationsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "artifactId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedContentSha256": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifactId",
+          "expectedContentSha256",
+          "expectedUserId",
+          "noteId",
+          "requestId",
+          "versionId"
+        ],
+        "type": "object"
+      },
+      "LinkExistingNoteTaskSuggestionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "targetId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "requestId",
+          "targetId"
+        ],
+        "type": "object"
+      },
       "MoveNativeNoteFolderRequest": {
         "additionalProperties": false,
         "properties": {
@@ -244,6 +355,441 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "NativeNoteBulkExecuteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "attemptId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteBulkItem"
+            },
+            "type": "array"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "previewToken": {
+            "type": "string"
+          },
+          "targetFolderId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "attemptId",
+          "items",
+          "operationId",
+          "previewToken"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkItem": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "newName": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkMemberDto": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "items": {
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "path"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkPreviewDto": {
+        "additionalProperties": false,
+        "properties": {
+          "canSubmit": {
+            "type": "boolean"
+          },
+          "folderCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteBulkPreviewItemDto"
+            },
+            "type": "array"
+          },
+          "message": {
+            "nullable": true,
+            "type": "string"
+          },
+          "noteCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "previewToken": {
+            "type": "string"
+          },
+          "targetPath": {
+            "items": {
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "canSubmit",
+          "folderCount",
+          "items",
+          "noteCount",
+          "previewToken",
+          "targetPath"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkPreviewDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteBulkPreviewDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkPreviewItemDto": {
+        "additionalProperties": false,
+        "properties": {
+          "folderCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteBulkMemberDto"
+            },
+            "type": "array"
+          },
+          "message": {
+            "nullable": true,
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "newName": {
+            "nullable": true,
+            "type": "string"
+          },
+          "noteCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "path": {
+            "items": {
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/NativeNoteBulkPreviewStatus"
+          }
+        },
+        "required": [
+          "folderCount",
+          "id",
+          "kind",
+          "members",
+          "name",
+          "noteCount",
+          "path",
+          "status"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkPreviewRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteBulkItem"
+            },
+            "type": "array"
+          },
+          "targetFolderId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "items"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkPreviewStatus": {
+        "enum": [
+          "ready",
+          "unchanged",
+          "rename",
+          "unavailable",
+          "recording"
+        ],
+        "type": "string"
+      },
+      "NativeNoteBulkReceiptDto": {
+        "additionalProperties": false,
+        "properties": {
+          "attemptId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteBulkResultDto"
+            },
+            "type": "array"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "recordedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/NativeNoteBulkReceiptStatus"
+          }
+        },
+        "required": [
+          "attemptId",
+          "items",
+          "operationId",
+          "recordedAt",
+          "status"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkReceiptDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteBulkReceiptDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkReceiptStatus": {
+        "enum": [
+          "completed",
+          "processing",
+          "stale",
+          "closed"
+        ],
+        "type": "string"
+      },
+      "NativeNoteBulkResultDto": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "message": {
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/NativeNoteBulkResultStatus"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "status"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkResultStatus": {
+        "enum": [
+          "succeeded",
+          "unchanged",
+          "failed",
+          "processing"
+        ],
+        "type": "string"
+      },
+      "NativeNoteBulkScopeDto": {
+        "additionalProperties": false,
+        "properties": {
+          "folderIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "noteIds": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "folderIds",
+          "noteIds"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkScopeDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteBulkScopeDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NativeNoteBulkScopeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "folderId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "includeDescendants": {
+            "type": "boolean"
+          },
+          "match": {
+            "nullable": true,
+            "type": "string"
+          },
+          "noteFields": {
+            "nullable": true,
+            "type": "string"
+          },
+          "q": {
+            "nullable": true,
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "tagId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope"
+        ],
         "type": "object"
       },
       "NativeNoteDeletedItem": {
@@ -319,11 +865,17 @@
           },
           "folderPath": {
             "items": {
-              "$ref": "#/components/schemas/NativeNoteFolderPathSegmentDto"
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
             },
             "type": "array"
           },
           "hasConflict": {
+            "type": "boolean"
+          },
+          "isFavorite": {
+            "type": "boolean"
+          },
+          "isPinned": {
             "type": "boolean"
           },
           "lastModifiedAt": {
@@ -389,7 +941,7 @@
           },
           "path": {
             "items": {
-              "$ref": "#/components/schemas/NativeNoteFolderPathSegmentDto"
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
             },
             "type": "array"
           },
@@ -442,7 +994,7 @@
           },
           "folderPath": {
             "items": {
-              "$ref": "#/components/schemas/NativeNoteFolderPathSegmentDto"
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
             },
             "type": "array"
           },
@@ -502,7 +1054,7 @@
           },
           "path": {
             "items": {
-              "$ref": "#/components/schemas/NativeNoteFolderPathSegmentDto"
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
             },
             "type": "array"
           },
@@ -631,23 +1183,6 @@
         ],
         "type": "object"
       },
-      "NativeNoteFolderPathSegmentDto": {
-        "additionalProperties": false,
-        "properties": {
-          "folderId": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "folderId",
-          "name"
-        ],
-        "type": "object"
-      },
       "NativeNoteFolderRecycleDto": {
         "additionalProperties": false,
         "properties": {
@@ -747,7 +1282,7 @@
           },
           "targetPath": {
             "items": {
-              "$ref": "#/components/schemas/NativeNoteFolderPathSegmentDto"
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
             },
             "type": "array"
           }
@@ -1978,6 +2513,9 @@
       "NativeNoteMcpSuggestionConfirmRequest": {
         "additionalProperties": false,
         "properties": {
+          "createSeparate": {
+            "type": "boolean"
+          },
           "expectedRevision": {
             "format": "uuid",
             "type": "string"
@@ -2598,6 +3136,68 @@
         ],
         "type": "object"
       },
+      "NativeNoteOrganizationDto": {
+        "additionalProperties": false,
+        "properties": {
+          "folderId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "folderPath": {
+            "items": {
+              "$ref": "../shared.json#/components/schemas/NativeNoteFolderPathSegmentDto"
+            },
+            "type": "array"
+          },
+          "isFavorite": {
+            "type": "boolean"
+          },
+          "isPinned": {
+            "type": "boolean"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "recordingDevice": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "folderPath",
+          "isFavorite",
+          "isPinned",
+          "noteId"
+        ],
+        "type": "object"
+      },
+      "NativeNoteOrganizationDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteOrganizationDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NativeNotePageDto": {
         "additionalProperties": false,
         "properties": {
@@ -2691,6 +3291,175 @@
         ],
         "type": "object"
       },
+      "NativeNoteRecordingLeaseDto": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sessionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "active",
+          "noteId",
+          "sessionId"
+        ],
+        "type": "object"
+      },
+      "NativeNoteRecordingLeaseDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteRecordingLeaseDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NativeNoteRecordingMarkerDto": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAtMillis": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "offsetSamples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recordingId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "updatedAtMillis": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "createdAtMillis",
+          "id",
+          "noteId",
+          "offsetSamples",
+          "recordingId",
+          "text",
+          "updatedAtMillis"
+        ],
+        "type": "object"
+      },
+      "NativeNoteRecordingMarkerDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteRecordingMarkerDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NativeNoteRecordingMarkersDto": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteRecordingMarkerDto"
+            },
+            "type": "array"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "recordingId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sampleRateHz": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "noteId",
+          "recordingId",
+          "sampleRateHz"
+        ],
+        "type": "object"
+      },
+      "NativeNoteRecordingMarkersDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NativeNoteRecordingMarkersDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NativeNoteRecordingSummaryDto": {
         "additionalProperties": false,
         "properties": {
@@ -2734,6 +3503,12 @@
             "type": "string"
           },
           "hasConflict": {
+            "type": "boolean"
+          },
+          "isFavorite": {
+            "type": "boolean"
+          },
+          "isPinned": {
             "type": "boolean"
           },
           "lastModifiedAt": {
@@ -4701,14 +5476,51 @@
         ],
         "type": "object"
       },
+      "NoteAsrSegmentDispositionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedUserId",
+          "operationId"
+        ],
+        "type": "object"
+      },
       "NoteAsrSegmentDto": {
         "additionalProperties": false,
         "properties": {
+          "adoptedDestination": {
+            "$ref": "../shared.json#/components/schemas/AiAsrDestinationConsent"
+          },
+          "adoptedExecutionMode": {
+            "nullable": true,
+            "type": "string"
+          },
+          "adoptedRoute": {
+            "nullable": true,
+            "type": "string"
+          },
           "attempts": {
             "items": {
               "$ref": "#/components/schemas/NoteAsrAttemptDto"
             },
             "type": "array"
+          },
+          "awaitingExplicitRetranscription": {
+            "type": "boolean"
           },
           "chunkIndex": {
             "format": "int32",
@@ -4727,9 +5539,36 @@
             "nullable": true,
             "type": "string"
           },
+          "hasPreviousTranscript": {
+            "type": "boolean"
+          },
           "index": {
             "format": "int32",
             "type": "integer"
+          },
+          "noContentMarked": {
+            "type": "boolean"
+          },
+          "pendingSentenceTimelineHasGaps": {
+            "type": "boolean"
+          },
+          "pendingSentenceTimelineHasOverlaps": {
+            "type": "boolean"
+          },
+          "pendingSentenceTimelineIssue": {
+            "nullable": true,
+            "type": "string"
+          },
+          "pendingSentences": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrTranscriptSentenceDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "pendingTranscript": {
+            "nullable": true,
+            "type": "string"
           },
           "providerAudioFormat": {
             "nullable": true,
@@ -4759,9 +5598,39 @@
             "format": "int32",
             "type": "integer"
           },
+          "retranscriptionError": {
+            "nullable": true,
+            "type": "string"
+          },
+          "retranscriptionStatus": {
+            "nullable": true,
+            "type": "string"
+          },
+          "retranscriptionTaskId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "samples": {
             "format": "int64",
             "type": "integer"
+          },
+          "sentenceTimelineHasGaps": {
+            "type": "boolean"
+          },
+          "sentenceTimelineHasOverlaps": {
+            "type": "boolean"
+          },
+          "sentenceTimelineIssue": {
+            "nullable": true,
+            "type": "string"
+          },
+          "sentences": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrTranscriptSentenceDto"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "sourceFileIndex": {
             "format": "int32",
@@ -4784,6 +5653,13 @@
             "nullable": true,
             "type": "array"
           },
+          "speakers": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrSpeakerDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "status": {
             "type": "string"
           },
@@ -4792,6 +5668,19 @@
             "type": "integer"
           },
           "transcript": {
+            "nullable": true,
+            "type": "string"
+          },
+          "transcriptEditing": {
+            "type": "boolean"
+          },
+          "transcriptManuallyCleared": {
+            "type": "boolean"
+          },
+          "transcriptManuallyModified": {
+            "type": "boolean"
+          },
+          "transcriptResultIdentity": {
             "nullable": true,
             "type": "string"
           }
@@ -4880,6 +5769,101 @@
           "sourceFileIndex",
           "sourceOffsetSamples",
           "sourceSha256"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSegmentResultRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "choice": {
+            "enum": [
+              "current",
+              "new"
+            ],
+            "type": "string"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "choice",
+          "expectedRevision",
+          "expectedUserId",
+          "operationId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSegmentSentenceRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "editSessionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedUserId",
+          "operationId",
+          "text"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSegmentTranscriptRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "editSessionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "transcript": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedUserId",
+          "operationId",
+          "transcript"
         ],
         "type": "object"
       },
@@ -5202,6 +6186,181 @@
         ],
         "type": "object"
       },
+      "NoteAsrSpeakerAssignmentRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "applyToMatchingModelSpeaker": {
+            "type": "boolean"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedSpeakerRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "restoreModelSpeaker": {
+            "type": "boolean"
+          },
+          "speakerId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedSpeakerRevision",
+          "expectedUserId",
+          "operationId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSpeakerDto": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "sentenceCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "speakerId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "sentenceCount",
+          "speakerId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSpeakerMergeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedSpeakerRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "targetSpeakerId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedSpeakerRevision",
+          "expectedUserId",
+          "operationId",
+          "targetSpeakerId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSpeakerRenameRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedSpeakerRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedSpeakerRevision",
+          "expectedUserId",
+          "name",
+          "operationId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSpeakersDto": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NoteAsrSpeakerDto"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "NoteAsrSpeakersDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteAsrSpeakersDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NoteAsrTaskDto": {
         "additionalProperties": false,
         "properties": {
@@ -5259,6 +6418,10 @@
           "manifestSha256": {
             "type": "string"
           },
+          "noContentSegments": {
+            "format": "int32",
+            "type": "integer"
+          },
           "noteId": {
             "format": "uuid",
             "type": "string"
@@ -5283,6 +6446,11 @@
           },
           "sampleRate": {
             "format": "int32",
+            "type": "integer"
+          },
+          "sourceSegmentIndex": {
+            "format": "int32",
+            "nullable": true,
             "type": "integer"
           },
           "stopRequested": {
@@ -5382,6 +6550,163 @@
           "code",
           "message",
           "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteAsrTranscriptEditSessionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sessionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "expectedUserId",
+          "operationId",
+          "sessionId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrTranscriptHistoryDto": {
+        "additionalProperties": false,
+        "properties": {
+          "canRedo": {
+            "type": "boolean"
+          },
+          "canUndo": {
+            "type": "boolean"
+          },
+          "confirmedOperationId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "canRedo",
+          "canUndo",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "NoteAsrTranscriptHistoryDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteAsrTranscriptHistoryOperationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedHistoryRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedUserId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedHistoryRevision",
+          "expectedUserId",
+          "operationId"
+        ],
+        "type": "object"
+      },
+      "NoteAsrTranscriptSentenceDto": {
+        "additionalProperties": false,
+        "properties": {
+          "endSeconds": {
+            "format": "double",
+            "type": "number"
+          },
+          "hasSpeakerOverride": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "modelSpeaker": {
+            "nullable": true,
+            "type": "string"
+          },
+          "ordinal": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sourceRequestId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "speakerId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "speakerName": {
+            "nullable": true,
+            "type": "string"
+          },
+          "startSeconds": {
+            "format": "double",
+            "type": "number"
+          },
+          "text": {
+            "type": "string"
+          },
+          "timestampEstimated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "endSeconds",
+          "id",
+          "ordinal",
+          "startSeconds",
+          "text"
         ],
         "type": "object"
       },
@@ -5920,6 +7245,46 @@
         ],
         "type": "object"
       },
+      "NoteDerivedOrganizationConfiguration": {
+        "additionalProperties": false,
+        "properties": {
+          "instruction": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          }
+        },
+        "required": [
+          "instruction",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "NoteDerivedOverviewModuleDto": {
+        "additionalProperties": false,
+        "properties": {
+          "contentMarkdown": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "contentMarkdown",
+          "key",
+          "kind",
+          "title"
+        ],
+        "type": "object"
+      },
       "NoteDerivedReceiptBindingDto": {
         "additionalProperties": false,
         "properties": {
@@ -6267,6 +7632,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "organizationMode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          },
           "phase": {
             "type": "string"
           },
@@ -6471,6 +7839,55 @@
         ],
         "type": "object"
       },
+      "NoteDerivedTaskSuggestionDraft": {
+        "additionalProperties": false,
+        "properties": {
+          "actionReference": {
+            "nullable": true,
+            "type": "string"
+          },
+          "description": {
+            "nullable": true,
+            "type": "string"
+          },
+          "due": {
+            "nullable": true,
+            "type": "string"
+          },
+          "end": {
+            "nullable": true,
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "priority": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sourceReference": {
+            "nullable": true,
+            "type": "string"
+          },
+          "start": {
+            "nullable": true,
+            "type": "string"
+          },
+          "timeZoneId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "priority",
+          "title"
+        ],
+        "type": "object"
+      },
       "NoteDerivedVersionAuthor": {
         "enum": [
           "Model",
@@ -6545,6 +7962,21 @@
             "nullable": true,
             "type": "string"
           },
+          "overviewHeadline": {
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewIntroduction": {
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewModules": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedOverviewModuleDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "parentVersionId": {
             "format": "uuid",
             "nullable": true,
@@ -6556,6 +7988,13 @@
           "promptVersion": {
             "type": "string"
           },
+          "recommendations": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedTaskSuggestionDraft"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "sourceCompleteRecordVersionId": {
             "format": "uuid",
             "nullable": true,
@@ -6563,6 +8002,17 @@
           },
           "sourceVersionId": {
             "format": "uuid",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "titleSuggestion": {
+            "nullable": true,
             "type": "string"
           },
           "versionId": {
@@ -6664,6 +8114,137 @@
           "isHead",
           "sourceVersionId",
           "versionId"
+        ],
+        "type": "object"
+      },
+      "NoteExportOptionsDto": {
+        "additionalProperties": false,
+        "properties": {
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/NoteExportSectionOptionDto"
+            },
+            "type": "array"
+          },
+          "snapshotId": {
+            "type": "string"
+          },
+          "sourceVersionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "noteId",
+          "sections",
+          "snapshotId",
+          "sourceVersionId",
+          "title"
+        ],
+        "type": "object"
+      },
+      "NoteExportOptionsDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteExportOptionsDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteExportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "maxLength": 16,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sections": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
+          "snapshotId": {
+            "maxLength": 64,
+            "minLength": 64,
+            "type": "string"
+          }
+        },
+        "required": [
+          "format",
+          "sections",
+          "snapshotId"
+        ],
+        "type": "object"
+      },
+      "NoteExportSectionOptionDto": {
+        "additionalProperties": false,
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "completedItems": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "itemCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "section": {
+            "type": "string"
+          },
+          "totalItems": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "unavailableReason": {
+            "nullable": true,
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "available",
+          "completedItems",
+          "itemCount",
+          "partial",
+          "section",
+          "totalItems"
         ],
         "type": "object"
       },
@@ -6954,6 +8535,61 @@
           },
           "data": {
             "$ref": "#/components/schemas/NoteMaterialVersionDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteOrganizationMode": {
+        "enum": [
+          "Auto",
+          "Class",
+          "Meeting",
+          "General"
+        ],
+        "type": "string"
+      },
+      "NoteOrganizationPreferencesDto": {
+        "additionalProperties": false,
+        "properties": {
+          "instruction": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "instruction",
+          "mode",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "NoteOrganizationPreferencesDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteOrganizationPreferencesDto"
           },
           "message": {
             "type": "string"
@@ -7607,9 +9243,143 @@
         ],
         "type": "string"
       },
+      "NoteTaskSuggestionDerivedImportDto": {
+        "additionalProperties": false,
+        "properties": {
+          "artifactId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "attemptCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "errorCode": {
+            "nullable": true,
+            "type": "string"
+          },
+          "errorMessage": {
+            "nullable": true,
+            "type": "string"
+          },
+          "finishedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "promptVersion": {
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sourceContentSha256": {
+            "type": "string"
+          },
+          "sourceGenerationTaskId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "sourceInputSha256": {
+            "type": "string"
+          },
+          "sourceKind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionSourceKindDto"
+          },
+          "sourceManifestSha256": {
+            "type": "string"
+          },
+          "startedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionExtractionStatusDto"
+          },
+          "suggestionCount": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "versionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "artifactId",
+          "attemptCount",
+          "createdAt",
+          "id",
+          "noteId",
+          "promptVersion",
+          "requestId",
+          "revision",
+          "sourceContentSha256",
+          "sourceInputSha256",
+          "sourceKind",
+          "sourceManifestSha256",
+          "status",
+          "suggestionCount",
+          "updatedAt",
+          "versionId"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionDerivedImportDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionDerivedImportDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "NoteTaskSuggestionDto": {
         "additionalProperties": false,
         "properties": {
+          "actionReference": {
+            "nullable": true,
+            "type": "string"
+          },
           "artifactId": {
             "format": "uuid",
             "type": "string"
@@ -7663,6 +9433,22 @@
           "kind": {
             "$ref": "#/components/schemas/NoteTaskSuggestionKindDto"
           },
+          "linkHistory": {
+            "items": {
+              "$ref": "#/components/schemas/NoteTaskSuggestionLinkDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "linkedObject": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/NoteTaskSuggestionLinkedObjectDto"
+              }
+            ],
+            "nullable": true,
+            "type": "object"
+          },
           "noteId": {
             "format": "uuid",
             "type": "string"
@@ -7671,9 +9457,20 @@
             "format": "int32",
             "type": "integer"
           },
+          "possibleDuplicates": {
+            "items": {
+              "$ref": "#/components/schemas/NoteTaskSuggestionDuplicateCandidateDto"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "priority": {
             "format": "int32",
             "type": "integer"
+          },
+          "resolution": {
+            "nullable": true,
+            "type": "string"
           },
           "revision": {
             "format": "uuid",
@@ -7691,6 +9488,14 @@
             "type": "string"
           },
           "sourceManifestSha256": {
+            "type": "string"
+          },
+          "sourceReference": {
+            "nullable": true,
+            "type": "string"
+          },
+          "stableItemKey": {
+            "nullable": true,
             "type": "string"
           },
           "start": {
@@ -7772,6 +9577,41 @@
         ],
         "type": "object"
       },
+      "NoteTaskSuggestionDuplicateCandidateDto": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionKindDto"
+          },
+          "linkedObject": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionLinkedObjectDto"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "suggestionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "targetId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "linkedObject",
+          "resolution",
+          "suggestionId",
+          "targetId"
+        ],
+        "type": "object"
+      },
       "NoteTaskSuggestionExtractionDto": {
         "additionalProperties": false,
         "properties": {
@@ -7845,6 +9685,9 @@
           },
           "sourceInputSha256": {
             "type": "string"
+          },
+          "sourceKind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionSourceKindDto"
           },
           "sourceManifestSha256": {
             "type": "string"
@@ -7933,6 +9776,169 @@
         ],
         "type": "string"
       },
+      "NoteTaskSuggestionLinkCandidateDto": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionKindDto"
+          },
+          "linkedObject": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionLinkedObjectDto"
+          },
+          "targetId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "linkedObject",
+          "targetId"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionLinkCandidateListDto": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NoteTaskSuggestionLinkCandidateDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionLinkCandidateListDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionLinkCandidateListDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionLinkDto": {
+        "additionalProperties": false,
+        "properties": {
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionKindDto"
+          },
+          "linkedAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "replacedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "resolution": {
+            "type": "string"
+          },
+          "targetId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "isCurrent",
+          "kind",
+          "linkedAt",
+          "resolution",
+          "targetId"
+        ],
+        "type": "object"
+      },
+      "NoteTaskSuggestionLinkedObjectDto": {
+        "additionalProperties": false,
+        "properties": {
+          "calendarId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "completedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "description": {
+            "nullable": true,
+            "type": "string"
+          },
+          "due": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "end": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "isAllDay": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "location": {
+            "nullable": true,
+            "type": "string"
+          },
+          "priority": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "start": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/NoteTaskSuggestionObjectStateDto"
+          },
+          "taskBookId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "timeZoneId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
       "NoteTaskSuggestionListDto": {
         "additionalProperties": false,
         "properties": {
@@ -7978,6 +9984,23 @@
         ],
         "type": "object"
       },
+      "NoteTaskSuggestionObjectStateDto": {
+        "enum": [
+          "Active",
+          "Completed",
+          "Cancelled",
+          "Deleted",
+          "Missing"
+        ],
+        "type": "string"
+      },
+      "NoteTaskSuggestionSourceKindDto": {
+        "enum": [
+          "TextModel",
+          "DerivedRecommendations"
+        ],
+        "type": "string"
+      },
       "NoteTaskSuggestionStatusDto": {
         "enum": [
           "Draft",
@@ -7986,6 +10009,102 @@
         ],
         "type": "string"
       },
+      "NoteTitleDto": {
+        "additionalProperties": false,
+        "properties": {
+          "isModelModified": {
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "suggestedSourceVersionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "suggestedTitle": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "isModelModified",
+          "revision",
+          "title"
+        ],
+        "type": "object"
+      },
+      "NoteTitleDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTitleDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
+      "NoteTitleMutationDto": {
+        "additionalProperties": false,
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "current": {
+            "$ref": "#/components/schemas/NoteTitleDto"
+          }
+        },
+        "required": [
+          "applied",
+          "current"
+        ],
+        "type": "object"
+      },
+      "NoteTitleMutationDtoApiResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "data": {
+            "$ref": "#/components/schemas/NoteTitleMutationDto"
+          },
+          "message": {
+            "type": "string"
+          },
+          "timestamp": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "timestamp"
+        ],
+        "type": "object"
+      },
       "PromoteNoteMaterialVersionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -7993,8 +10112,35 @@
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
           }
         },
+        "type": "object"
+      },
+      "RecreateNoteTaskSuggestionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedPreviousTargetId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "requestId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedPreviousTargetId",
+          "expectedRevision",
+          "requestId"
+        ],
         "type": "object"
       },
       "RegisterNoteAsrNodeRequest": {
@@ -8136,6 +10282,10 @@
           "expectedCurrentVersionId": {
             "format": "uuid",
             "type": "string"
+          },
+          "operationId": {
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [
@@ -8225,6 +10375,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "route": {
+            "$ref": "#/components/schemas/NoteAsrRouteConsent"
+          },
           "segmentIndexes": {
             "items": {
               "format": "int32",
@@ -8288,6 +10441,11 @@
             "minLength": 1,
             "type": "string"
           },
+          "editSessionId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "expectedHeadRevision": {
             "format": "uuid",
             "type": "string"
@@ -8296,6 +10454,23 @@
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "overviewHeadline": {
+            "maxLength": 200,
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewIntroduction": {
+            "maxLength": 4000,
+            "nullable": true,
+            "type": "string"
+          },
+          "overviewModules": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedOverviewModuleDto"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "revisionId": {
             "format": "uuid",
@@ -8306,6 +10481,29 @@
           "contentMarkdown",
           "expectedHeadRevision",
           "revisionId"
+        ],
+        "type": "object"
+      },
+      "SaveNoteOrganizationPreferencesRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "instruction": {
+            "maxLength": 20000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/NoteOrganizationMode"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "instruction",
+          "mode"
         ],
         "type": "object"
       },
@@ -8337,6 +10535,25 @@
         ],
         "type": "object"
       },
+      "SaveNoteTitleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedRevision",
+          "title"
+        ],
+        "type": "object"
+      },
       "SelectNoteDerivedVersionRequest": {
         "additionalProperties": false,
         "properties": {
@@ -8355,6 +10572,41 @@
         ],
         "type": "object"
       },
+      "SetNativeNoteMarkersRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "isFavorite": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "isPinned": {
+            "nullable": true,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "SetNativeNoteRecordingLeaseRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "deviceName": {
+            "nullable": true,
+            "type": "string"
+          },
+          "sessionId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "active",
+          "sessionId"
+        ],
+        "type": "object"
+      },
       "SetNativeNoteTagsRequest": {
         "additionalProperties": false,
         "properties": {
@@ -8367,6 +10619,23 @@
         },
         "required": [
           "names"
+        ],
+        "type": "object"
+      },
+      "StartCurrentNoteProcessingRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "consent": {
+            "$ref": "#/components/schemas/NoteProcessingConsent"
+          },
+          "noteId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "consent",
+          "noteId"
         ],
         "type": "object"
       },
@@ -8512,6 +10781,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "organization": {
+            "$ref": "#/components/schemas/NoteDerivedOrganizationConfiguration"
+          },
           "taskId": {
             "format": "uuid",
             "type": "string"
@@ -8595,6 +10867,18 @@
           "noteId",
           "requestId",
           "versionId"
+        ],
+        "type": "object"
+      },
+      "UpdateNativeNoteRecordingMarkerRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
         ],
         "type": "object"
       },
@@ -10558,6 +12842,993 @@
         ]
       }
     },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/no-content": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSegmentDispositionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/restore-no-content": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSegmentDispositionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/retranscribe": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetryNoteAsrRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Content Too Large"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/sentences/{sentenceId}/speaker": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sentenceId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSpeakerAssignmentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/sentences/{sentenceId}/transcript": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sentenceId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSegmentSentenceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/transcript": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSegmentTranscriptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/transcript-edit-session": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrTranscriptEditSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/transcript-edit-session/end": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrTranscriptEditSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/transcript-edit-session/{sessionId}/renew": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/segments/{segmentIndex}/transcript-result": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "segmentIndex",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSegmentResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/speakers": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrSpeakersDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSpeakerRenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/speakers/{speakerId}": {
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "speakerId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSpeakerRenameRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/speakers/{speakerId}/merge": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "speakerId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrSpeakerMergeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTaskDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
     "/api/v1/native-notes/asr-tasks/{taskId}/stop": {
       "post": {
         "parameters": [
@@ -10602,6 +13873,454 @@
         ],
         "tags": [
           "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/transcript-history": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/transcript-history/redo": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrTranscriptHistoryOperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/asr-tasks/{taskId}/transcript-history/undo": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "taskId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrTranscriptHistoryOperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note ASR"
+        ]
+      }
+    },
+    "/api/v1/native-notes/bulk/execute": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeNoteBulkExecuteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteBulkReceiptDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
+        ]
+      }
+    },
+    "/api/v1/native-notes/bulk/preview": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeNoteBulkPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteBulkPreviewDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
+        ]
+      }
+    },
+    "/api/v1/native-notes/bulk/scope": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeNoteBulkScopeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteBulkScopeDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
+        ]
+      }
+    },
+    "/api/v1/native-notes/bulk/{operationId}/{attemptId}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "operationId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attemptId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteBulkReceiptDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
+        ]
+      }
+    },
+    "/api/v1/native-notes/bulk/{operationId}/{attemptId}/close": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "operationId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "attemptId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteBulkReceiptDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
         ]
       }
     },
@@ -11489,6 +15208,83 @@
         ],
         "tags": [
           "Native note folders"
+        ]
+      }
+    },
+    "/api/v1/native-notes/favorites": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "default": 0,
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 50,
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteDirectoryPageDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
         ]
       }
     },
@@ -13649,6 +17445,117 @@
         ]
       }
     },
+    "/api/v1/native-notes/processing/current/plan": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteProcessingPlanDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note processing"
+        ]
+      }
+    },
+    "/api/v1/native-notes/processing/current/start": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartCurrentNoteProcessingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteProcessingStatusDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "413": {
+            "description": "Content Too Large"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "503": {
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note processing"
+        ]
+      }
+    },
     "/api/v1/native-notes/processing/plan": {
       "get": {
         "parameters": [
@@ -14347,6 +18254,167 @@
         ]
       }
     },
+    "/api/v1/native-notes/task-suggestions/derived-recommendations/import": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportNoteDerivedRecommendationsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDerivedImportDtoApiResponse"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/native-notes/task-suggestions/derived-recommendations/imports/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDerivedImportDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
     "/api/v1/native-notes/task-suggestions/extractions": {
       "post": {
         "requestBody": {
@@ -14830,6 +18898,358 @@
         ]
       }
     },
+    "/api/v1/native-notes/task-suggestions/{id}/link-candidates": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionLinkCandidateListDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/native-notes/task-suggestions/{id}/link-existing": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkExistingNoteTaskSuggestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/native-notes/task-suggestions/{id}/recreate": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecreateNoteTaskSuggestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
+    "/api/v1/native-notes/task-suggestions/{id}/restore": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissNoteTaskSuggestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTaskSuggestionDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      }
+    },
     "/api/v1/native-notes/upload-limits": {
       "get": {
         "responses": {
@@ -15219,6 +19639,68 @@
               }
             },
             "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/versions/{versionId}/complete-bundle": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "versionId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "OK"
           },
           "401": {
             "description": "Unauthorized"
@@ -15957,6 +20439,422 @@
         ]
       }
     },
+    "/api/v1/native-notes/{noteId}/edit-history": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "operationId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/edit-history/redo": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrTranscriptHistoryOperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/edit-history/undo": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteAsrTranscriptHistoryOperationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteAsrTranscriptHistoryDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/exports": {
+      "post": {
+        "operationId": "ExportNativeNote",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NoteExportRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "application/zip": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "text/markdown": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "description": "Authenticated export content is private and must not be stored by shared caches.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Disposition": {
+                "description": "Safe attachment filename for the generated export.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "description": "Always nosniff for generated export content.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note exports"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/exports/options": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteExportOptionsDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "500": {
+            "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note exports"
+        ]
+      }
+    },
     "/api/v1/native-notes/{noteId}/folder": {
       "put": {
         "parameters": [
@@ -16028,6 +20926,80 @@
         ],
         "tags": [
           "Native note folders"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/markers": {
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetNativeNoteMarkersRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteOrganizationDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
         ]
       }
     },
@@ -16138,6 +21110,539 @@
               }
             },
             "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/organization": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteOrganizationDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/organization-preferences": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteOrganizationPreferencesDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note organization preferences"
+        ]
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveNoteOrganizationPreferencesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteOrganizationPreferencesDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note organization preferences"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/recording-lease": {
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetNativeNoteRecordingLeaseRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteRecordingLeaseDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note library"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/recordings/{recordingId}/markers": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "recordingId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteRecordingMarkersDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      },
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "recordingId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateNativeNoteRecordingMarkerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteRecordingMarkerDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/recordings/{recordingId}/markers/{markerId}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "recordingId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "markerId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native notes"
+        ]
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "recordingId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "markerId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateNativeNoteRecordingMarkerRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeNoteRecordingMarkerDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
           },
           "401": {
             "description": "Unauthorized"
@@ -16397,6 +21902,177 @@
         ],
         "tags": [
           "Native note folders"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/title": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitleDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note title"
+        ]
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveNoteTitleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitleDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note title"
+        ]
+      }
+    },
+    "/api/v1/native-notes/{noteId}/title/apply-suggestion": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "noteId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyNoteTitleSuggestionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NoteTitleMutationDtoApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "409": {
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Native note title"
         ]
       }
     },

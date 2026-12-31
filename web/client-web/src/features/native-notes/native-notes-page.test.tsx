@@ -3680,6 +3680,30 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(localStorage.getItem(draftKey)).toBeNull())
   })
 
+  it('keeps an older local draft when the current server version is saved', async () => {
+    saveNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    }, {
+      title: '旧版本本机草稿',
+      blocks: [{ kind: 'markdown', id: blockId, text: '旧版本正文' }],
+      baseVersionId: 'older-version',
+    })
+
+    page(`/native-notes?note=${noteId}`)
+    expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
+    await consentToStorage()
+    await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
+    await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
+
+    expect(loadNoteDraft({
+      ownerId: authState.userId,
+      serverBinding: window.location.origin,
+      noteId,
+    })).toMatchObject({ status: 'ok', draft: { title: '旧版本本机草稿' } })
+  })
+
   it('clears the page draft only after the server save receipt', async () => {
     let resolveComplete!: (upload: NoteMaterialUpload) => void
     nativeApi.complete.mockImplementationOnce((id: string) => new Promise<NoteMaterialUpload>((resolve) => {
@@ -3886,6 +3910,7 @@ describe('NativeNotesPage', () => {
     window.dispatchEvent(new Event('pagehide'))
     const [summary] = listNoteDrafts(authState.userId, window.location.origin)
     expect(summary).toBeTruthy()
+    expect(summary?.draft.title).toBe('刷新后新建草稿')
     view.unmount()
 
     page()
