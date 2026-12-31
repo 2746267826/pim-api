@@ -19,7 +19,8 @@ public enum StatusComponentKind
     Daemon,
     ActivityWatch,
     KeyStats,
-    BackgroundJobs
+    BackgroundJobs,
+    SearchIndex
 }
 
 public enum AuditActorType

@@ -6,6 +6,7 @@ import { Bookmark, ChevronRight, FilePlus2, FolderPlus, Home, Mic, MoreHorizonta
 import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, InlineAlert, Input, PageHeader, Segmented, Skeleton } from '@/components/ui'
 import { ApiError, type BrowserRequestSession } from '@/api/client'
 import { getApiBase } from '@/lib/apiBase'
+import { clearCachedNoteContent, removeCachedNoteContent } from '@/features/search/local-note-search'
 import { formatTime } from '@/lib/datetime'
 import { useAuth } from '@/features/auth/auth-context'
 import { quickNotesApi } from '@/features/quick-notes/api'
@@ -983,12 +984,36 @@ function Workspace({
 
   function applyBulkReceipt(receipt: NativeNoteBulkReceipt) {
     if (receipt.status !== 'completed') return
+    const succeeded = receipt.items.filter((item) => item.status === 'succeeded')
     const completedKeys = new Set(receipt.items
       .filter((item) => item.status === 'succeeded' || item.status === 'unchanged')
       .map((item) => item.kind + ':' + item.id))
     if (completedKeys.size === 0) return
+    if ((bulkOperation?.action ?? bulkAction) === 'recycle') {
+      const noteIds = succeeded.filter((item) => item.kind === 'note').map((item) => item.id)
+      const folderIds = succeeded.filter((item) => item.kind === 'folder').map((item) => item.id)
+      if (folderIds.length > 0) {
+        clearCachedNoteContent({ ownerId, serverBinding })
+      }
+      removeCachedNoteContent({ ownerId, serverBinding }, noteIds)
+      clearRecycledNoteDrafts(noteIds, folderIds)
+    }
     setBulkSelection((current) => current.filter((item) => !completedKeys.has(bulkSelectionKey(item))))
     void qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
+  }
+
+  function clearRecycledNoteDrafts(noteIds: string[], folderIds: string[]) {
+    const removedNotes = new Set(noteIds)
+    const removedFolders = new Set(folderIds.flatMap((folderId) => [
+      folderId,
+      ...descendantFolderIds(allFolders, folderId),
+    ]))
+    for (const { draft } of listNoteDrafts(ownerId, serverBinding)) {
+      if (removedNotes.has(draft.binding.noteId) ||
+          (draft.folderId !== null && removedFolders.has(draft.folderId))) {
+        clearNoteDraft(draft.binding, draft.localRevision)
+      }
+    }
   }
 
   function cancelBulkSelection() {
@@ -1359,6 +1384,8 @@ function Workspace({
       const result = await requestApi.deleteFolder(
         folder.folderId, preview.previewToken, getSessionSignal())
       assertSessionActive()
+      clearCachedNoteContent({ ownerId, serverBinding })
+      clearRecycledNoteDrafts([], [folder.folderId])
       await qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] })
       setOrganizationDialog(null)
       setMessage('已将“' + result.name + '”的整个目录树（含 ' + result.folderCount +

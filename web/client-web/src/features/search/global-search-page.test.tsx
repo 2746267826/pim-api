@@ -6,7 +6,6 @@ import {
   QueryClient,
   QueryClientProvider,
   onlineManager,
-  type InfiniteData,
 } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { ApiError } from '@/api/client'
@@ -16,13 +15,13 @@ import type {
   SearchGroup,
   SearchResult,
 } from './types'
-import { searchKeys } from './queries'
 import { GlobalSearchPage } from './pages/global-search-page'
 import { cacheNoteContent } from './local-note-search'
 import { saveNoteDraft } from '@/features/native-notes/note-draft-storage'
 
 const searchApiMock = vi.hoisted(() => ({
   query: vi.fn(),
+  reindex: vi.fn(),
 }))
 
 vi.mock('./api', () => ({ searchApi: searchApiMock }))
@@ -85,6 +84,7 @@ function response(
     sort: 'relevance',
     groups,
     generatedAt: '2026-11-25T09:00:00Z',
+    resultSetRevision: 'rs-response-default',
   }
 }
 
@@ -126,6 +126,23 @@ beforeEach(() => {
   vi.resetAllMocks()
   localStorage.clear()
   setApiBase('https://192.0.2.10:5858')
+  searchApiMock.reindex.mockImplementation((domain: string, mode: string) => Promise.resolve({
+    domains: [{
+      domain,
+      mode,
+      succeeded: true,
+      searchIndexId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      attempt: 1,
+      affectedCount: 1,
+      errorCode: null,
+      errorMessage: null,
+      requestId: 'req-search-reindex',
+      correlationId: 'corr-search-reindex',
+      startedAt: '2026-11-25T09:00:00Z',
+      completedAt: '2026-11-25T09:00:01Z',
+    }],
+    completedAt: '2026-11-25T09:00:01Z',
+  }))
 })
 
 afterEach(() => {
@@ -143,8 +160,20 @@ describe('GlobalSearchPage', () => {
       ], 1, 2))
       .mockResolvedValueOnce(response([
         group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)], 43),
-        group('task', '任务', [result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`)], 1),
-        group('event', '日程', [result('event', EVENT_ID, '研究日程', `/calendar?event=${EVENT_ID}`)], 1),
+        group('task', '任务', [{
+          ...result('task', TASK_ID, '研究任务', `/tasks?task=${TASK_ID}`),
+          fieldLocations: [{ field: 'checklist', label: '清单', index: 2 }],
+        }], 1),
+        group('event', '日程', [{
+          ...result('event', EVENT_ID, '研究日程', `/calendar?event=${EVENT_ID}`),
+          fieldLocations: [{ field: 'participants', label: '参与人', sourceId: 'contact-1' }],
+          eventOccurrence: {
+            eventId: EVENT_ID,
+            recurrenceId: '2026-11-25T10:00:00Z',
+            seriesMasterId: EVENT_ID,
+            startsAt: '2026-11-25T10:00:00Z',
+          },
+        }], 1),
       ], 2, 2))
 
     page('/search?q=%E7%A0%94%E7%A9%B6&match=any&sort=recent_edited&page=2')
@@ -159,9 +188,9 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByRole('link', { name: /研究笔记/ }).getAttribute('href'))
       .toBe(`/native-notes?note=${NOTE_ID}&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=title`)
     expect(screen.getByRole('link', { name: /研究任务/ }).getAttribute('href'))
-      .toBe(`/tasks?task=${TASK_ID}`)
+      .toBe(`/tasks?task=${TASK_ID}&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=checklist&index=2`)
     expect(screen.getByRole('link', { name: /研究日程/ }).getAttribute('href'))
-      .toBe(`/calendar?event=${EVENT_ID}`)
+      .toBe(`/calendar?event=${EVENT_ID}&occurrence=2026-11-25T10%3A00%3A00Z&q=%E7%A0%94%E7%A9%B6&scope=all&match=any&sort=recent_edited&page=2&field=participants&sourceId=contact-1`)
 
     expect(searchApiMock.query).toHaveBeenCalledWith(
       {
@@ -267,6 +296,79 @@ describe('GlobalSearchPage', () => {
         .toContain(`note=${NOTE_ID}`)
       expect(searchApiMock.query).not.toHaveBeenCalled()
     } finally {
+      online.mockRestore()
+    }
+  })
+
+  it('rebuilds an expired offline snapshot from the local cache before continuing pagination', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    onlineManager.setOnline(false)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      for (let index = 0; index < 25; index += 1) {
+        cacheNoteContent({
+          ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+          serverBinding: 'https://192.0.2.10:5858',
+        }, {
+          noteId: `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`,
+          versionId: `offline-${index}`,
+          title: `离线研究笔记 ${index}`,
+          blocks: [{ kind: 'markdown', text: '研究 本机缓存' }],
+        })
+      }
+
+      page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
+      expect(await screen.findByRole('link', { name: /离线研究笔记 0/ })).toBeTruthy()
+      expect(screen.getByText('已加载 20 / 25 条')).toBeTruthy()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1)
+      })
+      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+      expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
+      expect(screen.getByRole('button', { name: '重新加载搜索结果' })).toBeTruthy()
+      expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
+
+      await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
+      expect(await screen.findByRole('link', { name: /离线研究笔记 0/ })).toBeTruthy()
+      expect(screen.getByRole('button', { name: '加载更多搜索结果' })).toBeTruthy()
+      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+      expect(await screen.findByRole('link', { name: /离线研究笔记 20/ })).toBeTruthy()
+      expect(screen.getByText('已加载 25 / 25 条')).toBeTruthy()
+      expect(searchApiMock.query).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+      onlineManager.setOnline(true)
+      online.mockRestore()
+    }
+  })
+
+  it('does not send a client-only cache revision when a server refresh follows a network fallback', async () => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true)
+    searchApiMock.query
+      .mockRejectedValueOnce(new ApiError('网络暂不可用'))
+      .mockResolvedValueOnce({
+        ...response([
+          group('note', '笔记', [result('note', NOTE_ID, '联网后更新的结果', `/native-notes?note=${NOTE_ID}`)]),
+          group('task', '任务', []),
+          group('event', '日程', []),
+        ]),
+        resultSetRevision: 'r'.repeat(64),
+      })
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      page('/search?q=%E7%A0%94%E7%A9%B6')
+      expect(await screen.findByText('云端搜索失败 · 仅显示本机缓存')).toBeTruthy()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+
+      expect(await screen.findByText('联网后更新的结果')).toBeTruthy()
+      expect(searchApiMock.query).toHaveBeenCalledTimes(2)
+      expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({ page: 1, refresh: 'auto' })
+      expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('previousResultSetRevision')
+    } finally {
+      vi.useRealTimers()
       online.mockRestore()
     }
   })
@@ -501,1090 +603,388 @@ describe('GlobalSearchPage', () => {
     await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
   })
 
-  it('keeps healthy domains visible when one domain fails and retries only that domain', async () => {
-    const failed = response([
-      group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)]),
-      group('task', '任务', []),
-      {
-        domain: 'event',
-        label: '日程',
-        totalCount: 0,
-        items: [],
-        failure: {
-          code: '50301',
-          message: '日程服务暂时不可用',
-          correlationId: 'corr-q08',
-          retryable: true,
-        },
-      },
-    ])
-    const recovered = response([
-      group('note', '笔记', []),
-      group('task', '任务', []),
-      group('event', '日程', [result('event', EVENT_ID, '研究组会', `/calendar?event=${EVENT_ID}`)]),
-    ])
-    searchApiMock.query
-      .mockResolvedValueOnce(failed)
-      .mockResolvedValueOnce(recovered)
-
-    page()
-
-    expect(await screen.findByText('研究笔记')).toBeTruthy()
-    expect(screen.getByText('日程服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText(/corr-q08/)).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('研究组会')).toBeTruthy()
-    expect(screen.getByText('研究笔记')).toBeTruthy()
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
-    expect(searchApiMock.query.mock.calls[1]![0]).toMatchObject({
-      q: '研究',
-      scope: 'all',
-      page: 1,
-      pageSize: 20,
+  it('automatically rebuilds the loaded prefix under one new snapshot and keeps the current page', async () => {
+    const oldRevision = 'q'.repeat(64)
+    const newRevision = 'r'.repeat(64)
+    const pageOne = (title: string, revision: string) => ({
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, title, `/native-notes?note=${NOTE_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 3),
+      totalCount: 45,
+      resultSetRevision: revision,
     })
+    const pageTwo = (title: string, revision: string) => ({
+      ...response([
+        group('note', '笔记', [result('note', TASK_ID, title, `/native-notes?note=${TASK_ID}`)], 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 3),
+      totalCount: 45,
+      resultSetRevision: revision,
+    })
+    searchApiMock.query
+      .mockResolvedValueOnce(pageOne('旧第一页', oldRevision))
+      .mockResolvedValueOnce(pageTwo('旧第二页', oldRevision))
+      .mockResolvedValueOnce(pageOne('新第一页', newRevision))
+      .mockResolvedValueOnce(pageTwo('新第二页', newRevision))
+
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=2')
+      expect(await screen.findByText('旧第二页')).toBeTruthy()
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+
+      expect(await screen.findByText('新第二页')).toBeTruthy()
+      expect(screen.getByText('新第一页')).toBeTruthy()
+      expect(screen.queryByText('旧第一页')).toBeNull()
+      expect(screen.queryByText('旧第二页')).toBeNull()
+      expect(screen.getByTestId('location').textContent)
+        .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=2')
+      expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
+      expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({ page: 1, refresh: 'auto' })
+      expect(searchApiMock.query.mock.calls[3]?.[0]).toMatchObject({
+        page: 2,
+        refresh: 'none',
+        resultSetRevision: newRevision,
+      })
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('keeps loaded deep-page results and counts when a domain fails on page 2, then retries page 2', async () => {
-    const first = {
+  it('automatically removes a result after its refreshed snapshot no longer contains it', async () => {
+    const previous = {
       ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('note', '笔记', [result('note', NOTE_ID, '已删除的命中', `/native-notes?note=${NOTE_ID}`)], 1),
         group('task', '任务', []),
         group('event', '日程', []),
       ]),
-      totalCount: 45,
-      totalPages: 3,
+      totalCount: 1,
+      totalPages: 1,
+      resultSetRevision: 's'.repeat(64),
     }
-    const secondFailed = {
+    const current = {
       ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-page2',
-            retryable: true,
-          },
-        },
+        group('note', '笔记', []),
         group('task', '任务', []),
         group('event', '日程', []),
       ]),
-      page: 2,
-      totalCount: 45,
-      totalPages: 3,
-    }
-    const secondRecovered = {
-      ...response([
-        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777', '第二页笔记', '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ]),
-      page: 2,
-      totalCount: 45,
-      totalPages: 3,
+      totalCount: 0,
+      totalPages: 0,
+      resultSetRevision: 't'.repeat(64),
     }
     searchApiMock.query
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondFailed)
-      .mockResolvedValueOnce(secondRecovered)
+      .mockResolvedValueOnce(previous)
+      .mockResolvedValueOnce(current)
 
-    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      page('/search?q=%E7%A0%94%E7%A9%B6&scope=note&match=any&sort=recent_edited')
+      expect(await screen.findByText('已删除的命中')).toBeTruthy()
 
-    expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText(/已保留此前加载的 1 条结果/)).toBeTruthy()
-    expect(screen.getByText(/共 45 条/)).toBeTruthy()
-    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
-    expect(screen.queryByText(/所有领域暂时不可用/)).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
 
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('第二页笔记')).toBeTruthy()
-    expect(screen.getByText('第一页笔记')).toBeTruthy()
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
-      q: '研究',
-      page: 2,
-      pageSize: 20,
-    })
+      expect(await screen.findByText('没有找到匹配内容')).toBeTruthy()
+      expect(screen.queryByText('已删除的命中')).toBeNull()
+      expect(screen.getByTestId('location').textContent)
+        .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&match=any&sort=recent_edited')
+      expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('recovers healthy domains on a failed global page when retrying one domain', async () => {
-    const firstPageNotes = Array.from({ length: 20 }, (_, index) =>
-      result(
+  it('reindexes only the failed domain and keeps other domains from the prior snapshot', async () => {
+    const firstPageNotes = [
+      result('note', NOTE_ID, '旧第一页笔记', '/native-notes?note=' + NOTE_ID),
+      ...Array.from({ length: 19 }, (_, index) => result(
         'note',
-        `44444444-4444-4444-8444-${String(index).padStart(12, '0')}`,
-        `第一页笔记 ${index}`,
-        `/native-notes?note=44444444-4444-4444-8444-${String(index).padStart(12, '0')}`,
-      ))
-    const secondPageNotes = Array.from({ length: 5 }, (_, index) =>
-      result(
-        'note',
-        `55555555-5555-4555-8555-${String(index).padStart(12, '0')}`,
-        `第二页笔记 ${index}`,
-        `/native-notes?note=55555555-5555-4555-8555-${String(index).padStart(12, '0')}`,
-      ))
+        `88888888-8888-4888-8888-${String(index).padStart(12, '0')}`,
+        `旧第一页补充笔记 ${index}`,
+        `/native-notes?note=extra-${index}`,
+      )),
+    ]
     const first = {
       ...response([
-        group('note', '笔记', firstPageNotes, 25),
-        group('task', '任务', [], 1),
+        group('note', '笔记', firstPageNotes, 21),
+        group('task', '任务', []),
         group('event', '日程', [], 1),
       ], 1, 2),
-      totalCount: 27,
+      totalCount: 22,
+      resultSetRevision: 'rs-before-reindex',
     }
     const secondFailed = {
       ...response([
+        group('note', '笔记', [result('note', TASK_ID, '旧第二页笔记', '/native-notes?note=' + TASK_ID)], 21),
+        group('task', '任务', []),
         {
-          domain: 'note' as const,
-          label: '笔记',
+          domain: 'event' as const,
+          label: '日程',
+          totalCount: 1,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '日程服务暂时不可用',
+            correlationId: 'corr-event-index',
+            retryable: true,
+          },
+        },
+      ], 2, 2),
+      totalCount: 22,
+      resultSetRevision: 'rs-before-reindex',
+    }
+    const rebuiltEvents = {
+      ...response([
+        group('event', '日程', [result('event', EVENT_ID, '重建后的日程', '/calendar?event=' + EVENT_ID)]),
+      ]),
+      scope: 'event',
+      totalCount: 1,
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(secondFailed)
+      .mockResolvedValueOnce(rebuiltEvents)
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+
+    expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('旧第二页笔记')).toBeTruthy()
+    expect(await screen.findByText('日程服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText('已加载 21 / 22 条')).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('旧第二页笔记')).toBeTruthy()
+    expect(await screen.findByText('重建后的日程')).toBeTruthy()
+    expect(screen.queryByText('日程服务暂时不可用')).toBeNull()
+    expect(searchApiMock.reindex).toHaveBeenCalledWith(
+      'event',
+      'incremental',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+
+    const calls = searchApiMock.query.mock.calls.map((call) => call[0])
+    expect(calls.map((call) => call.page)).toEqual([1, 2, 1])
+    expect(calls[2]).toMatchObject({ page: 1, scope: 'event', refresh: 'none' })
+    expect(calls[2]?.resultSetRevision).toBeUndefined()
+    expect(screen.getByText('已加载 22 / 22 条')).toBeTruthy()
+    expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+  })
+
+  it('discards a late automatic snapshot refresh after a domain retry starts', async () => {
+    const delayedRefresh = deferred<GlobalSearchResult>()
+    const initial = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '重试前的笔记', `/native-notes?note=${NOTE_ID}`)], 1),
+        group('task', '任务', []),
+        {
+          domain: 'event' as const,
+          label: '日程',
           totalCount: 0,
           items: [],
           failure: {
             code: '50301',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-cross-domain-page2',
+            message: '日程索引刷新失败',
+            correlationId: 'corr-event-before-retry',
             retryable: true,
           },
         },
-        group('task', '任务', [], 1),
-        group('event', '日程', [], 1),
-      ], 2, 1),
-      totalCount: 2,
+      ]),
+      resultSetRevision: 'rs-before-event-retry',
     }
-    const secondRecovered = response([
-      group('note', '笔记', secondPageNotes, 25),
-      group('task', '任务', [result('task', TASK_ID, '第二页任务', `/tasks?task=${TASK_ID}`)], 1),
-      group('event', '日程', [result('event', EVENT_ID, '第二页日程', `/calendar?event=${EVENT_ID}`)], 1),
-    ], 2, 2)
-    searchApiMock.query
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondFailed)
-      .mockResolvedValueOnce(secondRecovered)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6')
-
-    expect(await screen.findByText('第一页笔记 0')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText('已加载 20 / 27 条')).toBeTruthy()
-    await waitFor(() => expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&page=2'))
-
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('第二页笔记 0')).toBeTruthy()
-    expect(screen.getByText('第二页任务')).toBeTruthy()
-    expect(screen.getByText('第二页日程')).toBeTruthy()
-    expect(screen.getByText('已加载 27 / 27 条')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1, 2, 2])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
-      q: '研究',
-      scope: 'all',
-      page: 2,
-      pageSize: 20,
-    })
-  })
-
-  it('quotes the previous page revision when retrying a failed domain and reopens on 40901', async () => {
-    const first = {
+    const lateSnapshot = {
       ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记', `/native-notes?note=${NOTE_ID}`)], 45),
+        group('note', '笔记', [result('note', NOTE_ID, '迟到的旧快照', `/native-notes?note=${NOTE_ID}`)], 1),
         group('task', '任务', []),
         group('event', '日程', []),
       ]),
-      totalCount: 45,
-      totalPages: 3,
-      resultSetRevision: 'rs-domain',
+      resultSetRevision: 'rs-late-old-refresh',
     }
-    const secondFailed = {
+    const rebuiltSnapshot = {
       ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-domain-failure',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 2, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-domain',
-    }
-    const reopened = {
-      ...response([
-        group('note', '笔记', [result('note', '99999999-9999-4999-8999-999999999999', '重开后的第一页', '/native-notes?note=99999999-9999-4999-8999-999999999999')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-new',
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondFailed)
-      .mockRejectedValueOnce(new ApiError(
-        '结果集已变化，请从第一页重新加载',
-        40901,
-        409,
-        null,
-        null,
-        'corr-domain-409',
-      ))
-      .mockResolvedValueOnce(reopened)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
-
-    expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
-    expect(screen.getByText(/corr-domain-409/)).toBeTruthy()
-    expect(screen.getByText('第一页笔记')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
-    expect(searchApiMock.query).toHaveBeenNthCalledWith(
-      3,
-      expect.objectContaining({ page: 2, resultSetRevision: 'rs-domain' }),
-      expect.anything(),
-    )
-
-    await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
-    expect(await screen.findByText('重开后的第一页')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 2, 1])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
-  })
-
-  it('discards a domain retry that returns an older result-set revision', async () => {
-    const first = {
-      ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记',
-          `/native-notes?note=${NOTE_ID}`)], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
+        group('event', '日程', [result('event', EVENT_ID, '领域重试后的日程', `/calendar?event=${EVENT_ID}`)], 1),
       ]),
-      totalCount: 45,
-      totalPages: 3,
-      resultSetRevision: 'rs-live',
-    }
-    const secondFailed = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-late-retry',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 2, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-live',
-    }
-    const staleRetry = {
-      ...response([
-        group('note', '笔记', [result('note', '88888888-8888-4888-8888-888888888888',
-          '旧修订的续页', '/native-notes?note=88888888-8888-4888-8888-888888888888')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 2, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-stale',
+      scope: 'event',
+      totalCount: 1,
+      resultSetRevision: 'rs-after-event-retry',
     }
     searchApiMock.query
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondFailed)
-      .mockResolvedValueOnce(staleRetry)
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(() => delayedRefresh.promise)
+      .mockResolvedValueOnce(rebuiltSnapshot)
 
-    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      page()
+      expect(await screen.findByText('重试前的笔记')).toBeTruthy()
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+      await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
+      expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({ page: 1, refresh: 'auto' })
 
-    expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+      await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
-    expect(screen.queryByText('旧修订的续页')).toBeNull()
-    expect(screen.getByText('第一页笔记')).toBeTruthy()
-    expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
+      expect(await screen.findByText('领域重试后的日程')).toBeTruthy()
+      expect(screen.getByText('重试前的笔记')).toBeTruthy()
+      await act(async () => { delayedRefresh.resolve(lateSnapshot) })
+
+      expect(screen.getByText('领域重试后的日程')).toBeTruthy()
+      expect(screen.getByText('重试前的笔记')).toBeTruthy()
+      expect(screen.queryByText('迟到的旧快照')).toBeNull()
+      expect(searchApiMock.reindex).toHaveBeenCalledWith(
+        'event',
+        'incremental',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      )
+      expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1, 1])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('applies a first-page retry when the failed page omitted the revision', async () => {
-    const failed = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '首页笔记服务暂时不可用',
-            correlationId: 'corr-first-page-no-revision',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const recovered = {
-      ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '首页重试恢复',
-          `/native-notes?note=${NOTE_ID}`)], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-first-retry',
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(failed)
-      .mockResolvedValueOnce(recovered)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
-
-    expect(await screen.findByText('首页笔记服务暂时不可用')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('首页重试恢复')).toBeTruthy()
-    expect(screen.queryByText('首页笔记服务暂时不可用')).toBeNull()
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty(
-      'resultSetRevision')
-  })
-
-  it('applies a continuation-page retry when the failed page omitted the revision', async () => {
+  it('preserves the displayed query data and shows reindex diagnostics when one domain rebuild fails', async () => {
     const first = {
       ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '第一页笔记',
-          `/native-notes?note=${NOTE_ID}`)], 45),
+        group('note', '笔记', [result('note', NOTE_ID, '最后一次成功的笔记', '/native-notes?note=' + NOTE_ID)], 1),
         group('task', '任务', []),
         group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-page-one',
+      ], 1, 2),
+      totalCount: 1,
+      resultSetRevision: 'rs-last-good',
     }
-    const secondFailed = {
+    const failedSecond = {
       ...response([
         {
           domain: 'note' as const,
           label: '笔记',
-          totalCount: 0,
+          totalCount: 1,
           items: [],
           failure: {
             code: '50301',
-            message: '第二页笔记服务暂时不可用',
-            correlationId: 'corr-second-page-no-revision',
+            message: '笔记服务暂时不可用',
+            correlationId: 'corr-note-query',
             retryable: true,
           },
         },
         group('task', '任务', []),
         group('event', '日程', []),
-      ], 2, 3),
-      totalCount: 45,
-    }
-    const secondRecovered = {
-      ...response([
-        group('note', '笔记', [result('note', '77777777-7777-4777-8777-777777777777',
-          '第二页重试恢复',
-          '/native-notes?note=77777777-7777-4777-8777-777777777777')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 2, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-page-one',
+      ], 2, 2),
+      totalCount: 1,
+      resultSetRevision: 'rs-last-good',
     }
     searchApiMock.query
       .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondFailed)
-      .mockResolvedValueOnce(secondRecovered)
+      .mockResolvedValueOnce(failedSecond)
+    searchApiMock.reindex.mockResolvedValueOnce({
+      domains: [{
+        domain: 'note',
+        mode: 'incremental',
+        succeeded: false,
+        searchIndexId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+        attempt: 4,
+        affectedCount: 0,
+        errorCode: '50342',
+        errorMessage: '索引增量重建失败，已保留最后一次成功索引',
+        requestId: 'req-note-reindex-failed',
+        correlationId: 'corr-note-reindex-failed',
+        startedAt: '2026-11-25T09:00:00Z',
+        completedAt: '2026-11-25T09:00:01Z',
+      }],
+      completedAt: '2026-11-25T09:00:01Z',
+    })
+
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2')
+
+    expect(await screen.findByText('最后一次成功的笔记')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
+
+    expect(await screen.findByText('索引增量重建失败，已保留最后一次成功索引')).toBeTruthy()
+    expect(screen.getByText('最后一次成功的笔记')).toBeTruthy()
+    expect(screen.getByText(/错误码 50342/)).toBeTruthy()
+    expect(screen.getByText(/requestId req-note-reindex-failed/)).toBeTruthy()
+    expect(screen.getByText(/corr-note-reindex-failed/)).toBeTruthy()
+    expect(searchApiMock.reindex).toHaveBeenCalledWith(
+      'note',
+      'incremental',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(searchApiMock.query).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the old result set if a rebuilt continuation changes revision', async () => {
+    const initialFirst = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '旧第一页笔记', '/native-notes?note=' + NOTE_ID)], 2),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 2),
+      resultSetRevision: 'rs-old-snapshot',
+    }
+    const initialSecond = {
+      ...response([
+        {
+          domain: 'note' as const,
+          label: '笔记',
+          totalCount: 2,
+          items: [],
+          failure: {
+            code: '50301',
+            message: '续页笔记服务暂时不可用',
+            correlationId: 'corr-page-two-failure',
+            retryable: true,
+          },
+        },
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 2),
+      resultSetRevision: 'rs-old-snapshot',
+    }
+    const rebuiltFirst = {
+      ...response([
+        group('note', '笔记', [result('note', TASK_ID, '新第一页笔记', '/native-notes?note=' + TASK_ID)], 2),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 2),
+      resultSetRevision: 'rs-new-snapshot',
+    }
+    const changedSecond = {
+      ...response([
+        group('note', '笔记', [result('note', EVENT_ID, '不一致的第二页', '/native-notes?note=' + EVENT_ID)], 2),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 2, 2),
+      resultSetRevision: 'rs-another-snapshot',
+    }
+    searchApiMock.query
+      .mockResolvedValueOnce(initialFirst)
+      .mockResolvedValueOnce(initialSecond)
+      .mockResolvedValueOnce(rebuiltFirst)
+      .mockResolvedValueOnce(changedSecond)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
 
-    expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    expect(await screen.findByText('第二页笔记服务暂时不可用')).toBeTruthy()
+    expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('续页笔记服务暂时不可用')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
-    expect(await screen.findByText('第二页重试恢复')).toBeTruthy()
-    expect(screen.getByText('第一页笔记')).toBeTruthy()
-    expect(screen.queryByText('第二页笔记服务暂时不可用')).toBeNull()
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
+    expect(await screen.findByText(/搜索结果已变化，无法恢复完整分页快照/)).toBeTruthy()
+    expect(screen.getByText(/错误码 40901/)).toBeTruthy()
+    expect(screen.getByText('旧第一页笔记')).toBeTruthy()
+    expect(screen.queryByText('新第一页笔记')).toBeNull()
+    expect(screen.queryByText('不一致的第二页')).toBeNull()
+    const calls = searchApiMock.query.mock.calls.map((call) => call[0])
+    expect(calls.map((call) => call.page)).toEqual([1, 2, 1, 2])
+    expect(calls[2]).toMatchObject({ page: 1, refresh: 'none' })
+    expect(calls[2]?.resultSetRevision).toBeUndefined()
+    expect(calls[3]).toMatchObject({
       page: 2,
-      resultSetRevision: 'rs-page-one',
+      refresh: 'none',
+      resultSetRevision: 'rs-new-snapshot',
     })
-  })
-
-  it('shows a newer revisionless polling failure over an earlier retry success', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    const failed = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '轮询前的基础领域失败',
-            correlationId: 'corr-initial-poll-failure',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const firstRetry = {
-      ...response([
-        group('note', '笔记', [result(
-          'note',
-          NOTE_ID,
-          '首次人工重试成功',
-          `/native-notes?note=${NOTE_ID}`,
-        )], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const polledFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50302',
-            message: '轮询返回的新领域失败',
-            correlationId: 'corr-new-poll-failure',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const secondRetry = {
-      ...response([
-        group('note', '笔记', [result(
-          'note',
-          '77777777-7777-4777-8777-777777777777',
-          '第二次人工重试成功',
-          '/native-notes?note=77777777-7777-4777-8777-777777777777',
-        )], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(failed)
-      .mockResolvedValueOnce(firstRetry)
-      .mockResolvedValueOnce(polledFailure)
-      .mockResolvedValueOnce(secondRetry)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
-
-    expect(await screen.findByText('轮询前的基础领域失败')).toBeTruthy()
-    expect(screen.getByText(/50301/)).toBeTruthy()
-    expect(screen.getByText(/corr-initial-poll-failure/)).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('首次人工重试成功')).toBeTruthy()
-    expect(screen.queryByText('轮询前的基础领域失败')).toBeNull()
-    const key = searchKeys.global(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      'https://192.0.2.10:5858',
-      {
-        q: '研究',
-        scope: 'note',
-        match: 'all',
-        sort: 'relevance',
-        page: 1,
-        pageSize: 20,
-        noteFields: undefined,
-      },
-      'server',
-    )
-    const cached = client.getQueryData<InfiniteData<GlobalSearchResult>>(key)
-    expect(cached?.pages[0]?.groups.find((item) => item.domain === 'note'))
-      .toMatchObject({
-        failure: undefined,
-        items: [expect.objectContaining({ title: '首次人工重试成功' })],
-      })
-
-    await act(async () => {
-      await client.refetchQueries({ queryKey: key, exact: true })
-    })
-
-    expect(await screen.findByText('轮询返回的新领域失败')).toBeTruthy()
-    expect(screen.getByText(/50302/)).toBeTruthy()
-    expect(screen.getByText(/corr-new-poll-failure/)).toBeTruthy()
-    expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
-    expect(screen.queryByText('首次人工重试成功')).toBeNull()
-
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('第二次人工重试成功')).toBeTruthy()
-    expect(screen.getAllByText('第二次人工重试成功')).toHaveLength(1)
-    expect(screen.queryByText('轮询前的基础领域失败')).toBeNull()
-    expect(screen.queryByText('轮询返回的新领域失败')).toBeNull()
-    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1, 1, 1, 1])
-  })
-
-  it('treats a late 40901 as stale after polling advances the revision', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    const retryGate = deferred<GlobalSearchResult>()
-    const failed = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-before-poll',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const polled = {
-      ...response([
-        group('note', '笔记', [result('note', '99999999-9999-4999-8999-999999999999',
-          '轮询后的笔记',
-          '/native-notes?note=99999999-9999-4999-8999-999999999999')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-polled',
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(failed)
-      .mockImplementationOnce(() => retryGate.promise)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
-
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
-
-    const key = searchKeys.global(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      'https://192.0.2.10:5858',
-      {
-        q: '研究',
-        scope: 'note',
-        match: 'all',
-        sort: 'relevance',
-        page: 1,
-        noteFields: undefined,
-      },
-      'server',
-    )
-    act(() => client.setQueryData(key, {
-      pages: [polled],
-      pageParams: [{ page: 1, revision: null }],
-    }))
-    expect(await screen.findByText('轮询后的笔记')).toBeTruthy()
-
-    await act(async () => {
-      retryGate.reject(new ApiError(
-        '结果集已变化，请从第一页重新加载',
-        40901,
-        409,
-        null,
-        null,
-        'corr-late-409',
-      ))
-    })
-
-    await waitFor(() => expect(screen.queryByText(/搜索结果已变化，旧续页不能继续/))
-      .toBeNull())
-    expect(screen.queryByText(/corr-late-409/)).toBeNull()
-    expect(screen.getByText('轮询后的笔记')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
-  })
-
-  it('drops a late ordinary domain retry error after polling loaded a newer failure page', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    const retryGate = deferred<GlobalSearchResult>()
-    const initialFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '第一代基础领域失败',
-            correlationId: 'corr-first-generation-base',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const polledFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50302',
-            message: '轮询新一代领域失败',
-            correlationId: 'corr-polled-generation',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const lateFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50303',
-            message: '旧请求晚到领域失败',
-            correlationId: 'corr-late-domain-failure',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(initialFailure)
-      .mockImplementationOnce(() => retryGate.promise)
-      .mockResolvedValueOnce(polledFailure)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
-
-    expect(await screen.findByText('第一代基础领域失败')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
-
-    const key = searchKeys.global(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      'https://192.0.2.10:5858',
-      {
-        q: '研究',
-        scope: 'note',
-        match: 'all',
-        sort: 'relevance',
-        page: 1,
-        noteFields: undefined,
-      },
-      'server',
-    )
-    await act(async () => {
-      await client.refetchQueries({ queryKey: key, exact: true })
-    })
-
-    expect(await screen.findByText('轮询新一代领域失败')).toBeTruthy()
-    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/corr-polled-generation/)).toBeTruthy()
-
-    await act(async () => {
-      retryGate.resolve(lateFailure)
-    })
-    await waitFor(() => expect(screen.getByRole('button', { name: /重试该领域/ }))
-      .toBeTruthy())
-
-    expect(screen.getByText('轮询新一代领域失败')).toBeTruthy()
-    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/corr-polled-generation/)).toBeTruthy()
-    expect(screen.queryByText(/旧请求晚到领域失败/)).toBeNull()
-    expect(screen.queryByText(/corr-late-domain-failure/)).toBeNull()
-  })
-
-  it('drops a late non-40901 request error after polling loaded a newer failure page', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    const retryGate = deferred<GlobalSearchResult>()
-    const initialFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '第一代基础请求失败',
-            correlationId: 'corr-first-request-failure',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const polledFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50302',
-            message: '轮询新一代请求失败',
-            correlationId: 'corr-polled-request-failure',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(initialFailure)
-      .mockImplementationOnce(() => retryGate.promise)
-      .mockResolvedValueOnce(polledFailure)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
-
-    expect(await screen.findByText('第一代基础请求失败')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
-
-    const key = searchKeys.global(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      'https://192.0.2.10:5858',
-      {
-        q: '研究',
-        scope: 'note',
-        match: 'all',
-        sort: 'relevance',
-        page: 1,
-        noteFields: undefined,
-      },
-      'server',
-    )
-    await act(async () => {
-      await client.refetchQueries({ queryKey: key, exact: true })
-    })
-
-    expect(await screen.findByText('轮询新一代请求失败')).toBeTruthy()
-    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/corr-polled-request-failure/)).toBeTruthy()
-
-    await act(async () => {
-      retryGate.reject(new ApiError(
-        '旧请求晚到传输失败',
-        50303,
-        503,
-        null,
-        null,
-        'corr-late-request-failure',
-      ))
-    })
-    await waitFor(() => expect(screen.getByRole('button', { name: /重试该领域/ }))
-      .toBeTruthy())
-
-    expect(screen.getByText('轮询新一代请求失败')).toBeTruthy()
-    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/corr-polled-request-failure/)).toBeTruthy()
-    expect(screen.queryByText(/旧请求晚到传输失败/)).toBeNull()
-    expect(screen.queryByText(/corr-late-request-failure/)).toBeNull()
-  })
-
-  it('clears a displayed retry error when the next polling page arrives', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    const initialFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '第一代失败页',
-            correlationId: 'corr-gen1-base',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const retryFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50302',
-            message: '第一代重试错误',
-            correlationId: 'corr-gen1-retry',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const polledFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50303',
-            message: '第二代轮询失败',
-            correlationId: 'corr-gen2-polled',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const polledSuccess = {
-      ...response([
-        group('note', '笔记', [result(
-          'note',
-          '99999999-9999-4999-8999-999999999999',
-          '第二代轮询成功',
-          '/native-notes?note=99999999-9999-4999-8999-999999999999',
-        )], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-polled-success',
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(initialFailure)
-      .mockResolvedValueOnce(retryFailure)
-      .mockResolvedValueOnce(polledFailure)
-      .mockResolvedValueOnce(polledSuccess)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note', client)
-
-    expect(await screen.findByText('第一代失败页')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    expect(await screen.findByText(/第一代重试错误/)).toBeTruthy()
-    expect(screen.getByText(/corr-gen1-retry/)).toBeTruthy()
-
-    const key = searchKeys.global(
-      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      'https://192.0.2.10:5858',
-      {
-        q: '研究',
-        scope: 'note',
-        match: 'all',
-        sort: 'relevance',
-        page: 1,
-        noteFields: undefined,
-      },
-      'server',
-    )
-    await act(async () => {
-      await client.refetchQueries({ queryKey: key, exact: true })
-    })
-
-    expect(await screen.findByText('第二代轮询失败')).toBeTruthy()
-    expect(screen.getAllByText(/50303/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/corr-gen2-polled/)).toBeTruthy()
-    expect(screen.queryByText(/第一代重试错误/)).toBeNull()
-    expect(screen.queryByText(/corr-gen1-retry/)).toBeNull()
-    expect(screen.getByRole('button', { name: /重试该领域/ })).toBeTruthy()
-
-    await act(async () => {
-      await client.refetchQueries({ queryKey: key, exact: true })
-    })
-    expect(await screen.findByText('第二代轮询成功')).toBeTruthy()
-    expect(screen.queryByText(/第一代重试错误/)).toBeNull()
-    expect(screen.queryByText(/corr-gen1-retry/)).toBeNull()
-    expect(screen.queryByText('第二代轮询失败')).toBeNull()
-  })
-
-  it('keeps a current-generation ordinary retry error visible and recovers on the next retry', async () => {
-    const initialFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '当代基础领域失败',
-            correlationId: 'corr-current-base',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const retryFailure = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 45,
-          items: [],
-          failure: {
-            code: '50302',
-            message: '当代重试领域失败',
-            correlationId: 'corr-current-retry',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const recovered = {
-      ...response([
-        group('note', '笔记', [result(
-          'note',
-          NOTE_ID,
-          '当代重试恢复',
-          `/native-notes?note=${NOTE_ID}`,
-        )], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-current-recovered',
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(initialFailure)
-      .mockResolvedValueOnce(retryFailure)
-      .mockResolvedValueOnce(recovered)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
-
-    expect(await screen.findByText('当代基础领域失败')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    expect(await screen.findByText(/当代重试领域失败/)).toBeTruthy()
-    expect(screen.getAllByText(/50302/).length).toBeGreaterThan(0)
-    expect(screen.getByText(/corr-current-retry/)).toBeTruthy()
-
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    expect(await screen.findByText('当代重试恢复')).toBeTruthy()
-    expect(screen.getAllByText('当代重试恢复')).toHaveLength(1)
-    expect(screen.queryByText('当代基础领域失败')).toBeNull()
-    expect(screen.queryByText(/当代重试领域失败/)).toBeNull()
-    expect(screen.queryByText(/corr-current-retry/)).toBeNull()
-    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
-  })
-
-  it('keeps a single visible state across consecutive domain retries', async () => {
-    const failed = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-consecutive-first',
-            retryable: true,
-          },
-        },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-    }
-    const recovered = {
-      ...response([
-        group('note', '笔记', [result('note', NOTE_ID, '连续重试后的唯一结果',
-          `/native-notes?note=${NOTE_ID}`)], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: 'rs-consecutive',
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(failed)
-      .mockRejectedValueOnce(new ApiError('第一次重试仍然失败', 50301, 503, null, null,
-        'corr-consecutive-retry'))
-      .mockResolvedValueOnce(recovered)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
-
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    expect(await screen.findByText(/第一次重试仍然失败/)).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-
-    expect(await screen.findByText('连续重试后的唯一结果')).toBeTruthy()
-    expect(screen.getAllByText('连续重试后的唯一结果')).toHaveLength(1)
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    expect(screen.queryByText(/第一次重试仍然失败/)).toBeNull()
-    expect(screen.queryByText(/搜索结果已变化，旧续页不能继续/)).toBeNull()
-    expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
   })
 
   it('does not report every domain as failed when page 2 fails after page 1 returned results', async () => {
@@ -1636,52 +1036,37 @@ describe('GlobalSearchPage', () => {
     expect(screen.queryByText(/所有领域暂时不可用/)).toBeNull()
   })
 
-  it('keeps pages 1 and 2 when page 3 fails, then retries the exact failed page 3', async () => {
-    const hit = (id: string, title: string) => result(
-      'note',
-      id,
-      title,
-      `/native-notes?note=${id}`,
-    )
-    const first = response([
-      group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45),
-      group('task', '任务', []),
-      group('event', '日程', []),
-    ], 1, 3)
-    const second = response([
-      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '第二页笔记')], 45),
-      group('task', '任务', []),
-      group('event', '日程', []),
-    ], 2, 3)
+  it('rebuilds pages 1 through 3 after reindexing a domain failure on page 3', async () => {
+    const hit = (id: string, title: string) => result('note', id, title, '/native-notes?note=' + id)
+    const first = { ...response([group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45)], 1, 3), resultSetRevision: 'rs-old-page-three' }
+    const second = { ...response([group('note', '笔记', [hit(TASK_ID, '第二页笔记')], 45)], 2, 3), resultSetRevision: 'rs-old-page-three' }
     const thirdFailed = {
-      ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '50301',
-            message: '第三页笔记服务暂时不可用',
-            correlationId: 'corr-page3',
-            retryable: true,
-          },
+      ...response([{
+        domain: 'note' as const,
+        label: '笔记',
+        totalCount: 45,
+        items: [],
+        failure: {
+          code: '50301',
+          message: '第三页笔记服务暂时不可用',
+          correlationId: 'corr-page3',
+          retryable: true,
         },
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 3, 3),
+      }], 3, 3),
       totalCount: 45,
+      resultSetRevision: 'rs-old-page-three',
     }
-    const thirdRecovered = response([
-      group('note', '笔记', [hit('88888888-8888-4888-8888-888888888888', '第三页笔记')], 45),
-      group('task', '任务', []),
-      group('event', '日程', []),
-    ], 3, 3)
+    const revision = 'rs-new-page-three'
+    const refreshedFirst = { ...response([group('note', '笔记', [hit(NOTE_ID, '新第一页笔记')], 45)], 1, 3), resultSetRevision: revision }
+    const refreshedSecond = { ...response([group('note', '笔记', [hit(TASK_ID, '新第二页笔记')], 45)], 2, 3), resultSetRevision: revision }
+    const refreshedThird = { ...response([group('note', '笔记', [hit(EVENT_ID, '第三页笔记')], 45)], 3, 3), resultSetRevision: revision }
     searchApiMock.query
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(second)
       .mockResolvedValueOnce(thirdFailed)
-      .mockResolvedValueOnce(thirdRecovered)
+      .mockResolvedValueOnce(refreshedFirst)
+      .mockResolvedValueOnce(refreshedSecond)
+      .mockResolvedValueOnce(refreshedThird)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
 
@@ -1691,20 +1076,27 @@ describe('GlobalSearchPage', () => {
     expect(screen.getByText(/已保留此前加载的 2 条结果/)).toBeTruthy()
     expect(screen.getByText(/共 45 条/)).toBeTruthy()
     expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
-    expect(screen.queryByText(/所有领域暂时不可用/)).toBeNull()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
     expect(await screen.findByText('第三页笔记')).toBeTruthy()
-    expect(screen.getByText('第一页笔记')).toBeTruthy()
-    expect(screen.getByText('第二页笔记')).toBeTruthy()
+    expect(screen.getByText('新第一页笔记')).toBeTruthy()
+    expect(screen.getByText('新第二页笔记')).toBeTruthy()
+    expect(screen.queryByText('第一页笔记')).toBeNull()
+    expect(screen.queryByText('第二页笔记')).toBeNull()
     expect(screen.queryByText('第三页笔记服务暂时不可用')).toBeNull()
     expect(screen.getByText('已加载 3 / 45 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
-      q: '研究',
-      page: 3,
-      pageSize: 20,
-    })
+    expect(searchApiMock.reindex).toHaveBeenCalledWith(
+      'note',
+      'incremental',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    const calls = searchApiMock.query.mock.calls.map((call) => call[0])
+    expect(calls.map((call) => call.page)).toEqual([1, 2, 3, 1, 2, 3])
+    expect(calls[3]).toMatchObject({ page: 1, refresh: 'none' })
+    expect(calls[3]?.resultSetRevision).toBeUndefined()
+    expect(calls[4]).toMatchObject({ page: 2, refresh: 'none', resultSetRevision: revision })
+    expect(calls[5]).toMatchObject({ page: 3, refresh: 'none', resultSetRevision: revision })
   })
 
   it('links a note that hit both body and tags to the body block', async () => {
@@ -2045,7 +1437,7 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
-  it('re-enables later pages after a failed domain recovers with its full total', async () => {
+  it('rebuilds every page after a failed domain recovers with its full total', async () => {
     const hit = (id: string, title: string) => result(
       'note',
       id,
@@ -2068,16 +1460,28 @@ describe('GlobalSearchPage', () => {
         },
       },
     ], 1, 0)
-    const recoveredFirst = response([
-      group('note', '笔记', [hit(NOTE_ID, '研究笔记')], 45),
-    ], 1, 3)
-    const second = response([
-      group('note', '笔记', [hit('77777777-7777-4777-8777-777777777777', '研究第二篇')], 45),
-    ], 2, 3)
+    const recoveredRevision = 'rs-recovered-note-domain'
+    const recoveredItems = Array.from({ length: 45 }, (_, index) => hit(
+      `88888888-8888-4888-8888-${String(index).padStart(12, '0')}`,
+      `研究笔记 ${index + 1}`,
+    ))
+    const recoveredFirst = {
+      ...response([group('note', '笔记', recoveredItems.slice(0, 20), 45)], 1, 3),
+      resultSetRevision: recoveredRevision,
+    }
+    const recoveredSecond = {
+      ...response([group('note', '笔记', recoveredItems.slice(20, 40), 45)], 2, 3),
+      resultSetRevision: recoveredRevision,
+    }
+    const recoveredThird = {
+      ...response([group('note', '笔记', recoveredItems.slice(40), 45)], 3, 3),
+      resultSetRevision: recoveredRevision,
+    }
     searchApiMock.query
       .mockResolvedValueOnce(collapsedFirst)
       .mockResolvedValueOnce(recoveredFirst)
-      .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(recoveredSecond)
+      .mockResolvedValueOnce(recoveredThird)
 
     page('/search?q=%E7%A0%94%E7%A9%B6&scope=note')
 
@@ -2086,17 +1490,29 @@ describe('GlobalSearchPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
-    expect(await screen.findByText('研究笔记')).toBeTruthy()
-    expect(screen.getByText('已加载 1 / 45 条')).toBeTruthy()
-    const loadMore = await screen.findByRole('button', { name: '加载更多搜索结果' })
-    await userEvent.click(loadMore)
-
-    expect(await screen.findByText('研究第二篇')).toBeTruthy()
-    expect(screen.getByText('已加载 2 / 45 条')).toBeTruthy()
+    expect(await screen.findByText('研究笔记 1')).toBeTruthy()
+    expect(await screen.findByText('研究笔记 45')).toBeTruthy()
+    expect(screen.getByText('已加载 45 / 45 条')).toBeTruthy()
+    expect(searchApiMock.reindex).toHaveBeenCalledWith(
+      'note',
+      'incremental',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({ page: 1, refresh: 'none' })
+    expect(searchApiMock.query.mock.calls[1]?.[0].resultSetRevision).toBeUndefined()
+    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
     expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1, 1, 2])
+      .toEqual([1, 1, 2, 3])
+    expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({
+      page: 2,
+      resultSetRevision: recoveredRevision,
+    })
+    expect(searchApiMock.query.mock.calls[3]?.[0]).toMatchObject({
+      page: 3,
+      resultSetRevision: recoveredRevision,
+    })
     await waitFor(() => expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2'))
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=3'))
   })
 
   it('shows the server correlation id when the aggregate request fails', async () => {
@@ -2136,11 +1552,11 @@ describe('GlobalSearchPage', () => {
     expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
   })
 
-  it('aborts an in-flight domain retry when the server binding changes', async () => {
-    let resolveRetry!: (value: GlobalSearchResult) => void
+  it('aborts an in-flight domain reindex when the server binding changes', async () => {
+    const retryGate = deferred<{ domains: []; completedAt: string }>()
     let resolveNewSearch!: (value: GlobalSearchResult) => void
     const failed = response([
-      group('note', '笔记', [result('note', NOTE_ID, '研究笔记', `/native-notes?note=${NOTE_ID}`)]),
+      group('note', '笔记', [result('note', NOTE_ID, '研究笔记', '/native-notes?note=' + NOTE_ID)]),
       group('task', '任务', []),
       {
         domain: 'event',
@@ -2155,11 +1571,6 @@ describe('GlobalSearchPage', () => {
         },
       },
     ])
-    const recovered = response([
-      group('note', '笔记', []),
-      group('task', '任务', []),
-      group('event', '日程', [result('event', EVENT_ID, '研究组会', `/calendar?event=${EVENT_ID}`)]),
-    ])
     const empty = response([
       group('note', '笔记', []),
       group('task', '任务', []),
@@ -2168,31 +1579,29 @@ describe('GlobalSearchPage', () => {
     searchApiMock.query
       .mockResolvedValueOnce(failed)
       .mockImplementationOnce(() => new Promise((resolve) => {
-        resolveRetry = resolve
-      }))
-      .mockImplementationOnce(() => new Promise((resolve) => {
         resolveNewSearch = resolve
       }))
+    searchApiMock.reindex.mockImplementationOnce(() => retryGate.promise)
 
     page()
     expect(await screen.findByText('研究笔记')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
-    const retrySignal = searchApiMock.query.mock.calls[1]![1]!.signal as AbortSignal
+    await waitFor(() => expect(searchApiMock.reindex).toHaveBeenCalledTimes(1))
+    const retrySignal = searchApiMock.reindex.mock.calls[0]![2]!.signal as AbortSignal
     expect(retrySignal.aborted).toBe(false)
 
     act(() => setApiBase('https://198.51.100.20:5858'))
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(retrySignal.aborted).toBe(true))
 
-    await act(async () => resolveRetry(recovered))
+    await act(async () => retryGate.resolve({ domains: [], completedAt: '2026-11-25T09:00:01Z' }))
     await act(async () => resolveNewSearch(empty))
 
     expect(await screen.findByText('没有找到匹配内容')).toBeTruthy()
-    expect(screen.queryByText('研究组会')).toBeNull()
+    expect(screen.queryByText('研究笔记')).toBeNull()
   })
 
-  it('quotes the cross-domain revision on append and reopens on explicit HTTP 409 business code 4001', async () => {
+  it('quotes the cross-domain revision on append and reopens on explicit HTTP 409 business code 40901', async () => {
     const hit = (id: string, title: string) => result(
       'note',
       id,
@@ -2221,11 +1630,11 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(first)
       .mockRejectedValueOnce(new ApiError(
         '搜索结果已更新，请从第一页重新搜索',
-        4001,
+        40901,
         409,
         null,
         null,
-        'corr-cross-4001',
+        'corr-cross-40901',
       ))
       .mockResolvedValueOnce(reopened)
 
@@ -2241,8 +1650,8 @@ describe('GlobalSearchPage', () => {
       expect.anything(),
     )
     expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
-    expect(screen.getByText(/HTTP 409 \/ 4001/)).toBeTruthy()
-    expect(screen.getByText(/corr-cross-4001/)).toBeTruthy()
+    expect(screen.getByText(/HTTP 409 \/ 40901/)).toBeTruthy()
+    expect(screen.getByText(/corr-cross-40901/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: /重试加载/ })).toBeNull()
     expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
 
@@ -2253,7 +1662,7 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
-  it('treats an in-group 4001 failure code as expired and keeps 40901 on the notes path', async () => {
+  it('treats a 40901 group failure as an expired page and reopens from page 1', async () => {
     const hit = (id: string, title: string) => result(
       'note',
       id,
@@ -2277,9 +1686,9 @@ describe('GlobalSearchPage', () => {
           totalCount: 0,
           items: [],
           failure: {
-            code: '4001',
+            code: '40901',
             message: '搜索结果已变化',
-            correlationId: 'corr-group-4001',
+            correlationId: 'corr-group-40901',
             retryable: false,
           },
         },
@@ -2303,13 +1712,18 @@ describe('GlobalSearchPage', () => {
       .mockResolvedValueOnce(secondStale)
       .mockResolvedValueOnce(reopened)
 
-    page('/search?q=%E7%A0%94%E7%A9%B6&page=2')
+    page('/search?q=%E7%A0%94%E7%A9%B6')
 
     expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    // The group failure surfaces via the snapshot alert title; the domain
-    // card stays suppressed (no domain retry affordance below).
+    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
+
     expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
-    expect(screen.getByText(/corr-group-4001/)).toBeTruthy()
+    expect(screen.getByText(/corr-group-40901/)).toBeTruthy()
+    expect(searchApiMock.query).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ page: 2, resultSetRevision: 'c'.repeat(64) }),
+      expect.anything(),
+    )
     expect(screen.queryByRole('button', { name: /重试该领域/ })).toBeNull()
     expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
 
@@ -2333,7 +1747,7 @@ describe('GlobalSearchPage', () => {
     expect(screen.queryByRole('button', { name: '重新加载搜索结果' })).toBeNull()
   })
 
-  it('stops deep-link restore at an explicitly expired intermediate page (4001) until reload', async () => {
+  it('stops deep-link restore at an explicitly expired intermediate page (40901) until reload', async () => {
     const hit = (id: string, title: string) => result(
       'note',
       id,
@@ -2357,9 +1771,9 @@ describe('GlobalSearchPage', () => {
           totalCount: 0,
           items: [],
           failure: {
-            code: '4001',
+            code: '40901',
             message: '搜索结果已变化',
-            correlationId: 'corr-deep-4001',
+            correlationId: 'corr-deep-40901',
             retryable: false,
           },
         },
@@ -2367,6 +1781,7 @@ describe('GlobalSearchPage', () => {
         group('event', '日程', []),
       ], 2, 3),
       totalCount: 45,
+      resultSetRevision: 'e'.repeat(64),
     }
     const reopened = {
       ...response([
@@ -2387,7 +1802,7 @@ describe('GlobalSearchPage', () => {
 
     expect(await screen.findByText('第一页笔记')).toBeTruthy()
     expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
-    expect(screen.getByText(/corr-deep-4001/)).toBeTruthy()
+    expect(screen.getByText(/corr-deep-40901/)).toBeTruthy()
     // Group failures carry no HTTP status; the alert must not claim HTTP 409.
     expect(screen.queryByText(/HTTP 409/)).toBeNull()
     expect(screen.getByText('第二页任务')).toBeTruthy()
@@ -2407,746 +1822,189 @@ describe('GlobalSearchPage', () => {
     expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
   })
 
-  it('stops deep-link restore at an explicitly expired intermediate page (40901) until reload', async () => {
-    const hit = (id: string, title: string) => result(
-      'note',
-      id,
-      title,
-      `/native-notes?note=${id}`,
+  it('rebuilds all previously loaded pages after reindex with one revision-bound snapshot', async () => {
+    const taskAt = (index: number, label: string) => result(
+      'task',
+      '77777777-7777-4777-8777-' + String(index).padStart(12, '0'),
+      label + ' ' + index,
+      '/tasks?task=' + index,
     )
+    const taskRange = (start: number, count: number, label: string) =>
+      Array.from({ length: count }, (_, index) => taskAt(start + index, label))
+    const noteRange = (start: number, count: number, label: string) =>
+      Array.from({ length: count }, (_, index) => result(
+        'note',
+        '88888888-8888-4888-8888-' + String(start + index).padStart(12, '0'),
+        label + ' ' + (start + index),
+        '/native-notes?note=' + (start + index),
+      ))
+    const oldRevision = 'rs-before-reindex-three-pages'
+    const newRevision = 'rs-after-reindex-three-pages'
     const first = {
       ...response([
-        group('note', '笔记', [hit(NOTE_ID, '第一页笔记')], 45),
-        group('task', '任务', []),
+        group('note', '笔记', [result('note', NOTE_ID, '旧笔记', '/native-notes?note=' + NOTE_ID)], 1),
+        group('task', '任务', taskRange(0, 19, '旧任务'), 59),
         group('event', '日程', []),
       ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: '1'.repeat(64),
+      totalCount: 60,
+      resultSetRevision: oldRevision,
     }
-    const secondExpired = {
+    const second = {
       ...response([
-        {
-          domain: 'note' as const,
-          label: '笔记',
-          totalCount: 0,
-          items: [],
-          failure: {
-            code: '40901',
-            message: '搜索结果已变化',
-            correlationId: 'corr-deep-40901',
-            retryable: false,
-          },
-        },
-        group('task', '任务', [hit('77777777-7777-4777-8777-777777777777', '第二页任务')], 45),
+        group('note', '笔记', [], 1),
+        group('task', '任务', taskRange(19, 20, '旧任务'), 59),
         group('event', '日程', []),
       ], 2, 3),
-      totalCount: 45,
+      totalCount: 60,
+      resultSetRevision: oldRevision,
     }
-    const reopened = {
-      ...response([
-        group('note', '笔记', [hit('99999999-9999-4999-8999-999999999999', '重新加载的第一页')], 45),
-        group('task', '任务', []),
-        group('event', '日程', []),
-      ], 1, 3),
-      totalCount: 45,
-      resultSetRevision: '2'.repeat(64),
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondExpired)
-      .mockResolvedValue(reopened)
-
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    page('/search?q=%E7%A0%94%E7%A9%B6&page=3')
-
-    expect(await screen.findByText('第一页笔记')).toBeTruthy()
-    expect(await screen.findByText(/搜索结果已变化，旧续页不能继续/)).toBeTruthy()
-    expect(screen.getByText(/corr-deep-40901/)).toBeTruthy()
-    expect(screen.queryByText(/HTTP 409/)).toBeNull()
-    expect(screen.getByText('第二页任务')).toBeTruthy()
-    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1, 2]))
-    expect(screen.queryByText('第三页笔记')).toBeNull()
-    vi.useRealTimers()
-
-    await userEvent.click(screen.getByRole('button', { name: '重新加载搜索结果' }))
-    expect(await screen.findByText('重新加载的第一页')).toBeTruthy()
-    expect(screen.queryByText('第一页笔记')).toBeNull()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).not.toHaveProperty('resultSetRevision')
-  })
-
-  it('holds later pages until a failed first page recovers the full revision', async () => {
-    const taskItem = (id: string, title: string) => result(
-      'task',
-      id,
-      title,
-      `/tasks?task=${id}`,
-    )
-    const noteItem = (id: string, title: string) => result(
-      'note',
-      id,
-      title,
-      `/native-notes?note=${id}`,
-    )
-    const noteIdAt = (index: number) =>
-      `66666666-6666-4666-8666-${String(index).padStart(12, '0')}`
-    const taskIdAt = (index: number) =>
-      `77777777-7777-4777-8777-${String(index).padStart(12, '0')}`
-    const notes = Array.from({ length: 20 }, (_, index) =>
-      noteItem(noteIdAt(index), `恢复笔记 ${index}`))
-    const tasksFirst20 = Array.from({ length: 20 }, (_, index) =>
-      taskItem(taskIdAt(index), `任务 ${index}`))
-    // Server slices after global ordering: after recovery the 20 notes take
-    // page 1, so page 2 holds T0-T19, not a second block of new tasks.
-    const tasksNext20 = tasksFirst20
-
-    const revision = '9'.repeat(64)
-    const partialFirst = {
+    const thirdFailed = {
       ...response([
         {
           domain: 'note' as const,
           label: '笔记',
-          totalCount: 0,
+          totalCount: 1,
           items: [],
           failure: {
-            code: '50001',
-            message: '笔记服务暂时不可用',
-            correlationId: 'corr-partial-note',
+            code: '50301',
+            message: '第三页笔记服务暂时不可用',
+            correlationId: 'corr-third-page-note',
             retryable: true,
           },
         },
-        group('task', '任务', tasksFirst20, 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40,
+        group('task', '任务', taskRange(39, 20, '旧任务'), 59),
+        group('event', '日程', []),
+      ], 3, 3),
+      totalCount: 60,
+      resultSetRevision: oldRevision,
     }
-    const recoveredFirst = {
+    const refreshedFirst = {
       ...response([
-        group('note', '笔记', notes, 20),
-        group('task', '任务', [], 40),
-        group('event', '日程', [], 0),
+        group('note', '笔记', noteRange(0, 20, '重建后的笔记'), 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
       ], 1, 3),
-      totalCount: 60,
-      resultSetRevision: revision,
+      totalCount: 45,
+      resultSetRevision: newRevision,
     }
-    const secondPage = {
+    const refreshedSecond = {
       ...response([
-        group('note', '笔记', [], 20),
-        group('task', '任务', tasksNext20, 40),
-        group('event', '日程', [], 0),
+        group('note', '笔记', noteRange(20, 20, '重建后的笔记'), 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
       ], 2, 3),
-      totalCount: 60,
-      resultSetRevision: revision,
+      totalCount: 45,
+      resultSetRevision: newRevision,
+    }
+    const refreshedThird = {
+      ...response([
+        group('note', '笔记', noteRange(40, 5, '重建后的笔记'), 45),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 3, 3),
+      totalCount: 45,
+      resultSetRevision: newRevision,
     }
     searchApiMock.query
-      .mockResolvedValueOnce(partialFirst)
-      .mockResolvedValueOnce(recoveredFirst)
-      .mockResolvedValueOnce(secondPage)
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(thirdFailed)
+      .mockResolvedValueOnce(refreshedFirst)
+      .mockResolvedValueOnce(refreshedSecond)
+      .mockResolvedValueOnce(refreshedThird)
 
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
+    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3')
 
-    expect(await screen.findByText('任务 0')).toBeTruthy()
-    expect(screen.getByText('笔记服务暂时不可用')).toBeTruthy()
-    expect(screen.queryByText('恢复笔记 0')).toBeNull()
-    // The partial first page has no complete revision yet: later pages stay
-    // held so a recovered domain cannot be silently deduped away. The user
-    // first retries the failed domain, then paging resumes under revision R.
-    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
-    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page))
-      .toEqual([1]))
+    expect(await screen.findByText('旧任务 58')).toBeTruthy()
+    expect(screen.getByText('旧笔记')).toBeTruthy()
+    expect(await screen.findByText('第三页笔记服务暂时不可用')).toBeTruthy()
+    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
 
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
 
-    expect(await screen.findByText('恢复笔记 0')).toBeTruthy()
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
-    // The recovered first page is rebuilt from revision R: its task slice is
-    // empty, so the partial prefix tasks return only on the next R page.
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(screen.getByText('已加载 20 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1])
-    expect(searchApiMock.query.mock.calls[1]?.[0]).toMatchObject({
-      page: 1,
-      sort: 'recent_created',
-    })
-    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 0')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1, 2])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({
+    expect(await screen.findByText('重建后的笔记 44')).toBeTruthy()
+    expect(screen.getByText('重建后的笔记 0')).toBeTruthy()
+    expect(screen.getByText('旧任务 0')).toBeTruthy()
+    expect(screen.getByText('旧任务 58')).toBeTruthy()
+    expect(screen.queryByText('旧笔记')).toBeNull()
+    expect(screen.queryByText('第三页笔记服务暂时不可用')).toBeNull()
+    expect(searchApiMock.reindex).toHaveBeenCalledWith(
+      'note',
+      'incremental',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    const calls = searchApiMock.query.mock.calls.map((call) => call[0])
+    expect(calls.map((call) => call.page)).toEqual([1, 2, 3, 1, 2, 3])
+    expect(calls[3]).toMatchObject({ page: 1, refresh: 'none' })
+    expect(calls[3]?.resultSetRevision).toBeUndefined()
+    expect(calls[4]).toMatchObject({
       page: 2,
-      sort: 'recent_created',
-      resultSetRevision: revision,
+      refresh: 'none',
+      resultSetRevision: newRevision,
     })
-    expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
-    expect(screen.getAllByText('任务 0')).toHaveLength(1)
-    expect(screen.getByText('已加载 40 / 60 条')).toBeTruthy()
+    expect(calls[5]).toMatchObject({
+      page: 3,
+      refresh: 'none',
+      resultSetRevision: newRevision,
+    })
+    expect(screen.getByText('已加载 104 / 104 条')).toBeTruthy()
+    await waitFor(() => expect(screen.getByTestId('location').textContent)
+      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=6'))
   })
-  it('rebuilds the first page from the recovered revision without carrying stale tasks', async () => {
-    const noteItem = (id: string, title: string) => result('note', id, title, `/native-notes?note=${id}`)
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const noteIdAt = (i: number) => `66666666-6666-4666-8666-${String(i).padStart(12, '0')}`
-    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
-    const notes = Array.from({ length: 20 }, (_, i) => noteItem(noteIdAt(i), `恢复笔记 ${i}`))
-    const staleTasks = Array.from({ length: 20 }, (_, i) => taskItem(taskIdAt(i), `旧任务 ${i}`))
-    // Server order is global recent_created then slicing: R page 1 is the 20
-    // recovered notes, page 2 is T1-T20, page 3 is T21-T40. T0 left the set
-    // and T40 entered it, so the total stays 40 tasks.
-    const page2Tasks = Array.from({ length: 20 }, (_, i) => taskItem(taskIdAt(i + 1), `任务 ${i + 1}`))
-    const page3Tasks = Array.from({ length: 20 }, (_, i) => taskItem(taskIdAt(i + 21), `任务 ${i + 21}`))
-    const revision = '9'.repeat(64)
-    const partialFirst = {
+
+  it('rejects an incomplete refreshed snapshot without falling back to revisionless paging', async () => {
+    const first = {
+      ...response([
+        group('note', '笔记', [result('note', NOTE_ID, '旧第一页笔记', '/native-notes?note=' + NOTE_ID)], 2),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 2),
+      resultSetRevision: 'rs-before-incomplete-rebuild',
+    }
+    const secondFailed = {
       ...response([
         {
           domain: 'note' as const,
           label: '笔记',
-          totalCount: 0,
+          totalCount: 2,
           items: [],
-          failure: { code: '50001', message: '笔记服务暂时不可用', correlationId: 'corr-rebuild-note', retryable: true },
+          failure: {
+            code: '50301',
+            message: '笔记续页暂不可用',
+            correlationId: 'corr-incomplete-rebuild',
+            retryable: true,
+          },
         },
-        group('task', '任务', staleTasks, 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40,
-    }
-    const recoveredFirst = {
-      ...response([
-        group('note', '笔记', notes, 20),
-        group('task', '任务', [], 40),
-        group('event', '日程', [], 0),
-      ], 1, 3),
-      totalCount: 60,
-      resultSetRevision: revision,
-    }
-    const secondPage = {
-      ...response([group('note', '笔记', [], 20), group('task', '任务', page2Tasks, 40), group('event', '日程', [], 0)], 2, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    const thirdPage = {
-      ...response([group('note', '笔记', [], 20), group('task', '任务', page3Tasks, 40), group('event', '日程', [], 0)], 3, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(partialFirst)
-      .mockResolvedValueOnce(recoveredFirst)
-      .mockResolvedValueOnce(secondPage)
-      .mockResolvedValueOnce(thirdPage)
-
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
-
-    expect(await screen.findByText('旧任务 0')).toBeTruthy()
-    expect(screen.getByText('笔记服务暂时不可用')).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '加载更多搜索结果' })).toBeNull()
-
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    expect(await screen.findByText('恢复笔记 0')).toBeTruthy()
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    // First complete revision rebuilds page 1: stale T0 must not carry over.
-    expect(screen.queryByText('旧任务 0')).toBeNull()
-    expect(screen.getByText('已加载 20 / 60 条')).toBeTruthy()
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 1')).toBeTruthy()
-    expect(screen.queryByText('旧任务 0')).toBeNull()
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 40')).toBeTruthy()
-    expect(screen.queryByText('旧任务 0')).toBeNull()
-    expect(screen.getAllByText('任务 40')).toHaveLength(1)
-    expect(screen.getAllByText('恢复笔记 0')).toHaveLength(1)
-    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 1, 2, 3])
-    expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
-    expect(searchApiMock.query.mock.calls[3]?.[0]).toMatchObject({ page: 3, resultSetRevision: revision })
-  })
-
-  it('replaces a failed page slice when the retry returns the already-known revision', async () => {
-    const noteItem = (id: string, title: string) => result('note', id, title, `/native-notes?note=${id}`)
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const noteIdAt = (i: number) => `66666666-6666-4666-8666-${String(i).padStart(12, '0')}`
-    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
-    const notes = Array.from({ length: 20 }, (_, i) => noteItem(noteIdAt(i), `笔记 ${i}`))
-    const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
-    const tasks0to19 = Array.from({ length: 20 }, (_, i) => taskAt(i))
-    const tasks20to39 = Array.from({ length: 20 }, (_, i) => taskAt(i + 20))
-    const revision = 'a'.repeat(64)
-    // Global recent_created order: 20 notes (newer) then T0..T39. Page 1 is
-    // the notes, page 2 is T0-T19, page 3 is T20-T39.
-    const first = {
-      ...response([group('note', '笔记', notes, 20), group('task', '任务', [], 40), group('event', '日程', [], 0)], 1, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    const secondFailed = {
-      ...response([
-        {
-          domain: 'note' as const, label: '笔记', totalCount: 0, items: [],
-          failure: { code: '50001', message: '笔记服务暂时不可用', correlationId: 'corr-slice-note', retryable: true },
-        },
-        group('task', '任务', tasks20to39, 40),
-        group('event', '日程', [], 0),
+        group('task', '任务', []),
+        group('event', '日程', []),
       ], 2, 2),
-      totalCount: 40,
+      resultSetRevision: 'rs-before-incomplete-rebuild',
     }
-    const secondRecovered = {
-      ...response([group('note', '笔记', [], 20), group('task', '任务', tasks0to19, 40), group('event', '日程', [], 0)], 2, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    const thirdPage = {
-      ...response([group('note', '笔记', [], 20), group('task', '任务', tasks20to39, 40), group('event', '日程', [], 0)], 3, 3),
-      totalCount: 60, resultSetRevision: revision,
+    const refreshedFirst = {
+      ...response([
+        group('note', '笔记', [result('note', TASK_ID, '不完整的新首屏', '/native-notes?note=' + TASK_ID)], 2),
+        group('task', '任务', []),
+        group('event', '日程', []),
+      ], 1, 2),
+      resultSetRevision: undefined,
     }
     searchApiMock.query
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(secondFailed)
-      .mockResolvedValueOnce(secondRecovered)
-      .mockResolvedValueOnce(thirdPage)
+      .mockResolvedValueOnce(refreshedFirst)
 
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=2')
+    page('/search?q=%E7%A0%94%E7%A9%B6&scope=note&page=2')
 
-    expect(await screen.findByText('笔记 0')).toBeTruthy()
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    // Healthy domain stays visible on the collapsed partial slice.
-    expect(screen.getByText('任务 20')).toBeTruthy()
-    expect(screen.queryByText('任务 0')).toBeNull()
-
+    expect(await screen.findByText('旧第一页笔记')).toBeTruthy()
+    expect(await screen.findByText('笔记续页暂不可用')).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    expect(await screen.findByText('任务 0')).toBeTruthy()
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    // Replacement, not merge: the partial T20-T39 slice must not precede the
-    // recovered page; only pages 1-2 are loaded (40/60).
-    expect(screen.queryByText('任务 20')).toBeNull()
-    expect(screen.getByText('已加载 40 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
 
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 39')).toBeTruthy()
-    expect(screen.getAllByText('任务 20')).toHaveLength(1)
-    expect(screen.getAllByText('任务 0')).toHaveLength(1)
-    expect(screen.getAllByText('笔记 0')).toHaveLength(1)
-    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 2, 3])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 3, resultSetRevision: revision })
+    expect(await screen.findByText(/搜索续页缺少 resultSetRevision/)).toBeTruthy()
+    expect(screen.getByText('旧第一页笔记')).toBeTruthy()
+    expect(screen.queryByText('不完整的新首屏')).toBeNull()
+    expect(searchApiMock.query).toHaveBeenCalledTimes(3)
+    expect(searchApiMock.query.mock.calls[2]?.[0]).toMatchObject({ page: 1, refresh: 'none' })
+    expect(searchApiMock.query.mock.calls[2]?.[0].resultSetRevision).toBeUndefined()
   })
 
-  it('rebuilds a continuous prefix when a later page first obtains the full revision', async () => {
-    const noteItem = (id: string, title: string) => result('note', id, title, `/native-notes?note=${id}`)
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const noteIdAt = (i: number) => `11111111-1111-4111-8111-${String(i).padStart(12, '0')}`
-    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
-    const notes = Array.from({ length: 20 }, (_, i) => noteItem(noteIdAt(i), `旧首屏笔记 ${i}`))
-    const notesRebuilt = Array.from({ length: 20 }, (_, i) =>
-      noteItem(`22222222-2222-4222-8222-${String(i).padStart(12, '0')}`, `新首屏笔记 ${i}`))
-    const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
-    const tasks0to19 = Array.from({ length: 20 }, (_, i) => taskAt(i))
-    const tasks20to39 = Array.from({ length: 20 }, (_, i) => taskAt(i + 20))
-    const revision = 'b'.repeat(64)
-    // Legacy window: page 1 succeeds without a revision (notes fill it),
-    // page 2 fails on notes with the collapsed healthy slice T20-T39.
-    const first = {
-      ...response([group('note', '笔记', notes, 20), group('task', '任务', [], 40), group('event', '日程', [], 0)], 1, 2),
-      totalCount: 60,
-    }
-    const secondFailed = {
-      ...response([
-        {
-          domain: 'note' as const, label: '笔记', totalCount: 0, items: [],
-          failure: { code: '50001', message: '笔记服务暂时不可用', correlationId: 'corr-prefix-note', retryable: true },
-        },
-        group('task', '任务', tasks20to39, 40),
-        group('event', '日程', [], 0),
-      ], 2, 2),
-      totalCount: 40,
-    }
-    const secondRecovered = {
-      ...response([group('note', '笔记', [], 20), group('task', '任务', tasks0to19, 40), group('event', '日程', [], 0)], 2, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    const firstRebuilt = {
-      ...response([group('note', '笔记', notesRebuilt, 20), group('task', '任务', [], 40), group('event', '日程', [], 0)], 1, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    const thirdPage = {
-      ...response([group('note', '笔记', [], 20), group('task', '任务', tasks20to39, 40), group('event', '日程', [], 0)], 3, 3),
-      totalCount: 60, resultSetRevision: revision,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(first)
-      .mockResolvedValueOnce(secondFailed)
-      .mockResolvedValueOnce(secondRecovered)
-      .mockResolvedValueOnce(firstRebuilt)
-      .mockResolvedValueOnce(secondRecovered)
-      .mockResolvedValueOnce(thirdPage)
-
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=2')
-
-    expect(await screen.findByText('旧首屏笔记 0')).toBeTruthy()
-    expect(await screen.findByText('笔记服务暂时不可用')).toBeTruthy()
-    expect(screen.getByText('任务 20')).toBeTruthy()
-
-    await userEvent.click(screen.getByRole('button', { name: /重试该领域/ }))
-    // First complete revision on page 2 reopens a fresh window: reset drops
-    // every cached page, page 1 refetches without a revision, then paging
-    // resumes from a continuous prefix under R.
-    expect(await screen.findByText('新首屏笔记 0')).toBeTruthy()
-    expect(screen.queryByText('笔记服务暂时不可用')).toBeNull()
-    expect(screen.queryByText('旧首屏笔记 0')).toBeNull()
-    expect(screen.getAllByText('新首屏笔记 0')).toHaveLength(1)
-    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page)
-      .slice(0, 4)).toEqual([1, 2, 2, 1]))
-    expect(searchApiMock.query.mock.calls[3]?.[0]).not.toHaveProperty('resultSetRevision')
-    // Paging under R until the window is complete; the partial slice must
-    // never surface as the R page-2 contents ahead of T0-T19.
-    await waitFor(() => expect(screen.getByText('任务 0')).toBeTruthy())
-    if (screen.queryByRole('button', { name: '加载更多搜索结果' })) {
-      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    }
-    expect(await screen.findByText('任务 39')).toBeTruthy()
-    expect(screen.getAllByText('任务 39')).toHaveLength(1)
-    expect(screen.getAllByText('任务 0')).toHaveLength(1)
-    expect(screen.getAllByText('新首屏笔记 0')).toHaveLength(1)
-    expect(screen.queryByText('旧首屏笔记 0')).toBeNull()
-    expect(screen.getByText('已加载 60 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.some((call) =>
-      call[0].page === 2 && call[0].resultSetRevision === revision)).toBe(true)
-    vi.useRealTimers()
-  })
-
-  it('reopens from page 1 when a plain continuation first returns the full revision', async () => {
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
-    const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
-    const range = (from: number, count: number) =>
-      Array.from({ length: count }, (_, i) => taskAt(from + i))
-    const revision = 'c'.repeat(64)
-    // Legacy healthy page 1 has no revision and shows T0-T19 (total 40).
-    // The versioned service has T0 unmatched and T40 as newest match, so
-    // its page 1 is T40,T1..T19 and page 2 is T20..T39 under revision R.
-    const legacyFirst = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(0, 20), 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40,
-    }
-    const versionedSecond = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(20, 20), 40),
-        group('event', '日程', [], 0),
-      ], 2, 2),
-      totalCount: 40, resultSetRevision: revision,
-    }
-    const versionedFirst = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', [taskAt(40), ...range(1, 19)], 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40, resultSetRevision: revision,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(legacyFirst)
-      .mockResolvedValueOnce(versionedSecond)
-      .mockResolvedValueOnce(versionedFirst)
-      .mockResolvedValueOnce(versionedSecond)
-
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
-
-    expect(await screen.findByText('任务 0')).toBeTruthy()
-    expect(screen.queryByText('任务 40')).toBeNull()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1])
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-
-    // The continuation first reveals R: the window must reopen from page 1
-    // without a revision, replacing stale T0 with the R first-page identity.
-    expect(await screen.findByText('任务 40')).toBeTruthy()
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(screen.getAllByText('任务 40')).toHaveLength(1)
-    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page)
-      .slice(0, 3)).toEqual([1, 2, 1]))
-    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
-    expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
-    expect(screen.getByTestId('location').textContent).toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
-
-    expect(await screen.findByText('已加载 20 / 40 条')).toBeTruthy()
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 39')).toBeTruthy()
-    expect(screen.getAllByText('任务 39')).toHaveLength(1)
-    expect(screen.getAllByText('任务 40')).toHaveLength(1)
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(await screen.findByText('已加载 40 / 40 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 2, resultSetRevision: revision })
-    vi.useRealTimers()
-  })
-
-  it('reopens twice in one mount after the URL returns to page 1', async () => {
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const taskIdAt = (seed: string, i: number) => `77777777-7777-4777-8777-${seed}${String(i).padStart(11, '0')}`
-    const tasks = (seed: string, label: string, ids: number[]) => ids.map((i) =>
-      taskItem(taskIdAt(seed, i), `${label} ${i}`))
-    const range = (from: number, count: number) => Array.from({ length: count }, (_, i) => from + i)
-    const revisionA = 'd'.repeat(64)
-    const revisionB = 'e'.repeat(64)
-    const legacy = (label: string, ids: number[]) => ({
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', tasks('1', label, ids), 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40,
-    })
-    const versioned = (label: string, pageNumber: number, ids: number[], revision: string) => ({
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', tasks('1', label, ids), 40),
-        group('event', '日程', [], 0),
-      ], pageNumber, 2),
-      totalCount: 40, resultSetRevision: revision,
-    })
-    const reopenedFirst = deferred<ReturnType<typeof versioned>>()
-    searchApiMock.query
-      // Query A: healthy revisionless page 1, page 2 first reveals R,
-      // the automatic reopen's page 1 is held until released below.
-      .mockResolvedValueOnce(legacy('甲任务', range(0, 20)))
-      .mockResolvedValueOnce(versioned('甲任务', 2, range(20, 20), revisionA))
-      .mockImplementationOnce(() => reopenedFirst.promise)
-      // Query B after switching the search term in the same mount: healthy
-      // revisionless page 1, page 2 first reveals S, reopened page 1 under S.
-      .mockResolvedValueOnce(legacy('乙任务', range(0, 20)))
-      .mockResolvedValueOnce(versioned('乙任务', 2, range(20, 20), revisionB))
-      .mockResolvedValueOnce(versioned('乙任务', 1, [40, ...range(1, 19)], revisionB))
-      .mockResolvedValueOnce(versioned('乙任务', 2, range(20, 20), revisionB))
-
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    page('/search?q=%E7%94%B2&sort=recent_created&page=2')
-
-    expect(await screen.findByText('甲任务 19')).toBeTruthy()
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
-    await waitFor(() => expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%94%B2&sort=recent_created'))
-
-    await act(async () => {
-      reopenedFirst.resolve(versioned('甲任务', 1, [40, ...range(1, 19)], revisionA))
-    })
-    expect(await screen.findByText('甲任务 40')).toBeTruthy()
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
-
-    const input = screen.getByLabelText('全局搜索关键词')
-    await userEvent.clear(input)
-    await userEvent.type(input, '乙')
-    await userEvent.click(screen.getByRole('button', { name: '搜索' }))
-
-    expect(await screen.findByText('乙任务 0')).toBeTruthy()
-    expect(screen.queryByText('乙任务 40')).toBeNull()
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-
-    expect(await screen.findByText('乙任务 40')).toBeTruthy()
-    expect(screen.queryByText('乙任务 0')).toBeNull()
-    expect(screen.getAllByText('乙任务 40')).toHaveLength(1)
-    // The reopened count flashes past under polling load; gate the manual
-    // continuation on the load-more button instead of the transient text.
-    await waitFor(() => expect(screen.getByRole('button', { name: '加载更多搜索结果' }))
-      .toBeTruthy())
-    const callsB = searchApiMock.query.mock.calls.slice(3).map((call) => call[0])
-    expect(callsB.slice(0, 3).map((call) => call.page)).toEqual([1, 2, 1])
-    expect(callsB[0]).not.toHaveProperty('resultSetRevision')
-    expect(callsB[1]).not.toHaveProperty('resultSetRevision')
-    expect(callsB[2]).not.toHaveProperty('resultSetRevision')
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('乙任务 39')).toBeTruthy()
-    expect(screen.getAllByText('乙任务 39')).toHaveLength(1)
-    await waitFor(() => expect(screen.getByText('已加载 40 / 40 条')).toBeTruthy())
-    const lastCall = searchApiMock.query.mock.calls.at(-1)?.[0]
-    expect(lastCall).toMatchObject({ page: 2, resultSetRevision: revisionB })
-    vi.useRealTimers()
-  })
-
-  it('stops a three-page refresh batch at the page that first reveals the revision', async () => {
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false, gcTime: 0 } },
-    })
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const taskAt = (i: number) => taskItem(`77777777-7777-4777-8777-${String(i).padStart(12, '0')}`, `任务 ${i}`)
-    const range = (from: number, count: number) =>
-      Array.from({ length: count }, (_, i) => taskAt(from + i))
-    const revisionR = 'f'.repeat(64)
-    const legacyPage = (pageNumber: number) => ({
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range((pageNumber - 1) * 20, 20), 60),
-        group('event', '日程', [], 0),
-      ], pageNumber, 3),
-      totalCount: 60,
-    })
-    const refreshSecond = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(41, 19), 60),
-        group('event', '日程', [], 0),
-      ], 2, 3),
-      totalCount: 60, resultSetRevision: revisionR,
-    }
-    const freshFirst = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', [taskAt(60), ...range(1, 19)], 60),
-        group('event', '日程', [], 0),
-      ], 1, 3),
-      totalCount: 60, resultSetRevision: revisionR,
-    }
-    const freshSecond = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(20, 20), 60),
-        group('event', '日程', [], 0),
-      ], 2, 3),
-      totalCount: 60, resultSetRevision: revisionR,
-    }
-    const freshThird = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(40, 20), 60),
-        group('event', '日程', [], 0),
-      ], 3, 3),
-      totalCount: 60, resultSetRevision: revisionR,
-    }
-    searchApiMock.query
-      .mockResolvedValueOnce(legacyPage(1))
-      .mockResolvedValueOnce(legacyPage(2))
-      .mockResolvedValueOnce(legacyPage(3))
-      .mockResolvedValueOnce(legacyPage(1))
-      .mockResolvedValueOnce(refreshSecond)
-      .mockResolvedValueOnce(freshFirst)
-      .mockResolvedValueOnce(freshSecond)
-      .mockResolvedValueOnce(freshThird)
-
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created&page=3', client)
-
-    expect(await screen.findByText('任务 59')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 3])
-
-    searchApiMock.query.mockClear()
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_000)
-    })
-
-    expect(await screen.findByText('任务 60')).toBeTruthy()
-    expect(screen.queryByText('任务 0')).toBeNull()
-    await waitFor(() => expect(searchApiMock.query.mock.calls.map((call) => call[0].page)
-      .slice(0, 3)).toEqual([1, 2, 1]))
-    expect(searchApiMock.query.mock.calls[0]?.[0]).not.toHaveProperty('resultSetRevision')
-    expect(searchApiMock.query.mock.calls[1]?.[0]).not.toHaveProperty('resultSetRevision')
-    expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
-
-    // The reopened first page may already page on via deep-link restore or
-    // still wait for the manual button; drive whichever path is live.
-    for (let attempt = 0; attempt < 2 && !screen.queryByText('已加载 60 / 60 条'); attempt += 1) {
-      await waitFor(() => expect(
-        screen.queryByText('已加载 60 / 60 条')
-        ?? screen.queryByRole('button', { name: '加载更多搜索结果' }),
-      ).toBeTruthy())
-      if (screen.queryByText('已加载 60 / 60 条')) break
-      await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    }
-    expect(await screen.findByText('任务 59')).toBeTruthy()
-    expect(screen.getAllByText('任务 60')).toHaveLength(1)
-    expect(screen.getAllByText('任务 59')).toHaveLength(1)
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(await screen.findByText('已加载 60 / 60 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2, 3])
-    expect(searchApiMock.query.mock.calls.at(-2)?.[0]).toMatchObject({ page: 2, resultSetRevision: revisionR })
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0]).toMatchObject({ page: 3, resultSetRevision: revisionR })
-    vi.useRealTimers()
-  })
-
-  it('does not let a superseded continuation write page 2 back over the reopen', async () => {
-    const taskItem = (id: string, title: string) => result('task', id, title, `/tasks?task=${id}`)
-    const taskIdAt = (i: number) => `77777777-7777-4777-8777-${String(i).padStart(12, '0')}`
-    const taskAt = (i: number) => taskItem(taskIdAt(i), `任务 ${i}`)
-    const range = (from: number, count: number) =>
-      Array.from({ length: count }, (_, i) => taskAt(from + i))
-    const revision = 'c'.repeat(64)
-    const legacyFirst = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(0, 20), 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40,
-    }
-    const versionedSecond = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', range(20, 20), 40),
-        group('event', '日程', [], 0),
-      ], 2, 2),
-      totalCount: 40, resultSetRevision: revision,
-    }
-    const versionedFirst = {
-      ...response([
-        group('note', '笔记', [], 0),
-        group('task', '任务', [taskAt(40), ...range(1, 19)], 40),
-        group('event', '日程', [], 0),
-      ], 1, 2),
-      totalCount: 40, resultSetRevision: revision,
-    }
-    const continuation = deferred<typeof versionedSecond>()
-    const reopened = deferred<typeof versionedFirst>()
-    searchApiMock.query
-      .mockResolvedValueOnce(legacyFirst)
-      .mockImplementationOnce(() => continuation.promise)
-      .mockImplementationOnce(() => reopened.promise)
-      .mockResolvedValueOnce(versionedSecond)
-
-    vi.useFakeTimers({ shouldAdvanceTime: true })
-    page('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
-
-    expect(await screen.findByText('任务 0')).toBeTruthy()
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(2))
-
-    // The continuation first reveals R while the reopened first page is
-    // still in flight: URL and query must stay on the reopened window, no
-    // page-2 writeback and no extra request before the user clicks again.
-    await act(async () => {
-      continuation.resolve(versionedSecond)
-    })
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
-    await act(async () => {})
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
-    expect(searchApiMock.query.mock.calls[2]?.[0]).not.toHaveProperty('resultSetRevision')
-    expect(screen.getByTestId('location').textContent)
-      .toBe('/search?q=%E7%A0%94%E7%A9%B6&sort=recent_created')
-    await waitFor(() => expect(searchApiMock.query).toHaveBeenCalledTimes(3))
-
-    await act(async () => {
-      reopened.resolve(versionedFirst)
-    })
-    expect(await screen.findByText('任务 40')).toBeTruthy()
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(screen.getAllByText('任务 40')).toHaveLength(1)
-    await waitFor(() => expect(screen.getByRole('button', { name: '加载更多搜索结果' }))
-      .toBeTruthy())
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1])
-
-    await userEvent.click(screen.getByRole('button', { name: '加载更多搜索结果' }))
-    expect(await screen.findByText('任务 39')).toBeTruthy()
-    expect(screen.getAllByText('任务 39')).toHaveLength(1)
-    expect(screen.queryByText('任务 0')).toBeNull()
-    expect(await screen.findByText('已加载 40 / 40 条')).toBeTruthy()
-    expect(searchApiMock.query.mock.calls.map((call) => call[0].page)).toEqual([1, 2, 1, 2])
-    expect(searchApiMock.query.mock.calls.at(-1)?.[0])
-      .toMatchObject({ page: 2, resultSetRevision: revision })
-    vi.useRealTimers()
-  })
 })

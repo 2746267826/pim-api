@@ -1556,7 +1556,10 @@ async def get_event_by_id(eventId: str) -> Any:
     if isinstance(res, dict) and res.get("code") in (404, 405):
         # fallback 1: global search
         try:
-            search_res = await _call_api("GET", "/api/v1/search", params={"q": eventId, "type": "event", "limit": 20})
+            search_res = await _call_api("GET", "/api/v1/search", params={
+                "q": eventId, "scope": "event", "match": "all",
+                "sort": "relevance", "page": 1, "pageSize": 20,
+            })
             if isinstance(search_res, dict) and "data" in search_res:
                 data = search_res["data"]
                 items = data.get("items") if isinstance(data, dict) and "items" in data else data.get("data", {}).get("items") if isinstance(data, dict) else []
@@ -1603,7 +1606,10 @@ async def get_task_by_id(taskId: str) -> Any:
     if isinstance(res, dict) and res.get("code") in (404, 405):
         # fallback via search and data-center
         try:
-            search_res = await _call_api("GET", "/api/v1/search", params={"q": taskId, "type": "task", "limit": 20})
+            search_res = await _call_api("GET", "/api/v1/search", params={
+                "q": taskId, "scope": "task", "match": "all",
+                "sort": "relevance", "page": 1, "pageSize": 20,
+            })
             dc = await _call_api("POST", "/api/v1/calendar/data-center/query", json_body={"search": taskId, "objectType": "task", "page": 1, "pageSize": 20})
             if isinstance(dc, dict) and "data" in dc:
                 dc_data = dc["data"]
@@ -1714,8 +1720,9 @@ async def search_calendar_events(
     end: Optional[str] = None,
     page: int = 1,
     pageSize: int = 20,
+    resultSetRevision: Optional[str] = None,
 ) -> Any:
-    """Search calendar events by keyword with optional time range. Returns Event[]. Uses /calendar/events?search and falls back to /search."""
+    """Search calendar events by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision."""
     err = _validate_pagination(page, pageSize)
     if err:
         return err
@@ -1727,8 +1734,9 @@ async def search_calendar_events(
     res = await _call_api("GET", "/api/v1/calendar/events", params=params)
     # fallback to global search if no results or endpoint misbehaves
     if isinstance(res, dict) and res.get("code") == 400 and "search" in str(res.get("error", "")).lower():
-        # try global search
-        g_params = _clean_params(q=q, type="event", limit=pageSize)
+        g_params = _clean_params(
+            q=q, scope="event", match="all", sort="relevance",
+            page=page, pageSize=pageSize, resultSetRevision=resultSetRevision)
         return await _call_api("GET", "/api/v1/search", params=g_params)
     return res
 
@@ -1740,8 +1748,9 @@ async def search_calendar_tasks(
     end: Optional[str] = None,
     page: int = 1,
     pageSize: int = 20,
+    resultSetRevision: Optional[str] = None,
 ) -> Any:
-    """Search calendar tasks by keyword with optional time range. Returns Task[]."""
+    """Search calendar tasks by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision."""
     err = _validate_pagination(page, pageSize)
     if err:
         return err
@@ -1752,7 +1761,9 @@ async def search_calendar_tasks(
     params = _clean_params(search=q, start=start, end=end, page=page, pageSize=pageSize)
     res = await _call_api("GET", "/api/v1/calendar/tasks", params=params)
     if isinstance(res, dict) and res.get("code") == 400 and "search" in str(res.get("error", "")).lower():
-        g_params = _clean_params(q=q, type="task", limit=pageSize)
+        g_params = _clean_params(
+            q=q, scope="task", match="all", sort="relevance",
+            page=page, pageSize=pageSize, resultSetRevision=resultSetRevision)
         return await _call_api("GET", "/api/v1/search", params=g_params)
     return res
 
@@ -2546,13 +2557,27 @@ async def get_today_section(
 @mcp.tool()
 async def search_pim(
     q: str,
-    type: Optional[str] = None,
-    limit: int = 20,
+    scope: str = "all",
+    match: str = "all",
+    sort: str = "relevance",
+    page: int = 1,
+    pageSize: int = 20,
+    noteFields: Optional[str] = None,
+    resultSetRevision: Optional[str] = None,
 ) -> Any:
-    """Global search across PIM events, tasks and native notes. Returns GlobalSearchResult with top-level items plus domain groups; legacy type/limit remain accepted. type comma-separated e.g. 'event,task,note'; files use the separate file search tool."""
-    if limit < 1 or limit > 100:
-        return {"error": "limit must be 1..100", "code": 400}
-    params = _clean_params(q=q, type=type, limit=limit)
+    """Search notes, tasks, and events with unified ordering and snapshot pagination. File search remains a separate tool."""
+    err = _validate_pagination(page, pageSize)
+    if err:
+        return err
+    if scope not in {"all", "note", "task", "event"}:
+        return {"error": "scope must be all, note, task, or event", "code": 400}
+    if match not in {"all", "any"}:
+        return {"error": "match must be all or any", "code": 400}
+    if sort not in {"relevance", "recent_edited", "recent_created"}:
+        return {"error": "sort must be relevance, recent_edited, or recent_created", "code": 400}
+    params = _clean_params(
+        q=q, scope=scope, match=match, sort=sort, page=page, pageSize=pageSize,
+        noteFields=noteFields, resultSetRevision=resultSetRevision)
     return await _call_api("GET", "/api/v1/search", params=params)
 
 

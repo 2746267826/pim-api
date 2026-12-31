@@ -49,8 +49,13 @@ export const domainProjectsApi = {
 /* ── 日程事件 ─────────────────────────────────────────────── */
 
 export const eventsApi = {
-  get: (id: string, options?: FetchOptions) =>
-    apiGet<EventResponse>(`/api/v1/calendar/events/${id}`, options),
+  get: (id: string, options?: FetchOptions, occurrence?: string) => {
+    const query = new URLSearchParams()
+    if (occurrence) query.set('occurrence', occurrence)
+    const queryString = query.toString()
+    const suffix = queryString ? `?${queryString}` : ''
+    return apiGet<EventResponse>(`/api/v1/calendar/events/${id}${suffix}`, options)
+  },
   listPaged: (
     params: { start: string; end: string; calendarId?: string; page?: number; pageSize?: number },
     options?: FetchOptions,
@@ -147,6 +152,8 @@ export const tasksApi = {
 /* ── 任务清单 / 时间段 ────────────────────────────────────── */
 
 export const checklistApi = {
+  list: (taskId: string, options?: FetchOptions) =>
+    apiGet<TaskChecklistItem[]>(`/api/v1/calendar/tasks/${taskId}/checklist`, options),
   add: (taskId: string, body: components['schemas']['AddTaskChecklistItemRequest']) =>
     apiPost<TaskChecklistItem>(`/api/v1/calendar/tasks/${taskId}/checklist`, body),
   update: (taskId: string, itemId: string, body: components['schemas']['UpdateTaskChecklistItemRequest']) =>

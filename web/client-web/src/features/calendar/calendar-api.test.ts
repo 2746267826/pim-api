@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearTokens } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
-import { calendarsApi, eventsApi, tasksApi } from './api'
+import { calendarsApi, checklistApi, eventsApi, tasksApi } from './api'
 import { TASK_STATUS } from './types'
 
 const BASE = 'https://192.0.2.10:5858'
@@ -85,6 +85,22 @@ describe('calendar 域真实请求形状', () => {
     expect(calls.at(-1)).toMatchObject({
       method: 'GET',
       url: `${BASE}/api/v1/calendar/tasks/task-1`,
+    })
+  })
+
+  it('eventsApi.get：重复日程详情请求携带原始 occurrence 身份', async () => {
+    const recurrenceId = '2026-12-02T10:00:00.0000000+00:00'
+    await eventsApi.get('series-1', undefined, recurrenceId)
+    const url = new URL(calls.at(-1)!.url)
+    expect(url.pathname).toBe('/api/v1/calendar/events/series-1')
+    expect(url.searchParams.get('occurrence')).toBe(recurrenceId)
+  })
+
+  it('checklistApi.list：读取任务详情的清单项', async () => {
+    await checklistApi.list('task-1')
+    expect(calls.at(-1)).toMatchObject({
+      method: 'GET',
+      url: `${BASE}/api/v1/calendar/tasks/task-1/checklist`,
     })
   })
 

@@ -4,11 +4,13 @@ import {
   buildLocalNoteSearch,
   cacheNoteContent,
   cacheNoteTranscript,
+  mergePendingDraftsIntoServerPages,
   mergePendingDraftsIntoServerResult,
+  removeCachedNoteContent,
   readLocalNoteCache,
 } from './local-note-search'
 import { clearNoteDraft, saveNoteDraft } from '@/features/native-notes/note-draft-storage'
-import type { GlobalSearchParams } from './types'
+import type { GlobalSearchParams, GlobalSearchResult } from './types'
 
 const SCOPE = { ownerId: 'owner-a', serverBinding: 'https://pim-a.example' }
 const OTHER_SCOPE = { ownerId: 'owner-a', serverBinding: 'https://pim-b.example' }
@@ -70,6 +72,15 @@ describe('local note search cache', () => {
     })
   })
 
+  it('removes recycled note content from this server and account cache', () => {
+    cacheNote('note-1', '回收后不应命中')
+    cacheNote('note-2', '仍保留的笔记')
+    removeCachedNoteContent(SCOPE, ['note-1'])
+
+    expect(readLocalNoteCache(SCOPE).map((note) => note.noteId)).toEqual(['note-2'])
+    expect(readLocalNoteCache(OTHER_SCOPE).map((note) => note.noteId)).toEqual([])
+  })
+
   it('does not inherit an old edit clock when the current version reports unknown', () => {
     cacheNote('note-1', '甲', { updatedAt: '2026-11-25T00:00:00Z' })
     cacheNote('note-1', '乙', { updatedAt: null })
@@ -106,7 +117,7 @@ describe('local note search cache', () => {
     expect(migrated?.bodyBlocks).toContainEqual({ index: 2, text: '旧缓存' })
   })
 
-  it('sorts unknown edit time by creation time and never by upload time', () => {
+  it('sorts unknown edit time after known edits and never by creation or upload time', () => {
     cacheNote('unknown-edit', '甲 共同', {
       title: '十一月十四创建',
       createdAt: '2026-11-14T00:00:00Z',
@@ -127,9 +138,9 @@ describe('local note search cache', () => {
     })
     const ordered = buildLocalNoteSearch(SCOPE, params('共同', { sort: 'recent_edited' }))
     expect(ordered.groups[0]?.items.map((item) => item.id)).toEqual([
-      'unknown-edit',
       'edited-ten',
       'edited-three',
+      'unknown-edit',
     ])
   })
 
@@ -143,7 +154,7 @@ describe('local note search cache', () => {
     expect(hit.groups[0]?.items[0]).toMatchObject({
       id: 'note-1',
       title: '研究笔记',
-      sourceState: 'cache',
+      sourceState: 'device_cache',
     })
     expect(hit.groups[0]?.items[0]?.fieldLocations).toEqual(expect.arrayContaining([
       expect.objectContaining({ field: 'body', index: 3 }),
@@ -216,7 +227,7 @@ describe('local note search cache', () => {
     expect(pending.totalCount).toBe(1)
     expect(pending.localCache).toMatchObject({ pendingNotes: 1 })
     expect(pending.groups[0]?.items[0]).toMatchObject({
-      sourceState: 'pending',
+      sourceState: 'pending_sync',
       title: '研究笔记（待同步）',
       updatedAt: expect.any(String),
     })
@@ -229,7 +240,7 @@ describe('local note search cache', () => {
       baseVersionId: 'version-1',
     })
     expect(buildLocalNoteSearch(SCOPE, params('新原文')).groups[0]?.items[0]?.sourceState)
-      .toBe('pending')
+      .toBe('pending_sync')
 
     clearNoteDraft(DRAFT_SCOPE)
     cacheNoteContent(SCOPE, {
@@ -243,7 +254,7 @@ describe('local note search cache', () => {
     expect(confirmed.totalCount).toBe(1)
     expect(confirmed.localCache).toMatchObject({ pendingNotes: 0 })
     expect(confirmed.groups[0]?.items[0]).toMatchObject({
-      sourceState: 'cache',
+      sourceState: 'device_cache',
       title: '已确认标题',
     })
   })
@@ -318,7 +329,7 @@ describe('local note search cache', () => {
       ] },
     )
     expect(newWord.items).toHaveLength(1)
-    expect(newWord.items[0]).toMatchObject({ id: 'note-1', sourceState: 'pending', title: '待同步标题' })
+    expect(newWord.items[0]).toMatchObject({ id: 'note-1', sourceState: 'pending_sync', title: '待同步标题' })
   })
 
   it('keeps an online hit and switches it from pending back to the server after confirmation', () => {
@@ -355,11 +366,74 @@ describe('local note search cache', () => {
     }
 
     const before = mergePendingDraftsIntoServerResult(SCOPE, params('确认后的新原文'), serverResult)
-    expect(before.items[0]).toMatchObject({ sourceState: 'pending', title: '待同步标题' })
+    expect(before.items[0]).toMatchObject({ sourceState: 'pending_sync', title: '待同步标题' })
 
     clearNoteDraft(DRAFT_SCOPE)
     const after = mergePendingDraftsIntoServerResult(SCOPE, params('确认后的新原文'), serverResult)
     expect(after.items).toHaveLength(1)
     expect(after.items[0]).toMatchObject({ sourceState: 'server', title: '已确认标题' })
+  })
+
+  it('merges pending notes across a complete server window before pagination', () => {
+    saveNoteDraft(DRAFT_SCOPE, {
+      title: '笔记一待同步',
+      blocks: [{ kind: 'markdown', id: 'block-1', text: '新的搜索词' }],
+      baseVersionId: 'version-1',
+    })
+    saveNoteDraft({ ...DRAFT_SCOPE, noteId: 'note-2' }, {
+      title: '笔记二待同步',
+      blocks: [{ kind: 'markdown', id: 'block-2', text: '新的搜索词' }],
+      baseVersionId: 'version-2',
+    })
+    const serverItem = (domain: 'note' | 'task' | 'event', id: string) => ({
+      moduleName: domain === 'note' ? 'notes' : 'calendar',
+      type: domain,
+      id,
+      title: id,
+      snippet: 'server result',
+      url: `/${domain}?id=${id}`,
+      domain,
+      sourceState: 'server',
+      score: 1,
+      matchedFields: ['正文'],
+      fieldLocations: [{ field: 'body', label: '正文', index: 1 }],
+      updatedAt: '2026-11-20T00:00:00Z',
+      createdAt: '2026-11-01T00:00:00Z',
+    })
+    const makePage = (page: number, item: ReturnType<typeof serverItem>): GlobalSearchResult => ({
+      items: [item],
+      page,
+      pageSize: 1,
+      totalCount: 3,
+      totalPages: 3,
+      query: '新的搜索词',
+      scope: 'all',
+      match: 'all',
+      sort: 'relevance',
+      groups: [
+        { domain: 'note', label: '笔记', totalCount: 1, items: item.domain === 'note' ? [item] : [] },
+        { domain: 'task', label: '任务', totalCount: 1, items: item.domain === 'task' ? [item] : [] },
+        { domain: 'event', label: '日程', totalCount: 1, items: item.domain === 'event' ? [item] : [] },
+      ],
+      generatedAt: '2026-11-27T00:00:00Z',
+      resultSetRevision: 'a'.repeat(64),
+    })
+    const merged = mergePendingDraftsIntoServerPages(
+      SCOPE,
+      params('新的搜索词', { scope: 'all', pageSize: 1 }),
+      [
+        makePage(1, serverItem('event', 'event-1')),
+        makePage(2, serverItem('note', 'note-1')),
+        makePage(3, serverItem('task', 'task-1')),
+      ],
+    )
+
+    expect(merged.totalCount).toBe(4)
+    expect(merged.groups.find((group) => group.domain === 'note')?.totalCount).toBe(2)
+    expect(merged.items).toHaveLength(4)
+    expect(merged.items.filter((item) => item.id === 'note-1')).toHaveLength(1)
+    expect(merged.items.filter((item) => item.domain === 'note').map((item) => item.sourceState))
+      .toEqual(['pending_sync', 'pending_sync'])
+    expect(merged.items.map((item) => item.id)).toContain('note-2')
   })
 })

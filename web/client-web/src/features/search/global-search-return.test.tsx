@@ -74,6 +74,7 @@ function response(items: SearchResult[], pageNumber: number): GlobalSearchResult
       { domain: 'event', label: '日程', totalCount: 0, items: [] },
     ],
     generatedAt: '2026-11-25T09:00:00Z',
+    resultSetRevision: 'rs-return-path',
   }
 }
 

@@ -134,6 +134,14 @@ export function getApiBase(): string {
   return validation.ok ? validation.value : ''
 }
 
+/** Resolve an empty configured base to the browser origin for cache identity. */
+export function resolveApiBaseBinding(
+  configuredBinding: string,
+  sameOrigin = typeof window === 'undefined' ? '' : window.location.origin,
+): string {
+  return configuredBinding || sameOrigin
+}
+
 /**
  * 表单编辑用：保留已保存的原始（归一化）值，即使它已不再可用。
  * 这样旧远程 HTTP 地址会显示在输入框里并给出可见错误，而不是被静默清空。

@@ -1117,12 +1117,12 @@ async def get_task_checklist(taskId: str) -> Any: ...
 
 #### `search_calendar_events` — Search events.
 - **API**: `GET /calendar/events?search`
-- **参数**: `q,start/end,page/pageSize`
-- **返回**: `Event[]`
+- **参数**: `q,start/end,page/pageSize,resultSetRevision?`。若回退到统一搜索且 `page > 1`，传入第一页返回的 `resultSetRevision`。
+- **返回**: 日程分页结果；回退到全局搜索时返回 `GlobalSearchResult`。
 
 **签名 / Signature**
 ```python
-async def search_calendar_events(q: str, start: Optional[str] = None, end: Optional[str] = None, page: int = 1, pageSize: int = 20) -> Any: ...
+async def search_calendar_events(q: str, start: Optional[str] = None, end: Optional[str] = None, page: int = 1, pageSize: int = 20, resultSetRevision: Optional[str] = None) -> Any: ...
 ```
 
 **返回示例 / Success**
@@ -1158,12 +1158,12 @@ async def search_calendar_events(q: str, start: Optional[str] = None, end: Optio
 
 #### `search_calendar_tasks` — Search tasks.
 - **API**: `GET /calendar/tasks?search`
-- **参数**: `q,start/end,page/pageSize`
-- **返回**: `Task[]`
+- **参数**: `q,start/end,page/pageSize,resultSetRevision?`。若回退到统一搜索且 `page > 1`，传入第一页返回的 `resultSetRevision`。
+- **返回**: 任务分页结果；回退到全局搜索时返回 `GlobalSearchResult`。
 
 **签名 / Signature**
 ```python
-async def search_calendar_tasks(q: str, start: Optional[str] = None, end: Optional[str] = None, page: int = 1, pageSize: int = 20) -> Any: ...
+async def search_calendar_tasks(q: str, start: Optional[str] = None, end: Optional[str] = None, page: int = 1, pageSize: int = 20, resultSetRevision: Optional[str] = None) -> Any: ...
 ```
 
 **返回示例 / Success**
@@ -2797,14 +2797,14 @@ async def get_today_section(date: str) -> Any: ...
 }
 ```
 
-#### `search_pim` — Global search.
-- **API**: `GET /search?q&type&limit`
-- **参数**: `q,type?=event,task,note,file,limit`
-- **返回**: `PagedResult<SearchResult>`
+#### `search_pim` — 全局搜索 / Global search.
+- **API**: `GET /api/v1/search?q&scope&match&sort&page&pageSize&noteFields&resultSetRevision`
+- **参数**: `q, scope=all|note|task|event, match=all|any, sort=relevance|recent_edited|recent_created, page, pageSize, noteFields, resultSetRevision`。第二页起必须携带第一页返回的 `resultSetRevision`。文件仍使用独立文件搜索工具。
+- **返回**: `GlobalSearchResult`，包含统一排序分页结果和领域状态。
 
 **签名 / Signature**
 ```python
-async def search_pim(q,type?=event,task,note,file,limit) -> Any: ...
+async def search_pim(q,scope=all,match=all,sort=relevance,page=1,pageSize=20,noteFields=None,resultSetRevision=None) -> Any: ...
 ```
 
 **返回示例 / Success**
@@ -3442,8 +3442,8 @@ async def get_version(-) -> Any: ...
     "tool": "search_pim",
     "arguments": {
       "q": "Q3 计划",
-      "type": "note,file",
-      "limit": 10
+      "scope": "note",
+      "pageSize": 10
     }
   },
   {

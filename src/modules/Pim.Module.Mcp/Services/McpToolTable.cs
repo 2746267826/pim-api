@@ -235,7 +235,7 @@ public static class McpToolTable
             // ===================== Core/Infra reads (13) =====================
             S("get_today_sections", "GET", "/api/v1/today/sections", Q("date", "timezone")),
             S("get_today_section", "GET", "/api/v1/today/sections/{sectionId}", Q("date"), req: R("sectionId")),
-            S("search_pim", "GET", "/api/v1/search", Q("q", "type", "limit"), req: R("q")),
+            S("search_pim", "GET", "/api/v1/search", Q("q", "scope", "match", "sort", "page", "pageSize", "noteFields", "resultSetRevision"), req: R("q")),
             S("get_system_status", "GET", "/api/v1/status"),
             S("get_system_health", "GET", "/health", kind: McpToolKind.Health),
             S("get_status_summary", "GET", "/api/v1/status/summary"),

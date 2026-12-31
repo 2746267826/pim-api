@@ -15,6 +15,9 @@ vi.mock('./api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./api')>()),
   tasksApi: { update: updateMock },
 }))
+vi.mock('@/features/auth/auth-context', () => ({
+  useAuth: () => ({ user: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' } }),
+}))
 
 import { useToggleTaskComplete } from './queries'
 import type { TaskResponse } from './types'

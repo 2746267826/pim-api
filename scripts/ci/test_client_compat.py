@@ -3,7 +3,12 @@ from pathlib import Path
 import unittest
 
 from openapi_modules import ContractError
-from verify_client_compat import Compatibility, load_approved_response_field_removals
+from verify_client_compat import (
+    Compatibility,
+    load_approved_request_parameter_removals,
+    load_approved_response_enum_additions,
+    load_approved_response_field_removals,
+)
 
 
 def document(response, request, path="/example", method="post"):
@@ -87,6 +92,132 @@ class ClientCompatibilityTests(unittest.TestCase):
             approved,
         )
 
+    def test_approved_search_parameter_removals_are_limited_to_type_and_limit(self):
+        policy = compatibility_policy()
+        approved = load_approved_request_parameter_removals(policy)
+        self.assertEqual(
+            {
+                ("get", "/api/v1/search"): {
+                    ("query", "type"), ("query", "limit"),
+                },
+            },
+            approved,
+        )
+
+        old = document(obj(["id"], ["id"]), obj(["id"], ["id"]),
+                       path="/api/v1/search", method="get")
+        new = document(obj(["id"], ["id"]), obj(["id"], ["id"]),
+                       path="/api/v1/search", method="get")
+        old["paths"]["/api/v1/search"]["get"]["parameters"] = [
+            {"in": "query", "name": name, "schema": {"type": "string"}}
+            for name in ("q", "type", "limit")
+        ]
+        new["paths"]["/api/v1/search"]["get"]["parameters"] = [
+            {"in": "query", "name": "q", "schema": {"type": "string"}}
+        ]
+        check = Compatibility(old, new, True, approved_request_parameter_removals=approved)
+        check.compare({"path": "/api/v1/search", "method": "GET"})
+        self.assertEqual([], check.problems)
+
+        check = Compatibility(old, new, True)
+        check.compare({"path": "/api/v1/search", "method": "GET"})
+        self.assertEqual(2, len(check.problems))
+
+    def test_approved_search_parameter_removal_does_not_require_every_legacy_parameter(self):
+        policy = compatibility_policy()
+        approved = load_approved_request_parameter_removals(policy)
+        old = document(obj(["id"], ["id"]), obj(["id"], ["id"]),
+                       path="/api/v1/search", method="get")
+        new = document(obj(["id"], ["id"]), obj(["id"], ["id"]),
+                       path="/api/v1/search", method="get")
+        old["paths"]["/api/v1/search"]["get"]["parameters"] = [
+            {"in": "query", "name": "type", "schema": {"type": "string"}},
+        ]
+        new["paths"]["/api/v1/search"]["get"]["parameters"] = []
+
+        check = Compatibility(old, new, True, approved_request_parameter_removals=approved)
+        check.compare({"path": "/api/v1/search", "method": "GET"})
+        self.assertEqual([], check.problems)
+
+    def test_approved_status_enum_addition_is_limited_to_search_index_value(self):
+        policy = compatibility_policy()
+        approved = load_approved_response_enum_additions(policy)
+        self.assertEqual(
+            {
+                ("get", "/api/v1/status"): {
+                    "#/components/schemas/StatusComponentKind": {8},
+                },
+            },
+            approved,
+        )
+        path = "/api/v1/status"
+        reference = {"$ref": "#/components/schemas/StatusComponentKind"}
+        old = {
+            "paths": {path: {"get": {"responses": {
+                "200": {"content": {"application/json": {"schema": reference}}},
+            }}}},
+            "components": {"schemas": {"StatusComponentKind": {
+                "type": "integer",
+                "enum": list(range(8)),
+                "x-enum-varnames": ["Api", "Database", "Storage", "TextExtraction",
+                                       "Daemon", "ActivityWatch", "KeyStats", "BackgroundJobs"],
+            }}},
+        }
+        new = {
+            "paths": {path: {"get": {"responses": {
+                "200": {"content": {"application/json": {"schema": reference}}},
+            }}}},
+            "components": {"schemas": {"StatusComponentKind": {
+                "type": "integer",
+                "enum": list(range(9)),
+                "x-enum-varnames": ["Api", "Database", "Storage", "TextExtraction",
+                                       "Daemon", "ActivityWatch", "KeyStats", "BackgroundJobs",
+                                       "SearchIndex"],
+            }}},
+        }
+        check = Compatibility(old, new, True, approved_response_enum_additions=approved)
+        check.compare({"path": path, "method": "GET"})
+        self.assertEqual([], check.problems)
+
+        check = Compatibility(old, new, True)
+        check.compare({"path": path, "method": "GET"})
+        self.assertEqual(2, len(check.problems))
+
+    def test_approved_status_enum_addition_does_not_allow_existing_name_changes(self):
+        policy = compatibility_policy()
+        approved = load_approved_response_enum_additions(policy)
+        path = "/api/v1/status"
+        reference = {"$ref": "#/components/schemas/StatusComponentKind"}
+        names = ["Api", "Database", "Storage", "TextExtraction",
+                 "Daemon", "ActivityWatch", "KeyStats", "BackgroundJobs"]
+        old = {
+            "paths": {path: {"get": {"responses": {
+                "200": {"content": {"application/json": {"schema": reference}}},
+            }}}},
+            "components": {"schemas": {"StatusComponentKind": {
+                "type": "integer", "enum": list(range(8)), "x-enum-varnames": names,
+            }}},
+        }
+        new = {
+            "paths": {path: {"get": {"responses": {
+                "200": {"content": {"application/json": {"schema": reference}}},
+            }}}},
+            "components": {"schemas": {"StatusComponentKind": {
+                "type": "integer",
+                "enum": list(range(9)),
+                "x-enum-varnames": ["RenamedApi", *names[1:], "SearchIndex"],
+            }}},
+        }
+        check = Compatibility(old, new, True, approved_response_enum_additions=approved)
+        check.compare({"path": path, "method": "GET"})
+        self.assertEqual(
+            [
+                "GET /api/v1/status response 200 application/json: "
+                "schema constraint changed: x-enum-varnames",
+            ],
+            check.problems,
+        )
+
     def test_policy_rejects_an_unapproved_operation(self):
         policy = compatibility_policy()
         policy["approvedResponseFieldRemovals"].append({
@@ -105,6 +236,32 @@ class ClientCompatibilityTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ContractError, "Unapproved response field removal fields"):
             load_approved_response_field_removals(policy)
+
+    def test_request_parameter_policy_rejects_an_unapproved_name(self):
+        policy = compatibility_policy()
+        policy["approvedRequestParameterRemovals"][0]["parameters"].append(
+            {"in": "query", "name": "scope"}
+        )
+        with self.assertRaisesRegex(ContractError, "Unapproved request parameter removals"):
+            load_approved_request_parameter_removals(policy)
+
+    def test_request_parameter_policy_rejects_an_unapproved_operation(self):
+        policy = compatibility_policy()
+        policy["approvedRequestParameterRemovals"][0]["path"] = "/api/v1/calendar"
+        with self.assertRaisesRegex(ContractError, "Unapproved request parameter removal operation"):
+            load_approved_request_parameter_removals(policy)
+
+    def test_response_enum_policy_rejects_an_unapproved_value(self):
+        policy = compatibility_policy()
+        policy["approvedResponseEnumAdditions"][0]["values"].append(9)
+        with self.assertRaisesRegex(ContractError, "Unapproved response enum values"):
+            load_approved_response_enum_additions(policy)
+
+    def test_response_enum_policy_rejects_an_unapproved_schema(self):
+        policy = compatibility_policy()
+        policy["approvedResponseEnumAdditions"][0]["schemaRef"] = "#/components/schemas/UnrelatedStatus"
+        with self.assertRaisesRegex(ContractError, "Unapproved response enum schema"):
+            load_approved_response_enum_additions(policy)
 
     def test_omitted_response_field_or_required_request_field_fails(self):
         old = document(obj(["id"], ["id"]), obj(["id"], ["id"]))

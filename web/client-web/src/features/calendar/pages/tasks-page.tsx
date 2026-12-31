@@ -20,6 +20,7 @@ import { DueText } from '../components/due-text'
 import { TaskStatusFilter } from '../components/task-status-filter'
 import { isKnownTaskStatus, TASK_STATUS } from '../types'
 import type { TaskBookChoice, TaskListSort, TaskResponse, TasksPagedParams, TaskStatus } from '../types'
+import { parseSearchFieldTarget } from '../../search/note-result-target'
 import { useDueNow } from '../due-urgency'
 import { todayBusinessDay } from '@/lib/businessDay'
 import { formatDurationC, formatTime } from '@/lib/datetime'
@@ -56,6 +57,7 @@ export function TasksPage() {
   const withoutTaskBook = !taskBookId && params.get('withoutTaskBook') === 'true'
   const bookFilter = withoutTaskBook ? UNASSIGNED : taskBookId ?? ''
   const taskId = params.get('task')
+  const searchFieldTarget = parseSearchFieldTarget(params)
 
   const [quick, setQuick] = useState<QuickFilters>({})
   const [statuses, setStatuses] = useState<TaskStatus[]>(OPEN_STATUSES)
@@ -111,8 +113,8 @@ export function TasksPage() {
   }, [query, filterDay])
 
   useEffect(() => {
-    if (taskDetailQuery.data) setDetailTask(taskDetailQuery.data)
-  }, [taskDetailQuery.data])
+    setDetailTask(taskDetailQuery.data ?? null)
+  }, [taskDetailQuery.data, taskId])
 
   useEffect(() => {
     if (!taskId || !taskDetailQuery.isError) return
@@ -179,6 +181,8 @@ export function TasksPage() {
     setParams((previous) => {
       const next = new URLSearchParams(previous)
       next.delete('task')
+      next.delete('field')
+      next.delete('index')
       return next
     }, { replace: true })
   }
@@ -504,6 +508,9 @@ export function TasksPage() {
       <TaskDetailDialog
         task={liveDetailTask}
         taskBookName={liveDetailTask ? bookName(liveDetailTask) : undefined}
+        searchField={searchFieldTarget?.field}
+        searchIndex={searchFieldTarget?.index}
+        searchSourceId={searchFieldTarget?.sourceId}
         onClose={closeTaskDetail}
         onEdit={(t) => {
           setDetailTask(null)

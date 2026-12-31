@@ -136,4 +136,34 @@ describe('calendar detail query identity', () => {
     event.unmount()
     task.unmount()
   })
+
+  it('event detail query identity and API call include the selected recurrence occurrence', async () => {
+    const firstOccurrenceId = '2026-12-02T10:00:00.0000000+00:00'
+    const secondOccurrenceId = '2026-12-03T10:00:00.0000000+00:00'
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const firstDetail = renderHook(() => useEventDetail('series-1', firstOccurrenceId), {
+      wrapper: wrapper(client),
+    })
+    const secondDetail = renderHook(() => useEventDetail('series-1', secondOccurrenceId), {
+      wrapper: wrapper(client),
+    })
+
+    await waitFor(() => expect(firstDetail.result.current.isSuccess).toBe(true))
+    await waitFor(() => expect(secondDetail.result.current.isSuccess).toBe(true))
+    expect(api.getEvent).toHaveBeenCalledWith(
+      'series-1',
+      expect.objectContaining({ signal: expect.anything() }),
+      firstOccurrenceId,
+    )
+    expect(api.getEvent).toHaveBeenCalledWith(
+      'series-1',
+      expect.objectContaining({ signal: expect.anything() }),
+      secondOccurrenceId,
+    )
+    expect(client.getQueryCache().findAll({ queryKey: ['calendar', 'events', 'detail'] }))
+      .toHaveLength(2)
+    firstDetail.unmount()
+    secondDetail.unmount()
+    client.clear()
+  })
 })

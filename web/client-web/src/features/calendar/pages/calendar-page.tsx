@@ -28,6 +28,7 @@ import { TaskEditorDialog } from '../components/task-editor-dialog'
 import { InboxPanel } from '../components/inbox-panel'
 import { EventListView } from '../components/event-list-view'
 import type { EventResponse, LayerItem } from '../types'
+import { parseSearchFieldTarget } from '../../search/note-result-target'
 import { durationToMinutes } from '@/lib/datetime'
 import { summarizeLines } from '@/lib/text'
 import { Chip, Button, Drawer, DrawerContent, PageHeader, Segmented } from '@/components/ui'
@@ -124,6 +125,8 @@ export function CalendarPage() {
     viewParam === 'week' || viewParam === 'month' || viewParam === 'list' ? viewParam : 'timeline'
   const calendarId = params.get('calendarId') ?? undefined
   const eventId = params.get('event') ?? null
+  const occurrenceId = params.get('occurrence') ?? null
+  const searchFieldTarget = parseSearchFieldTarget(params)
 
   const { layerToggles, toggleLayer } = useCalendarVisibility()
   const { data: calendars = [] } = useCalendars('calendar')
@@ -141,7 +144,7 @@ export function CalendarPage() {
   }, [])
 
   const eventsQuery = useEvents(range.start, range.end, layerToggles.events && view !== 'list', calendarId)
-  const eventDetailQuery = useEventDetail(eventId)
+  const eventDetailQuery = useEventDetail(eventId, occurrenceId)
   const layersQuery = useLayers(
     range.start,
     range.end,
@@ -177,8 +180,8 @@ export function CalendarPage() {
   const [inboxOpen, setInboxOpen] = useState(false)
 
   useEffect(() => {
-    if (eventDetailQuery.data) setDetail(eventDetailQuery.data)
-  }, [eventDetailQuery.data])
+    setDetail(eventDetailQuery.data ?? null)
+  }, [eventDetailQuery.data, eventId, occurrenceId])
 
   useEffect(() => {
     if (!eventId || !eventDetailQuery.isError) return
@@ -194,6 +197,9 @@ export function CalendarPage() {
     setParams((previous) => {
       const next = new URLSearchParams(previous)
       next.delete('event')
+      next.delete('occurrence')
+      next.delete('field')
+      next.delete('index')
       return next
     }, { replace: true })
   }
@@ -812,6 +818,9 @@ export function CalendarPage() {
       <EventDetailDialog
         event={detail}
         calendarName={calendars.find((c) => c.id === detail?.calendarId)?.name}
+        searchField={searchFieldTarget?.field}
+        searchIndex={searchFieldTarget?.index}
+        searchSourceId={searchFieldTarget?.sourceId}
         onClose={closeEventDetail}
         onEdit={(ev) => {
           setDetail(null)

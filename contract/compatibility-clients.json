@@ -1,5 +1,25 @@
 {
   "schemaVersion": 1,
+  "approvedRequestParameterRemovals": [
+    {
+      "method": "GET",
+      "path": "/api/v1/search",
+      "parameters": [
+        {"in": "query", "name": "type"},
+        {"in": "query", "name": "limit"}
+      ],
+      "reason": "Q08 retires the old global-search parameters in the coordinated contract cutover without a compatibility window."
+    }
+  ],
+  "approvedResponseEnumAdditions": [
+    {
+      "method": "GET",
+      "path": "/api/v1/status",
+      "schemaRef": "#/components/schemas/StatusComponentKind",
+      "values": [8],
+      "reason": "Q08 adds the search-index component to the system status response in the coordinated contract cutover."
+    }
+  ],
   "approvedResponseFieldRemovals": [
     {
       "method": "GET",
