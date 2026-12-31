@@ -54,7 +54,6 @@ from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from mcp.types import CallToolResult
-from mcp.server.context import Context
 
 try:
     import httpx
@@ -71,9 +70,11 @@ except ImportError:  # mcp>=2 不再安装 httpx；httpx2 为兼容后继（drop
 # 若未来 v2 提供 fastmcp 兼容 shim，此顺序仍能正确判定 v2（v1 不存在 mcpserver 模块）。
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore  # mcp 2.x
+    from mcp.server.mcpserver import Context  # type: ignore  # mcp 2.x
     _MCP_SDK_V2 = True
 except ImportError:
     from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp import Context  # type: ignore  # mcp 1.x
     _MCP_SDK_V2 = False
 
 def _validate_pim_api_url(raw: str) -> str:
