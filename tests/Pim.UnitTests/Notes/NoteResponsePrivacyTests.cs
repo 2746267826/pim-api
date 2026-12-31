@@ -91,6 +91,15 @@ public class NoteResponsePrivacyTests
         Assert.Null(attempt.LogId);
         Assert.Null(attempt.ErrorCode);
         Assert.Null(attempt.ErrorMessage);
+
+        var ownerDetail = NoteResponsePrivacy.RedactTask(task, includeDiagnostics: false,
+            includeOwnerIssueDiagnostics: true);
+        var detailedIssue = Assert.Single(ownerDetail.Issues);
+        Assert.Equal(issue, detailedIssue);
+        Assert.Equal(NoteResponsePrivacy.GenericIssueCode, Assert.Single(ownerDetail.Coverage.Issues).Code);
+        var detailedAttempt = Assert.Single(Assert.Single(ownerDetail.Steps).Attempts);
+        Assert.Equal(Guid.Empty, detailedAttempt.RequestId);
+        Assert.Null(detailedAttempt.ErrorMessage);
     }
 
     [Fact]

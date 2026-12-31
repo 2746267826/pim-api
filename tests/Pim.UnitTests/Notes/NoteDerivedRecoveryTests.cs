@@ -411,7 +411,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         await UploadAsync(material);
         var task = await StartDerivedAsync(material);
 
-        await RunDerivedAsync(task.TaskId);
+        var failureLogger = new ListLogger<NoteDerivedJob>();
+        await RunDerivedAsync(task.TaskId, failureLogger);
         var failed = await GetDerivedAsync(task.TaskId);
         var visionStep = failed.Steps.Single(x => x.Key == "image-batch:0001");
         Assert.True(visionStep.Status == "Succeeded", TaskJson(failed));
@@ -422,6 +423,10 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         Assert.True(record.Status == expectedStatus, TaskJson(failed));
         var expectedError = firstRecordOutcome == "failed" ? "ai_call_failed" : "ai_outcome_unknown";
         Assert.True(record.Attempts[^1].ErrorCode == expectedError, TaskJson(failed));
+        var failureLog = Assert.Single(failureLogger.Entries, entry =>
+            entry.Level == LogLevel.Warning && entry.Message.Contains(expectedError, StringComparison.Ordinal));
+        Assert.Contains(task.TaskId.ToString(), failureLog.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("Synthetic upstream failure", failureLog.Message, StringComparison.Ordinal);
         Assert.True(failed.Steps.Single(x => x.Key == "analysis-synthesis").Status == "Cancelled",
             TaskJson(failed));
         Assert.Contains(material.Markdown, _lastRecordPrompt, StringComparison.Ordinal);
@@ -876,7 +881,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         await scope.ServiceProvider.GetRequiredService<NoteAsrJob>().RunAsync(_owner, taskId, default);
     }
 
-    private async Task RunDerivedAsync(Guid taskId)
+    private async Task RunDerivedAsync(Guid taskId, ILogger<NoteDerivedJob>? logger = null)
     {
         using var scope = _factory.Services.CreateScope();
         var job = new NoteDerivedJob(
@@ -887,7 +892,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<PimDbContext>(),
             scope.ServiceProvider.GetRequiredService<AiTextCallService>(),
             Options.Create(new NoteDerivedAudioContextOptions()),
-            NullLogger<NoteDerivedJob>.Instance);
+            logger ?? NullLogger<NoteDerivedJob>.Instance);
         await job.RunAsync(_owner, taskId, default);
     }
 
