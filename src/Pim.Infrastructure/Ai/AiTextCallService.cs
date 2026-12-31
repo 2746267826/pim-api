@@ -867,6 +867,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     materialsReady = true;
                     wire.SetImages(imageRows.Select((x, index) => new AiVisionAuditImage(x.Id,
                         $"data:{images![index].ContentType};base64,{Convert.ToBase64String(images[index].Bytes)}")).ToArray());
+                    wire.SetImageMaterialManifestHash(AiVisionMaterialService.MaterialBindingHash(
+                        row.InputHash, imageRows));
                     if (!recovery)
                         foreach (var image in images!) messages[^1].Contents.Add(new DataContent(image.Bytes, image.ContentType));
                 }
@@ -987,6 +989,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
                     requestBodyCaptured = wire.RequestBody is not null || requestPayloadCaptured,
                     responseBodyComplete = wire.ResponseBodyComplete,
+                    providerRequestBodyBytes = wire.ProviderRequestBodyBytes,
+                    providerRequestBodySha256 = wire.ProviderRequestBodySha256,
+                    providerRequestImageManifestSha256 = wire.ImageMaterialManifestSha256,
                     responseLimitBytes = wire.ResponseLimitBytes,
                     responseTooLarge = wire.ResponseTooLarge,
                     responseStorageFailure = wire.ResponseStorageFailed,
@@ -1221,7 +1226,10 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
 
         var redacted = row.ContentRedacted == true || payloadRedacted || messagesRedacted;
-        var metadata = SetRequestBodyCapturedMetadata(row.MetadataJson, true);
+        if (wire.ProviderRequestBodyBytes is null ||
+            string.IsNullOrWhiteSpace(wire.ProviderRequestBodySha256))
+            throw new InvalidDataException("实际 SDK 请求体未通过图片/音频来源清单核验");
+        var metadata = SetRequestBodyCapturedMetadata(row.MetadataJson, true, wire);
         if (db.Database.IsRelational())
         {
             var query = db.AiRequestLogs.Where(x => x.Id == row.Id &&
@@ -1255,7 +1263,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         return true;
     }
 
-    private static string SetRequestBodyCapturedMetadata(string? metadata, bool captured)
+    private static string SetRequestBodyCapturedMetadata(string? metadata, bool captured,
+        AiTextWireCapture wire)
     {
         JsonObject root;
         try
@@ -1268,6 +1277,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             root = new JsonObject();
         }
         root["requestBodyCaptured"] = captured;
+        root["providerRequestBodyBytes"] = wire.ProviderRequestBodyBytes;
+        root["providerRequestBodySha256"] = wire.ProviderRequestBodySha256;
+        root["providerRequestImageManifestSha256"] = wire.ImageMaterialManifestSha256;
         return root.ToJsonString(Json);
     }
 

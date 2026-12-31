@@ -1911,7 +1911,11 @@ public sealed class NoteDerivedJob(
             using var document = System.Text.Json.JsonDocument.Parse(json);
             var root = document.RootElement;
             return Flag(root, "providerAttempted") && Flag(root, "requestBodyCaptured") &&
-                Flag(root, "responseBodyComplete") && Flag(root, "imageInputsStored");
+                Flag(root, "responseBodyComplete") && Flag(root, "imageInputsStored") &&
+                PositiveLong(root, "providerRequestBodyBytes") &&
+                IsSha256Property(root, "providerRequestBodySha256") &&
+                SameSha256(root, "visionMaterialManifestHash",
+                    "providerRequestImageManifestSha256");
         }
         catch (Exception error) when (error is System.Text.Json.JsonException or
             InvalidOperationException) { return false; }
@@ -1919,6 +1923,31 @@ public sealed class NoteDerivedJob(
         static bool Flag(System.Text.Json.JsonElement root, string name) =>
             root.TryGetProperty(name, out var item) &&
             item.ValueKind == System.Text.Json.JsonValueKind.True;
+
+        static bool PositiveLong(System.Text.Json.JsonElement root, string name) =>
+            root.TryGetProperty(name, out var item) &&
+            item.ValueKind == System.Text.Json.JsonValueKind.Number &&
+            item.TryGetInt64(out var value) && value > 0;
+
+        static bool SameSha256(System.Text.Json.JsonElement root, string leftName, string rightName) =>
+            root.TryGetProperty(leftName, out var left) &&
+            root.TryGetProperty(rightName, out var right) &&
+            left.ValueKind == System.Text.Json.JsonValueKind.String &&
+            right.ValueKind == System.Text.Json.JsonValueKind.String &&
+            IsSha256(left.GetString()) && IsSha256(right.GetString()) &&
+            string.Equals(left.GetString(), right.GetString(), StringComparison.Ordinal);
+
+        static bool IsSha256Property(System.Text.Json.JsonElement root, string name) =>
+            root.TryGetProperty(name, out var item) &&
+            item.ValueKind == System.Text.Json.JsonValueKind.String &&
+            IsSha256(item.GetString());
+
+        static bool IsSha256(string? value)
+        {
+            if (value is null || value.Length != 64) return false;
+            try { _ = Convert.FromHexString(value); return true; }
+            catch (FormatException) { return false; }
+        }
     }
 
     private async Task<EvidenceCheck> LoadEvidenceAsync(NoteDerivedTaskState state, CancellationToken ct)

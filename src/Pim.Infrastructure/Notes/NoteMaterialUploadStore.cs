@@ -1739,11 +1739,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var files = NoteMaterialManifestValidator.Validate(await RequestAsync(owner, versionId, ct), ReadLimits);
         var file = FileAt(files, fileIndex);
         if (file.Kind is not ("Photo" or "InkPreview")) throw Invalid("派生视觉任务只能读取照片或手写预览图");
-        if (file.Path.EndsWith(".webp", StringComparison.Ordinal)) throw Invalid("当前视觉模型不支持WebP，请在派生计划中转换或排除");
-        if (file.SizeBytes > AiVisionMaterialService.MaxImageBytes)
-            throw new DomainException(41301, "图片超过单次视觉调用4MiB上限，请在派生计划中排除或压缩后重新上传");
         var expectedMime = file.Path.EndsWith(".png", StringComparison.Ordinal) ? "image/png" :
-            file.Path.EndsWith(".jpg", StringComparison.Ordinal) ? "image/jpeg" : throw Invalid("图片路径类型无效");
+            file.Path.EndsWith(".jpg", StringComparison.Ordinal) ? "image/jpeg" :
+            file.Path.EndsWith(".webp", StringComparison.Ordinal) ? "image/webp" :
+            throw Invalid("图片路径类型无效");
         await VerifyFileAsync(owner, versionId, fileIndex, file, ct);
         using var output = new MemoryStream(checked((int)file.SizeBytes));
         for (var part = 0; part < PartCount(file); part++)
