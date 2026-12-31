@@ -385,7 +385,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 services.GetRequiredService<ICurrentUserService>(),
                 services.GetRequiredService<ISecretProtector>(),
                 services.GetRequiredService<IConfiguration>(),
-                Options.Create(new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] }));
+                Options.Create(new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] }),
+                services.GetRequiredService<ILogger<NoteDerivedService>>());
             var version = await materials.GetAsync(_owner, material.VersionId, default);
 
             var rejected = await Assert.ThrowsAsync<DomainException>(() =>
@@ -434,7 +435,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 services.GetRequiredService<ICurrentUserService>(),
                 services.GetRequiredService<ISecretProtector>(),
                 services.GetRequiredService<IConfiguration>(),
-                Options.Create(new NoteDerivedAudioContextOptions()));
+                Options.Create(new NoteDerivedAudioContextOptions()),
+                services.GetRequiredService<ILogger<NoteDerivedService>>());
             var version = await materials.GetAsync(_owner, material.VersionId, default);
 
             var rejected = await Assert.ThrowsAsync<DomainException>(() =>
@@ -1186,6 +1188,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
 
         using var scope = _factory.Services.CreateScope();
+        var logger = new ListLogger<NoteDerivedService>();
         var service = new NoteDerivedService(
             scope.ServiceProvider.GetRequiredService<NoteDerivedStore>(),
             scope.ServiceProvider.GetRequiredService<NoteDerivedJob>(),
@@ -1197,13 +1200,20 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ICurrentUserService>(),
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
-            Options.Create(new NoteDerivedAudioContextOptions()));
+            Options.Create(new NoteDerivedAudioContextOptions()), logger);
         var task = await service.StartForOwnerAsync(_owner,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),
             waitForAsr: false, allowIncompleteAsr: false, default);
 
         Assert.Equal("Blocked", task.Phase);
-        Assert.Contains(task.Issues, issue => issue.Code == "asr_required");
+        var issue = Assert.Single(task.Issues.Where(item => item.Code == "asr_required"));
+        Assert.Equal("asr_required", issue.Code);
+        var log = Assert.Single(logger.Entries.Where(entry =>
+            entry.Message.Contains(issue.Code, StringComparison.Ordinal)));
+        Assert.Equal(LogLevel.Warning, log.Level);
+        Assert.Contains(task.TaskId.ToString("D"), log.Message, StringComparison.Ordinal);
+        Assert.Contains(issue.Code, log.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(issue.Message, log.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1944,7 +1954,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ICurrentUserService>(),
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
-            Options.Create(audioContext));
+            Options.Create(audioContext),
+            scope.ServiceProvider.GetRequiredService<ILogger<NoteDerivedService>>());
         return await service.StartForOwnerAsync(_owner,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),
             waitForAsr: false, allowIncompleteAsr: false, default);

@@ -44,7 +44,10 @@ export const noteDerivedApi = {
     const query = noteId ? `?noteId=${encodeURIComponent(noteId)}` : ''
     return apiGet<NoteDerivedTask[]>(`/api/v1/native-notes/derived-tasks${query}`, { signal })
   },
-  task: (id: string, signal?: AbortSignal) => apiGet<NoteDerivedTask>(`/api/v1/native-notes/derived-tasks/${encodeURIComponent(id)}`, { signal }),
+  task: (id: string, signal?: AbortSignal) => apiGet<NoteDerivedTask>(`/api/v1/native-notes/derived-tasks/${encodeURIComponent(id)}`, {
+    signal,
+    headers: { 'X-Pim-Web-Issue-Diagnostics': '1' },
+  }),
   steps: (id: string, offset: number, signal?: AbortSignal) => apiGet<NoteDerivedSteps>(`/api/v1/native-notes/derived-tasks/${encodeURIComponent(id)}/steps?offset=${offset}&limit=100`, { signal }),
   start: (body: StartNoteDerived) => apiPost<NoteDerivedTask>('/api/v1/native-notes/derived-tasks', body),
   stop: (id: string) => apiPost<NoteDerivedTask>(`/api/v1/native-notes/derived-tasks/${encodeURIComponent(id)}/stop`, {}),

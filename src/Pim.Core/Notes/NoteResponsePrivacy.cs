@@ -8,7 +8,9 @@ namespace Pim.Core.Notes;
 /// endpoint) stay in the response because the Android/Windows upload, task suggestion,
 /// conflict-resolution, retry and bundle protocols need them. Diagnostics that are not part of
 /// those protocols (attempt/log ids, error text, source paths, prompt/model generation metadata,
-/// receipt bindings and coverage issue details) are removed.
+/// receipt bindings and coverage issue details) are removed. The owner's single-task detail
+/// projection can opt into redacted issue diagnostics so its UI can place them behind an explicit
+/// disclosure without exposing attempt or receipt bindings.
 ///
 /// The material endpoints (<c>/native-notes/{noteId}/current</c>, <c>/versions/{id}</c>,
 /// <c>/versions/{id}/bundle</c> and <c>/{noteId}/versions</c>) intentionally keep the owner's
@@ -20,14 +22,18 @@ public static class NoteResponsePrivacy
     public const string GenericIssueCode = "note_issue";
     public const string GenericIssueMessage = "笔记处理记录需要核对，请刷新后重试";
 
-    public static NoteDerivedTaskDto RedactTask(NoteDerivedTaskDto task, bool includeDiagnostics)
+    public static NoteDerivedTaskDto RedactTask(NoteDerivedTaskDto task, bool includeDiagnostics,
+        bool includeOwnerIssueDiagnostics = false)
     {
         if (includeDiagnostics) return task;
         return task with
         {
             PlanVersion = string.Empty,
             Coverage = RedactCoverage(task.Coverage),
-            Issues = RedactIssues(task.Issues),
+            // The owner-only task-detail view needs the issue code to select a safe explanation
+            // and keeps its raw issue fields behind the Web disclosure. Other task projections,
+            // receipts and step attempts continue to use the redacted shape.
+            Issues = includeOwnerIssueDiagnostics ? task.Issues : RedactIssues(task.Issues),
             Steps = task.Steps.Select(step => RedactStep(step)).ToArray()
         };
     }

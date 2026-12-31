@@ -39,8 +39,14 @@ public static class NoteDerivedEndpoints
         tasks.MapGet("/", async ([FromQuery] Guid? noteId, NoteDerivedService service, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<NoteDerivedTaskDto>>.Ok(await service.ListAsync(noteId, ct))))
             .Produces<ApiResponse<IReadOnlyList<NoteDerivedTaskDto>>>().Produces(401).Produces(403);
-        tasks.MapGet("/{taskId:guid}", async (Guid taskId, NoteDerivedService service, CancellationToken ct) =>
-            Results.Ok(ApiResponse<NoteDerivedTaskDto>.Ok(await service.GetAsync(taskId, ct))))
+        tasks.MapGet("/{taskId:guid}", async (Guid taskId, HttpRequest request,
+            NoteDerivedService service, CancellationToken ct) =>
+        {
+            var includeOwnerIssueDiagnostics = request.Headers.TryGetValue(
+                "X-Pim-Web-Issue-Diagnostics", out var value) && value == "1";
+            return Results.Ok(ApiResponse<NoteDerivedTaskDto>.Ok(
+                await service.GetAsync(taskId, ct, includeOwnerIssueDiagnostics)));
+        })
             .Produces<ApiResponse<NoteDerivedTaskDto>>().Produces(401).Produces(403).Produces(404);
         tasks.MapGet("/{taskId:guid}/receipt", async (Guid taskId, NoteDerivedService service,
             CancellationToken ct) =>
