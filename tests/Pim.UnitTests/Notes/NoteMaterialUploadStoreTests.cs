@@ -1766,6 +1766,8 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await store.BeginMemberSyncAsync(_user, current.Request.NoteId, currentRequest);
         await UploadAll(store, current);
         await store.CompleteMemberSyncAsync(_user, current.Request.VersionId);
+        var currentHeadVersionId =
+            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId;
 
         var candidate = WithUnknownProperties(baseVersion,
             "sharedRootExtension", "离线扩展", "sharedNoteExtension", "离线笔记扩展");
@@ -1779,7 +1781,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(submitted.HasConflict);
         Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "$root:sharedRootExtension");
         Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "sharedNoteExtension");
-        Assert.Equal(current.Request.VersionId,
+        Assert.Equal(currentHeadVersionId,
             (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId);
         using var candidateInput = JsonDocument.Parse(
             (await store.GetForReadOnlyAsync(_user, candidate.Request.VersionId)).InputJson);
@@ -1815,11 +1817,13 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await UploadAll(store, candidate);
         var conflict = await store.CompleteMemberSyncAsync(_user, candidate.Request.VersionId);
         Assert.Contains(conflict.Conflicts, item => item.MemberId == photoBlockId && item.Kind == "photo");
+        var currentHeadVersionId =
+            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId;
 
         var operationId = Guid.NewGuid();
         var resolutions = new[] { new NativeNoteMemberResolutionRequest(photoBlockId, useCandidate) };
         var resolved = await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
-            current.Request.VersionId, operationId: operationId, memberResolutions: resolutions);
+            currentHeadVersionId, operationId: operationId, memberResolutions: resolutions);
         var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
         using var input = JsonDocument.Parse(merged.InputJson);
         var photos = input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
@@ -1835,7 +1839,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         }
 
         var replay = await Store().ResolveConflictAsync(_user, candidate.Request.VersionId,
-            current.Request.VersionId, operationId: operationId, memberResolutions: resolutions);
+            currentHeadVersionId, operationId: operationId, memberResolutions: resolutions);
         Assert.Equal(JsonSerializer.Serialize(resolved, Json), JsonSerializer.Serialize(replay, Json));
         await Error(40901, () => store.ResolveConflictAsync(_user, candidate.Request.VersionId,
             current.Request.VersionId, operationId: operationId,
@@ -2226,7 +2230,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
 
         var currentVersion = await store.GetAsync(_user, current.Request.VersionId);
         foreach (var source in currentVersion.Upload.Files.Where(file =>
-                     file.Kind is "RecordingManifest" or "AudioChunk"))
+                     file.Kind == "AudioChunk"))
         {
             var target = merged.Upload.Files.Single(file => file.Path == source.Path);
             using var sourceBytes = new MemoryStream();
@@ -2235,6 +2239,14 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             await store.ReadFileAsync(_user, merged.Upload.VersionId, target.Index, targetBytes);
             Assert.Equal(sourceBytes.ToArray(), targetBytes.ToArray());
         }
+        var recordingManifest = Assert.Single(merged.Upload.Files.Where(file =>
+            file.Kind == "RecordingManifest"));
+        using var recordingManifestBytes = new MemoryStream();
+        await store.ReadFileAsync(_user, merged.Upload.VersionId, recordingManifest.Index,
+            recordingManifestBytes);
+        var mergedRecordingJson = Assert.Single(input.RootElement.GetProperty("recordings")
+            .EnumerateArray()).GetRawText();
+        Assert.Equal(mergedRecordingJson, Encoding.UTF8.GetString(recordingManifestBytes.ToArray()));
     }
 
     [Fact]

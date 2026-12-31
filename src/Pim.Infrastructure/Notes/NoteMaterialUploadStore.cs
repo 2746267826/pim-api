@@ -1134,10 +1134,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     private async Task<IReadOnlyList<NativeNoteMemberConflictDto>> FindMemberConflictsAsync(
-        Guid userId, Guid candidateVersionId, StoredVersion candidate, Guid currentVersionId,
+        Guid userId, Ledger ledger, Guid candidateVersionId, StoredVersion candidate, Guid currentVersionId,
         CancellationToken ct)
     {
-        if (candidate.BaseVersionId is not { } baseVersionId)
+        if (candidate.BaseVersionId is not { } baseVersionId ||
+            !ledger.Versions.TryGetValue(Key(baseVersionId), out var baseEntry) ||
+            baseEntry.NoteId != candidate.NoteId)
             return [new("$note", "Note",
                 "离线新篇与服务器中的同标识笔记没有共同基版本，双方内容均已保留")];
         var baseRequest = await RequestAsync(userId, baseVersionId, ct);
@@ -1678,9 +1680,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
-        // Recordings are append-only source material across note edits. Photos and ink previews
-        // are validated from the target note and may be edited or removed in a new version.
-        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest"))
+        // Audio chunks are immutable source material across note edits. RecordingManifest files
+        // are regenerated from the target recording metadata when chunks or markers change.
+        foreach (var sourceFile in sourceFiles.Where(file => file.Kind == "AudioChunk"))
         {
             if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
                     file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
@@ -1736,14 +1738,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             ct.ThrowIfCancellationRequested();
             var targetFile = files[targetIndex];
-            var sharedPhotoReference = targetFile.Kind is "Photo" or "PhotoOriginal" &&
-                targetFile.BlockId is null;
+            var photoMaterial = targetFile.Kind is "Photo" or "PhotoOriginal";
             if (!sourceByPath.TryGetValue(targetFile.Path, out var sourceFile) ||
                 sourceFile.File.Kind != targetFile.Kind || sourceFile.File.Sha256 != targetFile.Sha256 ||
                 sourceFile.File.SizeBytes != targetFile.SizeBytes || sourceFile.File.RecordingId != targetFile.RecordingId ||
                 sourceFile.File.Segment != targetFile.Segment || sourceFile.File.ChunkIndex != targetFile.ChunkIndex ||
                 sourceFile.File.Samples != targetFile.Samples ||
-                (!sharedPhotoReference && sourceFile.File.BlockId != targetFile.BlockId) ||
+                (!photoMaterial && sourceFile.File.BlockId != targetFile.BlockId) ||
                 sourceFile.File.AudioFormat != targetFile.AudioFormat)
                 continue;
             await VerifyFileAsync(userId, sourceVersionId, sourceFile.Index, sourceFile.File, ct);
@@ -1883,7 +1884,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             ?? throw new InvalidDataException("Invalid native note metadata");
         var note = input["note"]?.AsObject()
             ?? throw new InvalidDataException("Invalid native note document");
-        var standardPaths = StandardBundlePaths(files);
+        var standardPaths = StandardBundlePaths(files, note);
         var markdown = BuildMergedMarkdown(note);
         foreach (var (sourcePath, bundlePath) in standardPaths)
             markdown = markdown.Replace(sourcePath, bundlePath, StringComparison.Ordinal);
@@ -1936,22 +1937,43 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return NoteMaterialManifestValidator.Hash(fingerprintSource);
     }
 
-    private static Dictionary<string, string> StandardBundlePaths(IReadOnlyList<NoteUploadedMaterial> files)
+    private static Dictionary<string, string> StandardBundlePaths(
+        IReadOnlyList<NoteUploadedMaterial> files, JsonObject note)
     {
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var file in files)
         {
             if (file.Kind is not ("Photo" or "InkPreview")) continue;
-            if (string.IsNullOrWhiteSpace(file.BlockId))
+            var blockId = file.BlockId;
+            if (string.IsNullOrWhiteSpace(blockId) && file.Kind == "Photo")
+            {
+                var photoBlock = note["blocks"]?.AsArray().OfType<JsonObject>()
+                    .FirstOrDefault(block => OptionalStringAt(block, "kind") == "photo" &&
+                        PhotoAssetPath(block) == file.Path);
+                if (photoBlock is not null) blockId = StringAt(photoBlock, "id");
+            }
+            if (string.IsNullOrWhiteSpace(blockId))
                 throw new InvalidDataException("Native note image is missing its stable block identity");
             var extension = Path.GetExtension(file.Path);
             var destination = file.Kind == "Photo"
-                ? $"images/{file.BlockId}{extension}"
-                : $"handwriting/{file.BlockId}.png";
+                ? $"images/{blockId}{extension}"
+                : $"handwriting/{blockId}.png";
             if (!paths.TryAdd(file.Path, destination))
                 throw new InvalidDataException("Native note bundle contains duplicate material paths");
         }
         return paths;
+    }
+
+    private static string PhotoAssetPath(JsonObject block)
+    {
+        var extension = StringAt(block, "mimeType") switch
+        {
+            "image/jpeg" => "jpg",
+            "image/png" => "png",
+            "image/webp" => "webp",
+            _ => throw new InvalidDataException("Native note photo type is invalid"),
+        };
+        return $"assets/{Guid.Parse(StringAt(block, "assetId")):D}.{extension}";
     }
 
     private static async Task<(string Digest, long Size)> HashFileAsync(string path, CancellationToken ct)
@@ -2194,7 +2216,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             currentVersionId == versionId)
             return await DescribeCurrentVersionAsync(userId, versionId, candidate, ledger, ct);
         var current = Find(ledger, currentVersionId);
-        var conflicts = await FindMemberConflictsAsync(userId, versionId, candidate, currentVersionId, ct);
+        var conflicts = await FindMemberConflictsAsync(userId, ledger, versionId, candidate, currentVersionId, ct);
         candidate = candidate with { Conflicts = conflicts };
         ledger.Versions[Key(versionId)] = candidate;
         var merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId, current,
@@ -2367,7 +2389,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, index, files[index], ct);
 
         var currentEntry = Find(ledger, current.Value);
-        var conflicts = await FindMemberConflictsAsync(userId, versionId, entry, current.Value, ct);
+        var conflicts = await FindMemberConflictsAsync(userId, ledger, versionId, entry, current.Value, ct);
         var mediaConflictIds = conflicts
             .Where(conflict => conflict.Kind is "photo" or "ink")
             .Select(conflict => conflict.MemberId)
