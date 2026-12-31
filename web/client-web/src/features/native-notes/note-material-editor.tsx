@@ -550,6 +550,12 @@ function DraftAwareEditor(props: LoadedEditorProps) {
 
 function DraftBaseRecoveryEditor({ props, draft }: { props: LoadedEditorProps; draft: StoredNoteDraft }) {
   const baseVersionId = draft.baseVersionId
+  const draftScope = useMemo<NoteDraftScope>(() => ({
+    ownerId: props.ownerId,
+    serverBinding: props.serverBinding,
+    noteId: props.noteId,
+  }), [props.noteId, props.ownerId, props.serverBinding])
+  const staleGate: DraftGate = { kind: 'stale', draft }
   const material = useQuery({
     queryKey: ['native-note-material-draft-base', props.ownerId, props.serverBinding, baseVersionId],
     queryFn: ({ signal }) => props.api.version(baseVersionId!, signal),
@@ -589,15 +595,7 @@ function DraftBaseRecoveryEditor({ props, draft }: { props: LoadedEditorProps; d
   }
 
   if (material.isError || hydrated.isError) {
-    return <LoadFailureCard
-      title="本机草稿基版本读取失败"
-      detail={errorText(material.error ?? hydrated.error)}
-      retrying={material.isFetching || hydrated.isFetching}
-      onRetry={() => {
-        if (material.isError) void material.refetch()
-        if (hydrated.isError) void hydrated.refetch()
-      }}
-    />
+    return <LoadedEditor {...props} draftScope={draftScope} initialDraftGate={staleGate} />
   }
   if (!material.data || !hydrated.data) {
     return <Card className="space-y-3 p-5"><Skeleton className="h-9 w-2/3" /><Skeleton className="h-56" /><p className="text-xs text-text-3">正在读取本机草稿所依据的服务器版本…</p></Card>
@@ -605,12 +603,7 @@ function DraftBaseRecoveryEditor({ props, draft }: { props: LoadedEditorProps; d
 
   const parsed = hydrated.data.parsed
   if (parsed.noteId !== props.noteId || parsed.versionId !== baseVersionId) {
-    return <LoadFailureCard
-      title="本机草稿基版本不匹配"
-      detail="服务器返回的材料与本机草稿绑定不一致。草稿仍保存在当前浏览器中。"
-      retrying={false}
-      onRetry={() => void material.refetch()}
-    />
+    return <LoadedEditor {...props} draftScope={draftScope} initialDraftGate={staleGate} />
   }
 
   return <DraftAwareEditor
