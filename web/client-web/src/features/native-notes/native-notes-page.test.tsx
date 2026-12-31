@@ -2012,7 +2012,9 @@ describe('NativeNotesPage', () => {
     expect(nativeApi.promote).not.toHaveBeenCalled()
 
     await userEvent.click(screen.getByRole('button', { name: '采用这份内容' }))
-    await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledWith(conflictVersionId, versionId, expect.any(AbortSignal)))
+    await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledWith(
+      conflictVersionId, versionId, expect.any(String), expect.any(AbortSignal),
+    ))
     expect((await screen.findAllByText(/已采用所选内容/)).length).toBeGreaterThan(0)
   })
 
@@ -2057,6 +2059,8 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(nativeApi.resolveConflict).toHaveBeenCalledWith(
       conflictVersionId,
       versionId,
+      expect.any(String),
+      [],
       expect.any(AbortSignal),
     ))
     expect(nativeApi.promote).not.toHaveBeenCalled()
@@ -2085,6 +2089,36 @@ describe('NativeNotesPage', () => {
     expect(screen.getByText('服务器当前内容')).toBeTruthy()
     expect(screen.getByText(/冲突候选笔记/)).toBeTruthy()
     expect(nativeApi.promote).not.toHaveBeenCalled()
+  })
+
+  it('retries an uncertain conflict resolution with the same operation ID', async () => {
+    nativeApi.notes.mockResolvedValue({ total: 1, offset: 0, items: [{ ...source, hasConflict: true }] })
+    nativeApi.versions
+      .mockResolvedValueOnce([material.upload, conflictMaterial.upload])
+      .mockResolvedValue([material.upload, {
+        ...conflictMaterial.upload,
+        phase: 'Uploaded',
+        hasConflict: false,
+      }])
+    nativeApi.resolveConflict
+      .mockRejectedValueOnce(new TypeError('fetch response was lost'))
+      .mockResolvedValueOnce({
+        ...conflictMaterial.upload,
+        phase: 'Uploaded',
+        hasConflict: false,
+      })
+    page()
+    await userEvent.click(await screen.findByText('课堂笔记').then((node) => node.closest('button')!))
+    await screen.findByRole('heading', { name: '发现内容冲突' })
+    await userEvent.click(screen.getByRole('button', { name: '确认云端' }))
+
+    await waitFor(() => expect(nativeApi.resolveConflict).toHaveBeenCalledTimes(2))
+    const firstCall = nativeApi.resolveConflict.mock.calls[0]!
+    const retryCall = nativeApi.resolveConflict.mock.calls[1]!
+    expect(firstCall[2]).toEqual(retryCall[2])
+    expect(firstCall[3]).toEqual([])
+    expect(retryCall[3]).toEqual([])
+    expect((await screen.findAllByText(/已确认云端/)).length).toBeGreaterThan(0)
   })
 
   it('hides version history and internal save identifiers from ordinary users', async () => {
@@ -2133,7 +2167,9 @@ describe('NativeNotesPage', () => {
     expect(screen.queryByText(/版本历史/)).toBeNull()
 
     await userEvent.click(screen.getByRole('button', { name: '采用这份内容' }))
-    await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledWith(conflictVersionId, versionId, expect.any(AbortSignal)))
+    await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledWith(
+      conflictVersionId, versionId, expect.any(String), expect.any(AbortSignal),
+    ))
     expect((await screen.findAllByText(/已采用这份内容/)).length).toBeGreaterThan(0)
     expect(screen.queryByText(/版本历史/)).toBeNull()
   })
@@ -2221,6 +2257,8 @@ describe('NativeNotesPage', () => {
     await userEvent.click(screen.getByRole('button', { name: '采用这份内容' }))
 
     expect(await screen.findByText(/未确认本次选择是否成功，请刷新核对后再选择/)).toBeTruthy()
+    expect(nativeApi.promote).toHaveBeenCalledTimes(2)
+    expect(nativeApi.promote.mock.calls[0]?.[2]).toEqual(nativeApi.promote.mock.calls[1]?.[2])
     await waitFor(() => expect(nativeApi.current.mock.calls.length).toBeGreaterThan(currentCalls))
     await waitFor(() => expect(nativeApi.versions.mock.calls.length).toBeGreaterThan(versionCalls))
     expect(screen.getByText(/已重新读取当前版本和冲突候选/)).toBeTruthy()
@@ -2303,7 +2341,7 @@ describe('NativeNotesPage', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '采用这份内容' }))
     await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledOnce())
-    const signal = nativeApi.promote.mock.calls[0]?.[2] as AbortSignal
+    const signal = nativeApi.promote.mock.calls[0]?.[3] as AbortSignal
 
     await testRouter.navigate('/native-notes')
     authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -2393,6 +2431,7 @@ describe('NativeNotesPage', () => {
     await waitFor(() => expect(nativeApi.promote).toHaveBeenCalledWith(
       historyVersionId,
       versionId,
+      expect.any(String),
       expect.any(AbortSignal),
     ))
     expect((await screen.findAllByText(/已采用所选内容/)).length).toBeGreaterThan(0)

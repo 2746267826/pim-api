@@ -52,36 +52,42 @@ describe('native notes workspace-bound API', () => {
     })
 
     expect(() => api.current('note-id')).toThrow(switched)
-    expect(() => api.promote('version-id', 'current-id')).toThrow(switched)
-    expect(() => api.resolveConflict('candidate-id', 'current-id')).toThrow(switched)
+    expect(() => api.promote('version-id', 'current-id', 'operation-id')).toThrow(switched)
+    expect(() => api.resolveConflict('candidate-id', 'current-id', 'operation-id')).toThrow(switched)
     expect(apiGet).not.toHaveBeenCalled()
     expect(apiPost).not.toHaveBeenCalled()
   })
 
-  it('passes the workspace assertion and expected current version to promote', async () => {
+  it('passes the workspace assertion, expected current version, and operation ID to promote', async () => {
     const assertActive = vi.fn()
     const api = bindNativeNotesApi({ assertActive })
     apiPost.mockResolvedValue({ versionId: 'version-id' })
 
-    await api.promote('version-id', 'current-id')
+    await api.promote('version-id', 'current-id', 'operation-id')
 
     expect(apiPost).toHaveBeenCalledWith(
       '/api/v1/native-notes/versions/version-id/promote',
-      { expectedCurrentVersionId: 'current-id' },
+      { expectedCurrentVersionId: 'current-id', operationId: 'operation-id' },
       expect.objectContaining({ assertActive }),
     )
   })
 
-  it('posts resolve-conflict with the candidate path and expected current version', async () => {
+  it('posts resolve-conflict with the candidate, expected current version, and operation ID', async () => {
     const assertActive = vi.fn()
     const api = bindNativeNotesApi({ assertActive })
     apiPost.mockResolvedValue({ versionId: 'candidate-id' })
 
-    await api.resolveConflict('candidate-id', 'current-id')
+    await api.resolveConflict('candidate-id', 'current-id', 'operation-id', [
+      { memberId: 'photo-block-id', useCandidate: true },
+    ])
 
     expect(apiPost).toHaveBeenCalledWith(
       '/api/v1/native-notes/versions/candidate-id/resolve-conflict',
-      { expectedCurrentVersionId: 'current-id' },
+      {
+        expectedCurrentVersionId: 'current-id',
+        operationId: 'operation-id',
+        memberResolutions: [{ memberId: 'photo-block-id', useCandidate: true }],
+      },
       expect.objectContaining({ assertActive }),
     )
   })

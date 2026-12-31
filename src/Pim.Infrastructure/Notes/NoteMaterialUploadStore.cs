@@ -2283,10 +2283,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "选择当前材料版本");
         if (entry.Phase == "Uploading") throw Conflict("材料尚未齐备，不能选为当前版本");
+        var current = Current(ledger, entry.NoteId);
         if (entry.Phase == "Conflict" && entry.HasConflict &&
             (entry.Conflicts is { Count: > 0 } || entry.MergedVersionId is not null))
             throw Conflict("该候选仍有未解决的成员冲突，不能覆盖当前合并结果；请先处理冲突");
-        var current = Current(ledger, entry.NoteId);
+        if (entry.MergedVersionId is not null && current != versionId)
+            throw Conflict("该候选已被合并或确认，不能再次覆盖当前内容；原始材料仍保留");
         if (current != versionId && current != expectedCurrentVersionId)
             throw Conflict("另一端已更新当前版本，请重新查看后再选择；双方材料仍保留");
         var firstCurrent = current is null;

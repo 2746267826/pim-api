@@ -1952,6 +1952,10 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal(JsonSerializer.Serialize(resolved, Json), JsonSerializer.Serialize(replay, Json));
         await Error(40901, () => store.ResolveConflictAsync(_user, offline.Request.VersionId,
             baseVersion.Request.VersionId, operationId: operationId));
+        await Error(40901, () => store.PromoteAsync(_user, offline.Request.VersionId,
+            submitted.MergedVersionId, operationId: Guid.NewGuid()));
+        Assert.Equal(submitted.MergedVersionId,
+            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId);
     }
 
     [Fact]

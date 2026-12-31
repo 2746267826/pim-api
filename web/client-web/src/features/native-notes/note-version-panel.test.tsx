@@ -192,6 +192,89 @@ describe('NoteVersionPanel candidate copy', () => {
     expect(within(conflictDetails).getByText('服务器与离线内容都修改了同一稳定内容块')).toBeTruthy()
   })
 
+  it('sends the selected media version for each resolved member', async () => {
+    const photoBlockId = '99999999-9999-4999-8999-999999999999'
+    const current = asMaterialVersion(await buildMaterialBundle({
+      versionId: currentVersionId,
+      noteId,
+      baseVersionId: null,
+      revision: 2,
+      title: '照片冲突',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 300,
+      blocks: [
+        { id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: '服务器正文' },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId: '77777777-7777-4777-8777-777777777777',
+          mimeType: 'image/png',
+          bytes: new Uint8Array([1, 2, 3]),
+          placement: 'materialOnly',
+        },
+      ],
+    }), { isCurrent: true })
+    const candidate = asMaterialVersion(await buildMaterialBundle({
+      versionId: candidateVersionId,
+      noteId,
+      baseVersionId: currentVersionId,
+      revision: 3,
+      title: '照片冲突',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 320,
+      blocks: [
+        { id: '44444444-4444-4444-8444-444444444444', kind: 'markdown', text: '服务器正文' },
+        {
+          id: photoBlockId,
+          kind: 'photo',
+          assetId: '88888888-8888-4888-8888-888888888888',
+          mimeType: 'image/png',
+          bytes: new Uint8Array([4, 5, 6]),
+          placement: 'materialOnly',
+        },
+      ],
+    }), {
+      hasConflict: true,
+      phase: 'Conflict',
+      conflicts: [{ memberId: photoBlockId, kind: 'Photo', reason: '服务器与此设备修改了同一张照片' }],
+    })
+    const onResolveConflict = vi.fn(async () => ({ status: 'confirmed' as const, message: '选择已保存' }))
+
+    render(
+      <NoteVersionPanel
+        mode="conflict"
+        noteId={noteId}
+        versions={[current.upload, candidate.upload]}
+        versionsLoading={false}
+        versionsError={null}
+        refreshIssue={[]}
+        current={current}
+        currentLoading={false}
+        currentError={null}
+        selectedVersionId=""
+        conflictMaterials={{ [candidateVersionId]: { material: candidate, loading: false } }}
+        promoteInFlight={false}
+        promotingVersionId=""
+        resolvingVersionId=""
+        onOpenVersion={() => undefined}
+        onOpenCurrent={() => undefined}
+        onRefresh={() => undefined}
+        onCancelConflict={() => undefined}
+        onPromote={async () => ({ status: 'adopted', message: '' })}
+        onResolveConflict={onResolveConflict}
+      />,
+    )
+
+    const useDevice = screen.getByRole('button', { name: '使用此设备版' })
+    await userEvent.click(useDevice)
+    expect(useDevice.getAttribute('aria-pressed')).toBe('true')
+    await userEvent.click(screen.getByRole('button', { name: '确认并应用选择' }))
+
+    expect(onResolveConflict).toHaveBeenCalledWith(candidateVersionId, [
+      { memberId: photoBlockId, useCandidate: true },
+    ])
+  })
+
   it('shows the recording identity and chunk metadata on both sides of a recording conflict', async () => {
     const recordingId = '66666666-6666-4666-8666-666666666666'
     const makeVersion = async (

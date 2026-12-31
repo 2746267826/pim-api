@@ -36,6 +36,10 @@ export type NativeNoteBulkPreviewRequest = components['schemas']['NativeNoteBulk
 export type NativeNoteBulkPreview = components['schemas']['NativeNoteBulkPreviewDto']
 export type NativeNoteBulkExecuteRequest = components['schemas']['NativeNoteBulkExecuteRequest']
 export type NativeNoteBulkReceipt = components['schemas']['NativeNoteBulkReceiptDto']
+export type NativeNoteMemberResolutionRequest = {
+  memberId: string
+  useCandidate: boolean
+}
 export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
 export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteTag = {
@@ -626,23 +630,37 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
-    promote: (versionId: string, expectedCurrentVersionId: string | null, signal?: AbortSignal) =>
+    promote: (
+      versionId: string,
+      expectedCurrentVersionId: string | null,
+      operationId: string,
+      signal?: AbortSignal,
+    ) =>
       scoped(signal, (options) =>
         apiPost<NoteMaterialUpload>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/promote`,
-          { expectedCurrentVersionId },
+          {
+            expectedCurrentVersionId,
+            operationId,
+          } satisfies components['schemas']['PromoteNoteMaterialVersionRequest'],
           options,
         )),
 
     resolveConflict: (
       versionId: string,
       expectedCurrentVersionId: string,
+      operationId: string,
+      memberResolutions?: NativeNoteMemberResolutionRequest[],
       signal?: AbortSignal,
     ) =>
       scoped(signal, (options) =>
         apiPost<NoteMaterialUpload>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/resolve-conflict`,
-          { expectedCurrentVersionId } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
+          {
+            expectedCurrentVersionId,
+            operationId,
+            ...(memberResolutions?.length ? { memberResolutions } : {}),
+          } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
           options,
         )),
 

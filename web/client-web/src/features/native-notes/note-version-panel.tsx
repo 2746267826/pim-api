@@ -4,6 +4,7 @@ import { Button, Card, InlineAlert, Skeleton, StatusBadge } from '@/components/u
 import { formatTime } from '@/lib/datetime'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
+import type { NativeNoteMemberResolutionRequest } from './api'
 import { parseMaterialVersion, type NoteMaterialUpload, type NoteMaterialVersion } from './material-model'
 import {
   buildNoteVersionViews,
@@ -43,7 +44,10 @@ export interface NoteVersionPanelProps {
   onRefresh: () => void
   onCancelConflict: () => void
   onPromote: (versionId: string) => Promise<PromoteVersionOutcome>
-  onResolveConflict: (versionId: string) => Promise<PromoteVersionOutcome>
+  onResolveConflict: (
+    versionId: string,
+    memberResolutions: NativeNoteMemberResolutionRequest[],
+  ) => Promise<PromoteVersionOutcome>
   /** A full-text hit came from the pending/conflict version. */
   searchTargetPending?: boolean
 }
@@ -108,11 +112,14 @@ export function NoteVersionPanel({
     }
   }
 
-  async function resolveConflict(versionId: string) {
+  async function resolveConflict(
+    versionId: string,
+    memberResolutions: NativeNoteMemberResolutionRequest[],
+  ) {
     if (promoteInFlight) return
     setNotice(null)
     try {
-      const outcome = await onResolveConflict(versionId)
+      const outcome = await onResolveConflict(versionId, memberResolutions)
       setNotice({
         tone: outcome.status === 'adopted' || outcome.status === 'confirmed'
           ? 'ok'
@@ -361,12 +368,23 @@ function ConflictComparison({
   promotingVersionId: string
   resolvingVersionId: string
   onAdopt: (versionId: string) => void
-  onConfirmCurrent: (versionId: string) => void
+  onConfirmCurrent: (
+    versionId: string,
+    memberResolutions: NativeNoteMemberResolutionRequest[],
+  ) => void
   onCancel: () => void
   searchTargetPending?: boolean
 }) {
   const [copiedVersionId, setCopiedVersionId] = useState('')
   const [copyError, setCopyError] = useState('')
+  const [memberResolutions, setMemberResolutions] = useState<Record<string, Record<string, boolean>>>({})
+
+  function selectMember(versionId: string, memberId: string, useCandidate: boolean) {
+    setMemberResolutions((current) => ({
+      ...current,
+      [versionId]: { ...current[versionId], [memberId]: useCandidate },
+    }))
+  }
 
   async function copyCandidate(versionId: string) {
     const state = materials[versionId]
@@ -406,7 +424,7 @@ function ConflictComparison({
         <div>
           <h3 id="note-conflict-heading" className="text-sm font-semibold text-text-1">发现内容冲突</h3>
           <p className="mt-1 text-xs leading-5 text-text-2">
-            服务器已保存另一端的修改。下面两份内容都会保留；只有你明确选择后，才会更新当前内容。
+            服务器已保存另一端的修改。照片或手写成员可逐项选择服务器版或此设备版，其他冲突保留服务器内容。
           </p>
         </div>
       </div>
@@ -425,6 +443,13 @@ function ConflictComparison({
             const materialReady = Boolean(summary) && !state?.loading && !state?.error
             const hasUnresolvedMemberConflicts = candidate.upload.hasConflict &&
               (Boolean(candidate.upload.conflicts?.length) || candidate.upload.mergedVersionId != null)
+            const mediaConflicts = (candidate.upload.conflicts ?? [])
+              .filter((conflict) => isMediaConflict(conflict.kind))
+            const choices = memberResolutions[candidate.upload.versionId] ?? {}
+            const resolutions = mediaConflicts.map((conflict) => ({
+              memberId: conflict.memberId,
+              useCandidate: choices[conflict.memberId] ?? false,
+            }))
             return <ConflictSide
               key={candidate.upload.versionId}
               label="另一份已保存内容"
@@ -435,7 +460,11 @@ function ConflictComparison({
               tone="warn"
               detail={candidate.upload.conflicts?.length && materialReady && current && state?.material
                 ? <ConflictMemberDetails current={current} candidate={state.material}
-                    conflicts={candidate.upload.conflicts} />
+                    conflicts={candidate.upload.conflicts}
+                    resolutions={choices}
+                    disabled={promoteInFlight}
+                    onSelect={(memberId, useCandidate) =>
+                      selectMember(candidate.upload.versionId, memberId, useCandidate)} />
                 : null}
               action={<div className="text-right">
                 <div className="flex flex-wrap justify-end gap-2">
@@ -444,9 +473,9 @@ function ConflictComparison({
                     variant="secondary"
                     loading={resolvingVersionId === candidate.upload.versionId}
                     disabled={promoteInFlight}
-                    onClick={() => onConfirmCurrent(candidate.upload.versionId)}
+                    onClick={() => onConfirmCurrent(candidate.upload.versionId, resolutions)}
                   >
-                    确认云端
+                    {mediaConflicts.length ? '确认并应用选择' : '确认云端'}
                   </Button>
                   <Button
                     size="sm"
@@ -540,10 +569,16 @@ function ConflictMemberDetails({
   current,
   candidate,
   conflicts,
+  resolutions,
+  disabled,
+  onSelect,
 }: {
   current: NoteMaterialVersion
   candidate: NoteMaterialVersion
-  conflicts: NoteMaterialUpload['conflicts']
+  conflicts: NonNullable<NoteMaterialUpload['conflicts']>
+  resolutions: Record<string, boolean>
+  disabled: boolean
+  onSelect: (memberId: string, useCandidate: boolean) => void
 }) {
   const currentParsed = parseConflictMaterial(current)
   const candidateParsed = parseConflictMaterial(candidate)
@@ -551,7 +586,10 @@ function ConflictMemberDetails({
   return <section className="mt-3 space-y-2 rounded-ctl border border-warn-border bg-warn-soft/40 p-2" aria-label="需要确认的内容差异">
     <h5 className="text-[11px] font-semibold text-text-1">需要确认的部分</h5>
     {conflicts.map((conflict) => <div key={`${conflict.kind}/${conflict.memberId}`} className="rounded-ctl border border-border bg-bg p-2">
-      <p className="text-[11px] font-medium text-text-1">{conflictMemberLabel(currentParsed, conflict.memberId, conflict.kind)}</p>
+      <p className="text-[11px] font-medium text-text-1">{conflictMemberLabel(
+        currentParsed.blocks.some((block) => block.id === conflict.memberId) ? currentParsed : candidateParsed,
+        conflict.memberId, conflict.kind,
+      )}</p>
       <p className="mt-0.5 text-[11px] text-text-3">{conflict.reason}</p>
       <div className="mt-1 grid gap-2 sm:grid-cols-2">
         <div className="min-w-0">
@@ -567,8 +605,34 @@ function ConflictMemberDetails({
           </p>
         </div>
       </div>
+      {isMediaConflict(conflict.kind) && <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+        <span className="mr-auto text-[10px] text-text-4">应用到当前笔记</span>
+        <Button
+          size="sm"
+          variant={resolutions[conflict.memberId] !== true ? 'secondary' : 'ghost'}
+          aria-pressed={resolutions[conflict.memberId] !== true}
+          disabled={disabled}
+          onClick={() => onSelect(conflict.memberId, false)}
+        >
+          使用服务器版
+        </Button>
+        <Button
+          size="sm"
+          variant={resolutions[conflict.memberId] === true ? 'secondary' : 'ghost'}
+          aria-pressed={resolutions[conflict.memberId] === true}
+          disabled={disabled}
+          onClick={() => onSelect(conflict.memberId, true)}
+        >
+          使用此设备版
+        </Button>
+      </div>}
     </div>)}
   </section>
+}
+
+function isMediaConflict(kind: string) {
+  const normalizedKind = kind.trim().toLowerCase()
+  return normalizedKind === 'photo' || normalizedKind === 'ink'
 }
 
 function parseConflictMaterial(material: NoteMaterialVersion) {
