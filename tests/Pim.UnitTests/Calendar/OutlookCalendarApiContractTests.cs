@@ -329,7 +329,7 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task EventPatch_OutlookCalendarIdNoOpIsAcceptedAndCrossCalendarMoveIsRejected()
+    public async Task EventPatch_OutlookSameCalendarIdWithPimOnlyPatchPersistsAndCrossCalendarMoveIsRejected()
     {
         SetTestMcpClaims("update_event", ClientIdStr);
         var connectionId = await SeedUserConnectionAsync(UserId, "connected");
@@ -364,7 +364,7 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         var sameCalendar = await _client.PatchAsync(
             $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}",
             new StringContent(
-                JsonSerializer.Serialize(new { calendarId }),
+                JsonSerializer.Serialize(new { calendarId, isMuted = true }),
                 System.Text.Encoding.UTF8,
                 "application/json"));
 
@@ -373,8 +373,10 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         Assert.Equal(
             calendarId.ToString(),
             sameCalendarJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
+        Assert.True(sameCalendarJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
         Assert.Equal(requestsBefore, graphHandler.Requests.Count);
         _db.ChangeTracker.Clear();
+        Assert.True((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
         Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
             .SingleAsync(item => item.ClientOperationId == operationId)).State);
 
