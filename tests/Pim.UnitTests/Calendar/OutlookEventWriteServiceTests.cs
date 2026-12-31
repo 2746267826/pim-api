@@ -1534,6 +1534,47 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Update_SparseExplicitNullUsesSameClearDefaultsAsLocalPatch()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var localEvent = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == eventId);
+        localEvent.TimeZoneId = "America/New_York";
+        localEvent.SourceTimeZoneId = "Eastern Standard Time";
+        await db.SaveChangesAsync();
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse(
+            "{\"timeZoneId\":null,\"showAs\":null,\"importance\":null,\"sensitivity\":null,\"categories\":null,\"attendees\":null,\"isReminderOn\":null,\"isOnlineMeeting\":null}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+
+        var result = await service.ExecuteAsync(
+            UserId,
+            new OutlookWriteRequest(
+                "update", bindingId, eventId, null, "instance", OpId,
+                ExpectedEtag: "W/\"explicit-etag\"",
+                SparseBodyJson: patch.CanonicalJson),
+            default);
+
+        Assert.Equal("updated", result.Status);
+        using var payload = JsonDocument.Parse(
+            await Assert.Single(handler.Requests).Content!.ReadAsStringAsync());
+        Assert.Equal("UTC", payload.RootElement.GetProperty("start").GetProperty("timeZone").GetString());
+        Assert.Equal("free", payload.RootElement.GetProperty("showAs").GetString());
+        Assert.Equal("normal", payload.RootElement.GetProperty("importance").GetString());
+        Assert.Equal("normal", payload.RootElement.GetProperty("sensitivity").GetString());
+        Assert.Empty(payload.RootElement.GetProperty("categories").EnumerateArray());
+        Assert.Empty(payload.RootElement.GetProperty("attendees").EnumerateArray());
+        Assert.False(payload.RootElement.GetProperty("isReminderOn").GetBoolean());
+        Assert.False(payload.RootElement.GetProperty("isOnlineMeeting").GetBoolean());
+        Assert.Null(localEvent.TimeZoneId);
+        Assert.Null(localEvent.SourceTimeZoneId);
+        Assert.Null(localEvent.OriginalStartTimeZone);
+        Assert.Null(localEvent.OriginalEndTimeZone);
+    }
+
+    [Fact]
     public async Task CalendarMismatch_Rejected()
     {
         await using var db = CreateDb();

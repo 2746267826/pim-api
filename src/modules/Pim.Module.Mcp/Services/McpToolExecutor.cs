@@ -696,6 +696,21 @@ public sealed class McpToolExecutor
             data = topLevelData;
         }
 
+        if (httpStatus is StatusCodes.Status502BadGateway or StatusCodes.Status503ServiceUnavailable
+            && !CalendarWritebackErrorFields.Any(field => envelope.ContainsKey(field)
+                || data?.ContainsKey(field) == true))
+        {
+            return new JsonObject
+            {
+                ["error"] = "Calendar write outcome is unknown.",
+                ["code"] = httpStatus,
+                ["status"] = "unknown",
+                ["errorCode"] = "OPERATION_OUTCOME_UNKNOWN",
+                ["noChangesApplied"] = false,
+                ["userMessage"] = "日历写入结果未知，请先核对日历，并使用相同 clientOperationId 重试。"
+            };
+        }
+
         if (data is not null)
         {
             foreach (var field in CalendarWritebackErrorFields)

@@ -792,7 +792,36 @@ public class CalendarModule : IModule
             }
             catch (DbUpdateConcurrencyException)
             {
-                return Results.Conflict(ApiResponse<string>.Error(02098, "日程已在读取后发生变化，请刷新后重试。"));
+                var latestEventId = originalEventId is { } originalId
+                    && originalId != Guid.Empty && originalId != id
+                        ? originalId
+                        : id;
+                EventResponse? latestEvent = null;
+                try
+                {
+                    latestEvent = await svc.GetEventAsync(
+                        latestEventId,
+                        string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
+                            ? normalizedRecurrenceId
+                            : null,
+                        ct);
+                }
+                catch (DomainException)
+                {
+                    // The addressed row may have been removed while the caller was editing.
+                }
+                return MapOutlookWriteResult(
+                    new OutlookWriteResult(
+                        "conflict",
+                        LatestEvent: latestEvent,
+                        LatestEtag: latestEvent?.OutlookEtag,
+                        ErrorCode: "CONFLICT",
+                        ErrorMessage: "The event changed after it was read. Refresh and retry the update.",
+                        ClientOperationId: operationId,
+                        UserMessage: "日程已在读取后发生变化，请刷新后重试。",
+                        NoChangesApplied: true),
+                    created: false,
+                    httpContext: httpContext);
             }
             catch (DomainException ex)
             {

@@ -1295,6 +1295,17 @@ def _calendar_write_receipt(result: Any, operation_id: str) -> Any:
             receipt["error"] = f"Calendar write failed with HTTP {receipt['code']}."
         receipt.pop("details", None)
         receipt.pop("raw", None)
+    elif ("details" in receipt and not isinstance(details, dict)
+          and isinstance(receipt.get("code"), int) and receipt["code"] >= 400):
+        # Non-object error bodies cannot carry a trusted operation receipt.
+        # Discard both raw payload and any text copied into the error field.
+        receipt["error"] = (
+            "Calendar write outcome is unknown."
+            if 500 <= receipt["code"] <= 599
+            else f"Calendar write failed with HTTP {receipt['code']}."
+        )
+        receipt.pop("details", None)
+        receipt.pop("raw", None)
 
     code = receipt.get("code")
     has_operation_data = isinstance(receipt.get("data"), dict)
@@ -1319,6 +1330,7 @@ def _calendar_write_receipt(result: Any, operation_id: str) -> Any:
 
     sensitive_fields = {
         "outlookEventId", "outlookCalendarBindingId", "outlookChangeKey",
+        "onlineMeetingUrl", "externalLink",
         "graphEventId", "graphCalendarId", "changeKey", "@odata.etag",
     }
 

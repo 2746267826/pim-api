@@ -83,6 +83,8 @@ public sealed class PatchEventRequest
         }
         if (names.Count == 0)
             throw InvalidBody("PATCH body must contain at least one event field.");
+        if (names.Count == 1 && names.Contains("recurrenceId"))
+            throw InvalidBody("PATCH body must include an event field to update.");
 
         var request = JsonSerializer.Deserialize<PatchEventRequest>(document.GetRawText(), SerializerOptions)
             ?? throw InvalidBody("PATCH body is invalid.");
@@ -110,23 +112,23 @@ public sealed class PatchEventRequest
         if (Has("uid")) merged = merged with { Uid = ReadNullableReference<string>(Uid, "uid") };
         if (Has("isAllDay")) merged = merged with { IsAllDay = ReadRequired<bool>(IsAllDay, "isAllDay") };
         if (Has("timeZoneId")) merged = merged with { TimeZoneId = ReadNullableReference<string>(TimeZoneId, "timeZoneId") };
-        if (Has("descriptionFormat")) merged = merged with { DescriptionFormat = ReadNullableReference<string>(DescriptionFormat, "descriptionFormat") };
-        if (Has("showAs")) merged = merged with { ShowAs = ReadNullableReference<string>(ShowAs, "showAs") };
-        if (Has("importance")) merged = merged with { Importance = ReadNullableReference<string>(Importance, "importance") };
-        if (Has("sensitivity")) merged = merged with { Sensitivity = ReadNullableReference<string>(Sensitivity, "sensitivity") };
-        if (Has("categories")) merged = merged with { Categories = ReadNullableReference<IReadOnlyList<string>>(Categories, "categories") };
-        if (Has("isReminderOn")) merged = merged with { IsReminderOn = ReadNullableValue<bool>(IsReminderOn, "isReminderOn") };
+        if (Has("descriptionFormat")) merged = merged with { DescriptionFormat = ReadNullableReference<string>(DescriptionFormat, "descriptionFormat") ?? "plain" };
+        if (Has("showAs")) merged = merged with { ShowAs = ReadNullableReference<string>(ShowAs, "showAs") ?? "free" };
+        if (Has("importance")) merged = merged with { Importance = ReadNullableReference<string>(Importance, "importance") ?? "normal" };
+        if (Has("sensitivity")) merged = merged with { Sensitivity = ReadNullableReference<string>(Sensitivity, "sensitivity") ?? "normal" };
+        if (Has("categories")) merged = merged with { Categories = ReadNullableReference<IReadOnlyList<string>>(Categories, "categories") ?? Array.Empty<string>() };
+        if (Has("isReminderOn")) merged = merged with { IsReminderOn = ReadNullableValue<bool>(IsReminderOn, "isReminderOn") ?? false };
         if (Has("reminderMinutesBeforeStart"))
-            merged = merged with { ReminderMinutesBeforeStart = ReadNullableValue<int>(ReminderMinutesBeforeStart, "reminderMinutesBeforeStart") };
+            merged = merged with { ReminderMinutesBeforeStart = ReadNullableValue<int>(ReminderMinutesBeforeStart, "reminderMinutesBeforeStart") ?? 0 };
         if (Has("organizer")) merged = merged with { Organizer = ReadNullableReference<EventPersonDto>(Organizer, "organizer") };
-        if (Has("attendees")) merged = merged with { Attendees = ReadNullableReference<IReadOnlyList<EventAttendeeDto>>(Attendees, "attendees") };
-        if (Has("isOnlineMeeting")) merged = merged with { IsOnlineMeeting = ReadNullableValue<bool>(IsOnlineMeeting, "isOnlineMeeting") };
+        if (Has("attendees")) merged = merged with { Attendees = ReadNullableReference<IReadOnlyList<EventAttendeeDto>>(Attendees, "attendees") ?? Array.Empty<EventAttendeeDto>() };
+        if (Has("isOnlineMeeting")) merged = merged with { IsOnlineMeeting = ReadNullableValue<bool>(IsOnlineMeeting, "isOnlineMeeting") ?? false };
         if (Has("onlineMeetingProvider"))
             merged = merged with { OnlineMeetingProvider = ReadNullableReference<string>(OnlineMeetingProvider, "onlineMeetingProvider") };
         if (Has("onlineMeetingUrl")) merged = merged with { OnlineMeetingUrl = ReadNullableReference<string>(OnlineMeetingUrl, "onlineMeetingUrl") };
         if (Has("externalLink")) merged = merged with { ExternalLink = ReadNullableReference<string>(ExternalLink, "externalLink") };
         if (Has("attachmentReferences"))
-            merged = merged with { AttachmentReferences = ReadNullableReference<IReadOnlyList<EventAttachmentReferenceDto>>(AttachmentReferences, "attachmentReferences") };
+            merged = merged with { AttachmentReferences = ReadNullableReference<IReadOnlyList<EventAttachmentReferenceDto>>(AttachmentReferences, "attachmentReferences") ?? Array.Empty<EventAttachmentReferenceDto>() };
         if (Has("isMuted")) merged = merged with { IsMuted = ReadNullableValue<bool>(IsMuted, "isMuted") };
         if (Has("allDayStartDate")) merged = merged with { AllDayStartDate = ReadNullableValue<DateOnly>(AllDayStartDate, "allDayStartDate") };
         if (Has("allDayEndDateExclusive"))

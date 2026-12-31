@@ -1125,6 +1125,31 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.DoesNotContain("provider.invalid", result["error"]!.GetValue<string>());
     }
 
+    [Theory]
+    [InlineData(502)]
+    [InlineData(503)]
+    public async Task CalendarWrite_502Or503WithoutReceiptReturnsUnknown(int statusCode)
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["PATCH /api/v1/calendar/events/e1"] = new(statusCode, string.Empty);
+
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Renamed\""),
+        });
+
+        Assert.Equal(statusCode, result!["code"]!.GetValue<int>());
+        Assert.Equal("unknown", result["status"]!.GetValue<string>());
+        Assert.Equal("OPERATION_OUTCOME_UNKNOWN", result["errorCode"]!.GetValue<string>());
+        Assert.False(result["noChangesApplied"]!.GetValue<bool>());
+        Assert.Equal("Calendar write outcome is unknown.", result["error"]!.GetValue<string>());
+        Assert.Equal(ParseQuery(Assert.Single(_requests).Query)["clientOperationId"],
+            result["clientOperationId"]!.GetValue<string>());
+        Assert.Null(result["details"]);
+        Assert.Null(result["raw"]);
+    }
+
     [Fact]
     public async Task UpdateEvent_RetryAfterLostResponse_ReusesGeneratedOperationIdAndSparseBody()
     {
@@ -1242,7 +1267,7 @@ public sealed class McpToolExecutorTests : IDisposable
         CreateExecutor(withWritePermission: true);
         _routes["PATCH /api/v1/calendar/events/e1"] = new(
             200,
-            "{\"code\":0,\"data\":{\"id\":\"e1\"}}",
+            "{\"code\":0,\"data\":{\"id\":\"e1\",\"onlineMeetingUrl\":\"https://meet.example.test/room?token=meeting-secret\",\"externalLink\":\"https://files.example.test/item?signature=external-secret\"}}",
             BatchId: "22222222-2222-4222-8222-222222222222");
 
         var result = await CallTool("update_event", new Dictionary<string, JsonElement>
@@ -1253,6 +1278,8 @@ public sealed class McpToolExecutorTests : IDisposable
 
         Assert.Equal("22222222-2222-4222-8222-222222222222",
             result!["data"]!["outlookSyncBatchId"]!.GetValue<string>());
+        Assert.Null(result["data"]!["onlineMeetingUrl"]);
+        Assert.Null(result["data"]!["externalLink"]);
     }
 
     [Fact]
@@ -1431,7 +1458,7 @@ public sealed class McpToolExecutorTests : IDisposable
               "message": "success",
               "data": {
                 "status": "conflict",
-                "latestEvent": {"id": "e1", "title": "Latest Remote Subject", "outlookEventId": "graph-event-1", "outlookCalendarBindingId": "binding-1", "changeKey": "change-1", "outlookEtag": "W/\"latest-event\""},
+                "latestEvent": {"id": "e1", "title": "Latest Remote Subject", "outlookEventId": "graph-event-1", "outlookCalendarBindingId": "binding-1", "changeKey": "change-1", "onlineMeetingUrl": "https://meet.example.test/room?token=meeting-secret", "externalLink": "https://files.example.test/item?signature=external-secret", "outlookEtag": "W/\"latest-event\""},
                 "latestEtag": "W/\"latest-etag\"",
                 "noChangesApplied": true,
                 "errorCode": "CONFLICT",
@@ -1471,6 +1498,8 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Null(result["latestEvent"]!["outlookEventId"]);
         Assert.Null(result["latestEvent"]!["outlookCalendarBindingId"]);
         Assert.Null(result["latestEvent"]!["changeKey"]);
+        Assert.Null(result["latestEvent"]!["onlineMeetingUrl"]);
+        Assert.Null(result["latestEvent"]!["externalLink"]);
         Assert.Equal("W/\"latest-event\"", result["latestEvent"]!["outlookEtag"]!.GetValue<string>());
         Assert.Null(result["details"]);
         Assert.Null(result["raw"]);

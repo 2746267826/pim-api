@@ -1295,6 +1295,16 @@ public sealed class OutlookEventWriteService
                 targetEntity.RecurrenceId = target.RecurrenceId;
                 targetEntity.RRule = null;
             }
+            if (sparsePatch?.ProvidedFields.Contains("timeZoneId") == true
+                && sparsePatch.TimeZoneId.ValueKind == JsonValueKind.Null)
+            {
+                // Graph requires a concrete timezone for the date bounds. Keep the
+                // caller's explicit unknown-zone intent in the local metadata.
+                targetEntity.TimeZoneId = null;
+                targetEntity.SourceTimeZoneId = null;
+                targetEntity.OriginalStartTimeZone = null;
+                targetEntity.OriginalEndTimeZone = null;
+            }
 
             // Outlook/Graph attachments stay provider-read-only: persist the
             // validated native pimFile references from the draft plus the

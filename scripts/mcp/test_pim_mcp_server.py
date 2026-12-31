@@ -763,6 +763,8 @@ def test_calendar_write_error_receipt_preserves_status_and_strips_graph_identifi
                     "id": "local-event-id",
                     "outlookEventId": "private-graph-id",
                     "outlookChangeKey": "private-change-key",
+                    "onlineMeetingUrl": "https://meet.example.test/room?token=meeting-secret",
+                    "externalLink": "https://files.example.test/item?signature=external-secret",
                 },
                 "outlookSyncBatchId": "batch-42",
                 "clientOperationId": operation_id,
@@ -777,8 +779,47 @@ def test_calendar_write_error_receipt_preserves_status_and_strips_graph_identifi
     assert receipt["latestEvent"]["id"] == "local-event-id"
     assert "outlookEventId" not in receipt["latestEvent"]
     assert "outlookChangeKey" not in receipt["latestEvent"]
+    assert "onlineMeetingUrl" not in receipt["latestEvent"]
+    assert "externalLink" not in receipt["latestEvent"]
     assert "details" not in receipt
     assert "private Graph" not in receipt["error"]
+
+
+def test_calendar_write_success_receipt_strips_meeting_urls():
+    receipt = s._calendar_write_receipt({
+        "code": 0,
+        "data": {
+            "id": "local-event-id",
+            "onlineMeetingUrl": "https://meet.example.test/room?token=meeting-secret",
+            "externalLink": "https://files.example.test/item?signature=external-secret",
+        },
+    }, "11111111-1111-4111-8111-111111111111")
+
+    assert receipt["data"]["id"] == "local-event-id"
+    assert "onlineMeetingUrl" not in receipt["data"]
+    assert "externalLink" not in receipt["data"]
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        ["private provider body"],
+        "private provider body",
+    ],
+)
+def test_calendar_write_non_object_error_details_are_removed(details):
+    receipt = s._calendar_write_receipt({
+        "error": "HTTP 502: private provider body",
+        "details": details,
+        "raw": "private provider body",
+        "code": 502,
+    }, "11111111-1111-4111-8111-111111111111")
+
+    assert receipt["status"] == "unknown"
+    assert receipt["error"] == "Calendar write outcome is unknown."
+    assert "details" not in receipt
+    assert "raw" not in receipt
+    assert "private provider body" not in str(receipt)
 
 
 def test_update_event_series_forwards_sparse_body_and_scope(monkeypatch):
