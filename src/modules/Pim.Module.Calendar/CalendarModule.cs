@@ -751,10 +751,11 @@ public class CalendarModule : IModule
             if (clientOperationId is not { } operationId || operationId == Guid.Empty)
                 return Results.BadRequest(ApiResponse<string>.Error(02009, "clientOperationId is required."));
 
+            string? normalizedRecurrenceId = null;
             try
             {
                 var patch = PatchEventRequest.Parse(body);
-                var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
+                normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
                 var bodyRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(patch.GetRecurrenceId());
                 if (normalizedRecurrenceId is not null && bodyRecurrenceId is not null
                     && !string.Equals(normalizedRecurrenceId, bodyRecurrenceId, StringComparison.Ordinal))
