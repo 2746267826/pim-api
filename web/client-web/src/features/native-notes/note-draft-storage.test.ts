@@ -331,6 +331,7 @@ describe('原生笔记本机草稿存储', () => {
       }],
       baseVersionId: 'version-1',
       folderId: null,
+      storageConsent: false,
       updatedAt: now.toISOString(),
       localRevision: 1,
       localWriteId: 'draft-write',
