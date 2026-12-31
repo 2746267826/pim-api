@@ -1926,7 +1926,119 @@ export interface paths {
         };
         options?: never;
         head?: never;
-        patch?: never;
+        patch: {
+            parameters: {
+                query?: {
+                    scope?: string;
+                    recurrenceId?: string;
+                    originalEventId?: string;
+                    clientOperationId?: string;
+                    expectedEtag?: string;
+                    expectedUpdatedAt?: string;
+                };
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["EventResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Forbidden */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+                /** @description Conflict */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Too Many Requests */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Bad Gateway */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+                /** @description Gateway Timeout */
+                504: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OutlookWriteResultApiResponse"];
+                    };
+                };
+            };
+        };
         trace?: never;
     };
     "/api/v1/calendar/events/{id}/restore": {
@@ -7369,11 +7481,14 @@ export interface components {
             /** Format: uuid */
             eventId?: string | null;
             expectedEtag?: string | null;
+            /** Format: date-time */
+            expectedUpdatedAt?: string | null;
             operation: string;
             /** Format: uuid */
             originalEventId?: string | null;
             recurrenceId?: string | null;
             scope: string;
+            sparseBodyJson?: string | null;
         };
         OutlookWriteResult: {
             /** Format: uuid */
@@ -7384,6 +7499,8 @@ export interface components {
             latestEtag?: string | null;
             latestEvent?: components["schemas"]["EventResponse"];
             noChangesApplied?: boolean;
+            /** Format: uuid */
+            outlookSyncBatchId?: string | null;
             replayed?: boolean;
             requiresConfirmation?: boolean;
             status: string;
