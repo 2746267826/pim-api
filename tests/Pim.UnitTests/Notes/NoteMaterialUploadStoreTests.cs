@@ -1786,7 +1786,7 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Equal("离线扩展",
             candidateInput.RootElement.GetProperty("sharedRootExtension").GetString());
         Assert.Equal("离线笔记扩展",
-            candidateInput.RootElement.GetProperty("sharedNoteExtension").GetString());
+            candidateInput.RootElement.GetProperty("note").GetProperty("sharedNoteExtension").GetString());
     }
 
     [Fact]
