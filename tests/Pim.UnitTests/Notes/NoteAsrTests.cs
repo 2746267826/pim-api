@@ -1765,6 +1765,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.NotNull(committed.Steps[0].Current.LogId);
         var committedSegment = Assert.Single((await Segments(task.TaskId)).Items);
         Assert.NotNull(committedSegment.Transcript);
+        Assert.NotNull(committedSegment.EvidenceId);
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -1783,8 +1784,9 @@ public sealed class NoteAsrTests : IAsyncLifetime
                 receipt.ErrorCode = "configuration_unavailable";
                 receipt.ErrorMessage = "ASR target is unavailable";
             }
-            db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
-                .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
+            if (receiptStatus == "succeeded")
+                db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
+                    .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
             await db.SaveChangesAsync();
         }
         static void ClearReceiptCheckpoint(NoteAsrAttempt attempt)
@@ -1862,9 +1864,12 @@ public sealed class NoteAsrTests : IAsyncLifetime
             }
             else
             {
-                Assert.Null(segment.EvidenceId);
+                Assert.Equal(committedSegment.EvidenceId, segment.EvidenceId);
                 Assert.Null(recovered.Steps[0].Current.EvidenceId);
-                Assert.Empty(evidenceRows);
+                var retainedEvidence = Assert.Single(evidenceRows);
+                Assert.Equal(committedSegment.EvidenceId, retainedEvidence.Id);
+                Assert.Equal(task.AttemptId, retainedEvidence.AttemptId);
+                Assert.Equal("adaptive", retainedEvidence.ReceiptKind);
             }
         }
     }
