@@ -913,7 +913,7 @@ it('keeps version history and internal processing identifiers out of the ordinar
   await waitFor(() => expect(derived.select).toHaveBeenCalledWith(artifactId, expect.objectContaining({ versionId })))
 })
 
-it('hides raw derived phases, attempt diagnostics and issue messages from ordinary users', async () => {
+it('shows a safe issue explanation and recovery choice while keeping raw diagnostics collapsed for ordinary users', async () => {
   auth.user.role = 'user'
   const rawTask: NoteDerivedTask = {
     ...task,
@@ -952,18 +952,132 @@ it('hides raw derived phases, attempt diagnostics and issue messages from ordina
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
   expect(await screen.findByRole('heading', { name: '当前任务进度' })).toBeTruthy()
   expect(screen.queryAllByText(/VendorPhase/)).toHaveLength(0)
-  expect(screen.queryAllByText(/provider issue diagnostic/)).toHaveLength(0)
-  expect(screen.getByText('这项材料或步骤尚未完整处理，请刷新核对。')).toBeTruthy()
+  expect(screen.getByText('生成服务未能完成这一步，已保存的其他内容仍会保留。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '选择此步骤恢复' })).toBeTruthy()
+  expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
+
+  await userEvent.click(screen.getByRole('button', { name: '选择此步骤恢复' }))
+  const recoveryStep = screen.getByRole('checkbox', { name: '处理步骤' }) as HTMLInputElement
+  await waitFor(() => expect(recoveryStep.checked).toBe(true))
+  expect(screen.getByRole('button', { name: '恢复已确认步骤' }).hasAttribute('disabled')).toBe(true)
+  expect(derived.retry).not.toHaveBeenCalled()
+
+  await userEvent.click(screen.getByText('查看诊断'))
+  expect(screen.getByText(`任务编号：${taskId}`)).toBeTruthy()
+  expect(screen.getByText('错误码：provider_issue_code')).toBeTruthy()
+  expect(screen.getByText('原始说明：provider issue diagnostic')).toBeTruthy()
+  expect(screen.getByText('内部路径：internal/path')).toBeTruthy()
+  expect(screen.getByText('步骤标识：internal-step-key')).toBeTruthy()
 
   await userEvent.click(screen.getByText('步骤与尝试详情'))
   expect(await screen.findByText(/第 1 次/)).toBeTruthy()
-  expect(screen.queryAllByText(/VendorStepKind|VendorStepStatus|VendorAttemptStatus|provider attempt diagnostic|provider_attempt_code|provider_issue_code|internal-step-key|internal\/path/)).toHaveLength(0)
+  expect(screen.queryAllByText(/VendorStepKind|VendorStepStatus|VendorAttemptStatus|provider attempt diagnostic|provider_attempt_code/)).toHaveLength(0)
   expect(screen.getAllByText('处理步骤').length).toBeGreaterThan(0)
   expect(screen.getAllByText(/处理状态待核对/).length).toBeGreaterThan(0)
 
   await userEvent.click(screen.getByRole('button', { name: /停止后续步骤/ }))
   expect(await screen.findByText(/停止状态未确认/)).toBeTruthy()
   expect(screen.queryAllByText(/provider stop diagnostic/)).toHaveLength(0)
+})
+
+it('directs an audio-context authorization failure to the administrator-controlled recovery', async () => {
+  auth.user.role = 'user'
+  const blockedTask: NoteDerivedTask = {
+    ...task,
+    phase: 'Blocked',
+    stopRequested: true,
+    coverage: { ...coverage, complete: false },
+    issues: [{
+      code: 'audio_context_not_allowed',
+      message: '原始授权诊断',
+      stepKey: 'audio-batch:0001',
+    }],
+  }
+  derived.tasks.mockResolvedValue([blockedTask])
+  derived.task.mockResolvedValue(blockedTask)
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
+  await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+
+  expect(await screen.findByText(/当前服务端未授权所选生成目标读取这篇笔记的原始录音/)).toBeTruthy()
+  expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
+  expect(screen.queryByText('原始授权诊断')).toBeNull()
+  expect(screen.getByText(/联系管理员检查服务端原始录音授权/)).toBeTruthy()
+  expect(screen.getByRole('button', { name: '刷新任务状态' })).toBeTruthy()
+  expect(screen.queryByRole('link', { name: '重新发起整理' })).toBeNull()
+})
+
+it('offers a new organize flow when a blocked task still has queued steps', async () => {
+  auth.user.role = 'user'
+  const blockedTask: NoteDerivedTask = {
+    ...task,
+    phase: 'Blocked',
+    coverage: { ...coverage, complete: false },
+    issues: [{
+      code: 'provider_issue_code',
+      message: 'blocked input diagnostic',
+      stepKey: 'internal-step-key',
+    }],
+  }
+  derived.tasks.mockResolvedValue([blockedTask])
+  derived.task.mockResolvedValue(blockedTask)
+  derived.steps.mockResolvedValue({ total: 1, offset: 0, items: [{
+    key: 'internal-step-key',
+    kind: 'RecordSynthesis' as never,
+    status: 'Queued',
+    dependsOn: [],
+    attempts: [],
+  }] })
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
+  await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+
+  expect(await screen.findByText('笔记材料或生成目标未通过开始前的核对，任务尚未进入生成步骤。')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '选择此步骤恢复' })).toBeNull()
+  expect(screen.queryByRole('heading', { name: '显式恢复' })).toBeNull()
+  expect(screen.getByRole('link', { name: '调整整理方式' }).getAttribute('href'))
+    .toContain(`/native-notes/processing?noteId=${noteId}&action=organize`)
+  expect(derived.retry).not.toHaveBeenCalled()
+})
+
+it('does not offer step recovery for a task outside the current processing chain', async () => {
+  auth.user.role = 'user'
+  const historicalTask: NoteDerivedTask = {
+    ...task,
+    phase: 'NeedsAttention',
+    isCanonicalInitial: false,
+    coverage: { ...coverage, complete: false },
+    issues: [{
+      code: 'provider_issue_code',
+      message: 'historical task diagnostic',
+      stepKey: 'internal-step-key',
+    }],
+  }
+  derived.tasks.mockResolvedValue([historicalTask])
+  derived.task.mockResolvedValue(historicalTask)
+  derived.steps.mockResolvedValue({ total: 1, offset: 0, items: [{
+    key: 'internal-step-key',
+    kind: 'RecordSynthesis' as never,
+    status: 'Failed',
+    dependsOn: [],
+    attempts: [],
+  }] })
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
+  await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+
+  expect(await screen.findByText('这条历史任务不能从这里恢复；请在笔记的当前材料中重新发起整理。')).toBeTruthy()
+  expect(screen.getByRole('link', { name: '调整整理方式' }).getAttribute('href'))
+    .toContain(`/native-notes/processing?noteId=${noteId}&action=organize`)
+  expect(screen.queryByRole('button', { name: '选择此步骤恢复' })).toBeNull()
+  expect(screen.queryByRole('heading', { name: '显式恢复' })).toBeNull()
+  expect(derived.retry).not.toHaveBeenCalled()
 })
 
 it('keeps raw derived phases and attempt diagnostics for admins', async () => {
@@ -1003,8 +1117,14 @@ it('keeps raw derived phases and attempt diagnostics for admins', async () => {
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
   expect(await screen.findByRole('heading', { name: '当前任务进度' })).toBeTruthy()
   expect(screen.getAllByText(/VendorPhase/).length).toBeGreaterThan(0)
-  expect(screen.getByText('provider issue diagnostic')).toBeTruthy()
+  expect(screen.getByText('生成服务未能完成这一步，已保存的其他内容仍会保留。')).toBeTruthy()
+  expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
+  await userEvent.click(screen.getByText('查看诊断'))
+  expect(screen.getByText('原始说明：provider issue diagnostic')).toBeTruthy()
   expect(screen.getByText(/provider_issue_code/)).toBeTruthy()
+  expect(screen.getByText('内部路径：internal/path')).toBeTruthy()
+  expect(screen.getByText('步骤标识：internal-step-key')).toBeTruthy()
+  expect(screen.getByText(`任务编号：${rawTask.taskId}`)).toBeTruthy()
 
   await userEvent.click(screen.getByText('步骤、尝试与 endpoint 详情'))
   expect(await screen.findByText(/第 1 次/)).toBeTruthy()

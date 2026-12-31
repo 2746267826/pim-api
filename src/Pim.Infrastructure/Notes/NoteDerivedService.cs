@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Exceptions;
@@ -26,7 +27,8 @@ public sealed class NoteDerivedService(
     ICurrentUserService user,
     ISecretProtector secrets,
     IConfiguration configuration,
-    IOptions<NoteDerivedAudioContextOptions> audioContext)
+    IOptions<NoteDerivedAudioContextOptions> audioContext,
+    ILogger<NoteDerivedService> logger)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private bool _includeDiagnostics;
@@ -89,6 +91,10 @@ public sealed class NoteDerivedService(
         var plan = new NoteDerivedPlanner(audioContext.Value).Build(snapshot);
         var state = await store.CreateTaskAsync(owner, request, plan, fingerprint, ct,
             built.AwaitingAsr);
+        foreach (var issue in state.Issues)
+            logger.LogWarning(
+                "Derived task {TaskId} was blocked during initial planning with issue {IssueCode} at step {StepKey}",
+                state.Request.TaskId, issue.Code, issue.StepKey);
         return await DescribeAsync(state, ct);
     }
 
@@ -167,11 +173,13 @@ public sealed class NoteDerivedService(
         return await materials.FilterReadableTasksAsync(owner, result, task => task.NoteId, ct);
     }
 
-    public async Task<NoteDerivedTaskDto> GetAsync(Guid taskId, CancellationToken ct)
+    public async Task<NoteDerivedTaskDto> GetAsync(Guid taskId, CancellationToken ct,
+        bool includeOwnerIssueDiagnostics = false)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         await job.ReconcileAsync(owner, taskId, ct);
-        var task = await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct);
+        var task = await DescribeAsync(await store.ReadTaskAsync(owner, taskId, ct), ct,
+            includeOwnerIssueDiagnostics);
         await using var lifecycle = await materials.LockReadableNoteAsync(owner, task.NoteId, ct);
         return task;
     }
@@ -875,7 +883,8 @@ public sealed class NoteDerivedService(
         }
     }
 
-    private async Task<NoteDerivedTaskDto> DescribeAsync(NoteDerivedTaskState state, CancellationToken ct)
+    private async Task<NoteDerivedTaskDto> DescribeAsync(NoteDerivedTaskState state, CancellationToken ct,
+        bool includeOwnerIssueDiagnostics = false)
     {
         var canonical = await store.TryReadInitialForVersionAsync(state.Owner,
             state.Request.VersionId, ct);
@@ -919,6 +928,21 @@ public sealed class NoteDerivedService(
         }
         var record = await store.GetArtifactAsync(state.Owner, state.CompleteRecordArtifactId, ct);
         var analysis = await store.GetArtifactAsync(state.Owner, state.IndependentAnalysisArtifactId, ct);
+        if (includeOwnerIssueDiagnostics && !_includeDiagnostics)
+        {
+            described = described with
+            {
+                Issues = described.Issues.Select(issue => issue with
+                {
+                    Code = AiRedactor.RedactPlainText(issue.Code) ?? string.Empty,
+                    Message = AiRedactor.RedactPlainText(issue.Message) ?? string.Empty,
+                    SourcePath = AiRedactor.RedactPlainText(issue.SourcePath),
+                    BlockId = AiRedactor.RedactPlainText(issue.BlockId),
+                    StepKey = AiRedactor.RedactPlainText(issue.StepKey)
+                }).ToArray()
+            };
+        }
+
         return NoteResponsePrivacy.RedactTask(described with
         {
             Artifacts =
@@ -926,7 +950,7 @@ public sealed class NoteDerivedService(
                 new(record.ArtifactId, record.Kind, record.HeadVersionId),
                 new(analysis.ArtifactId, analysis.Kind, analysis.HeadVersionId)
             ]
-        }, _includeDiagnostics);
+        }, _includeDiagnostics, includeOwnerIssueDiagnostics);
     }
 
     private async Task<Guid> RequireActiveOwnerAsync(CancellationToken ct)

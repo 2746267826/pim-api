@@ -47,6 +47,7 @@ import {
   type PendingOverviewHistoryIntent,
   type StoredNoteDerivedDraft,
 } from './draft-storage'
+import { presentNoteDerivedIssue } from './issue-presentation'
 import { pendingArtifactVersion } from './pending-artifact-version'
 import {
   beginManualSave,
@@ -695,6 +696,8 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [recoveryRequest, setRecoveryRequest] = useState<{ stepKey: string; requestId: number } | null>(null)
+  const nextRecoveryRequestId = useRef(0)
   const task = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'task', taskId], queryFn: ({ signal }) => noteDerivedApi.task(taskId, signal), refetchInterval: 5000 })
   const steps = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'steps', taskId], queryFn: ({ signal }) => noteDerivedApi.steps(taskId, 0, signal), refetchInterval: 5000 })
   if (task.isPending) return <Card className="p-5"><Skeleton className="h-28" /></Card>
@@ -708,10 +711,14 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
     }
     finally { setBusy(false) }
   }
+  function refreshStatus() {
+    void task.refetch()
+    void steps.refetch()
+    onChanged()
+  }
   return <Card className="space-y-4 p-5">
     <div className="flex flex-wrap items-start justify-between gap-2"><div><h2 className="text-sm font-semibold text-text-1">当前任务进度</h2><p className="mt-1 text-xs text-text-3">{time(value.createdAt)} · 任务已保存，可离开后返回</p></div><State value={value.phase} showVersionDetails={showVersionDetails} /></div>
     <details className="text-xs leading-5 text-text-3"><summary className="cursor-pointer">处理详情</summary><div className="mt-2 space-y-3 rounded-ctl bg-surface p-3">
-    {showVersionDetails && <div className="space-y-1 font-mono"><p className="break-all">任务 ID：{value.taskId}</p><p className="break-all">材料来源版本：{value.sourceVersionId}</p><p className="break-all">输入摘要：{value.inputSha256}</p></div>}
     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
       <Metric label="正文块" value={String(value.coverage.textBlocks)} />
       <Metric label="ASR 片段" value={`${value.coverage.completedTranscriptSegments}/${value.coverage.transcriptSegments}`} />
@@ -720,7 +727,49 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
     </div>
     </div></details>
     {!value.coverage.complete && <div className="rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><p className="font-medium">当前不能发布“完整”结果</p><p>材料覆盖仍有缺口；生成任务可以继续保持失败状态，不能被页面改写成完整。</p></div>}
-    {value.issues.length > 0 && <div className="space-y-2"><h3 className="text-xs font-medium text-text-2">覆盖缺口</h3>{value.issues.map((issue, index) => <div key={`${issue.code}/${issue.stepKey}/${index}`} className="rounded-ctl border border-border p-3 text-xs leading-5 text-text-2"><p className="font-medium">{showVersionDetails ? issue.message : '这项材料或步骤尚未完整处理，请刷新核对。'}</p>{showVersionDetails && <p className="mt-1 break-all text-text-3">{issue.code}{issue.sourcePath ? ` · ${issue.sourcePath}` : ''}{issue.stepKey ? ` · ${issue.stepKey}` : ''}</p>}</div>)}</div>}
+    {value.issues.length > 0 && <section className="space-y-2" aria-label="需要处理的问题"><h3 className="text-xs font-medium text-text-2">需要处理的问题</h3>{value.issues.map((issue, index) => {
+      const presentation = presentNoteDerivedIssue(issue)
+      const issueStep = issue.stepKey ? steps.data?.items.find((step) => step.key === issue.stepKey) : undefined
+      const canSelectStep = Boolean(value.isCanonicalInitial && value.phase !== 'Blocked' && issueStep &&
+        issueStep.status !== 'Succeeded' && issueStep.status !== 'Running')
+      let recovery = presentation.recovery
+      let explanation = presentation.explanation
+      let nextStep = presentation.nextStep
+      if (presentation.recovery === 'retry-step' && !canSelectStep && value.phase === 'Blocked' &&
+          issueStep?.status === 'Queued') {
+        recovery = 'open-organize'
+        explanation = '笔记材料或生成目标未通过开始前的核对，任务尚未进入生成步骤。'
+        nextStep = '请先处理上方问题，再从笔记重新发起整理。'
+      } else if (presentation.recovery === 'retry-step' && !canSelectStep && !value.isCanonicalInitial) {
+        recovery = 'open-organize'
+        nextStep = '这条历史任务不能从这里恢复；请在笔记的当前材料中重新发起整理。'
+      } else if (presentation.recovery === 'retry-step' && !canSelectStep) {
+        if (steps.isPending) {
+          nextStep = '正在核对可恢复步骤，请稍后查看或刷新任务状态。'
+        } else if (steps.isError) {
+          nextStep = '暂时无法核对可恢复步骤，请刷新任务状态后再决定是否恢复。'
+        } else if (issueStep) {
+          nextStep = '该步骤当前正在处理或已完成，暂不提供重发；刷新任务状态核对最新结果。'
+        } else {
+          nextStep = '当前没有匹配到可恢复步骤，刷新任务状态并核对最新结果。'
+        }
+      }
+      return <div key={`${issue.code}/${issue.stepKey}/${index}`} className="rounded-ctl border border-border p-3 text-xs leading-5 text-text-2">
+        <p className="font-medium">{explanation}</p>
+        <p className="mt-1">{nextStep}</p>
+        {recovery === 'open-note' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes?note=${encodeURIComponent(value.noteId)}`}>打开笔记</Link>}
+        {recovery === 'open-asr' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(value.noteId)}&action=transcribe`}>查看转写任务</Link>}
+        {recovery === 'open-organize' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(value.noteId)}&action=organize`}>调整整理方式</Link>}
+        {recovery === 'retry-step' && canSelectStep && <Button className="mt-2" size="sm" variant="secondary" disabled={busy} onClick={() => {
+          if (!issue.stepKey) return
+          nextRecoveryRequestId.current += 1
+          setRecoveryRequest({ stepKey: issue.stepKey, requestId: nextRecoveryRequestId.current })
+        }}>选择此步骤恢复</Button>}
+        {(recovery === 'refresh' || recovery === 'retry-step' && !canSelectStep) && <Button className="mt-2" size="sm" variant="secondary" onClick={refreshStatus}>刷新任务状态</Button>}
+      </div>
+    })}
+    <details className="rounded-ctl border border-border px-3 py-2 text-xs leading-5 text-text-3"><summary className="cursor-pointer font-medium text-text-2">查看诊断</summary><div className="mt-2 space-y-2"><p className="break-all font-mono">任务编号：{value.taskId}</p>{showVersionDetails && <><p className="break-all font-mono">材料来源版本：{value.sourceVersionId}</p><p className="break-all font-mono">输入摘要：{value.inputSha256}</p></>}{value.issues.map((issue, index) => <div key={`diagnostic/${issue.code}/${index}`} className="space-y-1 break-all font-mono"><p>错误码：{issue.code}</p><p>原始说明：{issue.message}</p>{issue.sourcePath && <p>内部路径：{issue.sourcePath}</p>}{issue.blockId && <p>材料块：{issue.blockId}</p>}{issue.stepKey && <p>步骤标识：{issue.stepKey}</p>}</div>)}</div></details>
+    </section>}
     {!value.backgroundProcessingAvailable && <p className="text-xs text-text-3">服务器后台处理当前不可用；任务已保存，不会伪造完成状态。</p>}
     <div className="flex flex-wrap gap-2"><Button size="sm" variant="secondary" disabled={busy || value.stopRequested || value.phase === 'Succeeded'} onClick={() => void stop()}><Square className="size-3.5" aria-hidden />停止后续步骤</Button><Button size="sm" variant="ghost" onClick={() => { void task.refetch(); void steps.refetch() }}><RefreshCw className="size-3.5" aria-hidden />刷新步骤</Button></div>
     <details className="text-xs text-text-3"><summary className="cursor-pointer">{showVersionDetails ? '步骤、尝试与 endpoint 详情' : '步骤与尝试详情'}</summary>
@@ -732,18 +781,20 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
         </div>)}</div>}
     </details>
     <RetryControls key={`${value.taskId}/${value.sourceVersionId}`} task={value} steps={steps.data} ownerId={ownerId}
-      serverBinding={serverBinding} showVersionDetails={showVersionDetails} onChanged={onChanged} />
+      serverBinding={serverBinding} showVersionDetails={showVersionDetails} onChanged={onChanged}
+      recoveryRequest={recoveryRequest} />
     {message && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{message}</p>}
   </Card>
 }
 
-function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails, onChanged }: {
+function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails, onChanged, recoveryRequest }: {
   task: NoteDerivedTask
   steps: NoteDerivedSteps | undefined
   ownerId: string
   serverBinding: string
   showVersionDetails: boolean
   onChanged: () => void
+  recoveryRequest: { stepKey: string; requestId: number } | null
 }) {
   const scope = bindingScope(ownerId, serverBinding, `task-retry:${task.taskId}`, task.sourceVersionId, 'CompleteRecord', undefined, task.noteId)
   const initial = loadLocalRecord(scope)
@@ -752,16 +803,27 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
   const [approved, setApproved] = useState('')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState(initial.error ?? '')
+  const handledRecoveryRequestId = useRef<number | null>(null)
   const pending = stored.pending
   const candidates = steps?.items.filter((step) => step.status !== 'Succeeded' && step.status !== 'Running') ?? []
   const restorable = new Set(candidates.map((step) => step.key))
+  const canApplyRecoveryRequest = Boolean(recoveryRequest && restorable.has(recoveryRequest.stepKey))
+  useEffect(() => {
+    if (!recoveryRequest || handledRecoveryRequestId.current === recoveryRequest.requestId || !canApplyRecoveryRequest) return
+    handledRecoveryRequestId.current = recoveryRequest.requestId
+    if (pending) {
+      setMessage('已有恢复意图尚未确认，请先核对原恢复提交。')
+      return
+    }
+    setSelected((current) => current.includes(recoveryRequest.stepKey) ? current : [...current, recoveryRequest.stepKey])
+  }, [canApplyRecoveryRequest, pending, recoveryRequest])
   const effective = retryScope(selected, steps?.items ?? [], restorable)
   const downstream = effective.filter((key) => !selected.includes(key))
   const approval = `${task.revision}/${effective.join(',')}`
   const acknowledged = approved === approval
   const stepName = (key: string) => {
     const step = steps?.items.find((item) => item.key === key)
-    return step ? `${stepLabel(step.kind, showVersionDetails, step.key)}${showVersionDetails ? ` · ${step.key}` : ''}` : key
+    return step ? stepLabel(step.kind, false, step.key) : '处理步骤'
   }
 
   const effectiveSet = new Set(effective)
@@ -812,15 +874,15 @@ function RetryControls({ task, steps, ownerId, serverBinding, showVersionDetails
     }
     finally { setBusy(false) }
   }
-  if (!candidates.length && !pending) return null
+  if (!pending && (!task.isCanonicalInitial || task.phase === 'Blocked' || !candidates.length)) return null
   return <div className="space-y-3 rounded-ctl border border-warn-border p-3">
     <h3 className="text-xs font-medium text-text-2">显式恢复</h3>
     {!pending && candidates.map((step) => <label key={step.key} className="flex items-center gap-2 text-xs text-text-2"><input type="checkbox" checked={selected.includes(step.key)}
       onChange={(event) => setSelected((current) => event.target.checked ? [...current, step.key] : current.filter((key) => key !== step.key))} disabled={busy || step.dependsOn.some((key) => {
         const dependency = steps?.items.find((item) => item.key === key)
         return dependency?.status !== 'Succeeded' && !effectiveSet.has(key)
-      })} />{stepLabel(step.kind, showVersionDetails, step.key)}{showVersionDetails ? ` · ${step.key}` : ''}</label>)}
-    {pending && <div className="space-y-2 text-xs leading-5 text-text-2"><p>已有恢复意图{showVersionDetails ? ` ${pending.intentId}` : ''}，不会分配新标识。</p><Button size="sm" disabled={busy || !pending.requestJson} onClick={() => void replay()}>核对原恢复提交</Button></div>}
+      })} />{stepLabel(step.kind, false, step.key)}</label>)}
+    {pending && <div className="space-y-2 text-xs leading-5 text-text-2"><p>已有恢复意图，不会分配新标识。</p><Button size="sm" disabled={busy || !pending.requestJson} onClick={() => void replay()}>核对原恢复提交</Button></div>}
     {!pending && selected.length > 0 && <>
       <p className="text-xs leading-5 text-text-2">本次将重发 {effective.length} 个步骤：{effective.map(stepName).join('、')}。{downstream.length > 0 ? `其中 ${downstream.length} 个下游缺口会一并恢复；` : ''}服务端不会隐式追加未列出的步骤。</p>
       {blockedPrerequisites.length > 0 && <p className="text-xs leading-5 text-text-2">

@@ -2042,10 +2042,12 @@ public sealed class NoteDerivedJob(
         bool stopTask = true, bool cancelDependentsOnly = false)
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var recorded = false;
         await tasks.UpdateResultAsync(owner, taskId, current =>
         {
             var step = current.Steps.Single(x => x.Key == stepKey);
             if (current.StopRequested && step.Current.Status == "Cancelled") return;
+            recorded = true;
             if (logId is { } receiptId) step.Current.LogId = receiptId;
             if (status != "Running") step.Current.Status = status;
             step.Current.ErrorCode = code;
@@ -2088,6 +2090,9 @@ public sealed class NoteDerivedJob(
             current.Coverage = current.Coverage with { Complete = false, Issues = issues };
             if (status == "Blocked" && stopTask) current.StopRequested = true;
         }, budget.Token);
+        if (recorded)
+            logger.LogWarning("Derived task {TaskId} step {StepKey} recorded issue {IssueCode} with status {StepStatus}",
+                taskId, stepKey, code, status);
     }
 
     private static Guid VersionId(Guid taskId, Guid requestId, NoteDerivedArtifactKind kind)
