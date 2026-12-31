@@ -1038,6 +1038,7 @@ it('offers a new organize flow when a blocked task still has queued steps', asyn
 
   expect(await screen.findByText('笔记材料或生成目标未通过开始前的核对，任务尚未进入生成步骤。')).toBeTruthy()
   expect(screen.queryByRole('button', { name: '选择此步骤恢复' })).toBeNull()
+  expect(screen.queryByRole('heading', { name: '显式恢复' })).toBeNull()
   expect(screen.getByRole('link', { name: '调整整理方式' }).getAttribute('href'))
     .toContain(`/native-notes/processing?noteId=${noteId}&action=organize`)
   expect(derived.retry).not.toHaveBeenCalled()
