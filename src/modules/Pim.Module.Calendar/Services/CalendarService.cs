@@ -1374,7 +1374,7 @@ public class CalendarService
     private static UpdateEventRequest ToUpdateEventRequest(
         CreateEventRequest draft,
         bool timeZoneIdProvided)
-        => new(
+        => new UpdateEventRequest(
             CalendarId: draft.CalendarId,
             Title: draft.Title,
             Description: draft.Description,

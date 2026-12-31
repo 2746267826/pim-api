@@ -721,7 +721,7 @@ public sealed class OutlookEventWriteService
 
         if (request.Scope == "instance" && localEvent.IsException)
         {
-            if (request.EventId is not { } requestedEventId
+            if (request.EventId is not { } persistedOccurrenceId
                 || string.IsNullOrWhiteSpace(request.RecurrenceId)
                 || localEvent.SeriesMasterId is not { } storedMasterId)
                 return await ReleaseUnknownClaimAsync();
@@ -745,7 +745,7 @@ public sealed class OutlookEventWriteService
             if (recoveryMaster is null
                 || !IsSeriesMasterLike(recoveryMaster)
                 || !OutlookWriteTargetIdentity.IsStoredExceptionOfMaster(
-                    requestedEventId, localEvent, recoveryMaster, request.Scope, request.RecurrenceId))
+                    persistedOccurrenceId, localEvent, recoveryMaster, request.Scope, request.RecurrenceId))
                 return await ReleaseUnknownClaimAsync();
 
             var remoteSeriesMasterId = remoteEvent.Value.TryGetProperty("seriesMasterId", out var seriesMasterId)
@@ -2019,7 +2019,7 @@ public sealed class OutlookEventWriteService
 
         if (request.Scope != "instance")
         {
-            var master = request.Scope == "series"
+            var seriesMaster = request.Scope == "series"
                 && (localEvent.IsException || !string.IsNullOrEmpty(localEvent.OutlookSeriesMasterId))
                     ? await ResolveMasterAsync(localEvent, binding.Id, ct)
                     : null;
@@ -2027,7 +2027,7 @@ public sealed class OutlookEventWriteService
                 localEvent,
                 localEvent,
                 localEvent,
-                master,
+                seriesMaster,
                 null,
                 GetGraphTargetId(localEvent, request.Scope),
                 localEvent.RecurrenceId,
@@ -3492,7 +3492,6 @@ public sealed class OutlookEventWriteService
         persistedBatch.Status = batch.Status;
         persistedBatch.CreatedCount = batch.CreatedCount;
         persistedBatch.UpdatedCount = batch.UpdatedCount;
-        persistedBatch.DeletedCount = batch.DeletedCount;
         persistedBatch.FailureCount = batch.FailureCount;
         persistedBatch.ConfirmationCount = batch.ConfirmationCount;
         persistedBatch.FinishedAt = batch.FinishedAt;
