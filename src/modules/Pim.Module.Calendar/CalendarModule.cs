@@ -75,6 +75,7 @@ public class CalendarModule : IModule
         services.AddScoped<OutlookEventWriteService>();
         services.AddScoped<OutlookCalendarWritebackGateway>();
         services.AddScoped<OutlookCalendarSyncJob>();
+        services.AddHostedService<OutlookWritebackAuditRecoveryWorker>();
     }
 
     public void MapEndpoints(IEndpointRouteBuilder endpoints)
@@ -689,6 +690,7 @@ public class CalendarModule : IModule
             [FromServices] CalendarService svc,
             [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
             [FromServices] ICurrentUserService currentUser,
+            HttpContext httpContext,
             CancellationToken ct) =>
         {
             var operationId = clientOperationId is { } requested && requested != Guid.Empty
@@ -699,7 +701,8 @@ public class CalendarModule : IModule
                 var outlookResult = await outlookWriteback.CreateAsync(
                     currentUser.UserId!.Value, req, operationId, ct);
                 if (outlookResult is not null)
-                    return MapOutlookWriteResult(outlookResult, created: true);
+                    return MapOutlookWriteResult(
+                        outlookResult, created: true, httpContext: httpContext);
 
                 var result = await svc.CreateEventAsync(req, ct);
                 return Results.Created($"/api/v1/calendar/events/{result.Id}",
@@ -720,6 +723,94 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<OutlookWriteResult>>(400)
         .Produces<ApiResponse<string>>(500);
 
+        group.MapPatch("/events/{id:guid}", async (
+            Guid id, [FromBody] JsonElement body,
+            [FromQuery] string? scope,
+            [FromQuery] string? recurrenceId,
+            [FromQuery] Guid? originalEventId,
+            [FromQuery] Guid? clientOperationId,
+            [FromQuery] string? expectedEtag,
+            [FromQuery] DateTimeOffset? expectedUpdatedAt,
+            [FromServices] CalendarService svc,
+            [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
+            [FromServices] ICurrentUserService currentUser,
+            HttpContext httpContext,
+            CancellationToken ct) =>
+        {
+            var claims = httpContext.User;
+            var mcpTool = claims.FindFirst("mcp_tool")?.Value;
+            var mcpClientIdValue = claims.FindFirst("mcp_client_id")?.Value;
+            if (!string.Equals(mcpTool, "update_event", StringComparison.Ordinal)
+                || !Guid.TryParse(mcpClientIdValue, out var mcpClientId)
+                || mcpClientId == Guid.Empty)
+            {
+                return Results.Json(
+                    ApiResponse<string>.Error(40302, "PATCH requires a valid MCP update_event scoped token."),
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+            if (clientOperationId is not { } operationId || operationId == Guid.Empty)
+                return Results.BadRequest(ApiResponse<string>.Error(02009, "clientOperationId is required."));
+
+            try
+            {
+                var patch = PatchEventRequest.Parse(body);
+                var normalizedRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
+                var bodyRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(patch.GetRecurrenceId());
+                if (normalizedRecurrenceId is not null && bodyRecurrenceId is not null
+                    && !string.Equals(normalizedRecurrenceId, bodyRecurrenceId, StringComparison.Ordinal))
+                    throw new DomainException(02009, "RecurrenceId 与查询参数不一致。");
+                normalizedRecurrenceId ??= bodyRecurrenceId;
+                var requestHash = OutlookCalendarWritebackGateway.ComputePatchRequestHash(
+                    currentUser.UserId!.Value,
+                    id,
+                    scope,
+                    originalEventId,
+                    normalizedRecurrenceId,
+                    expectedEtag,
+                    expectedUpdatedAt,
+                    patch);
+
+                var outlookResult = await outlookWriteback.PatchAsync(
+                    currentUser.UserId!.Value, id, patch, scope, normalizedRecurrenceId,
+                    originalEventId, operationId, mcpClientId, expectedEtag, expectedUpdatedAt, ct);
+                if (outlookResult is not null)
+                    return MapOutlookWriteResult(
+                        outlookResult, created: false, httpContext: httpContext);
+
+                var localResult = await svc.PatchEventWithOperationAsync(
+                    id,
+                    patch,
+                    scope,
+                    normalizedRecurrenceId,
+                    originalEventId,
+                    expectedUpdatedAt,
+                    operationId,
+                    requestHash,
+                    ct);
+                return MapOutlookWriteResult(
+                    localResult, created: false, httpContext: httpContext);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                return Results.Conflict(ApiResponse<string>.Error(02098, "日程已在读取后发生变化，请刷新后重试。"));
+            }
+            catch (DomainException ex)
+            {
+                return MapOutlookValidationError(ex, operationId);
+            }
+        })
+        .Accepts<PatchEventRequest>("application/json")
+        .Produces<ApiResponse<EventResponse>>(200)
+        .Produces<ApiResponse<OutlookWriteResult>>(400)
+        .Produces<ApiResponse<OutlookWriteResult>>(403)
+        .Produces<ApiResponse<OutlookWriteResult>>(404)
+        .Produces<ApiResponse<OutlookWriteResult>>(409)
+        .Produces<ApiResponse<OutlookWriteResult>>(429)
+        .Produces<ApiResponse<OutlookWriteResult>>(502)
+        .Produces<ApiResponse<OutlookWriteResult>>(504)
+        .Produces(401)
+        .Produces<ApiResponse<string>>(500);
+
         group.MapPut("/events/{id:guid}", async (
             Guid id, [FromBody] UpdateEventRequest req,
             [FromQuery] string? scope,
@@ -731,6 +822,7 @@ public class CalendarModule : IModule
             [FromServices] CalendarService svc,
             [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
             [FromServices] ICurrentUserService currentUser,
+            HttpContext httpContext,
             CancellationToken ct) =>
         {
             var operationId = clientOperationId is { } requested && requested != Guid.Empty
@@ -756,7 +848,8 @@ public class CalendarModule : IModule
                     expectedEtag,
                     ct);
                 if (outlookResult is not null)
-                    return MapOutlookWriteResult(outlookResult, created: false);
+                    return MapOutlookWriteResult(
+                        outlookResult, created: false, httpContext: httpContext);
 
                 return Results.Ok(ApiResponse<EventResponse>.Ok(
                     await svc.UpdateEventAsync(id, req, scope, originalEventId, expectedUpdatedAt, ct)));
@@ -792,6 +885,7 @@ public class CalendarModule : IModule
             [FromServices] CalendarService svc,
             [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
             [FromServices] ICurrentUserService currentUser,
+            HttpContext httpContext,
             CancellationToken ct) =>
         {
             var operationId = clientOperationId is { } requested && requested != Guid.Empty
@@ -810,7 +904,7 @@ public class CalendarModule : IModule
                     expectedEtag,
                     ct);
                 if (outlookResult is not null)
-                    return MapOutlookOperationResult(outlookResult);
+                    return MapOutlookOperationResult(outlookResult, httpContext);
 
                 await svc.DeleteEventAsync(id, scope, normalizedRecurrenceId, originalEventId, ct);
                 return Results.Ok(ApiResponse<OutlookWriteResult>.Ok(new OutlookWriteResult(
@@ -1528,12 +1622,13 @@ public class CalendarModule : IModule
             [FromBody] OutlookWriteRequest req,
             [FromServices] ICurrentUserService currentUser,
             [FromServices] OutlookEventWriteService writeSvc,
+            HttpContext httpContext,
             CancellationToken ct) =>
         {
             try
             {
                 var result = await writeSvc.ExecuteAsync(currentUser.UserId!.Value, req, ct);
-                return MapLegacyOutlookWriteResult(result);
+                return MapLegacyOutlookWriteResult(result, httpContext);
             }
             catch (DomainException ex)
             {
@@ -1559,13 +1654,14 @@ public class CalendarModule : IModule
             Guid clientOperationId,
             [FromServices] ICurrentUserService currentUser,
             [FromServices] OutlookEventWriteService writeSvc,
+            HttpContext httpContext,
             CancellationToken ct) =>
         {
             try
             {
                 var result = await writeSvc.UndoAsync(
                     currentUser.UserId!.Value, clientOperationId, ct);
-                return MapOutlookOperationResult(result);
+                return MapOutlookOperationResult(result, httpContext);
             }
             catch (DomainException ex)
             {
@@ -1725,10 +1821,12 @@ public class CalendarModule : IModule
         .Produces<ApiResponse<string>>(500);
     }
 
-    private static IResult MapOutlookWriteResult(OutlookWriteResult result, bool created)
+    private static IResult MapOutlookWriteResult(
+        OutlookWriteResult result, bool created, HttpContext httpContext)
     {
+        AddOutlookBatchCorrelationHeader(httpContext, result);
         if (result.Status is not ("created" or "updated"))
-            return MapOutlookOperationResult(result);
+            return MapOutlookOperationResult(result, httpContext);
 
         if (result.Event is null)
             return Results.Json(
@@ -1741,8 +1839,12 @@ public class CalendarModule : IModule
             : Results.Ok(response);
     }
 
-    private static IResult MapOutlookOperationResult(OutlookWriteResult result)
+    private static IResult MapOutlookOperationResult(
+        OutlookWriteResult result, HttpContext? httpContext = null)
     {
+        if (httpContext is not null)
+            AddOutlookBatchCorrelationHeader(httpContext, result);
+
         if (result.Status is "conflict" or "reauth-required")
             return Results.Conflict(ApiResponse<OutlookWriteResult>.Ok(result));
         if (result.Status == "invalid-request")
@@ -1763,8 +1865,16 @@ public class CalendarModule : IModule
         return Results.Ok(ApiResponse<OutlookWriteResult>.Ok(result));
     }
 
-    private static IResult MapLegacyOutlookWriteResult(OutlookWriteResult result)
-        => MapOutlookOperationResult(result);
+    private static IResult MapLegacyOutlookWriteResult(
+        OutlookWriteResult result, HttpContext httpContext)
+        => MapOutlookOperationResult(result, httpContext);
+
+    private static void AddOutlookBatchCorrelationHeader(
+        HttpContext httpContext, OutlookWriteResult result)
+    {
+        if (result.OutlookSyncBatchId is { } batchId)
+            httpContext.Response.Headers["X-Pim-Outlook-Sync-Batch-Id"] = batchId.ToString("D");
+    }
 
     private static IResult MapProviderUnavailable(OutlookWriteResult result)
         => MapOutlookError(result, StatusCodes.Status502BadGateway);

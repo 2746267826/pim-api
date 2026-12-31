@@ -68,7 +68,8 @@ public sealed class McpToolExecutor
 
     public async ValueTask<CallToolResult> ExecuteAsync(
         CallToolRequestParams requestParams,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? mcpRequestId = null)
     {
         var startedAt = Stopwatch.GetTimestamp();
         var toolName = requestParams.Name;
@@ -80,6 +81,10 @@ public sealed class McpToolExecutor
             throw new McpException($"Unknown tool: {toolName}");
         }
 
+        var operationId = CalendarWritebackTools.Contains(toolName)
+            ? EnsureClientOperationId(toolName, args, mcpRequestId)
+            : null;
+
         JsonNode? result;
         try
         {
@@ -87,6 +92,8 @@ public sealed class McpToolExecutor
             {
                 var requestId = Guid.NewGuid().ToString("N");
                 aliasError["requestId"] = requestId;
+                if (operationId is not null)
+                    aliasError["clientOperationId"] = operationId;
                 await _verifyService.LogParameterRejectionAsync(ExtractBearerToken(), toolName,
                     (string)aliasError["parameter"]!, (string)aliasError["replacement"]!, requestId, ct);
                 RecordActivity(startedAt, toolName, 400, null);
@@ -107,12 +114,46 @@ public sealed class McpToolExecutor
         catch (Exception ex)
         {
             result = CalendarWritebackTools.Contains(toolName)
-                && GetString(args, "clientOperationId") is { Length: > 0 } operationId
-                    ? UnknownCalendarWriteResult(operationId)
+                && GetString(args, "clientOperationId") is { Length: > 0 } receiptOperationId
+                    ? UnknownCalendarWriteResult(receiptOperationId)
                     : new JsonObject { ["error"] = $"request failed: {ex.Message}", ["code"] = 500 };
             RecordActivity(startedAt, toolName, GetInt(result as JsonObject, "code") ?? 500, args);
         }
+
+        if (operationId is not null && result is JsonObject writeReceipt)
+            writeReceipt["clientOperationId"] ??= operationId;
         return ToToolResult(result);
+    }
+
+    private static string EnsureClientOperationId(string toolName, JsonObject args, string? mcpRequestId)
+    {
+        var operationId = GetString(args, "clientOperationId");
+        if (!string.IsNullOrWhiteSpace(operationId))
+            return operationId;
+
+        operationId = string.IsNullOrWhiteSpace(mcpRequestId)
+            ? Guid.NewGuid().ToString("D")
+            : CreateStableOperationId(toolName, mcpRequestId);
+        args["clientOperationId"] = operationId;
+        return operationId;
+    }
+
+    private static string CreateStableOperationId(string toolName, string mcpRequestId)
+    {
+        // JSON-RPC request IDs are the caller's stable intent key for a protocol retry.
+        // A different request ID remains a new intentional operation, even for the same body.
+        var namespaceBytes = Convert.FromHexString("44ef79a53ba44feaa56df5b67ac03013");
+        var nameBytes = Encoding.UTF8.GetBytes($"pim-mcp-write:{toolName}:{mcpRequestId}");
+        var input = new byte[namespaceBytes.Length + nameBytes.Length];
+        namespaceBytes.CopyTo(input, 0);
+        nameBytes.CopyTo(input, namespaceBytes.Length);
+        var digest = SHA1.HashData(input);
+        digest[6] = (byte)((digest[6] & 0x0f) | 0x50);
+        digest[8] = (byte)((digest[8] & 0x3f) | 0x80);
+        var hex = Convert.ToHexString(digest.AsSpan(0, 16)).ToLowerInvariant();
+        return Guid.ParseExact(
+            $"{hex[..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..32]}",
+            "D").ToString("D");
     }
 
     private void RecordActivity(long startedAt, string toolName, int statusCode, JsonObject? args)
@@ -308,7 +349,24 @@ public sealed class McpToolExecutor
     private async Task<string?> ResolveAccessTokenAsync(string toolName, JsonObject args, CancellationToken ct)
     {
         if (_httpContext is null)
+        {
+            if (toolName == "update_event")
+            {
+                var mcpClientToken = _stdioTokenSource.GetMcpClientToken();
+                if (string.IsNullOrWhiteSpace(mcpClientToken))
+                    throw new McpToolAuthException(401, "update_event in stdio requires PIM_MCP_TOKEN so the API can issue an update_event-scoped token.");
+
+                var scopedOutcome = await _verifyService.VerifyAsync(
+                    mcpClientToken, toolName, SummarizeParams(args), ct);
+                if (scopedOutcome.HttpStatus != 0)
+                    throw new McpToolAuthException(
+                        scopedOutcome.HttpStatus, scopedOutcome.Error ?? "unauthorized");
+                _lastClientName = scopedOutcome.Result?.ClientName;
+                _lastOwnerUserId = scopedOutcome.Result?.UserId;
+                return scopedOutcome.Result?.AccessToken;
+            }
             return _stdioTokenSource.GetAccessToken();
+        }
 
         var rawToken = ExtractBearerToken();
         if (string.IsNullOrWhiteSpace(rawToken))
@@ -555,6 +613,16 @@ public sealed class McpToolExecutor
             spec.Name,
             ShapeResponse(raw.Status, raw.Text, raw.ContentType, raw.Data, addAuthHint: _httpContext is null),
             raw.Status);
+        if (CalendarWritebackTools.Contains(spec.Name)
+            && Guid.TryParse(raw.OutlookSyncBatchId, out var batchId)
+            && batchId != Guid.Empty
+            && shaped is JsonObject writeResult)
+        {
+            if (writeResult["data"] is JsonObject data)
+                data["outlookSyncBatchId"] ??= batchId.ToString("D");
+            else
+                writeResult["outlookSyncBatchId"] ??= batchId.ToString("D");
+        }
         if (shaped is JsonObject shapedObject && redact)
         {
             if (shapedObject.TryGetPropertyValue("data", out var dataNode) && dataNode is not null)
@@ -762,7 +830,7 @@ public sealed class McpToolExecutor
         return result;
     }
 
-    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data)> SendAsync(
+    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data, string? OutlookSyncBatchId)> SendAsync(
         McpToolSpec spec, JsonObject args, string query, JsonNode? body, string accessToken, CancellationToken ct)
     {
         var request = new HttpRequestMessage(new HttpMethod(spec.Method), $"{BuildPath(spec.Route, args)}{(query.Length > 0 ? "?" + query : string.Empty)}");
@@ -774,7 +842,10 @@ public sealed class McpToolExecutor
         var response = await _client.SendAsync(request, ct);
         var text = await response.Content.ReadAsStringAsync(ct);
         var contentType = response.Content.Headers.ContentType?.ToString();
-        return ((int)response.StatusCode, text, contentType, TryParseJson(text));
+        var batchId = response.Headers.TryGetValues("X-Pim-Outlook-Sync-Batch-Id", out var batchValues)
+            ? batchValues.FirstOrDefault()
+            : null;
+        return ((int)response.StatusCode, text, contentType, TryParseJson(text), batchId);
     }
 
     private async Task<JsonNode?> CallMultipartAsync(McpToolSpec spec, JsonObject args, string accessToken, CancellationToken ct)
@@ -1456,7 +1527,7 @@ public sealed class McpToolExecutor
 
     // ---- stdio 401 refresh (Python _refresh_access_token parity) ----
 
-    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data)?> TryRefreshAndRetryAsync(
+    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data, string? OutlookSyncBatchId)?> TryRefreshAndRetryAsync(
         McpToolSpec spec, JsonObject args, string query, JsonNode? body, string oldToken, CancellationToken ct)
     {
         var refreshToken = _stdioTokenSource.GetRefreshToken();

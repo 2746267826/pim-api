@@ -13,6 +13,16 @@ namespace Pim.Module.Calendar.Services;
 /// </summary>
 public sealed class OutlookCalendarWritebackGateway
 {
+    private static readonly HashSet<string> GraphPatchFields = new(StringComparer.Ordinal)
+    {
+        "title", "description", "descriptionFormat", "location",
+        "dtStart", "dtEnd", "timeZoneId", "isAllDay",
+        "allDayStartDate", "allDayEndDateExclusive", "importance",
+        "sensitivity", "showAs", "categories", "attendees",
+        "isReminderOn", "reminderMinutesBeforeStart",
+        "isOnlineMeeting", "onlineMeetingProvider", "rRule"
+    };
+
     private readonly PimDbContext _db;
     private readonly OutlookEventWriteService _writeService;
 
@@ -30,6 +40,13 @@ public sealed class OutlookCalendarWritebackGateway
         Guid clientOperationId,
         CancellationToken ct)
     {
+        var requestHash = OutlookEventWriteService.ComputeRequestHash(
+            "create", null, request, "instance", null, null, null);
+        var prior = await _writeService.TryReplayByRequestHashAsync(
+            userId, "create", clientOperationId, null, requestHash, ct);
+        if (prior is not null)
+            return prior;
+
         var calendar = request.CalendarId == Guid.Empty
             ? await _db.Set<CalendarEntity>()
                 .Where(c => c.UserId == userId && c.Kind == "calendar")
@@ -45,9 +62,7 @@ public sealed class OutlookCalendarWritebackGateway
             return null;
 
         var draft = request with { CalendarId = calendar.Id };
-        var requestHash = OutlookEventWriteService.ComputeRequestHash(
-            "create", null, draft, "instance", null, null, null);
-        return await ExecuteSafelyAsync(
+        return await _writeService.ExecuteAsync(
             userId,
             new OutlookWriteRequest(
                 "create",
@@ -56,9 +71,8 @@ public sealed class OutlookCalendarWritebackGateway
                 draft,
                 "instance",
                 clientOperationId),
-            requestHash,
-            clientOperationId,
-            ct);
+            ct,
+            requestHash);
     }
 
     public async Task<OutlookWriteResult?> UpdateAsync(
@@ -82,6 +96,10 @@ public sealed class OutlookCalendarWritebackGateway
             originalEventId,
             effectiveRecurrenceId,
             expectedEtag);
+        var prior = await _writeService.TryReplayByRequestHashAsync(
+            userId, "update", clientOperationId, eventId, requestHash, ct);
+        if (prior is not null)
+            return prior;
         var entity = await ResolveEventAsync(
             userId, eventId, scope, originalEventId, effectiveRecurrenceId, ct);
         if (entity is null)
@@ -107,7 +125,7 @@ public sealed class OutlookCalendarWritebackGateway
         {
             CalendarId = entity.CalendarId
         };
-        return await ExecuteSafelyAsync(
+        return await _writeService.ExecuteAsync(
             userId,
             new OutlookWriteRequest(
                 "update",
@@ -119,9 +137,117 @@ public sealed class OutlookCalendarWritebackGateway
                 ExpectedEtag: expectedEtag,
                 OriginalEventId: originalEventId,
                 RecurrenceId: effectiveRecurrenceId),
-            requestHash,
-            clientOperationId,
-            ct);
+            ct,
+            requestHash);
+    }
+
+    public async Task<OutlookWriteResult?> PatchAsync(
+        Guid userId,
+        Guid eventId,
+        PatchEventRequest patch,
+        string? scope,
+        string? recurrenceId,
+        Guid? originalEventId,
+        Guid clientOperationId,
+        Guid mcpClientId,
+        string? expectedEtag,
+        DateTimeOffset? expectedUpdatedAt,
+        CancellationToken ct)
+    {
+        if (clientOperationId == Guid.Empty)
+            throw new DomainException(02009, "Client operation ID is required.");
+        if (mcpClientId == Guid.Empty)
+            throw new DomainException(02009, "MCP client ID is required.");
+
+        var bodyRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(patch.GetRecurrenceId());
+        var queryRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
+        if (bodyRecurrenceId is not null && queryRecurrenceId is not null
+            && !string.Equals(bodyRecurrenceId, queryRecurrenceId, StringComparison.Ordinal))
+            throw new DomainException(02009, "RecurrenceId 与查询参数不一致。");
+        var effectiveRecurrenceId = queryRecurrenceId ?? bodyRecurrenceId;
+        var requestHash = ComputePatchRequestHash(
+            userId, eventId, scope, originalEventId,
+            effectiveRecurrenceId, expectedEtag, expectedUpdatedAt, patch);
+
+        // The durable caller identity is checked before any event or occurrence
+        // snapshot is read. A replay therefore survives local and Graph changes.
+        var prior = await _writeService.TryReplayByRequestHashAsync(
+            userId, "update", clientOperationId, eventId, requestHash, ct);
+        if (prior is not null)
+            return prior;
+
+        var entity = await ResolveEventAsync(
+            userId, eventId, scope, originalEventId, effectiveRecurrenceId, ct);
+        if (entity is null)
+            return null;
+
+        var binding = await FindBindingAsync(userId, entity.CalendarId, ct);
+        if (binding is null)
+            return null;
+
+        if (patch.ProvidedFields.Contains("calendarId")
+            && patch.Merge(OutlookEventDraftFactory.FromEntity(entity)).CalendarId != binding.PimCalendarId)
+        {
+            throw new DomainException(
+                02009,
+                "Outlook 日程暂不支持跨日历移动，请在目标日历中重新创建。");
+        }
+
+        if (!patch.ProvidedFields.Any(GraphPatchFields.Contains))
+        {
+            if (patch.ProvidedFields.All(field => field == "recurrenceId"))
+                throw new DomainException(02009, "PATCH body must include an event field to update.");
+            if (expectedEtag is not null)
+                throw new DomainException(02009, "expectedEtag is supported only when the PATCH includes an Outlook field.");
+
+            // PIM-only fields are persisted by CalendarService. Sending a PATCH with
+            // an empty Graph payload would fail after the durable operation starts.
+            return null;
+        }
+
+        return await _writeService.ExecuteAsync(
+            userId,
+            new OutlookWriteRequest(
+                "update",
+                binding.Id,
+                eventId,
+                null,
+                NormalizeScope(scope, entity),
+                clientOperationId,
+                ExpectedEtag: expectedEtag,
+                OriginalEventId: originalEventId,
+                RecurrenceId: effectiveRecurrenceId,
+                ExpectedUpdatedAt: expectedUpdatedAt,
+                SparseBodyJson: patch.CanonicalJson),
+            ct,
+            requestHash);
+    }
+
+    public static string ComputePatchRequestHash(
+        Guid userId,
+        Guid eventId,
+        string? scope,
+        Guid? originalEventId,
+        string? recurrenceId,
+        string? expectedEtag,
+        DateTimeOffset? expectedUpdatedAt,
+        PatchEventRequest patch)
+    {
+        var bodyRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(patch.GetRecurrenceId());
+        var queryRecurrenceId = EventFieldValidator.NormalizeRecurrenceId(recurrenceId);
+        if (bodyRecurrenceId is not null && queryRecurrenceId is not null
+            && !string.Equals(bodyRecurrenceId, queryRecurrenceId, StringComparison.Ordinal))
+            throw new DomainException(02009, "RecurrenceId 与查询参数不一致。");
+
+        return OutlookEventWriteService.ComputeSparseRequestHash(
+            userId,
+            eventId,
+            NormalizeScopeHint(scope) ?? "auto",
+            originalEventId,
+            queryRecurrenceId ?? bodyRecurrenceId,
+            expectedEtag,
+            expectedUpdatedAt,
+            patch.CanonicalJson);
     }
 
     public async Task<OutlookWriteResult?> DeleteAsync(
@@ -143,6 +269,10 @@ public sealed class OutlookCalendarWritebackGateway
             originalEventId,
             recurrenceId,
             expectedEtag);
+        var prior = await _writeService.TryReplayByRequestHashAsync(
+            userId, "delete", clientOperationId, eventId, requestHash, ct);
+        if (prior is not null)
+            return prior;
         var entity = await ResolveEventAsync(
             userId, eventId, scope, originalEventId, recurrenceId, ct);
         if (entity is null)
@@ -161,7 +291,7 @@ public sealed class OutlookCalendarWritebackGateway
         if (binding is null)
             return null;
 
-        return await ExecuteSafelyAsync(
+        return await _writeService.ExecuteAsync(
             userId,
             new OutlookWriteRequest(
                 "delete",
@@ -173,9 +303,8 @@ public sealed class OutlookCalendarWritebackGateway
                 ExpectedEtag: expectedEtag,
                 OriginalEventId: originalEventId,
                 RecurrenceId: recurrenceId),
-            requestHash,
-            clientOperationId,
-            ct);
+            ct,
+            requestHash);
     }
 
     private async Task<EventEntity?> ResolveEventAsync(
@@ -228,32 +357,6 @@ public sealed class OutlookCalendarWritebackGateway
                 ct);
     }
 
-    private async Task<OutlookWriteResult> ExecuteSafelyAsync(
-        Guid userId,
-        OutlookWriteRequest request,
-        string requestHash,
-        Guid clientOperationId,
-        CancellationToken ct)
-    {
-        try
-        {
-            return await _writeService.ExecuteAsync(userId, request, ct, requestHash);
-        }
-        catch (HttpRequestException)
-        {
-            return ProviderUnavailable(clientOperationId);
-        }
-    }
-
-    private static OutlookWriteResult ProviderUnavailable(Guid clientOperationId)
-        => new(
-            "error",
-            ErrorCode: "PROVIDER_UNAVAILABLE",
-            ErrorMessage: "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
-            ClientOperationId: clientOperationId,
-            UserMessage: "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。",
-            NoChangesApplied: false);
-
     private static string NormalizeScope(string? scope, EventEntity entity)
     {
         if (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
@@ -277,4 +380,5 @@ public sealed class OutlookCalendarWritebackGateway
             return "series";
         return scope.Trim();
     }
+
 }

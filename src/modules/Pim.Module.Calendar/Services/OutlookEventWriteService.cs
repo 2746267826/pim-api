@@ -59,6 +59,21 @@ public sealed class OutlookEventWriteService
         Guid userId, OutlookWriteRequest request, Guid undoOfOperationId, CancellationToken ct)
         => await ExecuteCoreAsync(userId, request, undoOfOperationId, null, ct);
 
+    public async Task<int> RepairPendingSuccessAuditsAsync(CancellationToken ct)
+    {
+        var pending = await _db.Set<OutlookWritebackOperationEntity>()
+            .Where(operation => operation.State == "completed" && operation.SuccessAuditPending)
+            .OrderBy(operation => operation.CompletedAt)
+            .Take(100)
+            .ToListAsync(ct);
+        foreach (var operation in pending)
+        {
+            ct.ThrowIfCancellationRequested();
+            await RepairCompletedSuccessAuditAsync(operation);
+        }
+        return pending.Count;
+    }
+
     private async Task<OutlookWriteResult> ExecuteCoreAsync(
         Guid userId, OutlookWriteRequest request, Guid? undoOfOperationId,
         string? requestHash, CancellationToken ct)
@@ -67,6 +82,16 @@ public sealed class OutlookEventWriteService
             throw new DomainException(02009, "不支持的 Microsoft 日程操作。");
         if (request.ClientOperationId == Guid.Empty)
             throw new DomainException(02009, "Client operation ID is required.");
+        if (request.Operation is "update" or "delete"
+            && request.ExpectedEtag is not null
+            && string.IsNullOrWhiteSpace(request.ExpectedEtag))
+            throw new DomainException(02009, "Expected ETag 不能为空白。");
+        if (request.Operation == "update"
+            && request.Draft is null
+            && string.IsNullOrWhiteSpace(request.SparseBodyJson))
+            throw new DomainException(02009, "修改事件必须包含 Draft 或稀疏 PATCH body。");
+        if (request.Operation != "update" && request.SparseBodyJson is not null)
+            throw new DomainException(02009, "稀疏 PATCH body 仅支持修改事件。");
 
         if (request.Draft is not null)
             request = request with
@@ -80,6 +105,26 @@ public sealed class OutlookEventWriteService
             && (!createDraft.AllDayStartDate.HasValue || !createDraft.AllDayEndDateExclusive.HasValue))
         {
             throw new DomainException(02009, "新建全天事件必须提供 allDayStartDate 与 allDayEndDateExclusive。");
+        }
+
+        if (request.Draft?.RRule is string rrule && rrule.Length > 0 && string.IsNullOrWhiteSpace(rrule))
+            throw new DomainException(02009, "RRule 不能为空白。");
+
+        if (request.Operation == "create" && request.Scope != "instance")
+            throw new DomainException(02009, "创建操作 Scope 仅支持 instance。");
+
+        var payloadHash = ComputePayloadHash(request, undoOfOperationId);
+        requestHash ??= payloadHash;
+        var existing = await _db.Set<OutlookWritebackOperationEntity>()
+            .FirstOrDefaultAsync(
+                o => o.UserId == userId && o.ClientOperationId == request.ClientOperationId,
+                ct);
+        if (existing is not null)
+        {
+            var replay = await TryReplayOrResumeAsync(
+                existing, payloadHash, requestHash, undoOfOperationId, ct);
+            if (replay is not null)
+                return replay;
         }
 
         var connection = await _db.Set<OutlookConnectionEntity>()
@@ -102,23 +147,8 @@ public sealed class OutlookEventWriteService
             .FirstOrDefaultAsync(c => c.Id == binding.PimCalendarId && c.UserId == userId, ct)
             ?? throw new DomainException(02005, "日历不存在。");
 
-        if (request.Draft?.RRule is string rrule && rrule.Length > 0 && string.IsNullOrWhiteSpace(rrule))
-            throw new DomainException(02009, "RRule 不能为空白。");
-
-        if (request.Operation == "create" && request.Scope != "instance")
-            throw new DomainException(02009, "创建操作 Scope 仅支持 instance。");
-
-        var payloadHash = ComputePayloadHash(request, undoOfOperationId);
-        var existing = await _db.Set<OutlookWritebackOperationEntity>()
-            .FirstOrDefaultAsync(
-                o => o.UserId == userId && o.ClientOperationId == request.ClientOperationId,
-                ct);
         if (existing is not null)
         {
-            var replay = await TryReplayOrResumeAsync(
-                existing, payloadHash, undoOfOperationId, ct);
-            if (replay is not null)
-                return replay;
             if (existing.State == "failed"
                 && existing.ErrorCode == "LOCAL_STATE_PENDING"
                 && request.Operation == "delete")
@@ -141,6 +171,7 @@ public sealed class OutlookEventWriteService
             Scope = request.Scope,
             PayloadHash = payloadHash,
             RequestHash = requestHash,
+            RequestJson = SerializeWriteRequest(request),
             State = "processing",
             AttemptCount = 1,
             UndoState = undoOfOperationId is null && request.Scope == "instance"
@@ -157,6 +188,7 @@ public sealed class OutlookEventWriteService
         operation.EventId = request.EventId;
         operation.Scope = request.Scope;
         operation.RequestHash ??= requestHash;
+        operation.RequestJson ??= SerializeWriteRequest(request);
 
         return request.Operation switch
         {
@@ -189,8 +221,7 @@ public sealed class OutlookEventWriteService
                     ct);
             if (recovered is { State: "completed" })
             {
-                original.UndoState = "used";
-                original.UpdatedAt = _timeProvider.GetUtcNow();
+                SetUndoState(original, "used");
                 await _db.SaveChangesAsync(ct);
                 return ReplayCached(recovered);
             }
@@ -219,11 +250,11 @@ public sealed class OutlookEventWriteService
                     "上一次撤销进程已中断，正在使用同一撤销 operation id 重新尝试。";
                 recovered.ResultJson = null;
                 recovered.CompletedAt = null;
+                recovered.ConcurrencyVersion++;
                 recovered.UpdatedAt = _timeProvider.GetUtcNow();
             }
 
-            original.UndoState = "available";
-            original.UpdatedAt = _timeProvider.GetUtcNow();
+            SetUndoState(original, "available");
             await _db.SaveChangesAsync(ct);
 
             if (recovered is { State: "unknown" })
@@ -241,13 +272,11 @@ public sealed class OutlookEventWriteService
                 ct);
         if (priorUndo is { State: "completed" })
         {
-            original.UndoState = "used";
-            original.UpdatedAt = _timeProvider.GetUtcNow();
+            SetUndoState(original, "used");
             await _db.SaveChangesAsync(ct);
             return ReplayCached(priorUndo);
         }
-        original.UndoState = "in-progress";
-        original.UpdatedAt = _timeProvider.GetUtcNow();
+        SetUndoState(original, "in-progress");
         await _db.SaveChangesAsync(ct);
 
         try
@@ -329,8 +358,7 @@ public sealed class OutlookEventWriteService
             var result = await ExecuteUndoAsync(userId, undoRequest, original.Id, ct);
             if (result.Status is "created" or "updated" or "deleted")
             {
-                original.UndoState = "used";
-                original.UpdatedAt = _timeProvider.GetUtcNow();
+                SetUndoState(original, "used");
                 await _db.SaveChangesAsync(ct);
                 return result with
                 {
@@ -339,18 +367,23 @@ public sealed class OutlookEventWriteService
                 };
             }
 
-            original.UndoState = "available";
-            original.UpdatedAt = _timeProvider.GetUtcNow();
+            SetUndoState(original, "available");
             await _db.SaveChangesAsync(ct);
             return result;
         }
         catch
         {
-            original.UndoState = "available";
-            original.UpdatedAt = _timeProvider.GetUtcNow();
+            SetUndoState(original, "available");
             try { await _db.SaveChangesAsync(CancellationToken.None); } catch { }
             throw;
         }
+    }
+
+    private void SetUndoState(OutlookWritebackOperationEntity operation, string state)
+    {
+        operation.UndoState = state;
+        operation.ConcurrencyVersion++;
+        operation.UpdatedAt = _timeProvider.GetUtcNow();
     }
 
     /// <summary>
@@ -395,13 +428,52 @@ public sealed class OutlookEventWriteService
         {
             return await ResumePendingDeleteWithoutEventAsync(userId, operation, ct);
         }
+        if (operation.State == "completed")
+            await RepairCompletedSuccessAuditAsync(operation);
 
         return operation.State switch
         {
             "completed" or "conflict" => ReplayCached(operation),
             "processing" => await ReplayProcessingAsync(operation, ct),
-            "unknown" => OutcomeUnknown(operation),
+            "unknown" => await ReconcileUnknownAsync(operation, ct),
+            "failed" => ReplayCached(operation),
             _ => null
+        };
+    }
+
+    /// <summary>
+    /// Checks the caller-level request identity before a gateway resolves an update
+    /// draft from mutable local event state. This keeps the original request receipt
+    /// stable even after the event row changes.
+    /// </summary>
+    public async Task<OutlookWriteResult?> TryReplayByRequestHashAsync(
+        Guid userId, string requestedOperation, Guid clientOperationId,
+        Guid? requestEventId, string requestHash, CancellationToken ct)
+    {
+        var operation = await _db.Set<OutlookWritebackOperationEntity>()
+            .FirstOrDefaultAsync(
+                o => o.UserId == userId && o.ClientOperationId == clientOperationId,
+                ct);
+        if (operation is null || string.IsNullOrWhiteSpace(operation.RequestHash))
+            return null;
+        if (!string.Equals(operation.Operation, requestedOperation, StringComparison.OrdinalIgnoreCase)
+            || operation.RequestEventId != requestEventId
+            || !string.Equals(operation.RequestHash, requestHash, StringComparison.Ordinal))
+            return IdempotencyConflict(operation);
+
+        if (operation.State == "failed"
+            && operation.ErrorCode == "LOCAL_STATE_PENDING"
+            && string.Equals(operation.Operation, "delete", StringComparison.OrdinalIgnoreCase))
+            return await ResumePendingDeleteWithoutEventAsync(userId, operation, ct);
+        if (operation.State == "completed")
+            await RepairCompletedSuccessAuditAsync(operation);
+
+        return operation.State switch
+        {
+            "completed" or "conflict" or "failed" => ReplayCached(operation),
+            "processing" => await ReplayProcessingAsync(operation, ct),
+            "unknown" => await ReconcileUnknownAsync(operation, ct),
+            _ => OperationInProgress(operation)
         };
     }
 
@@ -447,13 +519,369 @@ public sealed class OutlookEventWriteService
         operation.State = "unknown";
         operation.ErrorCode = "OPERATION_OUTCOME_UNKNOWN";
         operation.ErrorMessage = "该操作的处理进程已中断，Outlook 侧结果未知。请先在 Outlook 核对，勿直接重复提交。";
+        operation.ConcurrencyVersion++;
         operation.UpdatedAt = _timeProvider.GetUtcNow();
-        await _db.SaveChangesAsync(ct);
-        return OutcomeUnknown(operation);
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await _db.Entry(operation).ReloadAsync(CancellationToken.None);
+            return operation.State switch
+            {
+                "completed" => await ReplayCompletedAsync(operation),
+                "conflict" or "failed" => ReplayCached(operation),
+                _ => OperationInProgress(operation)
+            };
+        }
+        return await ReconcileUnknownAsync(operation, ct);
     }
 
     private bool IsProcessingLeaseExpired(DateTimeOffset updatedAt)
         => _timeProvider.GetUtcNow() - updatedAt >= ProcessingLease;
+
+    private async Task<OutlookWriteResult> ReconcileUnknownAsync(
+        OutlookWritebackOperationEntity operation, CancellationToken ct)
+    {
+        var request = DeserializeWriteRequest(operation.RequestJson);
+        if (request is null
+            || request.ClientOperationId != operation.ClientOperationId
+            || request.CalendarBindingId != operation.CalendarBindingId
+            || !string.Equals(request.Operation, operation.Operation, StringComparison.OrdinalIgnoreCase))
+            return OutcomeUnknown(operation);
+
+        var binding = await _db.Set<OutlookCalendarBindingEntity>()
+            .FirstOrDefaultAsync(b => b.Id == operation.CalendarBindingId, ct);
+        var connection = binding is null
+            ? null
+            : await _db.Set<OutlookConnectionEntity>()
+                .FirstOrDefaultAsync(
+                    c => c.Id == binding.ConnectionId && c.UserId == operation.UserId,
+                    ct);
+        if (binding is null || connection is null || connection.Status != "connected")
+            return OutcomeUnknown(operation);
+
+        operation.State = "processing";
+        operation.ConcurrencyVersion++;
+        operation.UpdatedAt = _timeProvider.GetUtcNow();
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await _db.Entry(operation).ReloadAsync(CancellationToken.None);
+            return operation.State switch
+            {
+                "completed" => await ReplayCompletedAsync(operation),
+                "conflict" or "failed" => ReplayCached(operation),
+                _ => OperationInProgress(operation)
+            };
+        }
+
+        async Task<OutlookWriteResult> ReleaseUnknownClaimAsync()
+        {
+            operation.State = "unknown";
+            operation.ConcurrencyVersion++;
+            operation.UpdatedAt = _timeProvider.GetUtcNow();
+            try
+            {
+                await _db.SaveChangesAsync(CancellationToken.None);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                await _db.Entry(operation).ReloadAsync(CancellationToken.None);
+            }
+
+            if (operation.State == "processing")
+                return OperationInProgress(operation);
+            if (operation.State == "completed")
+                return await ReplayCompletedAsync(operation);
+            return OutcomeUnknown(operation);
+        }
+
+        if (operation.Operation == "create")
+        {
+            if (!string.Equals(
+                    ComputePayloadHash(request, operation.UndoOfOperationId),
+                    operation.PayloadHash,
+                    StringComparison.Ordinal))
+                return await ReleaseUnknownClaimAsync();
+
+            operation.AttemptCount++;
+            operation.ErrorCode = null;
+            operation.ErrorMessage = null;
+            operation.ResultJson = null;
+            operation.CompletedAt = null;
+            operation.UpdatedAt = _timeProvider.GetUtcNow();
+            // Graph's transactionId is the provider's duplicate-suppression key.
+            // Replaying the stored request with this same value is safe after an
+            // ambiguous create response.
+            return await CreateAsync(operation.UserId, connection, binding, request, operation, ct);
+        }
+
+        if (string.IsNullOrWhiteSpace(operation.RemoteEventId))
+            return await ReleaseUnknownClaimAsync();
+
+        JsonElement? remoteEvent;
+        try
+        {
+            remoteEvent = await _graph.GetEventAsync(
+                connection.Id, binding.GraphCalendarId, operation.RemoteEventId, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await ReleaseUnknownClaimAsync();
+            throw;
+        }
+        catch
+        {
+            return await ReleaseUnknownClaimAsync();
+        }
+
+        if (operation.Operation == "delete")
+        {
+            if (remoteEvent is not null
+                || DeserializePendingDeleteFinalization(operation.ResultJson) is null)
+                return await ReleaseUnknownClaimAsync();
+
+            return await ResumeDeleteLocalAsync(
+                operation.UserId, connection, binding, request, operation);
+        }
+
+        var expectedUpdatePayload = operation.SparseTargetJson is not null
+            ? JsonSerializer.Deserialize<Dictionary<string, object?>>(
+                operation.SparseTargetJson, JsonOptions)
+            : request.Draft is null
+                ? null
+                : OutlookEventMapper.BuildWritePayload(request.Draft, null);
+        if (operation.Operation != "update"
+            || expectedUpdatePayload is null
+            || remoteEvent is null
+            || !GraphEventMatchesWritePayload(remoteEvent.Value, expectedUpdatePayload))
+            return await ReleaseUnknownClaimAsync();
+
+        var localEvent = await _db.Set<EventEntity>()
+            .IgnoreQueryFilters()
+            .FirstOrDefaultAsync(
+                e => e.OutlookCalendarBindingId == binding.Id
+                    && e.OutlookEventId == operation.RemoteEventId
+                    && e.Calendar.UserId == operation.UserId,
+                ct);
+        var persistNewOccurrence = false;
+        EventEntity? syntheticMaster = null;
+        if (localEvent is null
+            && request.Scope == "instance"
+            && request.EventId is { } requestedEventId
+            && !string.IsNullOrWhiteSpace(request.RecurrenceId))
+        {
+            var masterId = request.OriginalEventId ?? requestedEventId;
+            var master = await _db.Set<EventEntity>()
+                .IgnoreQueryFilters()
+                .FirstOrDefaultAsync(
+                    e => e.Id == masterId
+                        && e.OutlookCalendarBindingId == binding.Id
+                        && e.Calendar.UserId == operation.UserId,
+                    ct);
+            var remoteSeriesMasterId = remoteEvent.Value.TryGetProperty("seriesMasterId", out var seriesMasterId)
+                && seriesMasterId.ValueKind == JsonValueKind.String
+                ? seriesMasterId.GetString()
+                : null;
+            var remoteOriginalStart = remoteEvent.Value.TryGetProperty("originalStart", out var originalStart)
+                && originalStart.ValueKind == JsonValueKind.String
+                ? originalStart.GetString()
+                : null;
+            if (master is not null
+                && IsSeriesMasterLike(master)
+                && string.Equals(remoteSeriesMasterId, master.OutlookEventId, StringComparison.Ordinal)
+                && remoteOriginalStart is not null
+                && RecurrenceIdsEqual(remoteOriginalStart, request.RecurrenceId))
+            {
+                syntheticMaster = master;
+                localEvent = await FindOccurrenceExceptionAsync(master.Id, request.RecurrenceId, ct);
+                if (localEvent is null)
+                {
+                    localEvent = new EventEntity
+                    {
+                        Id = requestedEventId == master.Id ? Guid.NewGuid() : requestedEventId,
+                        CalendarId = binding.PimCalendarId,
+                        IsException = true,
+                        IsSeriesMaster = false,
+                        SeriesMasterId = master.Id,
+                        RecurrenceId = request.RecurrenceId,
+                        RRule = null
+                    };
+                    persistNewOccurrence = true;
+                }
+            }
+        }
+        if (localEvent is null)
+            return await ReleaseUnknownClaimAsync();
+
+        if (request.Scope == "instance" && localEvent.IsException)
+        {
+            if (request.EventId is not { } requestedEventId
+                || string.IsNullOrWhiteSpace(request.RecurrenceId)
+                || localEvent.SeriesMasterId is not { } storedMasterId)
+                return await ReleaseUnknownClaimAsync();
+
+            var requestedMasterId = request.OriginalEventId ?? storedMasterId;
+            if (requestedMasterId != storedMasterId)
+                return await ReleaseUnknownClaimAsync();
+
+            var recoveryMaster = syntheticMaster;
+            if (recoveryMaster is null)
+            {
+                recoveryMaster = await _db.Set<EventEntity>()
+                    .IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(
+                        e => e.Id == storedMasterId
+                            && e.OutlookCalendarBindingId == binding.Id
+                            && e.Calendar.UserId == operation.UserId,
+                        ct);
+            }
+
+            if (recoveryMaster is null
+                || !IsSeriesMasterLike(recoveryMaster)
+                || !OutlookWriteTargetIdentity.IsStoredExceptionOfMaster(
+                    requestedEventId, localEvent, recoveryMaster, request.Scope, request.RecurrenceId))
+                return await ReleaseUnknownClaimAsync();
+
+            var remoteSeriesMasterId = remoteEvent.Value.TryGetProperty("seriesMasterId", out var seriesMasterId)
+                && seriesMasterId.ValueKind == JsonValueKind.String
+                ? seriesMasterId.GetString()
+                : null;
+            var remoteOriginalStart = remoteEvent.Value.TryGetProperty("originalStart", out var originalStart)
+                && originalStart.ValueKind == JsonValueKind.String
+                ? originalStart.GetString()
+                : null;
+            if (!string.Equals(remoteSeriesMasterId, recoveryMaster.OutlookEventId, StringComparison.Ordinal)
+                || !RecurrenceIdsEqual(remoteOriginalStart, request.RecurrenceId))
+                return await ReleaseUnknownClaimAsync();
+
+            syntheticMaster = recoveryMaster;
+        }
+
+        var batch = operation.OutlookSyncBatchId is { } batchId
+            ? await _db.Set<OutlookSyncBatchEntity>()
+                .FirstOrDefaultAsync(b => b.Id == batchId, ct)
+            : null;
+        batch ??= NewBatch(
+            operation.UserId, connection.Id, binding.Id, binding.Name, "update",
+            localEvent.Id, localEvent.Title);
+        if (_db.Entry(batch).State == EntityState.Detached)
+            _db.Set<OutlookSyncBatchEntity>().Add(batch);
+        operation.OutlookSyncBatchId = batch.Id;
+
+        var now = _timeProvider.GetUtcNow();
+        try
+        {
+            if (persistNewOccurrence)
+                _db.Set<EventEntity>().Add(localEvent);
+            OutlookEventMapper.ApplyGraphEvent(
+                localEvent, remoteEvent.Value, binding.Id, binding.PimCalendarId,
+                connection.Id, Guid.NewGuid());
+            if (persistNewOccurrence)
+            {
+                var masterId = syntheticMaster!.Id;
+                localEvent.IsException = true;
+                localEvent.IsSeriesMaster = false;
+                localEvent.SeriesMasterId = masterId;
+                localEvent.RecurrenceId = request.RecurrenceId;
+                localEvent.RRule = null;
+            }
+            if (syntheticMaster is not null)
+                syntheticMaster.UpdatedAt = now;
+            localEvent.UpdatedAt = now;
+            localEvent.DtStamp = now;
+            localEvent.IsMuted = request.Draft.IsMuted;
+            localEvent.AttachmentReferencesJson = MergeAttachmentReferences(
+                request.Draft.AttachmentReferences, localEvent.AttachmentReferencesJson);
+
+            SetBatchSummary(
+                batch, binding.Name, "update", "completed", localEvent.Id, localEvent.Title,
+                0, 1, 0, 0, binding.Id,
+                [new BatchStepEntry("reconcile-remote-state", "success", now),
+                 new BatchStepEntry("persist-local", "success", now)]);
+            operation.EventId = localEvent.Id;
+            operation.ResultEventId = localEvent.Id;
+            operation.ResultStatus = "updated";
+            operation.State = "completed";
+            operation.SuccessAuditPending = true;
+            operation.ConcurrencyVersion++;
+            operation.ErrorCode = null;
+            operation.ErrorMessage = null;
+            operation.CompletedAt = now;
+            operation.UpdatedAt = now;
+            var result = BuildSuccessResult(operation, "updated", localEvent);
+            operation.ResultJson = SerializeResult(result);
+            await _db.SaveChangesAsync(CancellationToken.None);
+            await AuditSuccessAsync(operation.UserId, "outlook.event.update", localEvent.Id, operation);
+            return result;
+        }
+        catch (Exception ex)
+        {
+            return await MarkOutcomeUnknownAsync(
+                operation, batch, ex, binding.Name, "update", localEvent.Id, localEvent.Title);
+        }
+    }
+
+    private static bool GraphEventMatchesWritePayload(
+        JsonElement graphEvent, IReadOnlyDictionary<string, object?> payload)
+    {
+        using var expectedDocument = JsonDocument.Parse(JsonSerializer.Serialize(payload, JsonOptions));
+        return JsonObjectContainsExpectedValues(expectedDocument.RootElement, graphEvent);
+    }
+
+    private static bool JsonObjectContainsExpectedValues(JsonElement expected, JsonElement actual)
+    {
+        if (expected.ValueKind != actual.ValueKind)
+            return false;
+
+        if (expected.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in expected.EnumerateObject())
+            {
+                if (!actual.TryGetProperty(property.Name, out var actualValue)
+                    || !JsonValuesEqual(property.Value, actualValue))
+                    return false;
+            }
+            return true;
+        }
+
+        if (expected.ValueKind == JsonValueKind.Array)
+        {
+            var expectedItems = expected.EnumerateArray().ToArray();
+            var actualItems = actual.EnumerateArray().ToArray();
+            return expectedItems.Length == actualItems.Length
+                && expectedItems.Zip(actualItems).All(pair => JsonValuesEqual(pair.First, pair.Second));
+        }
+
+        return JsonValuesEqual(expected, actual);
+    }
+
+    private static bool JsonValuesEqual(JsonElement expected, JsonElement actual)
+    {
+        if (expected.ValueKind == JsonValueKind.Number
+            && actual.ValueKind == JsonValueKind.Number
+            && expected.TryGetDecimal(out var expectedNumber)
+            && actual.TryGetDecimal(out var actualNumber))
+            return expectedNumber == actualNumber;
+
+        if (expected.ValueKind != actual.ValueKind)
+            return false;
+
+        return expected.ValueKind switch
+        {
+            JsonValueKind.Object => JsonObjectContainsExpectedValues(expected, actual),
+            JsonValueKind.Array => JsonObjectContainsExpectedValues(expected, actual),
+            JsonValueKind.String => string.Equals(expected.GetString(), actual.GetString(), StringComparison.Ordinal),
+            JsonValueKind.Number => string.Equals(expected.GetRawText(), actual.GetRawText(), StringComparison.Ordinal),
+            JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null => true,
+            _ => false
+        };
+    }
 
     private static Guid DeterministicUndoId(Guid userId, Guid originalClientOperationId)
     {
@@ -479,7 +907,8 @@ public sealed class OutlookEventWriteService
 
         var batch = NewBatch(userId, connection.Id, binding.Id, binding.Name, "create");
         _db.Set<OutlookSyncBatchEntity>().Add(batch);
-        var startReplay = await SaveStartAsync(batch, operation, operation.PayloadHash, ct);
+        var startReplay = await SaveStartAsync(
+            batch, operation, operation.PayloadHash, operation.RequestHash, ct);
         if (startReplay is not null)
             return startReplay;
 
@@ -571,6 +1000,8 @@ public sealed class OutlookEventWriteService
             result = BuildSuccessResult(operation, "created", localEvent);
             operation.ResultJson = SerializeResult(result);
             operation.State = "completed";
+            operation.SuccessAuditPending = true;
+            operation.ConcurrencyVersion++;
             operation.ErrorCode = null;
             operation.ErrorMessage = null;
             operation.CompletedAt = now;
@@ -598,10 +1029,6 @@ public sealed class OutlookEventWriteService
     {
         if (request.EventId is null)
             throw new DomainException(02009, "修改事件必须包含 EventId。");
-        if (request.Draft is null)
-            throw new DomainException(02009, "修改事件必须包含 Draft。");
-        if (request.Draft.CalendarId != binding.PimCalendarId)
-            throw new DomainException(02009, "日历不匹配。");
         if (request.Scope is not ("instance" or "series"))
             throw new DomainException(02009, "Scope 必须是 instance 或 series。");
 
@@ -636,15 +1063,40 @@ public sealed class OutlookEventWriteService
                 remoteWriteAttempted: false);
         }
         var localEvent = target.LocalEvent;
+        PatchEventRequest? sparsePatch = null;
+        var draft = request.Draft;
+        if (request.SparseBodyJson is not null)
+        {
+            sparsePatch = PatchEventRequest.ParseCanonical(request.SparseBodyJson);
+            var snapshotVersion = target.IsOccurrenceWrite && target.Master is not null
+                ? target.Master?.UpdatedAt
+                : target.ValidationEntity.UpdatedAt;
+            if (request.ExpectedUpdatedAt is { } expectedUpdatedAt
+                && (snapshotVersion is null
+                    || snapshotVersion.Value.ToUniversalTime() != expectedUpdatedAt.ToUniversalTime()))
+                throw new DbUpdateConcurrencyException();
+
+            draft = sparsePatch.Merge(OutlookEventDraftFactory.FromEntity(target.ValidationEntity))
+                with { CalendarId = target.ValidationEntity.CalendarId };
+            draft = EventFieldValidator.ValidateAndNormalize(draft, requireAllDayDates: false);
+            request = request with { Draft = draft };
+        }
+        if (draft is null)
+            throw new DomainException(02009, "修改事件必须包含 Draft。");
+        if (draft.CalendarId != binding.PimCalendarId)
+            throw new DomainException(02009, "日历不匹配。");
+
         var originalAttachmentReferences = request.Scope == "series"
             ? await FindSeriesWriteTargetAttachmentReferencesAsync(binding.Id, target.GraphTargetId, ct)
             : target.ValidationEntity.AttachmentReferencesJson;
         var draftPimFileReferences = await ValidateDraftPimFileReferencesAsync(
-            userId, request.Draft.AttachmentReferences, originalAttachmentReferences, ct);
-        ValidateUpdateAllDayDates(target.ValidationEntity, request.Draft);
+            userId, draft.AttachmentReferences, originalAttachmentReferences, ct);
+        ValidateUpdateAllDayDates(target.ValidationEntity, draft);
 
         operation.EventId = localEvent.Id;
         operation.Scope = request.Scope;
+        operation.RemoteEventId = target.GraphTargetId;
+        operation.SparseTargetJson = null;
         operation.PreviousDraftJson = request.Scope == "instance"
             ? SerializeDraft(
                 target.PreviousDraft
@@ -653,15 +1105,23 @@ public sealed class OutlookEventWriteService
         operation.UndoState = operation.UndoOfOperationId is null && target.CanUndo
             ? "available"
             : "unavailable";
+        var graphTargetId = target.GraphTargetId;
+        var payload = sparsePatch is null
+            ? OutlookEventMapper.BuildWritePayload(draft, null)
+            : OutlookEventMapper.BuildPatchPayload(draft, sparsePatch.ProvidedFields);
+        if (sparsePatch is not null)
+        {
+            operation.SparseTargetJson = JsonSerializer.Serialize(payload, JsonOptions);
+            operation.RequestJson = SerializeWriteRequest(request);
+        }
 
         var batch = NewBatch(userId, connection.Id, binding.Id, binding.Name, "update", localEvent.Id, localEvent.Title);
         _db.Set<OutlookSyncBatchEntity>().Add(batch);
-        var startReplay = await SaveStartAsync(batch, operation, operation.PayloadHash, ct);
+        var startReplay = await SaveStartAsync(
+            batch, operation, operation.PayloadHash, operation.RequestHash, ct);
         if (startReplay is not null)
             return startReplay;
 
-        var graphTargetId = target.GraphTargetId;
-        var payload = OutlookEventMapper.BuildWritePayload(request.Draft, null);
         var conflictEvent = target.IsSyntheticOccurrence
             ? new EventEntity { Id = request.EventId ?? localEvent.Id }
             : localEvent;
@@ -777,6 +1237,8 @@ public sealed class OutlookEventWriteService
 
             var generation = Guid.NewGuid();
             var now = _timeProvider.GetUtcNow();
+            if (target.IsOccurrenceWrite && target.Master is not null)
+                target.Master.UpdatedAt = now;
 
             if (targetEntity != localEvent)
             {
@@ -858,6 +1320,8 @@ public sealed class OutlookEventWriteService
             var result = BuildSuccessResult(operation, "updated", targetEntity);
             operation.ResultJson = SerializeResult(result);
             operation.State = "completed";
+            operation.SuccessAuditPending = true;
+            operation.ConcurrencyVersion++;
             operation.ErrorCode = null;
             operation.ErrorMessage = null;
             operation.CompletedAt = _timeProvider.GetUtcNow();
@@ -923,6 +1387,7 @@ public sealed class OutlookEventWriteService
 
         operation.EventId = localEvent.Id;
         operation.Scope = request.Scope;
+        operation.RemoteEventId = target.GraphTargetId;
         operation.PreviousDraftJson = request.Scope == "instance"
             ? SerializeDraft(
                 target.PreviousDraft
@@ -938,7 +1403,8 @@ public sealed class OutlookEventWriteService
         _db.Set<OutlookSyncBatchEntity>().Add(batch);
         operation.ResultJson = SerializePendingDeleteFinalization(
             BuildPendingDeleteFinalization(batch.Id, target));
-        var startReplay = await SaveStartAsync(batch, operation, operation.PayloadHash, ct);
+        var startReplay = await SaveStartAsync(
+            batch, operation, operation.PayloadHash, operation.RequestHash, ct);
         if (startReplay is not null)
             return startReplay;
 
@@ -1063,6 +1529,7 @@ public sealed class OutlookEventWriteService
 
         var now = _timeProvider.GetUtcNow();
         operation.State = "processing";
+        operation.ConcurrencyVersion++;
         operation.AttemptCount++;
         operation.ErrorCode = null;
         operation.ErrorMessage = null;
@@ -1357,6 +1824,8 @@ public sealed class OutlookEventWriteService
         var result = BuildSuccessResult(operation, "deleted", null);
         operation.ResultJson = SerializeResult(result);
         operation.State = "completed";
+        operation.SuccessAuditPending = true;
+        operation.ConcurrencyVersion++;
         operation.ErrorCode = null;
         operation.ErrorMessage = null;
         operation.CompletedAt = now;
@@ -1392,11 +1861,18 @@ public sealed class OutlookEventWriteService
         var result = BuildSuccessResult(operation, "deleted", null);
         operation.ResultJson = SerializeResult(result);
         operation.State = "completed";
+        operation.SuccessAuditPending = true;
+        operation.ConcurrencyVersion++;
         operation.ErrorCode = null;
         operation.ErrorMessage = null;
         operation.CompletedAt = now;
         operation.UpdatedAt = now;
         await _db.SaveChangesAsync(CancellationToken.None);
+        await AuditSuccessAsync(
+            operation.UserId,
+            operation.UndoOfOperationId is null ? "outlook.event.delete" : "outlook.event.undo",
+            operation.EventId ?? operation.RequestEventId ?? Guid.Empty,
+            operation);
         return result;
     }
 
@@ -1470,7 +1946,8 @@ public sealed class OutlookEventWriteService
             operation.ClientOperationId,
             false,
             false,
-            message);
+            message,
+            OutlookSyncBatchId: operation.OutlookSyncBatchId);
     }
 
     private async Task<EventEntity?> FindEventAsync(Guid eventId, Guid userId, CancellationToken ct)
@@ -1542,11 +2019,15 @@ public sealed class OutlookEventWriteService
 
         if (request.Scope != "instance")
         {
+            var master = request.Scope == "series"
+                && (localEvent.IsException || !string.IsNullOrEmpty(localEvent.OutlookSeriesMasterId))
+                    ? await ResolveMasterAsync(localEvent, binding.Id, ct)
+                    : null;
             return new WriteTarget(
                 localEvent,
                 localEvent,
                 localEvent,
-                null,
+                master,
                 null,
                 GetGraphTargetId(localEvent, request.Scope),
                 localEvent.RecurrenceId,
@@ -1792,8 +2273,7 @@ public sealed class OutlookEventWriteService
                             StringComparison.Ordinal))
                         continue;
                     var originalStart = ReadGraphOriginalStart(item);
-                    if (originalStart is not null
-                        && Math.Abs((originalStart.Value - occurrenceStart).TotalSeconds) <= 1)
+                    if (originalStart is not null && originalStart.Value == occurrenceStart)
                         return item;
                 }
             }
@@ -1878,7 +2358,7 @@ public sealed class OutlookEventWriteService
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
                 out var rightParsed)
-            && Math.Abs((leftParsed - rightParsed).TotalSeconds) <= 1;
+            && leftParsed == rightParsed;
     }
 
     private static bool IsSeriesMasterLike(EventEntity evt)
@@ -1960,23 +2440,8 @@ public sealed class OutlookEventWriteService
     {
         // A caller-supplied If-Match token is authoritative: using the locally cached
         // token instead would silently overwrite a remote change the caller has seen.
-        if (!string.IsNullOrWhiteSpace(requestEtag))
-            return requestEtag.Trim();
-
-        if (scope == "series" && !string.IsNullOrEmpty(evt.OutlookSeriesMasterId))
-        {
-            var masterEtag = await _db.Set<EventEntity>()
-                .IgnoreQueryFilters()
-                .Where(e => e.OutlookCalendarBindingId == evt.OutlookCalendarBindingId
-                    && e.OutlookEventId == evt.OutlookSeriesMasterId)
-                .Select(e => e.OutlookEtag)
-                .FirstOrDefaultAsync(ct);
-            if (!string.IsNullOrEmpty(masterEtag))
-                return masterEtag;
-        }
-
-        if (!string.IsNullOrWhiteSpace(evt.OutlookEtag))
-            return evt.OutlookEtag;
+        if (requestEtag is not null)
+            return requestEtag;
 
         var graphTargetId = GetGraphTargetId(evt, scope);
         var latest = await _graph.GetEventAsync(
@@ -2007,6 +2472,7 @@ public sealed class OutlookEventWriteService
             string step, string stepStatus, string status = "error")
         {
             var now = _timeProvider.GetUtcNow();
+            operationRecord.OutlookSyncBatchId = batch.Id;
             batch.Status = "failed";
             batch.FailureCount = 1;
             batch.FinishedAt = now;
@@ -2022,8 +2488,10 @@ public sealed class OutlookEventWriteService
             var failedResult = new OutlookWriteResult(
                 status, null, null, null, resultCode, resultMessage,
                 operationRecord.ClientOperationId, false, false, resultMessage,
-                NoChangesApplied: true);
+                NoChangesApplied: true,
+                OutlookSyncBatchId: batch.Id);
             operationRecord.State = "failed";
+            operationRecord.ConcurrencyVersion++;
             operationRecord.ErrorCode = resultCode;
             operationRecord.ErrorMessage = resultMessage;
             operationRecord.ResultJson = SerializeResult(failedResult);
@@ -2051,7 +2519,7 @@ public sealed class OutlookEventWriteService
             return await FailConflictResolveAsync(
                 "conflict-resolve-failed", "Failed to retrieve latest event from Graph.",
                 "CONFLICT_RESOLVE_FAILED",
-                "冲突后获取最新数据失败，请使用同一 clientOperationId 稍后重试。",
+                "冲突后获取最新数据失败，请刷新日程后使用新的 clientOperationId 提交。",
                 "conflict-fetch", "failed");
         }
 
@@ -2094,10 +2562,8 @@ public sealed class OutlookEventWriteService
             catch (Exception ex)
             {
                 _logger.LogWarning(
-                    ex,
-                    "Outlook conflict attachment hydration failed for binding {BindingId}, event {EventId}",
-                    binding.Id,
-                    graphEventId);
+                    "Outlook conflict attachment hydration failed for operation {OperationRecordId}, batch {BatchId}, status {StatusCode}",
+                    operationRecord.Id, batch.Id, GetSafeStatusCode(ex));
             }
 
             latestEtag = transient.OutlookEtag;
@@ -2116,7 +2582,7 @@ public sealed class OutlookEventWriteService
             return await FailConflictResolveAsync(
                 "conflict-resolve-failed", "Failed to resolve latest event from Graph.",
                 "CONFLICT_RESOLVE_FAILED",
-                "冲突后获取最新数据失败，请使用同一 clientOperationId 稍后重试。",
+                "冲突后获取最新数据失败，请刷新日程后使用新的 clientOperationId 提交。",
                 "conflict-fetch", "failed");
         }
 
@@ -2138,8 +2604,11 @@ public sealed class OutlookEventWriteService
             "CONFLICT", "事件在 Outlook 中已被修改。请刷新后重新编辑。",
             operationRecord.ClientOperationId, false, false,
             "事件在 Outlook 中已被修改。请刷新后重新编辑；系统不会静默覆盖远端改动。",
-            NoChangesApplied: true);
+            NoChangesApplied: true,
+            OutlookSyncBatchId: batch.Id);
+        operationRecord.OutlookSyncBatchId = batch.Id;
         operationRecord.State = "conflict";
+        operationRecord.ConcurrencyVersion++;
         operationRecord.ErrorCode = "CONFLICT";
         operationRecord.ErrorMessage = conflictResult.ErrorMessage;
         operationRecord.ResultJson = SerializeResult(conflictResult);
@@ -2155,6 +2624,7 @@ public sealed class OutlookEventWriteService
         string calendarName, string operation, Guid? eventId = null, string? eventTitle = null)
     {
         var now = _timeProvider.GetUtcNow();
+        operationRecord.OutlookSyncBatchId = batch.Id;
         connection.Status = "reauth-required";
         connection.TokenHealth = "interaction-required";
         connection.LastError = "Microsoft 需要重新授权以继续写回操作。";
@@ -2177,9 +2647,11 @@ public sealed class OutlookEventWriteService
         var result = new OutlookWriteResult(
             "reauth-required", null, null, null, "REAUTH_REQUIRED",
             "Microsoft 需要重新授权。", operationRecord.ClientOperationId, false, false,
-            "Microsoft 授权已失效，请重新授权后使用同一 clientOperationId 重试。",
-            NoChangesApplied: true);
+            "Microsoft 授权已失效。重新授权后请使用新的 clientOperationId 提交。",
+            NoChangesApplied: true,
+            OutlookSyncBatchId: batch.Id);
         operationRecord.State = "failed";
+        operationRecord.ConcurrencyVersion++;
         operationRecord.ErrorCode = "REAUTH_REQUIRED";
         operationRecord.ErrorMessage = result.ErrorMessage;
         operationRecord.ResultJson = SerializeResult(result);
@@ -2200,23 +2672,109 @@ public sealed class OutlookEventWriteService
         Guid userId, string action, Guid resourceId,
         OutlookWritebackOperationEntity? operation = null)
     {
+        if (operation is not null)
+        {
+            await EnsureSuccessAuditAsync(userId, action, resourceId, operation);
+            return;
+        }
+
         try
         {
-            var metadata = operation is null
-                ? null
-                : new Dictionary<string, string>
-                {
-                    ["clientOperationId"] = operation.ClientOperationId.ToString("D"),
-                    ["bindingId"] = operation.CalendarBindingId.ToString("D"),
-                    ["operation"] = operation.Operation,
-                    ["requiresConfirmation"] = "false"
-                };
             await _audit.RecordSuccessAsync(
-                userId, action, "calendar_event", resourceId, metadata, CancellationToken.None);
+                userId, action, "calendar_event", resourceId, null, CancellationToken.None);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to write success audit for {Action} on event {EventId}", action, resourceId);
+            _logger.LogWarning(
+                "Failed to write calendar success audit, status {StatusCode}",
+                GetSafeStatusCode(ex));
+        }
+    }
+
+    private async Task EnsureSuccessAuditAsync(
+        Guid userId,
+        string action,
+        Guid resourceId,
+        OutlookWritebackOperationEntity operation)
+    {
+        if (!operation.SuccessAuditPending || resourceId == Guid.Empty)
+            return;
+
+        var now = _timeProvider.GetUtcNow();
+        if (operation.SuccessAuditClaimedAt is { } claimedAt
+            && now - claimedAt < ProcessingLease)
+            return;
+
+        operation.SuccessAuditClaimedAt = now;
+        operation.ConcurrencyVersion++;
+        try
+        {
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await _db.Entry(operation).ReloadAsync(CancellationToken.None);
+            return;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                "Failed to claim calendar success audit for operation {OperationRecordId}, status {StatusCode}",
+                operation.Id, GetSafeStatusCode(ex));
+            return;
+        }
+
+        var correlationId = operation.Id.ToString("D");
+        try
+        {
+            var alreadyRecorded = await _db.AuditLogs.AsNoTracking().AnyAsync(
+                audit => audit.CorrelationId == correlationId
+                    && audit.Action == action
+                    && audit.Source == "calendar",
+                CancellationToken.None);
+            if (!alreadyRecorded)
+            {
+                _audit.EnqueueSuccess(
+                    userId, action, "calendar_event", resourceId,
+                    new Dictionary<string, string>
+                    {
+                        ["clientOperationId"] = operation.ClientOperationId.ToString("D"),
+                        ["bindingId"] = operation.CalendarBindingId.ToString("D"),
+                        ["operation"] = operation.Operation,
+                        ["requiresConfirmation"] = "false"
+                    },
+                    operation.Id);
+            }
+
+            operation.SuccessAuditPending = false;
+            operation.SuccessAuditClaimedAt = null;
+            operation.ConcurrencyVersion++;
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            foreach (var pendingAudit in _db.AuditLogs.Local
+                         .Where(audit => audit.CorrelationId == correlationId)
+                         .ToArray())
+                _db.Entry(pendingAudit).State = EntityState.Detached;
+
+            operation.SuccessAuditPending = true;
+            operation.SuccessAuditClaimedAt = null;
+            operation.ConcurrencyVersion++;
+            try
+            {
+                await _db.SaveChangesAsync(CancellationToken.None);
+            }
+            catch (Exception resetException)
+            {
+                _logger.LogWarning(
+                    "Failed to release calendar success audit claim for operation {OperationRecordId}, status {StatusCode}",
+                    operation.Id, GetSafeStatusCode(resetException));
+            }
+
+            _logger.LogWarning(
+                "Failed to write calendar success audit for operation {OperationRecordId}, status {StatusCode}",
+                operation.Id, GetSafeStatusCode(ex));
         }
     }
 
@@ -2291,10 +2849,15 @@ public sealed class OutlookEventWriteService
             or IndexOutOfRangeException
             or OverflowException;
 
+    private static int? GetSafeStatusCode(Exception ex)
+        => ex is HttpRequestException { StatusCode: { } statusCode }
+            ? (int)statusCode
+            : null;
+
     /// <summary>
     /// Maps provider/local failures to a sanitized receipt. Deterministic Graph
-    /// rejections are not reported as provider-unavailable 502s, and retry hints
-    /// are only emitted for 429/5xx/network/timeout.
+    /// rejections are not reported as provider-unavailable 502s. Ambiguous transport
+    /// failures become unknown receipts, while cached failures require a new operation id.
     /// </summary>
     private static FailureClassification ClassifyFailure(
         Exception ex, bool callerCancelled, bool remoteWriteAttempted = true)
@@ -2302,11 +2865,13 @@ public sealed class OutlookEventWriteService
         if (callerCancelled)
         {
             return new(
-                "error",
+                remoteWriteAttempted ? "unknown" : "error",
                 "CANCELLED",
-                "写回请求已被调用方取消；未完成的写入可稍后重试。",
+                remoteWriteAttempted
+                    ? "写回请求在 Outlook 执行期间被取消，远端结果未知。请先对账后再处理。"
+                    : "写回请求已被调用方取消，尚未写入任何内容。",
                 NoChangesApplied: !remoteWriteAttempted,
-                State: "failed");
+                State: remoteWriteAttempted ? "unknown" : "failed");
         }
 
         if (ex is GraphRequestException grex && grex.StatusCode is { } statusCode)
@@ -2343,29 +2908,29 @@ public sealed class OutlookEventWriteService
                     "PROVIDER_TIMEOUT",
                     "Outlook 请求超时，远端结果未知。请使用同一 clientOperationId 重试，或先在 Outlook 核对。",
                     NoChangesApplied: false,
-                    State: "failed"),
+                    State: "unknown"),
                 408 => new(
                     "error",
                     "PROVIDER_TIMEOUT",
-                    "读取 Outlook 最新状态超时，尚未写入任何内容；可安全使用同一 clientOperationId 重试。",
+                    "读取 Outlook 最新状态超时，尚未写入任何内容。稍后请使用新的 clientOperationId 提交。",
                     NoChangesApplied: true,
                     State: "failed"),
                 429 => new(
                     "error",
                     "PROVIDER_RATE_LIMITED",
                     remoteWriteAttempted
-                        ? "Outlook 请求过于频繁，请使用同一 clientOperationId 稍后重试。"
-                        : "查询 Outlook 目标时触发限流，尚未写入任何内容；可稍后使用同一 clientOperationId 重试。",
+                        ? "Outlook 请求过于频繁，当前操作已固定记录失败。稍后请使用新的 clientOperationId 提交。"
+                        : "查询 Outlook 目标时触发限流，尚未写入任何内容。稍后请使用新的 clientOperationId 提交。",
                     NoChangesApplied: !remoteWriteAttempted,
                     State: "failed"),
                 >= 500 => new(
-                    "error",
+                    remoteWriteAttempted ? "unknown" : "error",
                     "PROVIDER_UNAVAILABLE",
                     remoteWriteAttempted
-                        ? "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。"
-                        : "Outlook 服务暂时不可用，尚未写入任何内容；可稍后使用同一 clientOperationId 重试。",
+                        ? "Outlook 服务暂时不可用，远端结果未知。请使用同一 clientOperationId 对账。"
+                        : "Outlook 服务暂时不可用，尚未写入任何内容。稍后请使用新的 clientOperationId 提交。",
                     NoChangesApplied: !remoteWriteAttempted,
-                    State: "failed"),
+                    State: remoteWriteAttempted ? "unknown" : "failed"),
                 _ => new(
                     "invalid-request",
                     "GRAPH_REQUEST_REJECTED",
@@ -2383,11 +2948,11 @@ public sealed class OutlookEventWriteService
                     "PROVIDER_TIMEOUT",
                     "Outlook 请求超时，远端结果未知。请使用同一 clientOperationId 重试，或先在 Outlook 核对。",
                     NoChangesApplied: false,
-                    State: "failed")
+                    State: "unknown")
                 : new(
                     "error",
                     "PROVIDER_TIMEOUT",
-                    "读取 Outlook 最新状态超时，尚未写入任何内容；可安全使用同一 clientOperationId 重试。",
+                    "读取 Outlook 最新状态超时，尚未写入任何内容。稍后请使用新的 clientOperationId 提交。",
                     NoChangesApplied: true,
                     State: "failed");
         }
@@ -2395,13 +2960,13 @@ public sealed class OutlookEventWriteService
         if (ex is HttpRequestException)
         {
             return new(
-                "error",
+                remoteWriteAttempted ? "unknown" : "error",
                 "PROVIDER_UNAVAILABLE",
                 remoteWriteAttempted
-                    ? "Outlook 服务暂时不可用，请使用同一 clientOperationId 稍后重试。"
-                    : "连接 Outlook 失败，尚未写入任何内容；可稍后使用同一 clientOperationId 重试。",
+                    ? "Outlook 服务暂时不可用，远端结果未知。请使用同一 clientOperationId 对账。"
+                    : "连接 Outlook 失败，尚未写入任何内容。稍后请使用新的 clientOperationId 提交。",
                 NoChangesApplied: !remoteWriteAttempted,
-                State: "failed");
+                State: remoteWriteAttempted ? "unknown" : "failed");
         }
 
         if (!remoteWriteAttempted && IsGraphPayloadFailure(ex))
@@ -2409,7 +2974,7 @@ public sealed class OutlookEventWriteService
             return new(
                 "error",
                 "GRAPH_INVALID_RESPONSE",
-                "Outlook 返回的日程数据不完整或格式无效，尚未写入任何内容；可安全使用同一 clientOperationId 重试。",
+                "Outlook 返回的日程数据不完整或格式无效，尚未写入任何内容。修正请求后请使用新的 clientOperationId 提交。",
                 NoChangesApplied: true,
                 State: "failed");
         }
@@ -2429,7 +2994,7 @@ public sealed class OutlookEventWriteService
             "WRITEBACK_FAILED",
             "Outlook 写回未完成，远端结果未知。请使用同一 clientOperationId 重试，或先在 Outlook 核对。",
             NoChangesApplied: false,
-            State: "failed");
+            State: "unknown");
     }
 
     private async Task<OutlookWriteResult> FailBatchAsync(
@@ -2439,6 +3004,7 @@ public sealed class OutlookEventWriteService
         bool remoteWriteAttempted = true)
     {
         var now = _timeProvider.GetUtcNow();
+        operationRecord.OutlookSyncBatchId = batch.Id;
         batch.Status = "failed";
         batch.FailureCount = 1;
         batch.FinishedAt = now;
@@ -2458,11 +3024,17 @@ public sealed class OutlookEventWriteService
         var result = new OutlookWriteResult(
             failure.Status, null, null, null, failure.ErrorCode, failure.UserMessage,
             operationRecord.ClientOperationId, false, false, failure.UserMessage,
-            NoChangesApplied: failure.NoChangesApplied);
+            NoChangesApplied: failure.NoChangesApplied,
+            OutlookSyncBatchId: batch.Id);
         operationRecord.State = failure.State;
+        operationRecord.ConcurrencyVersion++;
         operationRecord.ErrorCode = failure.ErrorCode;
         operationRecord.ErrorMessage = failure.UserMessage;
-        operationRecord.ResultJson = SerializeResult(result);
+        var pendingDelete = string.Equals(operation, "delete", StringComparison.OrdinalIgnoreCase)
+            && failure.Status == "unknown"
+            && DeserializePendingDeleteFinalization(operationRecord.ResultJson) is not null;
+        if (!pendingDelete)
+            operationRecord.ResultJson = SerializeResult(result);
         operationRecord.UpdatedAt = now;
         operationRecord.CompletedAt = null;
         try
@@ -2471,7 +3043,9 @@ public sealed class OutlookEventWriteService
         }
         catch (Exception saveEx)
         {
-            _logger.LogWarning(saveEx, "Failed to persist failure history for batch {BatchId}", batch.Id);
+            _logger.LogWarning(
+                "Failed to persist failure history for batch {BatchId}, status {StatusCode}",
+                batch.Id, GetSafeStatusCode(saveEx));
         }
 
         return result;
@@ -2486,7 +3060,9 @@ public sealed class OutlookEventWriteService
         Guid? eventId = null,
         string? eventTitle = null)
     {
+        var claimVersion = GetOriginalConcurrencyVersion(operationRecord);
         var now = _timeProvider.GetUtcNow();
+        operationRecord.OutlookSyncBatchId = batch.Id;
         batch.Status = "failed";
         batch.FailureCount = 1;
         batch.FinishedAt = now;
@@ -2511,8 +3087,10 @@ public sealed class OutlookEventWriteService
             false,
             false,
             "Outlook 可能已经写入，但本地保存失败。请先在 Outlook 核对，勿直接重复提交。",
-            NoChangesApplied: false);
+            NoChangesApplied: false,
+            OutlookSyncBatchId: batch.Id);
         operationRecord.State = "unknown";
+        operationRecord.ConcurrencyVersion++;
         operationRecord.ErrorCode = "OPERATION_OUTCOME_UNKNOWN";
         operationRecord.ErrorMessage = result.ErrorMessage;
         operationRecord.ResultJson = SerializeResult(result);
@@ -2521,9 +3099,8 @@ public sealed class OutlookEventWriteService
         try
         {
             _logger.LogWarning(
-                ex,
-                "Outlook writeback outcome is unknown for operation {OperationRecordId}",
-                operationRecord.Id);
+                "Outlook writeback outcome is unknown for operation {OperationRecordId}, batch {BatchId}, status {StatusCode}",
+                operationRecord.Id, batch.Id, GetSafeStatusCode(ex));
             _db.ChangeTracker.Clear();
             var persistedOperation = await _db.Set<OutlookWritebackOperationEntity>()
                 .FirstOrDefaultAsync(o => o.Id == operationRecord.Id, CancellationToken.None);
@@ -2531,18 +3108,28 @@ public sealed class OutlookEventWriteService
             {
                 // The local transaction may have committed even if its acknowledgement
                 // was lost. Its durable completed ledger is the writeback commit marker.
-                return ReplayCached(persistedOperation);
+                return await ReplayCompletedAsync(persistedOperation);
+            }
+            if (persistedOperation is null
+                || claimVersion is null
+                || persistedOperation.State != "processing"
+                || persistedOperation.ConcurrencyVersion != claimVersion.Value)
+            {
+                await PersistBatchSnapshotAsync(batch, persistedOperation?.OutlookSyncBatchId);
+                return persistedOperation is null
+                    ? result
+                    : await GetCurrentOperationReceiptAsync(persistedOperation);
             }
             var persistedBatch = await _db.Set<OutlookSyncBatchEntity>()
                 .FirstOrDefaultAsync(b => b.Id == batch.Id, CancellationToken.None);
-            if (persistedOperation is not null)
-            {
-                persistedOperation.State = operationRecord.State;
-                persistedOperation.ErrorCode = operationRecord.ErrorCode;
-                persistedOperation.ErrorMessage = operationRecord.ErrorMessage;
-                persistedOperation.ResultJson = operationRecord.ResultJson;
-                persistedOperation.UpdatedAt = now;
-            }
+            persistedOperation.State = "unknown";
+            persistedOperation.ConcurrencyVersion = claimVersion.Value + 1;
+            _db.Entry(persistedOperation).Property(item => item.ConcurrencyVersion).OriginalValue = claimVersion.Value;
+            persistedOperation.ErrorCode = result.ErrorCode;
+            persistedOperation.ErrorMessage = result.ErrorMessage;
+            persistedOperation.ResultJson = SerializeResult(result);
+            persistedOperation.UpdatedAt = now;
+            persistedOperation.OutlookSyncBatchId = batch.Id;
             if (persistedBatch is not null)
             {
                 persistedBatch.Status = batch.Status;
@@ -2555,15 +3142,22 @@ public sealed class OutlookEventWriteService
                 persistedBatch.PerCalendarJson = batch.PerCalendarJson;
                 persistedBatch.StepsJson = batch.StepsJson;
             }
-            if (persistedOperation is not null || persistedBatch is not null)
-                await _db.SaveChangesAsync(CancellationToken.None);
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            var latest = await _db.Set<OutlookWritebackOperationEntity>()
+                .FirstOrDefaultAsync(item => item.Id == operationRecord.Id, CancellationToken.None);
+            await PersistBatchSnapshotAsync(batch, latest?.OutlookSyncBatchId);
+            if (latest is not null)
+                return await GetCurrentOperationReceiptAsync(latest);
         }
         catch (Exception saveEx)
         {
             _logger.LogWarning(
-                saveEx,
-                "Failed to persist unknown outcome for writeback operation {OperationRecordId}",
-                operationRecord.Id);
+                "Failed to persist unknown outcome for operation {OperationRecordId}, batch {BatchId}, status {StatusCode}",
+                operationRecord.Id, batch.Id, GetSafeStatusCode(saveEx));
         }
 
         return result;
@@ -2584,7 +3178,9 @@ public sealed class OutlookEventWriteService
         Guid? eventId = null,
         string? eventTitle = null)
     {
+        var claimVersion = GetOriginalConcurrencyVersion(operationRecord);
         var now = _timeProvider.GetUtcNow();
+        operationRecord.OutlookSyncBatchId = batch.Id;
         batch.Status = "failed";
         batch.FailureCount = 1;
         batch.FinishedAt = now;
@@ -2614,8 +3210,10 @@ public sealed class OutlookEventWriteService
             operationRecord.ClientOperationId,
             false,
             false,
-            message);
+            message,
+            OutlookSyncBatchId: batch.Id);
         operationRecord.State = "failed";
+        operationRecord.ConcurrencyVersion++;
         operationRecord.ErrorCode = "LOCAL_STATE_PENDING";
         operationRecord.ErrorMessage = message;
         if (DeserializePendingDeleteFinalization(operationRecord.ResultJson) is null)
@@ -2626,23 +3224,40 @@ public sealed class OutlookEventWriteService
         try
         {
             _logger.LogWarning(
-                ex,
-                "Graph DELETE succeeded but local writeback commit failed for operation {OperationRecordId}",
-                operationRecord.Id);
+                "Graph DELETE local finalization is pending for operation {OperationRecordId}, batch {BatchId}, status {StatusCode}",
+                operationRecord.Id, batch.Id, GetSafeStatusCode(ex));
             _db.ChangeTracker.Clear();
             var persistedOperation = await _db.Set<OutlookWritebackOperationEntity>()
                 .FirstOrDefaultAsync(o => o.Id == operationRecord.Id, CancellationToken.None);
+            if (persistedOperation is { State: "completed" })
+            {
+                await PersistBatchSnapshotAsync(batch, persistedOperation.OutlookSyncBatchId);
+                return await ReplayCompletedAsync(persistedOperation);
+            }
+            var canPersistPending = persistedOperation is not null
+                && claimVersion is not null
+                && persistedOperation.ConcurrencyVersion == claimVersion.Value
+                && (persistedOperation.State == "processing"
+                    || persistedOperation.State == "failed"
+                        && persistedOperation.ErrorCode == "LOCAL_STATE_PENDING");
+            if (!canPersistPending)
+            {
+                await PersistBatchSnapshotAsync(batch, persistedOperation?.OutlookSyncBatchId);
+                return persistedOperation is null
+                    ? result
+                    : await GetCurrentOperationReceiptAsync(persistedOperation);
+            }
             var persistedBatch = await _db.Set<OutlookSyncBatchEntity>()
                 .FirstOrDefaultAsync(b => b.Id == batch.Id, CancellationToken.None);
-            if (persistedOperation is not null)
-            {
-                persistedOperation.State = operationRecord.State;
-                persistedOperation.ErrorCode = operationRecord.ErrorCode;
-                persistedOperation.ErrorMessage = operationRecord.ErrorMessage;
-                persistedOperation.ResultJson = operationRecord.ResultJson;
-                persistedOperation.CompletedAt = null;
-                persistedOperation.UpdatedAt = now;
-            }
+            persistedOperation!.State = "failed";
+            persistedOperation.ConcurrencyVersion = claimVersion!.Value + 1;
+            _db.Entry(persistedOperation).Property(item => item.ConcurrencyVersion).OriginalValue = claimVersion.Value;
+            persistedOperation.ErrorCode = "LOCAL_STATE_PENDING";
+            persistedOperation.ErrorMessage = message;
+            persistedOperation.ResultJson = operationRecord.ResultJson;
+            persistedOperation.CompletedAt = null;
+            persistedOperation.UpdatedAt = now;
+            persistedOperation.OutlookSyncBatchId = batch.Id;
             if (persistedBatch is not null)
             {
                 persistedBatch.Status = batch.Status;
@@ -2655,15 +3270,22 @@ public sealed class OutlookEventWriteService
                 persistedBatch.PerCalendarJson = batch.PerCalendarJson;
                 persistedBatch.StepsJson = batch.StepsJson;
             }
-            if (persistedOperation is not null || persistedBatch is not null)
-                await _db.SaveChangesAsync(CancellationToken.None);
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            _db.ChangeTracker.Clear();
+            var latest = await _db.Set<OutlookWritebackOperationEntity>()
+                .FirstOrDefaultAsync(item => item.Id == operationRecord.Id, CancellationToken.None);
+            await PersistBatchSnapshotAsync(batch, latest?.OutlookSyncBatchId);
+            if (latest is not null)
+                return await GetCurrentOperationReceiptAsync(latest);
         }
         catch (Exception saveEx)
         {
             _logger.LogWarning(
-                saveEx,
-                "Failed to persist retryable local-state outcome for writeback operation {OperationRecordId}",
-                operationRecord.Id);
+                "Failed to persist local-state outcome for operation {OperationRecordId}, batch {BatchId}, status {StatusCode}",
+                operationRecord.Id, batch.Id, GetSafeStatusCode(saveEx));
         }
 
         return result;
@@ -2673,8 +3295,10 @@ public sealed class OutlookEventWriteService
         OutlookSyncBatchEntity batch,
         OutlookWritebackOperationEntity operation,
         string payloadHash,
+        string? requestHash,
         CancellationToken ct)
     {
+        operation.OutlookSyncBatchId = batch.Id;
         try
         {
             await _db.SaveChangesAsync(ct);
@@ -2691,7 +3315,7 @@ public sealed class OutlookEventWriteService
             if (concurrent is null)
                 throw;
             return await ReplayOnlyAsync(
-                concurrent, payloadHash, operation.UndoOfOperationId,
+                concurrent, payloadHash, requestHash, operation.UndoOfOperationId,
                 CancellationToken.None);
         }
     }
@@ -2699,12 +3323,33 @@ public sealed class OutlookEventWriteService
     private async Task<OutlookWriteResult?> TryReplayOrResumeAsync(
         OutlookWritebackOperationEntity operation,
         string payloadHash,
+        string? requestHash,
         Guid? undoOfOperationId,
         CancellationToken ct)
     {
         var isUndoRetry = undoOfOperationId is not null
             && operation.UndoOfOperationId == undoOfOperationId
             && operation.State is "conflict" or "failed";
+        if (!isUndoRetry && operation.RequestHash is not null)
+        {
+            if (requestHash is null
+                || !string.Equals(operation.RequestHash, requestHash, StringComparison.Ordinal))
+                return IdempotencyConflict(operation);
+            if (operation.State == "failed"
+                && operation.ErrorCode == "LOCAL_STATE_PENDING"
+                && string.Equals(operation.Operation, "delete", StringComparison.OrdinalIgnoreCase))
+                return await ResumePendingDeleteWithoutEventAsync(operation.UserId, operation, ct);
+            if (operation.State == "completed")
+                return await ReplayCompletedAsync(operation);
+            return operation.State switch
+            {
+                "completed" => await ReplayCompletedAsync(operation),
+                "conflict" or "failed" => ReplayCached(operation),
+                "processing" => await ReplayProcessingAsync(operation, ct),
+                "unknown" => await ReconcileUnknownAsync(operation, ct),
+                _ => OperationInProgress(operation)
+            };
+        }
         if (!string.Equals(operation.PayloadHash, payloadHash, StringComparison.Ordinal))
         {
             // A failed/conflicted undo may legitimately need a refreshed ETag or local
@@ -2719,7 +3364,7 @@ public sealed class OutlookEventWriteService
         switch (operation.State)
         {
             case "completed":
-                return ReplayCached(operation);
+                return await ReplayCompletedAsync(operation);
             case "conflict":
                 if (!isUndoRetry)
                     return ReplayCached(operation);
@@ -2728,15 +3373,21 @@ public sealed class OutlookEventWriteService
             case "processing":
                 return await ReplayProcessingAsync(operation, ct);
             case "unknown":
-                return OutcomeUnknown(operation);
+                return await ReconcileUnknownAsync(operation, ct);
             case "failed" when operation.ErrorCode == "LOCAL_STATE_PENDING":
                 // The Graph DELETE already succeeded. Keep the durable pending
                 // finalization payload so the caller can finish local state
                 // without issuing a second remote delete.
                 return null;
-            case "failed":
+            case "failed" when isUndoRetry
+                && operation.ErrorCode == "UNDO_LEASE_EXPIRED":
+                // Undo recovery explicitly reclaimed this child after its lease
+                // expired. Resume the same deterministic operation id. Other
+                // failed operations continue to replay their original receipt.
                 await ResetForRetryAsync(operation, payloadHash, ct);
                 return null;
+            case "failed":
+                return ReplayCached(operation);
             default:
                 return OperationInProgress(operation);
         }
@@ -2748,6 +3399,7 @@ public sealed class OutlookEventWriteService
         CancellationToken ct)
     {
         operation.State = "processing";
+        operation.ConcurrencyVersion++;
         operation.PayloadHash = payloadHash;
         operation.AttemptCount++;
         operation.ErrorCode = null;
@@ -2761,11 +3413,12 @@ public sealed class OutlookEventWriteService
     private async Task<OutlookWriteResult> ReplayOnlyAsync(
         OutlookWritebackOperationEntity operation,
         string payloadHash,
+        string? requestHash,
         Guid? undoOfOperationId,
         CancellationToken ct)
     {
         var replay = await TryReplayOrResumeAsync(
-            operation, payloadHash, undoOfOperationId, ct);
+            operation, payloadHash, requestHash, undoOfOperationId, ct);
         return replay ?? OperationInProgress(operation);
     }
 
@@ -2776,7 +3429,8 @@ public sealed class OutlookEventWriteService
             ErrorMessage: "同一 clientOperationId 已用于不同的写回内容。请使用新的 clientOperationId。",
             ClientOperationId: operation.ClientOperationId,
             UserMessage: "同一 clientOperationId 已用于不同的写回内容。请使用新的 clientOperationId。",
-            NoChangesApplied: true);
+            NoChangesApplied: true,
+            OutlookSyncBatchId: operation.OutlookSyncBatchId);
 
     private static OutlookWriteResult OperationInProgress(OutlookWritebackOperationEntity operation)
         => new(
@@ -2784,7 +3438,8 @@ public sealed class OutlookEventWriteService
             ErrorCode: "OPERATION_IN_PROGRESS",
             ErrorMessage: "同一 clientOperationId 的写回仍在处理中，请勿并发重试。",
             ClientOperationId: operation.ClientOperationId,
-            UserMessage: "同一 clientOperationId 的写回仍在处理中，请勿并发重试。");
+            UserMessage: "同一 clientOperationId 的写回仍在处理中，请勿并发重试。",
+            OutlookSyncBatchId: operation.OutlookSyncBatchId);
 
     private static OutlookWriteResult OutcomeUnknown(OutlookWritebackOperationEntity operation)
         => new(
@@ -2793,7 +3448,85 @@ public sealed class OutlookEventWriteService
             ErrorMessage: "该操作的上一次结果未知。请先在 Outlook 核对，勿直接重复提交。",
             ClientOperationId: operation.ClientOperationId,
             UserMessage: "该操作的上一次结果未知。请先在 Outlook 核对，勿直接重复提交。",
-            NoChangesApplied: false);
+            NoChangesApplied: false,
+            OutlookSyncBatchId: operation.OutlookSyncBatchId);
+
+    private async Task<OutlookWriteResult> ReplayCompletedAsync(
+        OutlookWritebackOperationEntity operation)
+    {
+        await RepairCompletedSuccessAuditAsync(operation);
+        return ReplayCached(operation);
+    }
+
+    private int? GetOriginalConcurrencyVersion(OutlookWritebackOperationEntity operation)
+    {
+        var entry = _db.Entry(operation);
+        if (entry.State is EntityState.Detached or EntityState.Added)
+            return null;
+        return entry.Property(item => item.ConcurrencyVersion).OriginalValue;
+    }
+
+    private async Task<OutlookWriteResult> GetCurrentOperationReceiptAsync(
+        OutlookWritebackOperationEntity operation)
+        => operation.State switch
+        {
+            "completed" => await ReplayCompletedAsync(operation),
+            "processing" => OperationInProgress(operation),
+            "unknown" => OutcomeUnknown(operation),
+            "failed" when operation.ErrorCode == "LOCAL_STATE_PENDING"
+                => LocalStatePendingResult(operation),
+            "conflict" or "failed" => ReplayCached(operation),
+            _ => OperationInProgress(operation)
+        };
+
+    private async Task PersistBatchSnapshotAsync(
+        OutlookSyncBatchEntity batch, Guid? currentOperationBatchId = null)
+    {
+        if (currentOperationBatchId == batch.Id)
+            return;
+        var persistedBatch = await _db.Set<OutlookSyncBatchEntity>()
+            .FirstOrDefaultAsync(item => item.Id == batch.Id, CancellationToken.None);
+        if (persistedBatch is null)
+            return;
+
+        persistedBatch.Status = batch.Status;
+        persistedBatch.CreatedCount = batch.CreatedCount;
+        persistedBatch.UpdatedCount = batch.UpdatedCount;
+        persistedBatch.DeletedCount = batch.DeletedCount;
+        persistedBatch.FailureCount = batch.FailureCount;
+        persistedBatch.ConfirmationCount = batch.ConfirmationCount;
+        persistedBatch.FinishedAt = batch.FinishedAt;
+        persistedBatch.UpdatedAt = batch.UpdatedAt;
+        persistedBatch.ErrorsJson = batch.ErrorsJson;
+        persistedBatch.ErrorSummary = batch.ErrorSummary;
+        persistedBatch.PerCalendarJson = batch.PerCalendarJson;
+        persistedBatch.StepsJson = batch.StepsJson;
+        try
+        {
+            await _db.SaveChangesAsync(CancellationToken.None);
+        }
+        catch (Exception saveEx)
+        {
+            _logger.LogWarning(
+                "Failed to persist stale writeback batch {BatchId}, status {StatusCode}",
+                batch.Id, GetSafeStatusCode(saveEx));
+        }
+    }
+
+    private Task RepairCompletedSuccessAuditAsync(OutlookWritebackOperationEntity operation)
+    {
+        if (!operation.SuccessAuditPending)
+            return Task.CompletedTask;
+
+        var action = operation.UndoOfOperationId is not null
+            ? "outlook.event.undo"
+            : $"outlook.event.{operation.Operation}";
+        var resourceId = operation.ResultEventId
+            ?? operation.EventId
+            ?? operation.RequestEventId
+            ?? Guid.Empty;
+        return EnsureSuccessAuditAsync(operation.UserId, action, resourceId, operation);
+    }
 
     private static OutlookWriteResult ReplayCached(OutlookWritebackOperationEntity operation)
     {
@@ -2805,10 +3538,12 @@ public sealed class OutlookEventWriteService
                     "conflict", null, null, null,
                     operation.ErrorCode ?? "CONFLICT",
                     operation.ErrorMessage ?? "冲突。",
-                    operation.ClientOperationId)
+                    operation.ClientOperationId,
+                    OutlookSyncBatchId: operation.OutlookSyncBatchId)
                 : new OutlookWriteResult(
                     operation.ResultStatus ?? "completed", null, null, null, null, null,
-                    operation.ClientOperationId);
+                    operation.ClientOperationId,
+                    OutlookSyncBatchId: operation.OutlookSyncBatchId);
         }
 
         var undoAvailable = cached.Status is "created" or "updated" or "deleted"
@@ -2828,7 +3563,8 @@ public sealed class OutlookEventWriteService
             ClientOperationId = operation.ClientOperationId,
             RequiresConfirmation = false,
             UndoAvailable = undoAvailable,
-            Replayed = true
+            Replayed = true,
+            OutlookSyncBatchId = cached.OutlookSyncBatchId ?? operation.OutlookSyncBatchId
         };
     }
 
@@ -2892,11 +3628,29 @@ public sealed class OutlookEventWriteService
             operation.ClientOperationId,
             false,
             undoAvailable,
-            message);
+            message,
+            OutlookSyncBatchId: operation.OutlookSyncBatchId);
     }
 
     private static string SerializeResult(OutlookWriteResult result)
         => JsonSerializer.Serialize(result, JsonOptions);
+
+    private static string SerializeWriteRequest(OutlookWriteRequest request)
+        => JsonSerializer.Serialize(request, JsonOptions);
+
+    private static OutlookWriteRequest? DeserializeWriteRequest(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            return JsonSerializer.Deserialize<OutlookWriteRequest>(json, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     private static OutlookWriteResult? DeserializeResult(string? json)
         => string.IsNullOrWhiteSpace(json)
@@ -2914,18 +3668,33 @@ public sealed class OutlookEventWriteService
         OutlookWriteRequest request,
         Guid? undoOfOperationId)
     {
-        var canonical = JsonSerializer.Serialize(new
-        {
-            operation = request.Operation,
-            calendarBindingId = request.CalendarBindingId,
-            eventId = request.EventId,
-            draft = request.Draft,
-            scope = request.Scope,
-            expectedEtag = request.ExpectedEtag,
-            originalEventId = request.OriginalEventId,
-            recurrenceId = request.RecurrenceId,
-            undoOfOperationId
-        }, JsonOptions);
+        var canonical = request.SparseBodyJson is null
+            ? JsonSerializer.Serialize(new
+            {
+                operation = request.Operation,
+                calendarBindingId = request.CalendarBindingId,
+                eventId = request.EventId,
+                draft = request.Draft,
+                scope = request.Scope,
+                expectedEtag = request.ExpectedEtag,
+                expectedUpdatedAt = request.ExpectedUpdatedAt,
+                originalEventId = request.OriginalEventId,
+                recurrenceId = request.RecurrenceId,
+                undoOfOperationId
+            }, JsonOptions)
+            : JsonSerializer.Serialize(new
+            {
+                operation = request.Operation,
+                calendarBindingId = request.CalendarBindingId,
+                eventId = request.EventId,
+                sparseBody = request.SparseBodyJson,
+                scope = request.Scope,
+                expectedEtag = request.ExpectedEtag,
+                expectedUpdatedAt = request.ExpectedUpdatedAt,
+                originalEventId = request.OriginalEventId,
+                recurrenceId = request.RecurrenceId,
+                undoOfOperationId
+            }, JsonOptions);
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)))
             .ToLowerInvariant();
     }
@@ -2959,6 +3728,32 @@ public sealed class OutlookEventWriteService
             originalEventId,
             recurrenceId,
             expectedEtag
+        }, JsonOptions);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)))
+            .ToLowerInvariant();
+    }
+
+    public static string ComputeSparseRequestHash(
+        Guid userId,
+        Guid eventId,
+        string scope,
+        Guid? originalEventId,
+        string? recurrenceId,
+        string? expectedEtag,
+        DateTimeOffset? expectedUpdatedAt,
+        string canonicalSparseBody)
+    {
+        var canonical = JsonSerializer.Serialize(new
+        {
+            operation = "update",
+            userId,
+            eventId,
+            scope,
+            recurrenceId,
+            originalEventId,
+            expectedEtag,
+            expectedUpdatedAtUtc = expectedUpdatedAt?.ToUniversalTime(),
+            sparseBody = canonicalSparseBody
         }, JsonOptions);
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)))
             .ToLowerInvariant();

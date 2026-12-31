@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import pim_mcp_server as s
 from parameter_naming_cases import PARAMETER_CASES
+
+
+@pytest.fixture(autouse=True)
+def stdio_scoped_update_credentials(monkeypatch):
+    monkeypatch.setenv("PIM_MCP_TOKEN", "pim_mcp_unit_test")
+
+    async def verify(raw_token, tool, params_summary):
+        assert raw_token == "pim_mcp_unit_test"
+        assert tool == "update_event"
+        return {"accessToken": "update-scoped-unit-jwt", "clientId": "test-client"}
+
+    monkeypatch.setattr(s, "_call_verify", verify)
 
 
 def test_pim_api_url_allows_local_http():
@@ -295,19 +308,154 @@ def test_calendar_event_write_tools_forward_idempotency_and_all_day_fields(monke
     assert create[2]["clientOperationId"] == "11111111-1111-4111-8111-111111111111"
     assert create[3]["allDayStartDate"] == "2026-09-01"
     assert create[3]["allDayEndDateExclusive"] == "2026-09-02"
-    read, update = captured[1:3]
-    assert read[0] == "GET"
-    assert update[0] == "PUT"
+    update = captured[1]
+    assert update[0] == "PATCH"
+    assert update[1] == "/api/v1/calendar/events/e1"
     assert update[2]["clientOperationId"] == "22222222-2222-4222-8222-222222222222"
-    assert update[2]["expectedEtag"] == "W/\"etag-1\""
-    assert update[2]["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
-    assert update[3]["title"] == "After"
-    assert update[3]["description"] == "keep"
-    assert update[3]["allDayStartDate"] == "2026-09-01"
-    assert "timeZoneId" not in update[3]
-    assert captured[3][0] == "DELETE"
-    assert captured[3][2]["clientOperationId"] == "33333333-3333-4333-8333-333333333333"
-    assert captured[3][2]["expectedEtag"] == "W/\"etag-2\""
+    assert "expectedEtag" not in update[2]
+    assert "expectedUpdatedAt" not in update[2]
+    assert update[3] == {"title": "After"}
+    delete = captured[2]
+    assert delete[0] == "DELETE"
+    assert delete[2]["clientOperationId"] == "33333333-3333-4333-8333-333333333333"
+    assert delete[2]["expectedEtag"] == "W/\"etag-2\""
+
+
+def test_create_event_retry_after_lost_response_reuses_generated_operation_id(monkeypatch):
+    calls = []
+    responses = [
+        {"code": 502, "error": "write outcome unknown"},
+        {"code": 0, "data": {"id": "e1", "outlookSyncBatchId": "batch-create"}},
+    ]
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, dict(params or {}), dict(json_body or {})))
+        return responses.pop(0)
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    first = asyncio.run(s.create_event(
+        calendarId="cal-1", title="Meeting", dtStart="2026-09-01T09:00:00Z",
+        dtEnd="2026-09-01T10:00:00Z"))
+    operation_id = first["clientOperationId"]
+    assert first["code"] == 502
+    assert first["status"] == "unknown"
+    assert first["noChangesApplied"] is False
+    assert first["errorCode"] == "OPERATION_OUTCOME_UNKNOWN"
+
+    retry = asyncio.run(s.create_event(
+        calendarId="cal-1", title="Meeting", dtStart="2026-09-01T09:00:00Z",
+        dtEnd="2026-09-01T10:00:00Z", clientOperationId=operation_id))
+
+    assert len(calls) == 2
+    assert calls[0][0] == calls[1][0] == "POST"
+    assert calls[0][1] == calls[1][1] == "/api/v1/calendar/events"
+    assert calls[0][2]["clientOperationId"] == calls[1][2]["clientOperationId"] == operation_id
+    assert calls[0][3] == calls[1][3]
+    assert retry["clientOperationId"] == operation_id
+    assert retry["data"]["clientOperationId"] == operation_id
+    assert retry["data"]["outlookSyncBatchId"] == "batch-create"
+
+
+def test_delete_event_retry_after_lost_response_reuses_generated_operation_id(monkeypatch):
+    calls = []
+    responses = [
+        {"code": 502, "error": "write outcome unknown"},
+        {"code": 0, "data": {"status": "deleted", "outlookSyncBatchId": "batch-delete"}},
+    ]
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, dict(params or {})))
+        return responses.pop(0)
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    first = asyncio.run(s.delete_event(eventId="e1", expectedEtag='W/"caller-etag"'))
+    operation_id = first["clientOperationId"]
+    assert first["code"] == 502
+    assert first["status"] == "unknown"
+    assert first["noChangesApplied"] is False
+    assert first["errorCode"] == "OPERATION_OUTCOME_UNKNOWN"
+
+    retry = asyncio.run(s.delete_event(
+        eventId="e1", clientOperationId=operation_id, expectedEtag='W/"caller-etag"'))
+
+    assert len(calls) == 2
+    assert calls[0][0] == calls[1][0] == "DELETE"
+    assert calls[0][1] == calls[1][1] == "/api/v1/calendar/events/e1"
+    assert calls[0][2]["clientOperationId"] == calls[1][2]["clientOperationId"] == operation_id
+    assert calls[0][2]["expectedEtag"] == calls[1][2]["expectedEtag"] == 'W/"caller-etag"'
+    assert retry["clientOperationId"] == operation_id
+    assert retry["data"]["clientOperationId"] == operation_id
+    assert retry["data"]["outlookSyncBatchId"] == "batch-delete"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        (
+            "create_event",
+            {
+                "calendarId": "cal-1",
+                "title": "Meeting",
+                "dtStart": "2026-09-01T09:00:00Z",
+                "dtEnd": "2026-09-01T10:00:00Z",
+            },
+        ),
+        ("update_event", {"eventId": "e1", "title": "Renamed"}),
+        ("delete_event", {"eventId": "e1"}),
+    ],
+)
+def test_write_tools_reject_zero_operation_uuid_before_api(
+    monkeypatch, tool_name, arguments
+):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params, json_body))
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    result = asyncio.run(getattr(s, tool_name)(
+        **arguments, clientOperationId="00000000-0000-0000-0000-000000000000"))
+
+    assert result["code"] == 400
+    assert "all-zero UUID" in result["error"]
+    assert result["clientOperationId"] != "00000000-0000-0000-0000-000000000000"
+    assert len(result["clientOperationId"]) == 36
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments", "expected_method"),
+    [
+        (
+            "create_event",
+            {
+                "calendarId": "cal-1",
+                "title": "Meeting",
+                "dtStart": "2026-09-01T09:00:00Z",
+                "dtEnd": "2026-09-01T10:00:00Z",
+            },
+            "POST",
+        ),
+        ("delete_event", {"eventId": "e1"}, "DELETE"),
+    ],
+)
+def test_create_and_delete_return_generated_operation_id_on_conflict(
+    monkeypatch, tool_name, arguments, expected_method
+):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, dict(params or {})))
+        return {"code": 409, "error": "write conflict"}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    result = asyncio.run(getattr(s, tool_name)(**arguments))
+
+    assert result["code"] == 409
+    assert len(result["clientOperationId"]) == 36
+    assert calls[0][0] == expected_method
+    assert calls[0][1]["clientOperationId"] == result["clientOperationId"]
 
 
 def test_update_event_preserves_explicit_null_field(monkeypatch):
@@ -330,8 +478,9 @@ def test_update_event_preserves_explicit_null_field(monkeypatch):
     finally:
         s._current_tool_arguments.reset(context_token)
 
-    assert calls[1][0] == "PUT"
-    assert calls[1][1]["description"] is None
+    assert len(calls) == 1
+    assert calls[0][0] == "PATCH"
+    assert calls[0][1]["description"] is None
 
 
 @pytest.mark.parametrize("field", ["dtStart", "dtEnd"])
@@ -348,101 +497,308 @@ def test_update_event_rejects_explicit_null_datetime_before_read(monkeypatch, fi
 
     assert result["code"] == 400
     assert field in result["error"]
+    assert result["clientOperationId"]
 
 
-def test_update_event_changing_only_start_preserves_current_end(monkeypatch):
+def test_update_event_changing_only_start_sends_sparse_patch_without_pre_read(monkeypatch):
     calls = []
 
     async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
         calls.append((method, path, params or {}, json_body or {}))
-        if method == "GET":
-            return {"code": 0, "data": {
-                "calendarId": "cal-1", "title": "Before",
-                "dtStart": "2026-09-01T09:00:00Z", "dtEnd": "2026-09-01T10:00:00Z",
-                "updatedAt": "2026-09-01T08:00:00Z",
-            }}
         return {"code": 0, "data": {}}
 
     monkeypatch.setattr(s, "_call_api", fake_call_api)
 
     asyncio.run(s.update_event(eventId="e1", dtStart="2026-09-01T09:30:00Z"))
 
-    method, path, params, body = calls[1]
-    assert method == "PUT"
+    assert len(calls) == 1
+    method, path, params, body = calls[0]
+    assert method == "PATCH"
     assert path == "/api/v1/calendar/events/e1"
-    assert body["dtStart"] == "2026-09-01T09:30:00Z"
-    assert body["dtEnd"] == "2026-09-01T10:00:00Z"
-    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
+    assert body == {"dtStart": "2026-09-01T09:30:00Z"}
+    assert "expectedUpdatedAt" not in params
 
 
-def test_update_event_does_not_write_when_current_event_cannot_be_read(monkeypatch):
+def test_update_event_writes_sparse_patch_without_reading_snapshot(monkeypatch):
     calls = []
 
     async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
         calls.append((method, path, params, json_body))
-        return {"code": 503, "message": "calendar read unavailable"}
+        return {"code": 0, "data": {"id": "e1"}}
 
     monkeypatch.setattr(s, "_call_api", fake_call_api)
     result = asyncio.run(s.update_event(
         eventId="e1", calendarId="cal-1", title="Renamed",
         dtStart="2026-09-01T09:00:00Z", dtEnd="2026-09-01T10:00:00Z"))
 
-    assert result["code"] == 503
+    assert result["code"] == 0
     assert len(calls) == 1
-    assert calls[0][0] == "GET"
+    assert calls[0][0] == "PATCH"
+    assert calls[0][3] == {"calendarId": "cal-1", "title": "Renamed"}
 
 
-def test_update_event_series_uses_master_snapshot_and_target(monkeypatch):
+def test_update_event_generates_operation_id_and_returns_batch_correlation(monkeypatch):
     calls = []
 
     async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
         calls.append((method, path, params or {}, json_body or {}))
-        if method == "GET":
-            assert path == "/api/v1/calendar/events/master-1"
-            return {"code": 0, "data": {
-                "id": "master-1", "calendarId": "cal-master", "title": "Master title",
-                "description": "Master description", "dtStart": "2026-09-01T09:00:00Z",
-                "dtEnd": "2026-09-01T10:00:00Z", "updatedAt": "2026-09-01T08:00:00Z",
-            }}
+        return {
+            "code": 0,
+            "data": {"id": "e1", "outlookSyncBatchId": "batch-1"},
+        }
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    result = asyncio.run(s.update_event(eventId="e1", title="Renamed"))
+
+    method, _, params, body = calls[0]
+    assert method == "PATCH"
+    assert body == {"title": "Renamed"}
+    assert params["clientOperationId"] == result["clientOperationId"]
+    assert len(result["clientOperationId"]) == 36
+    assert result["data"]["outlookSyncBatchId"] == "batch-1"
+    assert "expectedEtag" not in params
+    assert "expectedUpdatedAt" not in params
+
+
+def test_update_event_request_retransmission_reuses_operation_id_but_new_request_id_does_not(monkeypatch):
+    calls = []
+    responses = [
+        {"code": 502, "error": "write outcome unknown"},
+        {"code": 0, "data": {"id": "e1", "outlookSyncBatchId": "batch-replayed"}},
+        {"code": 409, "error": "operation ID was already used for another sparse request"},
+    ]
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, dict(params or {}), dict(json_body or {})))
+        return responses.pop(0)
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+
+    async def invoke(request_id):
+        result = await s.mcp.call_tool(
+            "update_event",
+            {"eventId": "e1", "title": "Renamed"},
+            context=SimpleNamespace(request_id=request_id),
+        )
+        return result.model_dump(by_alias=True)["structuredContent"]
+
+    first = asyncio.run(invoke("rpc-update-51"))
+    retry = asyncio.run(invoke("rpc-update-51"))
+    new_intent = asyncio.run(invoke("rpc-update-52"))
+
+    first_id = first["clientOperationId"]
+    assert retry["clientOperationId"] == first_id
+    assert new_intent["clientOperationId"] != first_id
+    assert retry["data"]["outlookSyncBatchId"] == "batch-replayed"
+    assert [call[0] for call in calls] == ["PATCH", "PATCH", "PATCH"]
+    assert calls[0][2]["clientOperationId"] == calls[1][2]["clientOperationId"]
+    assert calls[2][2]["clientOperationId"] != calls[0][2]["clientOperationId"]
+    assert all(call[3] == {"title": "Renamed"} for call in calls)
+
+
+def test_update_event_stdio_uses_scoped_mcp_credential(monkeypatch):
+    observed = {}
+
+    async def fake_verify(raw_token, tool, params_summary):
+        observed["verify"] = (raw_token, tool)
+        return {"accessToken": "scoped-jwt", "clientId": "client-1"}
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        observed["request"] = (method, path, s._get_token())
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_MCP_TRANSPORT", "stdio")
+    monkeypatch.setattr(s, "_call_verify", fake_verify)
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    monkeypatch.setenv("PIM_MCP_TOKEN", "pim_mcp_write_credential")
+    s._current_identity.set(None)
+
+    result = asyncio.run(s.update_event(eventId="e1", title="Renamed"))
+
+    assert observed["verify"] == ("pim_mcp_write_credential", "update_event")
+    assert observed["request"] == ("PATCH", "/api/v1/calendar/events/e1", "scoped-jwt")
+    assert result["code"] == 0
+
+
+def test_update_event_stdio_without_mcp_credential_fails_closed(monkeypatch):
+    async def unexpected_call(*args, **kwargs):
+        pytest.fail("PATCH must not be sent with a regular stdio JWT")
+
+    monkeypatch.setattr(s, "_MCP_TRANSPORT", "stdio")
+    monkeypatch.delenv("PIM_MCP_TOKEN", raising=False)
+    monkeypatch.setattr(s, "_call_api", unexpected_call)
+    result = asyncio.run(s.update_event(eventId="e1", title="Renamed"))
+
+    assert result["code"] == 401
+    assert "PIM_MCP_TOKEN" in result["error"]
+
+
+def test_update_event_forwards_only_explicit_concurrency_intent(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params or {}, json_body or {}))
+        return {"code": 0, "data": {}}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    result = asyncio.run(s.update_event(
+        eventId="e1",
+        title="Renamed",
+        clientOperationId="22222222-2222-4222-8222-222222222222",
+        expectedEtag='W/"caller-etag"',
+        expectedUpdatedAt="2026-09-01T08:00:00Z",
+    ))
+
+    method, path, params, body = calls[0]
+    assert method == "PATCH"
+    assert path == "/api/v1/calendar/events/e1"
+    assert params["expectedEtag"] == 'W/"caller-etag"'
+    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
+    assert body == {"title": "Renamed"}
+    assert result["clientOperationId"] == params["clientOperationId"]
+
+
+def test_update_event_generated_operation_id_is_returned_on_api_error(monkeypatch):
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        return {"code": 409, "error": "conflict"}
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    result = asyncio.run(s.update_event(eventId="e1", title="Renamed"))
+
+    assert result["code"] == 409
+    assert result["error"] == "conflict"
+    assert len(result["clientOperationId"]) == 36
+
+
+def test_update_event_retry_after_lost_response_reuses_operation_id_and_sparse_body(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, dict(params or {}), dict(json_body or {})))
+        if len(calls) == 1:
+            return {"code": 502, "error": "write outcome unknown"}
+        return {
+            "code": 0,
+            "data": {"id": "e1", "outlookSyncBatchId": "batch-recovered"},
+        }
+
+    monkeypatch.setattr(s, "_call_api", fake_call_api)
+    first = asyncio.run(s.update_event(eventId="e1", title="Renamed"))
+    operation_id = first["clientOperationId"]
+    assert first["code"] == 502
+    assert first["status"] == "unknown"
+    assert first["noChangesApplied"] is False
+    assert first["errorCode"] == "OPERATION_OUTCOME_UNKNOWN"
+
+    retry = asyncio.run(s.update_event(
+        eventId="e1", title="Renamed", clientOperationId=operation_id))
+
+    assert len(calls) == 2
+    assert calls[0][0] == calls[1][0] == "PATCH"
+    assert calls[0][1] == calls[1][1] == "/api/v1/calendar/events/e1"
+    assert calls[0][2]["clientOperationId"] == calls[1][2]["clientOperationId"] == operation_id
+    assert calls[0][3] == calls[1][3] == {"title": "Renamed"}
+    assert retry["data"]["outlookSyncBatchId"] == "batch-recovered"
+
+
+def test_attach_outlook_sync_batch_id_adds_correlation_to_api_data():
+    response = s._attach_outlook_sync_batch_id(
+        {"code": 0, "data": {"id": "e1"}}, "batch-42")
+
+    assert response["data"]["outlookSyncBatchId"] == "batch-42"
+
+
+def test_call_api_projects_batch_header_into_calendar_write_result(monkeypatch):
+    class FakeResponse:
+        status_code = 200
+        headers = {"X-Pim-Outlook-Sync-Batch-Id": "batch-from-header"}
+        text = '{"code":0,"data":{"id":"e1"}}'
+
+        def json(self):
+            return {"code": 0, "data": {"id": "e1"}}
+
+    class FakeAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def patch(self, url, params=None, json=None, headers=None):
+            assert url.endswith("/api/v1/calendar/events/e1")
+            assert json == {"title": "Renamed"}
+            return FakeResponse()
+
+    monkeypatch.setattr(s, "_get_token", lambda: "test-access-token")
+    monkeypatch.setattr(s.httpx, "AsyncClient", FakeAsyncClient)
+
+    response = asyncio.run(s._call_api(
+        "PATCH",
+        "/api/v1/calendar/events/e1",
+        params={"clientOperationId": "11111111-1111-4111-8111-111111111111"},
+        json_body={"title": "Renamed"},
+    ))
+
+    assert response["data"]["outlookSyncBatchId"] == "batch-from-header"
+
+
+def test_calendar_write_error_receipt_preserves_status_and_strips_graph_identifiers():
+    operation_id = "11111111-1111-4111-8111-111111111111"
+    receipt = s._calendar_write_receipt({
+        "error": "HTTP 409: private Graph response body",
+        "code": 409,
+        "details": {
+            "code": 2099,
+            "data": {
+                "status": "conflict",
+                "latestEtag": "W/\"latest-tag\"",
+                "latestEvent": {
+                    "id": "local-event-id",
+                    "outlookEventId": "private-graph-id",
+                    "outlookChangeKey": "private-change-key",
+                },
+                "outlookSyncBatchId": "batch-42",
+                "clientOperationId": operation_id,
+            },
+        },
+    }, operation_id)
+
+    assert receipt["code"] == 409
+    assert receipt["status"] == "conflict"
+    assert receipt["latestEtag"] == "W/\"latest-tag\""
+    assert receipt["outlookSyncBatchId"] == "batch-42"
+    assert receipt["latestEvent"]["id"] == "local-event-id"
+    assert "outlookEventId" not in receipt["latestEvent"]
+    assert "outlookChangeKey" not in receipt["latestEvent"]
+    assert "details" not in receipt
+    assert "private Graph" not in receipt["error"]
+
+
+def test_update_event_series_forwards_sparse_body_and_scope(monkeypatch):
+    calls = []
+
+    async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
+        calls.append((method, path, params or {}, json_body or {}))
         return {"code": 0, "data": {}}
 
     monkeypatch.setattr(s, "_call_api", fake_call_api)
     asyncio.run(s.update_event(
         eventId="occurrence-1", originalEventId="master-1", scope="series", title="Renamed series"))
 
-    assert calls[0][1] == "/api/v1/calendar/events/master-1"
-    method, path, params, body = calls[1]
-    assert method == "PUT"
-    assert path == "/api/v1/calendar/events/master-1"
-    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
-    assert body["description"] == "Master description"
-    assert body["title"] == "Renamed series"
-    assert body["calendarId"] == "cal-master"
-    assert body["dtStart"] == "2026-09-01T09:00:00Z"
-    assert body["dtEnd"] == "2026-09-01T10:00:00Z"
+    method, path, params, body = calls[0]
+    assert method == "PATCH"
+    assert path == "/api/v1/calendar/events/occurrence-1"
+    assert "expectedUpdatedAt" not in params
+    assert body == {"title": "Renamed series"}
     assert params["scope"] == "series"
     assert params["originalEventId"] == "master-1"
 
 
-def test_update_event_this_synthetic_occurrence_uses_expanded_snapshot(monkeypatch):
+def test_update_event_this_synthetic_occurrence_forwards_target_without_snapshot_reads(monkeypatch):
     calls = []
 
     async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
         calls.append((method, path, params or {}, json_body or {}))
-        if method == "GET" and path.endswith("occurrence-1"):
-            return {"code": 404, "message": "not found"}
-        if method == "GET" and path.endswith("master-1"):
-            return {"code": 0, "data": {
-                "id": "master-1", "calendarId": "cal-master", "title": "Master title",
-                "dtStart": "2026-09-01T09:00:00Z", "dtEnd": "2026-09-01T10:00:00Z",
-                "updatedAt": "2026-09-01T08:00:00Z",
-            }}
-        if method == "GET":
-            return {"code": 0, "data": {"items": [{
-                "id": "occurrence-1", "calendarId": "cal-master", "title": "Master title",
-                "dtStart": "2026-09-08T09:00:00Z", "dtEnd": "2026-09-08T10:00:00Z",
-                "updatedAt": "2026-09-01T08:00:00Z",
-            }]}}
         return {"code": 0, "data": {}}
 
     monkeypatch.setattr(s, "_call_api", fake_call_api)
@@ -450,57 +806,36 @@ def test_update_event_this_synthetic_occurrence_uses_expanded_snapshot(monkeypat
         eventId="occurrence-1", originalEventId="master-1", scope="this",
         recurrenceId="2026-09-08T09:00:00Z", title="Edited occurrence"))
 
-    assert calls[0][1] == "/api/v1/calendar/events/occurrence-1"
-    assert calls[1][1] == "/api/v1/calendar/events/master-1"
-    assert calls[2][1] == "/api/v1/calendar/events"
-    assert calls[2][2]["start"] == "2026-09-08T09:00:00Z"
-    assert calls[2][2]["calendarId"] == "cal-master"
-    method, path, params, body = calls[3]
-    assert method == "PUT"
+    assert len(calls) == 1
+    method, path, params, body = calls[0]
+    assert method == "PATCH"
     assert path == "/api/v1/calendar/events/occurrence-1"
     assert params["originalEventId"] == "master-1"
-    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
-    assert body["title"] == "Edited occurrence"
-    assert body["calendarId"] == "cal-master"
-    assert body["dtStart"] == "2026-09-08T09:00:00Z"
-    assert body["dtEnd"] == "2026-09-08T10:00:00Z"
-    assert body["recurrenceId"] == "2026-09-08T09:00:00Z"
+    assert params["recurrenceId"] == "2026-09-08T09:00:00Z"
+    assert "expectedUpdatedAt" not in params
+    assert body == {"title": "Edited occurrence"}
 
 
-def test_update_event_this_existing_exception_uses_exception_snapshot(monkeypatch):
+def test_update_event_this_existing_exception_forwards_sparse_request(monkeypatch):
     calls = []
 
     async def fake_call_api(method, path, params=None, json_body=None, redact_urls=False, _retry_on_401=True):
         calls.append((method, path, params or {}, json_body or {}))
-        if method == "GET":
-            return {"code": 0, "data": {
-                "id": "exception-1", "calendarId": "cal-exception",
-                "title": "Occurrence title", "description": "Occurrence description",
-                "dtStart": "2026-09-08T11:00:00Z", "dtEnd": "2026-09-08T12:00:00Z",
-                "isException": True, "seriesMasterId": "master-1",
-                "recurrenceId": "2026-09-08T09:00:00Z",
-                "updatedAt": "2026-09-01T08:00:00Z",
-            }}
         return {"code": 0, "data": {}}
 
     monkeypatch.setattr(s, "_call_api", fake_call_api)
     asyncio.run(s.update_event(
         eventId="exception-1", originalEventId="master-1", scope="this",
-        title="Edited occurrence"))
+        recurrenceId="2026-09-08T09:00:00Z", title="Edited occurrence"))
 
-    assert calls[0][1] == "/api/v1/calendar/events/exception-1"
-    method, path, params, body = calls[1]
-    assert method == "PUT"
+    assert len(calls) == 1
+    method, path, params, body = calls[0]
+    assert method == "PATCH"
     assert path == "/api/v1/calendar/events/exception-1"
     assert params["originalEventId"] == "master-1"
     assert params["recurrenceId"] == "2026-09-08T09:00:00Z"
-    assert params["expectedUpdatedAt"] == "2026-09-01T08:00:00Z"
-    assert body["calendarId"] == "cal-exception"
-    assert body["title"] == "Edited occurrence"
-    assert body["description"] == "Occurrence description"
-    assert body["dtStart"] == "2026-09-08T11:00:00Z"
-    assert body["dtEnd"] == "2026-09-08T12:00:00Z"
-    assert body["recurrenceId"] == "2026-09-08T09:00:00Z"
+    assert "expectedUpdatedAt" not in params
+    assert body == {"title": "Edited occurrence"}
 
 
 def test_update_event_requires_an_event_field_before_reading(monkeypatch):
@@ -512,6 +847,7 @@ def test_update_event_requires_an_event_field_before_reading(monkeypatch):
 
     assert result["code"] == 400
     assert "at least one event field" in result["error"]
+    assert result["clientOperationId"] == "request-1"
 
 
 def test_get_token_http_mode_never_falls_back_to_env(monkeypatch):

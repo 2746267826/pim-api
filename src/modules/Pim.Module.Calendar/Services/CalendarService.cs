@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Common;
@@ -12,6 +13,9 @@ namespace Pim.Module.Calendar.Services;
 
 public class CalendarService
 {
+    private static readonly JsonSerializerOptions WriteResultJsonOptions =
+        new(JsonSerializerDefaults.Web);
+
     /// <summary>工单 03 D1.1：任务状态集合外的值一律明确拒绝（400 + ApiResponse 包络）。</summary>
     internal const int InvalidTaskStatusErrorCode = 02057;
     internal const int InvalidTaskUpdateErrorCode = 02061;
@@ -737,9 +741,12 @@ public class CalendarService
         string? scope,
         Guid? originalEventId,
         DateTimeOffset? expectedUpdatedAt,
-        CancellationToken ct)
+        CancellationToken ct,
+        PatchEventRequest? patch = null,
+        OutlookWritebackOperationEntity? patchOperation = null)
     {
-        request = EventFieldValidator.ValidateAndNormalize(request);
+        if (patch is null)
+            request = EventFieldValidator.ValidateAndNormalize(request);
 
         var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
         var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
@@ -770,6 +777,17 @@ public class CalendarService
         entity ??= await _db.Set<EventEntity>()
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
+
+        if (patch is not null)
+        {
+            var mergedDraft = patch.Merge(OutlookEventDraftFactory.FromEntity(entity));
+            request = ToUpdateEventRequest(mergedDraft, patch.ProvidedFields.Contains("timeZoneId"));
+            request = request with
+            {
+                RecurrenceId = patch.GetRecurrenceId() ?? request.RecurrenceId
+            };
+            request = EventFieldValidator.ValidateAndNormalize(request);
+        }
 
         EventEntity? exceptionMaster = null;
         if (entity.IsException)
@@ -920,7 +938,7 @@ public class CalendarService
                 if (string.Equals(prevStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase))
                     entity.Status = prevStatus;
                 await TouchSeriesMasterAsync(entity, ct);
-                return await SaveEventAsync(entity, ct);
+                return await SaveEventAsync(entity, ct, patchOperation);
             }
 
             // Target is master (or regular) -> create or update exception for given RecurrenceId
@@ -986,7 +1004,7 @@ public class CalendarService
                 // occurrence edits cannot both create/update state from one snapshot.
                 entity.UpdatedAt = NextEventUpdatedAt(entity);
                 _db.Set<EventEntity>().Add(exceptionEntity);
-                return await SaveEventAsync(exceptionEntity, ct);
+                return await SaveEventAsync(exceptionEntity, ct, patchOperation);
             }
         }
 
@@ -1123,7 +1141,7 @@ public class CalendarService
                 masterEntity.SeriesMasterId = null;
             }
 
-            return await SaveEventAsync(masterEntity, ct);
+            return await SaveEventAsync(masterEntity, ct, patchOperation);
         }
 
         // Default: series/master update path
@@ -1211,8 +1229,184 @@ public class CalendarService
             entity.RecurrenceId = request.RecurrenceId;
 
         await TouchSeriesMasterAsync(entity, ct);
-        return await SaveEventAsync(entity, ct);
+        return await SaveEventAsync(entity, ct, patchOperation);
     }
+
+    public Task<EventResponse> PatchEventAsync(
+        Guid id,
+        PatchEventRequest patch,
+        string? scope,
+        string? recurrenceId,
+        Guid? originalEventId,
+        DateTimeOffset? expectedUpdatedAt,
+        CancellationToken ct)
+    {
+        var placeholder = new UpdateEventRequest(
+            Guid.Empty, string.Empty, null, null, DateTimeOffset.MinValue, DateTimeOffset.MinValue, null,
+            RecurrenceId: recurrenceId);
+        var effectiveScope = scope;
+        if (string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase)
+            || (string.IsNullOrWhiteSpace(scope) && recurrenceId is not null && originalEventId is not null))
+            effectiveScope = "this";
+        return UpdateEventAsync(
+            id, placeholder, effectiveScope, originalEventId, expectedUpdatedAt, ct, patch);
+    }
+
+    public async Task<OutlookWriteResult> PatchEventWithOperationAsync(
+        Guid id,
+        PatchEventRequest patch,
+        string? scope,
+        string? recurrenceId,
+        Guid? originalEventId,
+        DateTimeOffset? expectedUpdatedAt,
+        Guid clientOperationId,
+        string requestHash,
+        CancellationToken ct)
+    {
+        if (clientOperationId == Guid.Empty)
+            throw new DomainException(02009, "Client operation ID is required.");
+        if (requestHash.Length != 64 || requestHash.Any(character =>
+                character is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new DomainException(02009, "Invalid calendar write request identity.");
+
+        var now = _timeProvider.GetUtcNow();
+        var operation = new OutlookWritebackOperationEntity
+        {
+            Id = Guid.NewGuid(),
+            UserId = UserId,
+            ClientOperationId = clientOperationId,
+            Operation = "update",
+            CalendarBindingId = Guid.Empty,
+            RequestEventId = id,
+            EventId = id,
+            Scope = "patch",
+            PayloadHash = requestHash,
+            RequestHash = requestHash,
+            RequestJson = patch.CanonicalJson,
+            State = "completed",
+            AttemptCount = 1,
+            UndoState = "unavailable",
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+
+        var placeholder = new UpdateEventRequest(
+            Guid.Empty, string.Empty, null, null,
+            DateTimeOffset.MinValue, DateTimeOffset.MinValue, null,
+            RecurrenceId: recurrenceId);
+        var effectiveScope = scope;
+        if (string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase)
+            || (string.IsNullOrWhiteSpace(scope)
+                && recurrenceId is not null && originalEventId is not null))
+            effectiveScope = "this";
+
+        try
+        {
+            var updated = await UpdateEventAsync(
+                id,
+                placeholder,
+                effectiveScope,
+                originalEventId,
+                expectedUpdatedAt,
+                ct,
+                patch,
+                operation);
+            return new OutlookWriteResult(
+                "updated", updated, ClientOperationId: clientOperationId);
+        }
+        catch (DbUpdateException)
+        {
+            _db.ChangeTracker.Clear();
+            var persisted = await _db.Set<OutlookWritebackOperationEntity>()
+                .FirstOrDefaultAsync(
+                    item => item.UserId == UserId
+                        && item.ClientOperationId == clientOperationId,
+                    CancellationToken.None);
+            if (persisted is null)
+                throw;
+
+            if (!string.Equals(persisted.Operation, "update", StringComparison.Ordinal)
+                || persisted.RequestEventId != id
+                || !string.Equals(persisted.RequestHash, requestHash, StringComparison.Ordinal))
+                return LocalPatchIdempotencyConflict(clientOperationId);
+
+            return ReplayLocalPatchReceipt(persisted, clientOperationId);
+        }
+    }
+
+    private static OutlookWriteResult LocalPatchIdempotencyConflict(Guid clientOperationId)
+        => new(
+            "conflict",
+            ErrorCode: "IDEMPOTENCY_CONFLICT",
+            ErrorMessage: "该 clientOperationId 已用于不同的日程修改请求。请使用新的 clientOperationId。",
+            ClientOperationId: clientOperationId,
+            NoChangesApplied: true);
+
+    private static OutlookWriteResult ReplayLocalPatchReceipt(
+        OutlookWritebackOperationEntity operation,
+        Guid clientOperationId)
+    {
+        var stored = string.IsNullOrWhiteSpace(operation.ResultJson)
+            ? null
+            : JsonSerializer.Deserialize<OutlookWriteResult>(
+                operation.ResultJson, WriteResultJsonOptions);
+        if (stored is null)
+            return new OutlookWriteResult(
+                operation.ResultStatus ?? "error",
+                ErrorCode: "OPERATION_OUTCOME_UNKNOWN",
+                ErrorMessage: "日程修改回执暂不可用，请使用相同 clientOperationId 重试。",
+                ClientOperationId: clientOperationId);
+
+        return stored with
+        {
+            Event = stored.Event is null
+                ? null
+                : stored.Event with
+                {
+                    ClientOperationId = clientOperationId,
+                    Replayed = true
+                },
+            ClientOperationId = clientOperationId,
+            Replayed = true
+        };
+    }
+
+    private static UpdateEventRequest ToUpdateEventRequest(
+        CreateEventRequest draft,
+        bool timeZoneIdProvided)
+        => new(
+            CalendarId: draft.CalendarId,
+            Title: draft.Title,
+            Description: draft.Description,
+            Location: draft.Location,
+            DtStart: draft.DtStart,
+            DtEnd: draft.DtEnd,
+            RRule: draft.RRule,
+            Uid: draft.Uid,
+            IsAllDay: draft.IsAllDay,
+            TimeZoneId: draft.TimeZoneId,
+            DescriptionFormat: draft.DescriptionFormat,
+            ShowAs: draft.ShowAs,
+            Importance: draft.Importance,
+            Sensitivity: draft.Sensitivity,
+            Categories: draft.Categories,
+            IsReminderOn: draft.IsReminderOn,
+            ReminderMinutesBeforeStart: draft.ReminderMinutesBeforeStart,
+            Organizer: draft.Organizer,
+            Attendees: draft.Attendees,
+            IsOnlineMeeting: draft.IsOnlineMeeting,
+            OnlineMeetingProvider: draft.OnlineMeetingProvider,
+            OnlineMeetingUrl: draft.OnlineMeetingUrl,
+            ExternalLink: draft.ExternalLink,
+            AttachmentReferences: draft.AttachmentReferences,
+            IsSeriesMaster: draft.IsSeriesMaster,
+            IsException: draft.IsException,
+            SeriesMasterId: draft.SeriesMasterId,
+            RecurrenceId: draft.RecurrenceId,
+            IsMuted: draft.IsMuted,
+            AllDayStartDate: draft.AllDayStartDate,
+            AllDayEndDateExclusive: draft.AllDayEndDateExclusive)
+        with { TimeZoneIdProvided = timeZoneIdProvided };
 
     private ExpandedEvent? ResolveSeriesOccurrence(EventEntity master, string? recurrenceId)
     {
@@ -2243,8 +2437,36 @@ public class CalendarService
             throw new DomainException(02009, "Outlook 附件引用只能由服务器同步写入。");
     }
 
-    private async Task<EventResponse> SaveEventAsync(EventEntity target, CancellationToken ct)
+    private async Task<EventResponse> SaveEventAsync(
+        EventEntity target,
+        CancellationToken ct,
+        OutlookWritebackOperationEntity? patchOperation = null)
     {
+        var response = EventResponseMapper.Map(target);
+        if (target.IsException && target.SeriesMasterId is { } responseMasterId)
+        {
+            var seriesMaster = _db.ChangeTracker.Entries<EventEntity>()
+                .Select(entry => entry.Entity)
+                .FirstOrDefault(master => master.Id == responseMasterId);
+            if (seriesMaster is not null)
+                response = response with { UpdatedAt = seriesMaster.UpdatedAt };
+        }
+
+        if (patchOperation is not null)
+        {
+            response = response with { ClientOperationId = patchOperation.ClientOperationId };
+            patchOperation.ResultEventId = target.Id;
+            patchOperation.ResultStatus = "updated";
+            patchOperation.ResultJson = JsonSerializer.Serialize(
+                new OutlookWriteResult(
+                    "updated", response, ClientOperationId: patchOperation.ClientOperationId),
+                WriteResultJsonOptions);
+            patchOperation.CompletedAt = _timeProvider.GetUtcNow();
+            patchOperation.UpdatedAt = patchOperation.CompletedAt.Value;
+            if (_db.Entry(patchOperation).State == EntityState.Detached)
+                _db.Set<OutlookWritebackOperationEntity>().Add(patchOperation);
+        }
+
         try
         {
             await _attachments.SaveEventChangesAsync(UserId, ct);
@@ -2264,16 +2486,10 @@ public class CalendarService
                     updatedAt.IsModified = false;
                 }
             }
+            if (patchOperation is not null
+                && _db.Entry(patchOperation).State == EntityState.Added)
+                _db.Entry(patchOperation).State = EntityState.Detached;
             throw;
-        }
-        var response = EventResponseMapper.Map(target);
-        if (target.IsException && target.SeriesMasterId is { } responseMasterId)
-        {
-            var seriesMaster = _db.ChangeTracker.Entries<EventEntity>()
-                .Select(entry => entry.Entity)
-                .FirstOrDefault(master => master.Id == responseMasterId);
-            if (seriesMaster is not null)
-                response = response with { UpdatedAt = seriesMaster.UpdatedAt };
         }
         return response;
     }

@@ -309,6 +309,8 @@ public sealed class OutlookWritebackOperationEntityConfiguration
         builder.Property(entity => entity.State).HasDefaultValue("processing");
         builder.Property(entity => entity.UndoState).HasDefaultValue("unavailable");
         builder.Property(entity => entity.AttemptCount).HasDefaultValue(1);
+        builder.Property(entity => entity.ConcurrencyVersion).HasDefaultValue(0).IsConcurrencyToken();
+        builder.Property(entity => entity.SuccessAuditPending).HasDefaultValue(false);
         builder.Property(entity => entity.CreatedAt).HasDefaultValueSql("now()");
         builder.Property(entity => entity.UpdatedAt).HasDefaultValueSql("now()");
         builder.HasIndex(entity => new { entity.UserId, entity.ClientOperationId })

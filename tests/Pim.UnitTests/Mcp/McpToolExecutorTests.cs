@@ -30,7 +30,8 @@ public sealed class McpToolExecutorTests : IDisposable
         int Status,
         string Body,
         string ContentType = "application/json",
-        Exception? Failure = null);
+        Exception? Failure = null,
+        string? BatchId = null);
 
     private readonly PimDbContext _db;
     private readonly JwtService _jwt;
@@ -42,6 +43,7 @@ public sealed class McpToolExecutorTests : IDisposable
     private readonly Dictionary<string, ScriptedResponse> _routes = new();
     private McpToolExecutor _executor = null!;
     private HttpContext? _httpContext;
+    private int _requestSequence;
 
     public McpToolExecutorTests()
     {
@@ -77,7 +79,14 @@ public sealed class McpToolExecutorTests : IDisposable
         return _tokenDir;
     }
 
-    private void CreateExecutor(bool http = true, bool withWritePermission = false, bool withReadPermission = true, string? stdioToken = null, string? stdioTokenDir = null)
+    private void CreateExecutor(
+        bool http = true,
+        bool withWritePermission = false,
+        bool withReadPermission = true,
+        string? stdioToken = null,
+        string? stdioTokenDir = null,
+        string? stdioMcpToken = null,
+        bool stdioUseRegisteredMcpToken = false)
     {
         var client = _verifyService.CreateAsync("executor-test", _owner).GetAwaiter().GetResult();
         _clientToken = client.Token;
@@ -110,6 +119,8 @@ public sealed class McpToolExecutorTests : IDisposable
 
                 context.Response.StatusCode = scripted.Status;
                 context.Response.ContentType = scripted.ContentType;
+                if (scripted.BatchId is not null)
+                    context.Response.Headers["X-Pim-Outlook-Sync-Batch-Id"] = scripted.BatchId;
                 var bytes = Encoding.UTF8.GetBytes(scripted.Body);
                 context.Response.ContentLength = bytes.Length;
                 await context.Response.Body.WriteAsync(bytes);
@@ -119,7 +130,9 @@ public sealed class McpToolExecutorTests : IDisposable
             await context.Response.WriteAsync("{\"code\":404,\"error\":\"not found\"}");
         }, services);
         var client2 = new McpInProcessClient(dispatcher);
-        var tokenSource = new McpStdioTokenSource(stdioTokenDir ?? TokenFileDir(stdioToken));
+        var tokenSource = new McpStdioTokenSource(
+            stdioTokenDir ?? TokenFileDir(stdioToken),
+            () => stdioUseRegisteredMcpToken ? _clientToken : stdioMcpToken);
 
         if (!http)
         {
@@ -138,13 +151,16 @@ public sealed class McpToolExecutorTests : IDisposable
         return reader.ReadToEnd();
     }
 
-    private async Task<JsonNode?> CallTool(string name, Dictionary<string, JsonElement>? args = null)
+    private async Task<JsonNode?> CallTool(
+        string name,
+        Dictionary<string, JsonElement>? args = null,
+        string? mcpRequestId = null)
     {
         var result = await _executor.ExecuteAsync(new CallToolRequestParams
         {
             Name = name,
             Arguments = args ?? new Dictionary<string, JsonElement>(),
-        }, CancellationToken.None);
+        }, CancellationToken.None, mcpRequestId ?? $"test-{System.Threading.Interlocked.Increment(ref _requestSequence)}");
         var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
         return JsonNode.Parse(text);
     }
@@ -802,6 +818,9 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Equal(0, result!["code"]!.GetValue<int>());
         var request = Assert.Single(_requests);
         Assert.Equal("POST", request.Method);
+        var operationId = ParseQuery(request.Query)["clientOperationId"];
+        Assert.False(string.IsNullOrWhiteSpace(operationId));
+        Assert.Equal(operationId, result["clientOperationId"]!.GetValue<string>());
         var body = JsonNode.Parse(request.Body!)!.AsObject();
         Assert.Equal("cal-1", body["calendarId"]!.GetValue<string>());
         Assert.Equal("Demo", body["title"]!.GetValue<string>());
@@ -829,6 +848,65 @@ public sealed class McpToolExecutorTests : IDisposable
         var request = Assert.Single(_requests);
         Assert.Contains($"clientOperationId={operationId}", request.Query);
         Assert.DoesNotContain("clientOperationId", request.Body);
+    }
+
+    [Fact]
+    public async Task CreateEvent_RetryAfterLostResponse_ReusesGeneratedOperationIdAndReturnsBatchId()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["POST /api/v1/calendar/events"] = new(
+            0,
+            string.Empty,
+            Failure: new HttpRequestException("response was lost after the write"));
+        var arguments = new Dictionary<string, JsonElement>
+        {
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Demo\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+        };
+
+        var first = await CallTool("create_event", arguments);
+        var operationId = first!["clientOperationId"]!.GetValue<string>();
+        Assert.Equal("unknown", first["status"]!.GetValue<string>());
+
+        _routes["POST /api/v1/calendar/events"] = new(
+            201,
+            "{\"code\":0,\"data\":{\"id\":\"e1\"}}",
+            BatchId: "55555555-5555-4555-8555-555555555555");
+        var retryArguments = new Dictionary<string, JsonElement>(arguments)
+        {
+            ["clientOperationId"] = Json(JsonSerializer.Serialize(operationId)),
+        };
+        var retry = await CallTool("create_event", retryArguments);
+
+        Assert.Equal(2, _requests.Count);
+        Assert.Equal(operationId, ParseQuery(_requests[0].Query)["clientOperationId"]);
+        Assert.Equal(operationId, ParseQuery(_requests[1].Query)["clientOperationId"]);
+        Assert.Equal(_requests[0].Body, _requests[1].Body);
+        Assert.Equal(operationId, retry!["clientOperationId"]!.GetValue<string>());
+        Assert.Equal("55555555-5555-4555-8555-555555555555",
+            retry["data"]!["outlookSyncBatchId"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task CreateEvent_ConflictReturnsGeneratedOperationId()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["POST /api/v1/calendar/events"] = new(409,
+            "{\"code\":409,\"data\":{\"status\":\"conflict\",\"errorCode\":\"IDEMPOTENCY_CONFLICT\"}}");
+
+        var result = await CallTool("create_event", new Dictionary<string, JsonElement>
+        {
+            ["calendarId"] = Json("\"cal-1\""),
+            ["title"] = Json("\"Demo\""),
+            ["dtStart"] = Json("\"2026-09-01T09:00:00Z\""),
+            ["dtEnd"] = Json("\"2026-09-01T10:00:00Z\""),
+        });
+
+        Assert.Equal(409, result!["code"]!.GetValue<int>());
+        Assert.Equal(ParseQuery(Assert.Single(_requests).Query)["clientOperationId"],
+            result["clientOperationId"]!.GetValue<string>());
     }
 
     [Fact]
@@ -1048,6 +1126,136 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task UpdateEvent_RetryAfterLostResponse_ReusesGeneratedOperationIdAndSparseBody()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["PATCH /api/v1/calendar/events/e1"] = new(
+            0,
+            string.Empty,
+            Failure: new HttpRequestException("response was lost after the write"));
+
+        var first = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Renamed\""),
+        });
+        var operationId = first!["clientOperationId"]!.GetValue<string>();
+        Assert.Equal("unknown", first["status"]!.GetValue<string>());
+
+        _routes["PATCH /api/v1/calendar/events/e1"] = new(
+            200,
+            "{\"code\":0,\"data\":{\"id\":\"e1\",\"title\":\"Renamed\"}}",
+            BatchId: "11111111-1111-4111-8111-111111111111");
+        var retry = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Renamed\""),
+            ["clientOperationId"] = Json(JsonSerializer.Serialize(operationId)),
+        });
+
+        Assert.Equal(2, _requests.Count);
+        Assert.Equal("PATCH", _requests[0].Method);
+        Assert.Equal("PATCH", _requests[1].Method);
+        Assert.Equal(operationId, ParseQuery(_requests[0].Query)["clientOperationId"]);
+        Assert.Equal(operationId, ParseQuery(_requests[1].Query)["clientOperationId"]);
+        Assert.Equal("{\"title\":\"Renamed\"}", _requests[0].Body);
+        Assert.Equal(_requests[0].Body, _requests[1].Body);
+        Assert.Equal(0, retry!["code"]!.GetValue<int>());
+        Assert.Equal("11111111-1111-4111-8111-111111111111",
+            retry["data"]!["outlookSyncBatchId"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task CalendarWrite_RetransmittedRequestIdReusesGeneratedOperationId_AndNewRequestIdDoesNot()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["PATCH /api/v1/calendar/events/e1"] = new(200, "{\"code\":0,\"data\":{}}");
+        var args = new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Renamed\""),
+        };
+
+        var first = await CallTool("update_event", args, "rpc-write-91");
+        var retransmission = await CallTool("update_event", args, "rpc-write-91");
+        var intentionalSecondWrite = await CallTool("update_event", args, "rpc-write-92");
+
+        var firstId = first!["clientOperationId"]!.GetValue<string>();
+        Assert.Equal(firstId, retransmission!["clientOperationId"]!.GetValue<string>());
+        Assert.NotEqual(firstId, intentionalSecondWrite!["clientOperationId"]!.GetValue<string>());
+        Assert.Equal(3, _requests.Count);
+        Assert.All(_requests, request => Assert.Equal("PATCH", request.Method));
+        Assert.All(_requests, request => Assert.Equal("{\"title\":\"Renamed\"}", request.Body));
+    }
+
+    [Fact]
+    public async Task UpdateEvent_StdioMintsUpdateScopedTokenForPatch()
+    {
+        CreateExecutor(
+            http: false,
+            withWritePermission: true,
+            stdioTokenDir: TokenFileDir("regular-user-jwt"),
+            stdioUseRegisteredMcpToken: true);
+        _routes["PATCH /api/v1/calendar/events/e1"] = new(200, "{\"code\":0,\"data\":{}}");
+
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Scoped\""),
+        });
+
+        var request = Assert.Single(_requests);
+        Assert.Equal("PATCH", request.Method);
+        Assert.NotEqual("Bearer regular-user-jwt", request.Auth);
+        var token = request.Auth!["Bearer ".Length..];
+        var claims = new System.IdentityModel.Tokens.Jwt.JwtSecurityTokenHandler().ReadJwtToken(token).Claims;
+        Assert.Equal("update_event", claims.Single(claim => claim.Type == "mcp_tool").Value);
+        var verified = await _verifyService.VerifyAsync(_clientToken, "update_event", null);
+        Assert.Equal(verified.Result!.ClientId.ToString(),
+            claims.Single(claim => claim.Type == "mcp_client_id").Value);
+        Assert.Equal(0, result!["code"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task UpdateEvent_StdioWithoutMcpCredentialFailsClosedAndReturnsOperationId()
+    {
+        CreateExecutor(
+            http: false,
+            withWritePermission: true,
+            stdioTokenDir: TokenFileDir("regular-user-jwt"));
+
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Scoped\""),
+        });
+
+        Assert.Empty(_requests);
+        Assert.Equal(401, result!["code"]!.GetValue<int>());
+        Assert.NotNull(result["clientOperationId"]);
+        Assert.Contains("PIM_MCP_TOKEN", result["error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task UpdateEvent_ExposesBatchCorrelationHeaderOnSuccess()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["PATCH /api/v1/calendar/events/e1"] = new(
+            200,
+            "{\"code\":0,\"data\":{\"id\":\"e1\"}}",
+            BatchId: "22222222-2222-4222-8222-222222222222");
+
+        var result = await CallTool("update_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["title"] = Json("\"Renamed\""),
+        });
+
+        Assert.Equal("22222222-2222-4222-8222-222222222222",
+            result!["data"]!["outlookSyncBatchId"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task WritebackAuditRedactsCredentialBearingUrls()
     {
         CreateExecutor(withWritePermission: true);
@@ -1110,6 +1318,60 @@ public sealed class McpToolExecutorTests : IDisposable
     }
 
     [Fact]
+    public async Task DeleteEvent_RetryAfterLostResponse_ReusesGeneratedOperationIdAndReturnsBatchId()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["DELETE /api/v1/calendar/events/e1"] = new(
+            0,
+            string.Empty,
+            Failure: new HttpRequestException("response was lost after the write"));
+
+        var first = await CallTool("delete_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+        });
+        var operationId = first!["clientOperationId"]!.GetValue<string>();
+        Assert.Equal("unknown", first["status"]!.GetValue<string>());
+
+        _routes["DELETE /api/v1/calendar/events/e1"] = new(
+            200,
+            "{\"code\":0,\"data\":{\"status\":\"deleted\"}}",
+            BatchId: "33333333-3333-4333-8333-333333333333");
+        var retry = await CallTool("delete_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+            ["clientOperationId"] = Json(JsonSerializer.Serialize(operationId)),
+        });
+
+        Assert.Equal(2, _requests.Count);
+        Assert.Equal("DELETE", _requests[0].Method);
+        Assert.Equal("DELETE", _requests[1].Method);
+        Assert.Equal(operationId, ParseQuery(_requests[0].Query)["clientOperationId"]);
+        Assert.Equal(operationId, ParseQuery(_requests[1].Query)["clientOperationId"]);
+        Assert.Equal(operationId, retry!["clientOperationId"]!.GetValue<string>());
+        Assert.Equal(0, retry["code"]!.GetValue<int>());
+        Assert.Equal("33333333-3333-4333-8333-333333333333",
+            retry["data"]!["outlookSyncBatchId"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task DeleteEvent_ConflictReturnsGeneratedOperationId()
+    {
+        CreateExecutor(withWritePermission: true);
+        _routes["DELETE /api/v1/calendar/events/e1"] = new(409,
+            "{\"code\":409,\"data\":{\"status\":\"conflict\",\"errorCode\":\"IDEMPOTENCY_CONFLICT\"}}");
+
+        var result = await CallTool("delete_event", new Dictionary<string, JsonElement>
+        {
+            ["eventId"] = Json("\"e1\""),
+        });
+
+        Assert.Equal(409, result!["code"]!.GetValue<int>());
+        Assert.Equal(ParseQuery(Assert.Single(_requests).Query)["clientOperationId"],
+            result["clientOperationId"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task CreateEvent_Success_PreservesWritebackReceipt()
     {
         CreateExecutor(withWritePermission: true);
@@ -1132,7 +1394,8 @@ public sealed class McpToolExecutorTests : IDisposable
                 "userMessage": "已在 Outlook 中创建。"
               }
             }
-            """);
+            """,
+            BatchId: "44444444-4444-4444-8444-444444444444");
 
         var result = await CallTool("create_event", new Dictionary<string, JsonElement>
         {
@@ -1145,6 +1408,8 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Equal(0, result!["code"]!.GetValue<int>());
         Assert.Equal(ParseQuery(Assert.Single(_requests).Query)["clientOperationId"],
             result["clientOperationId"]!.GetValue<string>());
+        Assert.Equal("44444444-4444-4444-8444-444444444444",
+            result["data"]!["outlookSyncBatchId"]!.GetValue<string>());
         Assert.Null(result["data"]!["outlookEventId"]);
         Assert.Null(result["data"]!["outlookCalendarBindingId"]);
         Assert.Null(result["data"]!["outlookChangeKey"]);
