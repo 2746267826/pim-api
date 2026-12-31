@@ -12319,6 +12319,10 @@ export interface components {
             /** Format: int64 */
             sizeBytes: number;
         };
+        NativeNoteMemberResolutionRequest: {
+            memberId: string;
+            useCandidate: boolean;
+        };
         NativeNoteMembersDto: {
             members: components["schemas"]["NativeNoteMemberDto"][];
             /** Format: uuid */
@@ -14516,6 +14520,7 @@ export interface components {
         ResolveNoteMaterialConflictRequest: {
             /** Format: uuid */
             expectedCurrentVersionId: string;
+            memberResolutions?: components["schemas"]["NativeNoteMemberResolutionRequest"][] | null;
             /** Format: uuid */
             operationId?: string;
         };

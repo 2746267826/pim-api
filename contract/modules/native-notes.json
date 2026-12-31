@@ -3081,6 +3081,22 @@
         ],
         "type": "object"
       },
+      "NativeNoteMemberResolutionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "memberId": {
+            "type": "string"
+          },
+          "useCandidate": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "memberId",
+          "useCandidate"
+        ],
+        "type": "object"
+      },
       "NativeNoteMembersDto": {
         "additionalProperties": false,
         "properties": {
@@ -10282,6 +10298,13 @@
           "expectedCurrentVersionId": {
             "format": "uuid",
             "type": "string"
+          },
+          "memberResolutions": {
+            "items": {
+              "$ref": "#/components/schemas/NativeNoteMemberResolutionRequest"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "operationId": {
             "format": "uuid",
