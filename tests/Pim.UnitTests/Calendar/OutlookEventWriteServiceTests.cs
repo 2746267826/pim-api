@@ -4331,7 +4331,8 @@ public sealed class OutlookEventWriteServiceTests
             Description: "Updated desc",
             Location: "Room C",
             DtStart: new DateTimeOffset(2026, 7, 8, 14, 0, 0, TimeSpan.Zero),
-            DtEnd: new DateTimeOffset(2026, 7, 8, 15, 0, 0, TimeSpan.Zero));
+            DtEnd: new DateTimeOffset(2026, 7, 8, 15, 0, 0, TimeSpan.Zero),
+            RRule: null);
         var first = await gateway.UpdateAsync(
             UserId, eventId, callerRequest, "instance", null, null, OpId,
             "W/\"original-etag\"", default);
