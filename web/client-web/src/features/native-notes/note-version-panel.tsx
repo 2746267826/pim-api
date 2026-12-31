@@ -624,6 +624,8 @@ function conflictMemberLabel(
   const property = conflictProperty(parsed, memberId, kind)
   if (property?.scope === 'root') return `根属性：${property.name}`
   if (property?.scope === 'note') return `笔记扩展属性：${property.name}`
+  if (memberId.startsWith('$root:')) return `根属性：${memberId.slice('$root:'.length)}`
+  if (kind.trim().toLowerCase() === 'noteproperty') return `笔记扩展属性：${memberId}`
   if (memberId === '$note') return '新篇整体内容'
   if (memberId === '$order') return '正文块顺序'
   const fieldLabels: Record<string, string> = {
@@ -650,9 +652,10 @@ function conflictProperty(
   memberId: string,
   kind: string,
 ): ConflictProperty | null {
-  const scope = kind === 'RootProperty' && memberId.startsWith('$root:')
+  const normalizedKind = kind.trim().toLowerCase()
+  const scope = memberId.startsWith('$root:')
     ? 'root'
-    : kind === 'NoteProperty'
+    : normalizedKind === 'noteproperty'
       ? 'note'
       : null
   if (!scope) return null
