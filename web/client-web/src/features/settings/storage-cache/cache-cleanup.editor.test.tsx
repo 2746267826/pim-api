@@ -1,12 +1,23 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { MemoryRouter } from 'react-router'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NativeNotesClient } from '@/features/native-notes/api'
 import type { NoteMaterialVersion } from '@/features/native-notes/material-model'
 import { NoteEditorPane } from '@/features/native-notes/note-material-editor'
+import { uploadEngine } from '@/features/files/upload-engine'
+import { clearObjectUrlCache, objectUrlCacheCounts, putCachedObjectUrl } from '@/lib/object-url-cache'
+import { STORAGE_KEYS } from '@/lib/storage'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import { clearTemporaryWebCache, snapshotTemporaryCache } from './cache-cleanup'
+import { StorageCacheLauncher } from './storage-cache-dialog'
+
+const authState = vi.hoisted(() => ({
+  user: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', role: 'user' as const },
+}))
+vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => authState }))
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const serverBinding = 'https://pim-a.example'
@@ -62,16 +73,107 @@ const material: NoteMaterialVersion = {
 }
 
 let client: QueryClient
+let nextObjectUrl = 0
+
+beforeEach(() => {
+  nextObjectUrl = 0
+  Object.defineProperties(URL, {
+    createObjectURL: { configurable: true, value: vi.fn(() => `blob:test-${++nextObjectUrl}`) },
+    revokeObjectURL: { configurable: true, value: vi.fn() },
+  })
+})
 
 afterEach(() => {
   cleanup()
   client?.clear()
+  clearObjectUrlCache()
   resetUnsavedDraftsForTests()
   localStorage.clear()
   vi.restoreAllMocks()
 })
 
 describe('临时缓存清理与真实笔记编辑器', () => {
+  it('真实编辑器与清理弹窗同屏显示 dirty note 和保存目标，确认前不触碰任一缓存', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem('pim.apiBase', serverBinding)
+    localStorage.setItem('pim.accessToken', 'secret-access-token')
+    localStorage.setItem(STORAGE_KEYS.transferHistory, JSON.stringify([{
+      id: 'history-1',
+      fileName: 'ordinary.txt',
+      fileSize: 12,
+      targetPath: '/',
+      fullPath: '/ordinary.txt',
+      status: 'done',
+      startedAt: 1,
+      finishedAt: 2,
+    }]))
+    putCachedObjectUrl('thumbnail', 'thumb-1', new Blob(['thumbnail']))
+    putCachedObjectUrl('player', 'player-1', new Blob(['player']))
+
+    const api = {
+      version: vi.fn(async () => material),
+      editHistory: vi.fn(async () => ({
+        canUndo: false,
+        canRedo: false,
+        revision: '44444444-4444-4444-8444-444444444444',
+      })),
+      fileBytes: vi.fn(),
+    } as unknown as NativeNotesClient
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(['inactive-query'], { value: 1 })
+    const editor = () => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <NoteEditorPane
+            ownerId={ownerId}
+            serverBinding={serverBinding}
+            api={api}
+            showVersionDetails
+            versionId={versionId}
+            onSaved={vi.fn()}
+            promoteInFlight={false}
+            promotingVersionId=""
+            onPromoteVersion={vi.fn()}
+          />
+          <StorageCacheLauncher />
+        </MemoryRouter>
+      </QueryClientProvider>
+    )
+    render(editor())
+
+    const textarea = await screen.findByLabelText('正文块 1') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: 'Q07-PRIVATE-NOTE-CONTENT' } })
+    await waitFor(() => {
+      expect(snapshotTemporaryCache(client, ownerId).unsavedDrafts.some((draft) =>
+        draft.id === `note-text:${noteId}`)).toBe(true)
+    })
+
+    await user.click(screen.getByRole('button', { name: '存储与缓存' }))
+    expect(await screen.findByText('笔记「课堂笔记」')).toBeTruthy()
+    const saveLink = screen.getByRole('link', { name: '去保存' })
+    expect(saveLink.getAttribute('href')).toBe(`/native-notes?note=${noteId}`)
+    const clearButton = screen.getByRole('button', { name: '只清理临时缓存' }) as HTMLButtonElement
+    expect(clearButton.disabled).toBe(true)
+    expect(screen.queryByText('上次清理回执')).toBeNull()
+    expect(client.getQueryCache().find({ queryKey: ['inactive-query'] })).toBeDefined()
+    expect(objectUrlCacheCounts()).toEqual({ thumbnail: 1, player: 1 })
+    expect(uploadEngine.historyCount()).toBe(1)
+    expect(localStorage.getItem(STORAGE_KEYS.transferHistory)).not.toBeNull()
+    expect(textarea.value).toBe('Q07-PRIVATE-NOTE-CONTENT')
+
+    await user.click(screen.getByRole('checkbox', { name: '确认保留未保存编辑与 AI 草稿' }))
+    await waitFor(() => expect(clearButton.disabled).toBe(false))
+    await user.click(clearButton)
+
+    expect(await screen.findByText('上次清理回执')).toBeTruthy()
+    expect(client.getQueryCache().find({ queryKey: ['inactive-query'] })).toBeUndefined()
+    expect(objectUrlCacheCounts()).toEqual({ thumbnail: 0, player: 0 })
+    expect(uploadEngine.historyCount()).toBe(0)
+    expect(localStorage.getItem(STORAGE_KEYS.transferHistory)).toBeNull()
+    expect(screen.getByLabelText('正文块 1')).toBe(textarea)
+    expect(textarea.value).toBe('Q07-PRIVATE-NOTE-CONTENT')
+  }, 30_000)
+
   it('保留 active 编辑器查询、未保存正文与焦点，只移除未观察查询', async () => {
     const api = {
       version: vi.fn(async () => material),
