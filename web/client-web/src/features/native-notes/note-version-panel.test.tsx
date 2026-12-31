@@ -416,7 +416,7 @@ describe('NoteVersionPanel candidate copy', () => {
     expect(within(conflictDetails).getByText('离线根扩展')).toBeTruthy()
     expect(within(conflictDetails).getByText('服务器笔记扩展')).toBeTruthy()
     expect(within(conflictDetails).getByText('离线笔记扩展')).toBeTruthy()
-    expect(screen.getByRole('button', { name: '采用这份内容' })).toBeDisabled()
+    expect((screen.getByRole('button', { name: '采用这份内容' }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText('这份候选仍有未解决的成员冲突，请先确认云端内容。')).toBeTruthy()
   })
 })
