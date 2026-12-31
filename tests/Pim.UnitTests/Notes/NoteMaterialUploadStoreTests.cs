@@ -1766,8 +1766,6 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         await store.BeginMemberSyncAsync(_user, current.Request.NoteId, currentRequest);
         await UploadAll(store, current);
         await store.CompleteMemberSyncAsync(_user, current.Request.VersionId);
-        var currentHeadVersionId =
-            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId;
 
         var candidate = WithUnknownProperties(baseVersion,
             "sharedRootExtension", "离线扩展", "sharedNoteExtension", "离线笔记扩展");
@@ -1781,7 +1779,9 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.True(submitted.HasConflict);
         Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "$root:sharedRootExtension");
         Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "sharedNoteExtension");
-        Assert.Equal(currentHeadVersionId,
+        var mergedHeadVersionId = submitted.MergedVersionId
+            ?? throw new InvalidOperationException("Compatible current members were not retained in a merged head");
+        Assert.Equal(mergedHeadVersionId,
             (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId);
         using var candidateInput = JsonDocument.Parse(
             (await store.GetForReadOnlyAsync(_user, candidate.Request.VersionId)).InputJson);
