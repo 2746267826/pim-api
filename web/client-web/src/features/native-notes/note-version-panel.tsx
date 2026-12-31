@@ -665,7 +665,7 @@ function conflictProperty(
     if (!isObjectRecord(input)) return null
     const source = scope === 'root' ? input : input.note
     if (!isObjectRecord(source)) return null
-    return { scope, name, exists: hasOwn(source, name), value: source[name] }
+    return { scope, name, exists: Object.prototype.hasOwnProperty.call(source, name), value: source[name] }
   } catch {
     return null
   }
