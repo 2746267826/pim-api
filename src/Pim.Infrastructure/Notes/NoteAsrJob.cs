@@ -180,7 +180,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (receipt.Status is not ("queued" or "running") && attemptSnapshot is null)
+                var recoverAdaptiveSuccess = attemptSnapshot is not null &&
+                    receipt.Status == "succeeded";
+                if (!recoverAdaptiveSuccess && receipt.Status is not ("queued" or "running"))
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
                     await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
@@ -351,6 +353,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 catch (OperationCanceledException) when (callCancellation.IsCancellationRequested &&
                     !ct.IsCancellationRequested && !providerDispatchStarted)
                 {
+                    var current = await tasks.ReadAsync(owner, id, CancellationToken.None);
+                    if (!current.StopRequested) throw;
                     await calls.CancelQueuedForOwnerAsync(owner, id, requestId, CancellationToken.None);
                     await MarkAsync("Cancelled", "任务已停止，此片未发送", false);
                     return;
@@ -761,6 +765,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             }
             if (current.StopRequested)
             {
+                await calls.CancelQueuedForOwnerAsync(owner, taskId, request.ChildRequestId,
+                    CancellationToken.None);
                 await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
                     "Cancelled", "任务已停止，此调用未发送", null, execution,
                     CancellationToken.None);
@@ -771,9 +777,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         }
         catch (OperationCanceledException)
         {
-            await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
-                "Cancelled", "任务已停止或调用取消，此调用未发送", null, execution,
-                CancellationToken.None);
+            await PreserveAdaptiveAdmissionAfterCancellationAsync(owner, taskId, rootStep.Index,
+                request.ChildRequestId, execution);
             throw;
         }
         if (!preparedAudio.Remove(request.ChildRequestId, out var prepared))
@@ -795,6 +800,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
         }
         if (!CanDispatchAttempt(routedAttempt, owner, taskId, rootState))
         {
+            if (rootState.StopRequested || routedAttempt.StopRequested)
+                await calls.CancelQueuedForOwnerAsync(owner, taskId, request.ChildRequestId,
+                    CancellationToken.None);
             await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
                 "Blocked", "ASR 执行快照已停止或处于不可执行状态，本片未发送", null,
                 execution, CancellationToken.None);
@@ -826,6 +834,8 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 prepared.Provenance.ProviderAudioFormat,
                 Convert.ToBase64String(bytes)), consent, rootState.Request.Language,
             consent.ModelId, prompt);
+        var providerDispatchStarted = false;
+        var admissionAcquired = 0;
         AiTextCallResultDto result;
         try
         {
@@ -837,8 +847,6 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             await NoteAsrRouteConsentGuard.RequireCurrentForCloudAttemptAsync(
                 db, owner, routedAttempt, ct);
             await materials.EnsureVersionNoteActiveAsync(owner, rootState.Request.VersionId, ct);
-            var providerDispatchStarted = false;
-            var admissionAcquired = 0;
             using var callCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
             using var stopMonitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var stopMonitor = WatchForStopAsync(owner, taskId, callCancellation,
@@ -868,6 +876,10 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             catch (OperationCanceledException) when (callCancellation.IsCancellationRequested &&
                 !ct.IsCancellationRequested && !providerDispatchStarted)
             {
+                var stopped = await tasks.ReadAsync(owner, taskId, CancellationToken.None);
+                if (!stopped.StopRequested) throw;
+                await calls.CancelQueuedForOwnerAsync(owner, taskId, request.ChildRequestId,
+                    CancellationToken.None);
                 await PersistAdaptiveAttemptAsync(owner, taskId, rootStep.Index, request.ChildRequestId,
                     "Cancelled", "任务已停止，此调用未发送", null, execution, CancellationToken.None);
                 return new(NoteAsrAdaptiveOutcome.Cancelled, ReasonCode: "stop_requested");
@@ -878,6 +890,13 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                 try { await stopMonitor; }
                 catch (OperationCanceledException) when (stopMonitorCancellation.IsCancellationRequested) { }
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested &&
+            Volatile.Read(ref admissionAcquired) == 0 && !providerDispatchStarted)
+        {
+            await PreserveAdaptiveAdmissionAfterCancellationAsync(owner, taskId, rootStep.Index,
+                request.ChildRequestId, execution);
+            throw;
         }
         catch (OperationCanceledException)
         {
@@ -930,6 +949,33 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
             await tasks.SaveCheckpointLockedAsync(state, lockedCt);
             return true;
         }, linked.Token);
+    }
+
+    private async Task PreserveAdaptiveAdmissionAfterCancellationAsync(Guid owner, Guid taskId,
+        int segmentIndex, Guid requestId, NoteAsrStepExecutionSnapshot execution)
+    {
+        var current = await tasks.ReadAsync(owner, taskId, CancellationToken.None);
+        var routeStopRequested = current.AttemptId is { } attemptId &&
+            await db.NoteAsrAttempts.AsNoTracking().AnyAsync(x =>
+                x.Id == attemptId && x.OwnerId == owner && x.StopRequested, CancellationToken.None);
+        var receipt = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.UserId == owner && x.ClientRequestId == requestId &&
+            x.Purpose == "ai.asr-call" &&
+            x.SourceObjectType == "native-note-asr-task" &&
+            x.SourceObjectId == taskId.ToString(), CancellationToken.None);
+
+        if (current.StopRequested || routeStopRequested)
+        {
+            await calls.CancelQueuedForOwnerAsync(owner, taskId, requestId, CancellationToken.None);
+            await PersistAdaptiveAttemptAsync(owner, taskId, segmentIndex, requestId,
+                "Cancelled", "任务已停止，此调用未发送", receipt?.Id, execution,
+                CancellationToken.None);
+            return;
+        }
+
+        await PersistAdaptiveAttemptAsync(owner, taskId, segmentIndex, requestId,
+            "Queued", "Provider 容量等待因 worker 中断而暂停，可由重投继续",
+            receipt?.Status == "queued" ? receipt.Id : null, execution, CancellationToken.None);
     }
 
     private static bool AttemptIdentityMatches(NoteAsrAttemptEntity attempt, Guid owner, Guid taskId,

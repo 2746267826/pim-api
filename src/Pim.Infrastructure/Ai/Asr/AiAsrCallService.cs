@@ -576,17 +576,19 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var old = await FindAsync(owner, request.ClientRequestId, ct);
         AiRequestLogEntity? queuedReplay = null;
-        if (old is not null)
+        if (old is { Status: "queued" } && taskId is { } queuedTaskId)
         {
-            if (taskId is not null && old.InputHash == fingerprint && old.Purpose == "ai.asr-call" &&
-                old.Status == "queued" && dispatchScheduler is not null &&
-                profile.ProviderConnectionId is { } connectionId &&
-                old.ProviderConnectionId == connectionId)
-                queuedReplay = await db.AiRequestLogs.SingleAsync(x =>
-                    x.Id == old.Id && x.UserId == owner, ct);
-            else
-                return await ReplayAsync(owner, old, fingerprint, ct);
+            if (old.InputHash != fingerprint || old.Purpose != "ai.asr-call" ||
+                old.SourceObjectType != "native-note-asr-task" ||
+                old.SourceObjectId != queuedTaskId.ToString() ||
+                dispatchScheduler is null || profile.ProviderConnectionId is null ||
+                old.ProviderConnectionId != profile.ProviderConnectionId)
+                throw new DomainException(40901, "排队中的ASR调用身份或固定输入已变化，未发送服务商");
+
+            queuedReplay = await db.AiRequestLogs.SingleAsync(x =>
+                x.Id == old.Id && x.UserId == owner, ct);
         }
+        else if (old is not null) return await ReplayAsync(owner, old, fingerprint, ct);
         string? key = null; string? configurationError = null;
         if (runtime?.Enabled != true || !profile.Enabled ||
             (profile.Capabilities & AiModelCapabilityFlags.Transcription) == 0)
