@@ -3693,7 +3693,6 @@ describe('NativeNotesPage', () => {
 
     page(`/native-notes?note=${noteId}`)
     expect(await screen.findByText('本机草稿基于旧版本，未自动载入')).toBeTruthy()
-    await consentToStorage()
     await userEvent.click(screen.getAllByRole('button', { name: '保存笔记' })[0]!)
     await waitFor(() => expect(nativeApi.complete).toHaveBeenCalledOnce())
 
