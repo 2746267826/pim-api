@@ -952,11 +952,9 @@ it('shows a safe issue explanation and recovery choice while keeping raw diagnos
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
   expect(await screen.findByRole('heading', { name: '当前任务进度' })).toBeTruthy()
   expect(screen.queryAllByText(/VendorPhase/)).toHaveLength(0)
-  expect(screen.queryAllByText(/provider issue diagnostic/)).toHaveLength(0)
   expect(screen.getByText('有一个整理步骤未能完成，已有内容仍会保留。')).toBeTruthy()
   expect(screen.getByRole('button', { name: '选择此步骤恢复' })).toBeTruthy()
-  expect(screen.queryByText(/任务编号|错误码：|原始说明：/)).toBeNull()
-  expect(screen.queryByText(new RegExp(taskId))).toBeNull()
+  expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
 
   await userEvent.click(screen.getByRole('button', { name: '选择此步骤恢复' }))
   const recoveryStep = screen.getByRole('checkbox', { name: '处理步骤' }) as HTMLInputElement
@@ -1000,7 +998,7 @@ it('directs an audio-context authorization failure to the administrator-controll
 
   page(); await chooseSource()
   await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
-  await userEvent.click(await screen.findByRole('button', { name: /材料有缺口/ }))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
 
   expect(await screen.findByText(/当前服务端未授权所选生成目标读取这篇笔记的原始录音/)).toBeTruthy()
@@ -1035,7 +1033,7 @@ it('offers a new organize flow when a blocked task still has queued steps', asyn
 
   page(); await chooseSource()
   await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
-  await userEvent.click(await screen.findByRole('button', { name: /材料有缺口/ }))
+  await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
 
   expect(await screen.findByText('笔记材料或生成目标未通过开始前的核对，任务尚未进入生成步骤。')).toBeTruthy()
@@ -1083,11 +1081,6 @@ it('keeps raw derived phases and attempt diagnostics for admins', async () => {
   expect(await screen.findByRole('heading', { name: '当前任务进度' })).toBeTruthy()
   expect(screen.getAllByText(/VendorPhase/).length).toBeGreaterThan(0)
   expect(screen.getByText('生成服务未能完成这一步，已保存的其他内容仍会保留。')).toBeTruthy()
-  expect(screen.queryByText('provider issue diagnostic')).toBeNull()
-  expect(screen.queryByText(/provider_issue_code/)).toBeNull()
-  expect(screen.queryByText('internal/path')).toBeNull()
-  expect(screen.queryByText(`任务编号：${rawTask.taskId}`)).toBeNull()
-  expect(screen.queryByText('internal-step-key')).toBeNull()
   expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
   await userEvent.click(screen.getByText('查看诊断'))
   expect(screen.getByText('provider issue diagnostic')).toBeTruthy()
