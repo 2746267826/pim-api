@@ -141,14 +141,21 @@ internal static partial class SearchIndexQueryEngine
         var display = current ?? best;
 
         var currentPositions = current?.Fields
-            .Select(item => PositionKey(item.Field))
-            .ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
+            .GroupBy(item => PositionKey(item.Field), StringComparer.Ordinal)
+            .ToDictionary(
+                group => group.Key,
+                group => group.SelectMany(item => item.Terms)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase),
+                StringComparer.Ordinal) ?? new Dictionary<string, HashSet<string>>(
+                    StringComparer.Ordinal);
         var visibleFields = hits
             .OrderByDescending(hit => hit.Document.IsCurrent)
             .SelectMany(hit => hit.Fields.Select(field => new VisibleField(
                 hit.Document,
                 field,
-                !hit.Document.IsCurrent && currentPositions.Contains(PositionKey(field.Field)))))
+                !hit.Document.IsCurrent &&
+                currentPositions.TryGetValue(PositionKey(field.Field), out var currentTerms) &&
+                field.Terms.Any(currentTerms.Contains))))
             .Where(item => !item.Excluded)
             .ToArray();
         var locations = BuildLocations(visibleFields.Select(item => item.Field).ToArray());
@@ -185,14 +192,15 @@ internal static partial class SearchIndexQueryEngine
     {
         var locations = new List<SearchFieldLocation>();
         var seenLocations = new HashSet<(
-            string Field, string Label, int? Index, string? SourceId,
-            Guid? VersionId, Guid? TaskId, int? SegmentIndex, Guid? EvidenceId)>();
+            string Field, string Label, Guid? VersionId, int? Index, string? SourceId,
+            Guid? TaskId, int? SegmentIndex, Guid? EvidenceId)>();
         foreach (var matched in fields)
         {
             var field = matched.Field;
             var isTranscriptSegment = field.Name == "transcript";
-            var identity = (field.Name, field.Label, field.Index, field.SourceId,
-                isTranscriptSegment ? field.VersionId : null,
+            var identity = (field.Name, field.Label, field.VersionId,
+                isTranscriptSegment ? field.Index : null,
+                isTranscriptSegment ? field.SourceId : null,
                 isTranscriptSegment ? field.TaskId : null,
                 isTranscriptSegment ? field.SegmentIndex : null,
                 isTranscriptSegment ? field.EvidenceId : null);
