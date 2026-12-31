@@ -107,8 +107,11 @@ describe('常驻存储与缓存入口', () => {
     localStorage.setItem('pim.accessToken', 'secret-access-token')
     localStorage.setItem('pim.nativeNoteDraft.v1.sentinel', 'Q07-PRIVATE-NOTE-CONTENT')
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const failure = Object.assign(new Error(
+      'QuotaExceededError while clearing https://pim-a.example?access_token=secret-access-token note=Q07-PRIVATE-NOTE-CONTENT',
+    ), { name: 'QuotaExceededError' })
     vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(
-      new Error('IndexedDB拒绝清理（QuotaExceededError）'),
+      failure,
     )
     render(
       <QueryClientProvider client={client}>
@@ -121,13 +124,13 @@ describe('常驻存储与缓存入口', () => {
     await user.click(screen.getByRole('button', { name: '存储与缓存' }))
     await user.click(screen.getByRole('button', { name: '只清理临时缓存' }))
 
-    expect(await screen.findByText('IndexedDB拒绝清理（QuotaExceededError）')).toBeTruthy()
+    expect(await screen.findByText('浏览器存储空间不足，清理操作失败（QuotaExceededError）')).toBeTruthy()
     expect(screen.queryByText('上次清理回执')).toBeNull()
     expect(notifySuccess).not.toHaveBeenCalled()
     expect(listClientDiagnostics()).toHaveLength(1)
     expect(listClientDiagnostics()[0]).toMatchObject({
       method: 'LOCAL',
-      path: '/client/storage-cache/clear',
+      path: '/client/storage-cache/clear/quota-exceeded',
       resolved: false,
       attempts: [{ outcome: 'failed', kind: 'unknown' }],
     })
@@ -136,6 +139,7 @@ describe('常驻存储与缓存入口', () => {
     expect(diagnosticLog).not.toContain('Q07-PRIVATE-NOTE-CONTENT')
     expect(diagnosticLog).not.toContain('access_token=')
     expect(diagnosticLog).not.toContain('https://pim-a.example/')
+    expect(diagnosticLog).toContain('/client/storage-cache/clear/quota-exceeded')
   })
 
   it('同一服务器切换到其他账号后，弹窗不显示前一个账号的草稿或保存入口', async () => {

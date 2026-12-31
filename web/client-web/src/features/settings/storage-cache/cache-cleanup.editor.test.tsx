@@ -7,17 +7,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NativeNotesClient } from '@/features/native-notes/api'
 import type { NoteMaterialVersion } from '@/features/native-notes/material-model'
 import { NoteEditorPane } from '@/features/native-notes/note-material-editor'
+import { SidebarContent } from '@/app/shell/sidebar'
 import { uploadEngine } from '@/features/files/upload-engine'
 import { clearObjectUrlCache, objectUrlCacheCounts, putCachedObjectUrl } from '@/lib/object-url-cache'
 import { STORAGE_KEYS } from '@/lib/storage'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import { clearTemporaryWebCache, snapshotTemporaryCache } from './cache-cleanup'
-import { StorageCacheLauncher } from './storage-cache-dialog'
 
 const authState = vi.hoisted(() => ({
   user: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', role: 'user' as const },
 }))
 vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => authState }))
+vi.mock('@/api/version', () => ({ useStatusSummary: () => ({ data: undefined }) }))
+vi.mock('@/features/calendar/components/calendar-books-manager', () => ({ CalendarBooksManager: () => null }))
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const serverBinding = 'https://pim-a.example'
@@ -135,7 +137,7 @@ describe('临时缓存清理与真实笔记编辑器', () => {
             promotingVersionId=""
             onPromoteVersion={vi.fn()}
           />
-          <StorageCacheLauncher />
+          <SidebarContent />
         </MemoryRouter>
       </QueryClientProvider>
     )
