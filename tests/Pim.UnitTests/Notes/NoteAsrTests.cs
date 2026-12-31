@@ -1763,6 +1763,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var store = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
         var committed = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
         Assert.NotNull(committed.Steps[0].Current.LogId);
+        var committedSegment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.NotNull(committedSegment.Transcript);
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -1822,19 +1824,20 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
         if (receiptStatus == "running")
         {
-            Assert.Equal("Running", segment.Status);
-            Assert.Null(segment.EvidenceId);
+            Assert.Equal("Retranscribing", segment.Status);
+            Assert.Equal("Running", Assert.Single(segment.Attempts).Status);
         }
         else if (receiptStatus == "blocked")
         {
             Assert.Equal("Cancelled", segment.Status);
-            Assert.Null(segment.EvidenceId);
+            Assert.Equal("Cancelled", Assert.Single(segment.Attempts).Status);
         }
         else
         {
             Assert.Equal("Succeeded", segment.Status);
-            Assert.NotNull(segment.EvidenceId);
+            Assert.Equal("Succeeded", Assert.Single(segment.Attempts).Status);
         }
+        Assert.Equal(committedSegment.Transcript, segment.Transcript);
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
