@@ -875,5 +875,6 @@ internal sealed class NoteAsrTranscriptEditHistoryPending
     public Guid? ExpectedHeadRevision { get; set; }
     public Guid? TargetVersionId { get; set; }
     public string? MaterialFingerprint { get; set; }
+    public List<NativeNoteMemberResolutionRequest>? MemberResolutions { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }

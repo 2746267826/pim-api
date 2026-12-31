@@ -502,7 +502,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// </summary>
     private async Task<(Guid VersionId, StoredVersion Entry)?> TryCreateCompatibleMergeAsync(
         Guid userId, Ledger ledger, Guid candidateVersionId, StoredVersion currentEntry,
-        StoredVersion candidateEntry, Guid expectedCurrentVersionId, CancellationToken ct)
+        StoredVersion candidateEntry, Guid expectedCurrentVersionId, CancellationToken ct,
+        IReadOnlyDictionary<string, bool>? memberResolutions = null)
     {
         if (candidateEntry.BaseVersionId is not { } baseVersionId ||
             !ledger.Versions.TryGetValue(Key(baseVersionId), out var baseEntry) ||
@@ -552,7 +553,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         // Confirming a candidate is not a new user save. The merged content becomes current at
         // the candidate's trusted save clock (or unknown), never at the confirmation instant.
         var merged = MergeCompatibleNote(baseNote, currentNote, candidateNote,
-            candidateEntry.ContentSavedAtMillis);
+            candidateEntry.ContentSavedAtMillis, memberResolutions);
         var recordings = MergeCompatibleRecordings(
             baseRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid base recordings"),
             currentRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid current recordings"),
@@ -958,7 +959,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     private static (JsonObject Note, long Revision)? MergeCompatibleNote(
         JsonObject baseNote, JsonObject currentNote, JsonObject candidateNote,
-        long? contentSavedAtMillis)
+        long? contentSavedAtMillis, IReadOnlyDictionary<string, bool>? memberResolutions = null)
     {
         var properties = MergeJsonProperties(baseNote, currentNote, candidateNote,
             ["schemaVersion", "id", "revision", "createdAtMillis", "updatedAtMillis", "blocks"]);
@@ -987,7 +988,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             candidateBlocks.TryGetValue(id, out var candidateBlock);
             var currentChanged = !JsonEquivalent(baseBlock, currentBlock);
             var candidateChanged = !JsonEquivalent(baseBlock, candidateBlock);
-            if (candidateChanged && !currentChanged)
+            var conflictingChanges = currentChanged && candidateChanged &&
+                !JsonEquivalent(currentBlock, candidateBlock);
+            var useCandidate = memberResolutions is not null &&
+                memberResolutions.TryGetValue(id, out var selectedCandidate) && selectedCandidate;
+            if (conflictingChanges && useCandidate)
+            {
+                selected[id] = candidateBlock is null ? null : candidateBlock.DeepClone().AsObject();
+                changed = true;
+            }
+            else if (candidateChanged && !currentChanged)
             {
                 selected[id] = candidateBlock is null ? null : candidateBlock.DeepClone().AsObject();
                 changed = true;
@@ -2319,14 +2329,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// changes keep the current text. Other pending candidates stay untouched.
     /// </summary>
     public async Task<NoteMaterialUploadDto> ResolveConflictAsync(Guid userId, Guid versionId,
-        Guid expectedCurrentVersionId, CancellationToken ct = default, Guid? operationId = null)
+        Guid expectedCurrentVersionId, CancellationToken ct = default, Guid? operationId = null,
+        IReadOnlyList<NativeNoteMemberResolutionRequest>? memberResolutions = null)
     {
         if (expectedCurrentVersionId == Guid.Empty)
             throw Invalid("必须指定当前云端版本");
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         var operationFingerprint = operationId is null
-            ? null : MaterialResolutionFingerprint(versionId, expectedCurrentVersionId);
+            ? null : MaterialResolutionFingerprint(versionId, expectedCurrentVersionId, memberResolutions);
         if (operationId is { } replayId)
         {
             if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
@@ -2354,11 +2365,24 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, index, files[index], ct);
 
         var currentEntry = Find(ledger, current.Value);
+        var conflicts = await FindMemberConflictsAsync(userId, versionId, entry, current.Value, ct);
+        var mediaConflictIds = conflicts
+            .Where(conflict => conflict.Kind is "photo" or "ink")
+            .Select(conflict => conflict.MemberId)
+            .ToHashSet(StringComparer.Ordinal);
+        var resolutionMap = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var resolution in memberResolutions ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(resolution.MemberId) ||
+                !mediaConflictIds.Contains(resolution.MemberId) ||
+                !resolutionMap.TryAdd(resolution.MemberId, resolution.UseCandidate))
+                throw Invalid("只能为待解决的照片或手写成员指定一次选择");
+        }
         (Guid VersionId, StoredVersion Entry)? merged = null;
         try
         {
             merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
-                currentEntry, entry, expectedCurrentVersionId, ct);
+                currentEntry, entry, expectedCurrentVersionId, ct, resolutionMap);
             if (ledger.Versions.TryGetValue(Key(versionId), out var resolvedEntry))
                 entry = resolvedEntry;
             if (merged is { } created)
@@ -3809,8 +3833,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static string Key(Guid id) { if (id == Guid.Empty) throw Invalid("标识无效"); return id.ToString("D"); }
     internal static string MaterialPromotionFingerprint(Guid versionId, Guid? expectedCurrentVersionId) =>
         $"material-promotion:{versionId:D}:{expectedCurrentVersionId?.ToString("D") ?? "none"}";
-    internal static string MaterialResolutionFingerprint(Guid versionId, Guid expectedCurrentVersionId) =>
-        $"material-resolution:{versionId:D}:{expectedCurrentVersionId:D}";
+    internal static string MaterialResolutionFingerprint(Guid versionId, Guid expectedCurrentVersionId,
+        IReadOnlyList<NativeNoteMemberResolutionRequest>? memberResolutions = null)
+    {
+        var fingerprint = $"material-resolution:{versionId:D}:{expectedCurrentVersionId:D}";
+        if (memberResolutions is not { Count: > 0 }) return fingerprint;
+        var canonicalResolutions = memberResolutions.OrderBy(item => item.MemberId, StringComparer.Ordinal)
+            .Select(item => new { item.MemberId, item.UseCandidate });
+        var resolutionHash = NoteMaterialManifestValidator.Hash(
+            JsonSerializer.Serialize(canonicalResolutions, Json));
+        return $"{fingerprint}:{resolutionHash}";
+    }
     private Task<BeginNoteMaterialUploadRequest> RequestAsync(Guid userId, Guid versionId, CancellationToken ct) =>
         ReadAsync<BeginNoteMaterialUploadRequest>(Path.Combine(VersionFolder(userId, versionId), "request.json"), ct);
     private async Task<Ledger> LoadLedgerAsync(Guid userId, CancellationToken ct, bool readOnly = false)

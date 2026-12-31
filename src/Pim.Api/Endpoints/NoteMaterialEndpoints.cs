@@ -276,7 +276,8 @@ public static class NoteMaterialEndpoints
         {
             var owner = UserId(user);
             var resolved = await asr.ResolveMaterialConflictAsync(
-                versionId, request.ExpectedCurrentVersionId, request.OperationId, ct);
+                versionId, request.ExpectedCurrentVersionId, request.OperationId, ct,
+                request.MemberResolutions);
             if (resolved.Phase == "Uploaded" && !resolved.HasConflict &&
                 resolved.MergedVersionId is { } currentVersionId &&
                 !await store.HasRecordingInProgressAsync(owner, currentVersionId, ct))

@@ -1789,6 +1789,61 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             candidateInput.RootElement.GetProperty("note").GetProperty("sharedNoteExtension").GetString());
     }
 
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public async Task ConflictResolutionSelectsEitherSideOfPhotoDeleteVersusEdit(bool useCandidate,
+        int expectedPhotoCount)
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var photoBlockId = ReadBlockId(baseVersion, "photo");
+        var current = ReplacePhotoDisplay(
+            NextVersion(baseVersion, 1, 2, "服务器正文"), PhotoBytes().Concat(new byte[] { 0x31 }).ToArray());
+        await store.BeginAsync(_user, current.Request);
+        await UploadAll(store, current);
+        await store.CompleteAsync(_user, current.Request.VersionId);
+
+        var candidate = RemovePhotoBlock(NextVersion(baseVersion, 2, 2, "设备正文"));
+        var candidateRequest = new BeginNoteMemberSyncRequest(candidate.Request.VersionId,
+            baseVersion.Request.VersionId, candidate.Request.InputJson, candidate.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, candidate.Request.NoteId, candidateRequest);
+        await UploadAll(store, candidate);
+        var conflict = await store.CompleteMemberSyncAsync(_user, candidate.Request.VersionId);
+        Assert.Contains(conflict.Conflicts, item => item.MemberId == photoBlockId && item.Kind == "photo");
+
+        var operationId = Guid.NewGuid();
+        var resolutions = new[] { new NativeNoteMemberResolutionRequest(photoBlockId, useCandidate) };
+        var resolved = await store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId, memberResolutions: resolutions);
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        var photos = input.RootElement.GetProperty("note").GetProperty("blocks").EnumerateArray()
+            .Where(block => block.GetProperty("kind").GetString() == "photo").ToArray();
+        Assert.Equal(expectedPhotoCount, photos.Length);
+        if (expectedPhotoCount == 1)
+        {
+            using var currentInput = JsonDocument.Parse(current.Request.InputJson);
+            var currentPhotoAssetId = currentInput.RootElement.GetProperty("note").GetProperty("blocks")
+                .EnumerateArray().Single(block => block.GetProperty("kind").GetString() == "photo")
+                .GetProperty("assetId").GetString();
+            Assert.Equal(currentPhotoAssetId, photos[0].GetProperty("assetId").GetString());
+        }
+
+        var replay = await Store().ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId, memberResolutions: resolutions);
+        Assert.Equal(JsonSerializer.Serialize(resolved, Json), JsonSerializer.Serialize(replay, Json));
+        await Error(40901, () => store.ResolveConflictAsync(_user, candidate.Request.VersionId,
+            current.Request.VersionId, operationId: operationId,
+            memberResolutions: [new(photoBlockId, !useCandidate)]));
+        Assert.Equal(merged.Upload.VersionId,
+            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId);
+    }
+
     [Fact]
     public async Task MemberSyncCombinesServerDeletionWithOfflineReorderOfRemainingBlocks()
     {

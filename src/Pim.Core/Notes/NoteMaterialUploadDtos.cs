@@ -97,7 +97,11 @@ public sealed record NativeNoteMembersDto(
 
 public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId, Guid OperationId = default);
 
-public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId, Guid OperationId = default);
+public sealed record NativeNoteMemberResolutionRequest(string MemberId, bool UseCandidate);
+
+public sealed record ResolveNoteMaterialConflictRequest(
+    Guid ExpectedCurrentVersionId, Guid OperationId = default,
+    IReadOnlyList<NativeNoteMemberResolutionRequest>? MemberResolutions = null);
 
 public sealed record CloneNoteMaterialVersionRequest(
     Guid? ExpectedCurrentVersionId,
