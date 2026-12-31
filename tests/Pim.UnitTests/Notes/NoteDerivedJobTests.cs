@@ -183,6 +183,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await _provider.StartAsync();
 
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("derived-job"))
+            .WithSyntheticAiInputCapabilities()
             .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))

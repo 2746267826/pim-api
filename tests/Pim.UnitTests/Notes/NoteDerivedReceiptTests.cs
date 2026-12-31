@@ -622,7 +622,11 @@ public sealed class NoteDerivedReceiptTests
             providerAttempted = true,
             requestBodyCaptured = true,
             responseBodyComplete = true,
-            imageInputsStored = true
+            imageInputsStored = true,
+            providerRequestBodyBytes = 4096,
+            providerRequestBodySha256 = Hash("synthetic actual SDK request body"),
+            visionMaterialManifestHash = Hash("synthetic image manifest"),
+            providerRequestImageManifestSha256 = Hash("synthetic image manifest")
         }, Json);
         visionStep.Current.Status = "Succeeded";
         visionStep.Current.LogId = visionLog.Id;
@@ -685,6 +689,102 @@ public sealed class NoteDerivedReceiptTests
                 new Dictionary<Guid, AiCallAudioEntity>(), null, null, null,
                 new Dictionary<int, NoteAsrSegmentEvidenceEntity>()),
             material.Markdown, visionResponse);
+    }
+
+    [Theory]
+    [InlineData("missing-body-size")]
+    [InlineData("zero-body-size")]
+    [InlineData("missing-body-digest")]
+    [InlineData("invalid-body-digest")]
+    [InlineData("missing-manifest-digest")]
+    [InlineData("missing-bound-manifest-digest")]
+    [InlineData("invalid-manifest-digest")]
+    [InlineData("different-manifest-digest")]
+    public void VisionReceiptRequiresActualBodyAndMatchingManifestEvidence(string name)
+    {
+        var fixture = CreateCompleteFixture();
+        var validMetadata = fixture.VisionLog.MetadataJson;
+        Assert.NotNull(validMetadata);
+        fixture.VisionLog.MetadataJson = InvalidateVisionWireMetadata(validMetadata, name);
+
+        var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
+            new HashSet<Guid>(), fixture.Context, []);
+
+        Assert.False(receipt.Complete);
+        Assert.Contains(receipt.Issues, issue => issue.Code == "vision_wire_incomplete");
+    }
+
+    [Fact]
+    public void RepeatedImageOccurrencesKeepBlockSpecificIssuesSeparate()
+    {
+        var fixture = CreateCompleteFixture();
+        var first = fixture.State.Plan.Input.Images.Single(image => image.Kind == "Photo");
+        var second = first with
+        {
+            Ordinal = first.Ordinal + 2,
+            BlockId = Guid.NewGuid().ToString("D")
+        };
+        fixture.State.Plan = fixture.State.Plan with
+        {
+            Input = fixture.State.Plan.Input with
+            {
+                Images = [.. fixture.State.Plan.Input.Images, second]
+            }
+        };
+        var issue = new NoteDerivedIssueDto("image_unreadable", "first occurrence failed",
+            first.Path, first.BlockId);
+
+        var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
+            new HashSet<Guid>(), fixture.Context, [issue]);
+        var sources = receipt.Sources.Where(source => source.Kind == NoteDerivedSourceKind.Photo)
+            .OrderBy(source => source.Ordinal).ToArray();
+
+        Assert.Equal(2, sources.Length);
+        Assert.Equal(sources[0].SourcePath, sources[1].SourcePath);
+        Assert.Contains(sources[0].Issues, candidate => candidate.Code == "image_unreadable");
+        Assert.DoesNotContain(sources[1].Issues, candidate => candidate.Code == "image_unreadable");
+    }
+
+    private static string InvalidateVisionWireMetadata(string validMetadata, string name)
+    {
+        using var document = JsonDocument.Parse(validMetadata);
+        var values = document.RootElement.EnumerateObject()
+            .ToDictionary(property => property.Name, property => property.Value.Clone(),
+                StringComparer.Ordinal);
+        switch (name)
+        {
+            case "missing-body-size":
+                values.Remove("providerRequestBodyBytes");
+                break;
+            case "zero-body-size":
+                values["providerRequestBodyBytes"] = JsonSerializer.SerializeToElement(0);
+                break;
+            case "missing-body-digest":
+                values.Remove("providerRequestBodySha256");
+                break;
+            case "invalid-body-digest":
+                values["providerRequestBodySha256"] = JsonSerializer.SerializeToElement("bad");
+                break;
+            case "missing-manifest-digest":
+                values.Remove("providerRequestImageManifestSha256");
+                break;
+            case "missing-bound-manifest-digest":
+                values.Remove("visionMaterialManifestHash");
+                break;
+            case "invalid-manifest-digest":
+                values["providerRequestImageManifestSha256"] =
+                    JsonSerializer.SerializeToElement("bad");
+                break;
+            case "different-manifest-digest":
+                values["providerRequestImageManifestSha256"] =
+                    JsonSerializer.SerializeToElement(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(name));
+        }
+
+        return JsonSerializer.Serialize(values);
     }
 
     private static NoteDerivedVersionDto Version(NoteDerivedTaskState state, Guid versionId,

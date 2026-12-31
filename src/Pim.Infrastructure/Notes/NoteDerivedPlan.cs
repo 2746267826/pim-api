@@ -1,5 +1,8 @@
 using System.Text;
+using System.Text.Json;
+using Pim.Core.Ai;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 
 namespace Pim.Infrastructure.Notes;
 
@@ -13,8 +16,18 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         ArgumentNullException.ThrowIfNull(input);
         input = input with { StructuredOutput = true };
         var issues = input.Issues.ToList();
+        if (!HasComposedInputBudget(input, issues))
+        {
+            var blockedCoverage = new NoteDerivedCoverageDto(
+                input.TextBlocks.Count, input.Transcripts.Count, 0,
+                input.Images.Count(x => x.Kind == "Photo"), 0,
+                input.Images.Count(x => x.Kind == "InkPreview"), 0,
+                0, 0, false, NoteDerivedCoverage.DistinctIssues(issues));
+            return new(NoteDerivedLimits.PlanVersion, input, [], blockedCoverage);
+        }
+
         var steps = new List<NoteDerivedPlanStep>();
-        var batches = BuildImageBatches(input.Images, issues);
+        var batches = BuildImageBatches(input, issues);
         foreach (var (index, images) in batches.Select((value, index) => (index, value)))
         {
             var key = NoteDerivedPrompts.ImageBatchKey(index);
@@ -26,7 +39,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         ValidateAudio(input.Audio, issues);
         var imageKeys = steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
             .Select(x => x.Key).ToArray();
-        var audioBatchMode = input.Audio.Count > 0 && !FitsSingleAudioCall(input.Audio);
+        var audioBatchMode = input.Audio.Count > 0 && !FitsSingleAudioCall(input);
         var audioKeys = new List<string>();
         if (audioBatchMode)
         {
@@ -90,8 +103,75 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         return new(NoteDerivedLimits.PlanVersion, input, steps, coverage);
     }
 
-    private bool FitsSingleAudioCall(IReadOnlyList<NoteDerivedAudioInput> audio)
+    private static bool HasComposedInputBudget(NoteDerivedInputSnapshot input,
+        List<NoteDerivedIssueDto> issues)
     {
+        var capabilities = input.InputCapabilities;
+        if (capabilities is null || capabilities.Status != "documented")
+        {
+            issues.Add(new("model_input_capability_unknown",
+                capabilities?.UnknownReason ?? "所选模型没有可核验的输入能力画像；旧整理结果保持可读"));
+            return false;
+        }
+        var initialIssueCount = issues.Count;
+        if (capabilities.ContextWindowTokens is not > 0)
+        {
+            issues.Add(new("model_context_window_unknown",
+                "所选模型的 context window token 上限未知；本次不发送输入并保留旧整理结果"));
+        }
+        if (string.IsNullOrWhiteSpace(capabilities.TextTokenEstimatorId))
+        {
+            issues.Add(new("model_text_token_estimator_unknown",
+                "所选 hosted API 没有可执行且经校准的正文 token estimator；context window 已记录，但提交前 token 预算未知，本次保留旧整理结果"));
+        }
+        if (capabilities.ProviderRequestBodyMaxBytes is not > 0 ||
+            capabilities.ApplicationRequestBodyCeilingBytes is not > 0)
+        {
+            issues.Add(new("model_request_body_budget_unknown",
+                "所选模型的 provider 请求正文上限未知；不能用服务端资源上限代替 provider 限额，旧整理结果保持可读"));
+        }
+        var effectiveOutputTokens = capabilities.EffectiveOutputTokens ??
+            capabilities.ProviderMaxOutputTokens;
+        if (capabilities.ProviderMaxOutputTokens is not > 0 ||
+            effectiveOutputTokens is not > 0 ||
+            string.IsNullOrWhiteSpace(capabilities.DocumentedOutputLimitParameter))
+        {
+            issues.Add(new("model_output_budget_unknown",
+                "所选模型的输出 token 上限或 API 参数语义未知；旧整理结果保持可读"));
+        }
+        else if (effectiveOutputTokens > capabilities.ProviderMaxOutputTokens)
+        {
+            issues.Add(new("model_output_budget_exceeded",
+                "所选模型的有效输出 token 预留超过已证实 provider 上限；旧整理结果保持可读"));
+        }
+        if (input.Images.Count > 0 && (capabilities.ImageMediaTypes.Count == 0 ||
+            capabilities.MaxBase64ImagePayloadBytes is not > 0 ||
+            capabilities.MaxImagePixels is not > 0 ||
+            string.IsNullOrWhiteSpace(capabilities.ImageTokenEstimatorId)))
+        {
+            issues.Add(new("model_image_budget_unknown",
+                "所选模型的图片格式、Base64、像素或视觉 token 预算未知；本次不发送图片并保留旧整理结果"));
+        }
+        if (input.Audio.Count > 0)
+        {
+            var audioEstimatorAvailable = AiModelAudioTokenEstimator.TryEstimate(
+                capabilities.AudioTokenEstimatorId,
+                input.Audio.Select(item => item.SizeBytes).ToArray(), out _);
+            var audioPayloadFits = capabilities.AudioMediaTypes.Contains("audio/wav",
+                    StringComparer.Ordinal) && capabilities.MaxBase64AudioPayloadBytes is > 0 &&
+                input.Audio.All(item => item.SizeBytes > 0 &&
+                    AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) <=
+                        capabilities.MaxBase64AudioPayloadBytes.Value);
+            if (!audioEstimatorAvailable || !audioPayloadFits)
+                issues.Add(new("model_audio_budget_unknown",
+                    "所选模型没有可执行的音频 token estimator，或 WAV/Base64 预算无法核对；本次不发送音频并保留旧整理结果"));
+        }
+        return issues.Count == initialIssueCount;
+    }
+
+    private bool FitsSingleAudioCall(NoteDerivedInputSnapshot input)
+    {
+        var audio = input.Audio;
         if (audio.Count == 0 || audio.Count > NoteDerivedAudioContext.MaxSlices) return false;
         long total = 0;
         foreach (var item in audio)
@@ -101,7 +181,11 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             total += item.SizeBytes;
             if (total > Math.Min(NoteDerivedAudioContext.MaxBytes, MaxBatchBytes)) return false;
         }
-        return true;
+        var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatched: false);
+        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [],
+            audioBatched: false);
+        return FitsAudioCall(input, audio, recordPrompt) &&
+            FitsAudioCall(input, audio, analysisPrompt);
     }
 
     private int MaxBatchBytes => Math.Clamp(_audio.MaxBatchBytes, 1024,
@@ -115,8 +199,10 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         List<NoteDerivedIssueDto> issues, int imageBatchCount)
     {
         var ordered = input.Audio.OrderBy(x => x.Ordinal).ToArray();
-        var batches = new List<List<NoteDerivedAudioInput>>();
+        var batches = new List<(List<NoteDerivedAudioInput> Audio, int[] TranscriptOrdinals)>();
         var current = new List<NoteDerivedAudioInput>();
+        var currentTranscripts = Array.Empty<int>();
+        var assignedTranscripts = new HashSet<int>();
         long currentBytes = 0;
         foreach (var slice in ordered)
         {
@@ -128,17 +214,44 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                     slice.Path));
                 return [];
             }
-            if (current.Count > 0 && (current.Count >= NoteDerivedAudioContext.MaxSlices ||
-                currentBytes + slice.SizeBytes > MaxBatchBytes))
+            var candidate = current.Append(slice).ToArray();
+            var candidateTranscripts = input.Transcripts
+                .Where(transcript => !assignedTranscripts.Contains(transcript.Ordinal) &&
+                    candidate.Any(item => Overlaps(transcript, item)))
+                .Select(transcript => transcript.Ordinal).ToArray();
+            var candidateBytes = currentBytes + slice.SizeBytes;
+            var candidateFits = candidate.Length <= NoteDerivedAudioContext.MaxSlices &&
+                candidateBytes <= MaxBatchBytes &&
+                FitsAudioCall(input, candidate,
+                    AudioBatchPrompt(input, batches.Count, candidate, candidateTranscripts));
+            if (!candidateFits && current.Count > 0)
             {
-                batches.Add(current);
-                current = [];
+                batches.Add((current, currentTranscripts));
+                assignedTranscripts.UnionWith(currentTranscripts);
+                current = [slice];
+                currentTranscripts = input.Transcripts
+                    .Where(transcript => !assignedTranscripts.Contains(transcript.Ordinal) &&
+                        Overlaps(transcript, slice))
+                    .Select(transcript => transcript.Ordinal).ToArray();
+                candidateFits = FitsAudioCall(input, current,
+                    AudioBatchPrompt(input, batches.Count, current, currentTranscripts));
                 currentBytes = 0;
             }
-            current.Add(slice);
+            else if (candidateFits)
+            {
+                current = candidate.ToList();
+                currentTranscripts = candidateTranscripts;
+            }
+            if (!candidateFits)
+            {
+                issues.Add(new("audio_batch_input_budget",
+                    $"录音片段 {slice.Ordinal} 连同提示词、Base64 和输出预留后超过所选模型的实际可核对预算；未发送",
+                    slice.Path));
+                return [];
+            }
             currentBytes = checked(currentBytes + slice.SizeBytes);
         }
-        if (current.Count > 0) batches.Add(current);
+        if (current.Count > 0) batches.Add((current, currentTranscripts));
 
         if (batches.Count == 0)
         {
@@ -152,17 +265,6 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             issues.Add(new("audio_batch_limit",
                 $"原始录音需要 {batches.Count} 个 provider 批次，超过上限 {MaxBatches}；未截断、未发送"));
             return [];
-        }
-
-        var transcriptBatch = new Dictionary<int, int>();
-        foreach (var transcript in input.Transcripts.OrderBy(x => x.Ordinal))
-        {
-            for (var index = 0; index < batches.Count; index++)
-            {
-                if (!batches[index].Any(slice => Overlaps(transcript, slice))) continue;
-                transcriptBatch[transcript.Ordinal] = index;
-                break;
-            }
         }
 
         var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched: true).Length;
@@ -186,12 +288,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         for (var index = 0; index < batches.Count; index++)
         {
             var key = NoteDerivedPrompts.AudioBatchKey(index);
-            var audio = batches[index].ToArray();
-            var transcriptOrdinals = transcriptBatch
-                .Where(item => item.Value == index)
-                .Select(item => item.Key)
-                .OrderBy(ordinal => ordinal)
-                .ToArray();
+            var audio = batches[index].Audio.ToArray();
+            var transcriptOrdinals = batches[index].TranscriptOrdinals;
             var prompt = NoteDerivedPrompts.AudioBatch(key, index, batches.Count, audio,
                 input.Transcripts.Where(x => transcriptOrdinals.Contains(x.Ordinal)));
             if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
@@ -206,6 +304,53 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 MaxOutputCharacters: perBatchLimit));
         }
         return result;
+    }
+
+    private static string AudioBatchPrompt(NoteDerivedInputSnapshot input, int batchIndex,
+        IReadOnlyList<NoteDerivedAudioInput> audio, IReadOnlyList<int> transcriptOrdinals) =>
+        NoteDerivedPrompts.AudioBatch(NoteDerivedPrompts.AudioBatchKey(batchIndex), batchIndex,
+            input.InputCapabilities is null ? 1 : 64, audio,
+            input.Transcripts.Where(x => transcriptOrdinals.Contains(x.Ordinal)));
+
+    private static bool FitsAudioCall(NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedAudioInput> audio, string prompt)
+    {
+        var capabilities = input.InputCapabilities;
+        if (capabilities is null || capabilities.ContextWindowTokens is not > 0 ||
+            capabilities.ProviderRequestBodyMaxBytes is not > 0 ||
+            capabilities.ApplicationRequestBodyCeilingBytes <= 0 ||
+            capabilities.MaxBase64AudioPayloadBytes is not > 0 ||
+            capabilities.EffectiveOutputTokens is not > 0 &&
+                capabilities.ProviderMaxOutputTokens is not > 0 ||
+            !AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
+                prompt, out var textTokens) ||
+            !AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
+                audio.Select(item => item.SizeBytes).ToArray(), out var audioTokens))
+            return false;
+
+        try
+        {
+            long bodyBytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
+            foreach (var item in audio)
+            {
+                var encodedBytes = AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes);
+                if (!capabilities.AudioMediaTypes.Contains("audio/wav", StringComparer.Ordinal) ||
+                    encodedBytes > capabilities.MaxBase64AudioPayloadBytes.Value)
+                    return false;
+                bodyBytes = checked(bodyBytes + encodedBytes + 1024L);
+            }
+            var outputTokens = capabilities.EffectiveOutputTokens ??
+                capabilities.ProviderMaxOutputTokens!.Value;
+            var budgetedTokens = checked(textTokens + audioTokens + outputTokens);
+            var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                capabilities.ProviderRequestBodyMaxBytes.Value);
+            return bodyBytes <= requestBodyCeiling &&
+                budgetedTokens <= capabilities.ContextWindowTokens.Value;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
     }
 
     private static bool Overlaps(NoteDerivedTranscriptInput transcript,
@@ -258,75 +403,295 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     }
 
     private static List<IReadOnlyList<NoteDerivedImageInput>> BuildImageBatches(
-        IReadOnlyList<NoteDerivedImageInput> source, List<NoteDerivedIssueDto> issues)
+        NoteDerivedInputSnapshot input, List<NoteDerivedIssueDto> issues)
     {
-        if (source.Count > NoteDerivedLimits.MaxImages)
-            issues.Add(new("image_count_limit",
-                $"材料包含 {source.Count} 张照片/手写预览图，超过单次派生上限 {NoteDerivedLimits.MaxImages}；全部保留且不截断"));
-
+        var source = input.Images;
+        var capabilities = input.InputCapabilities!;
         var valid = new List<NoteDerivedImageInput>();
         var ordinals = new HashSet<int>();
-        var fileIndexes = new HashSet<int>();
+        var blockIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var image in source.OrderBy(x => x.Ordinal))
         {
+            var identityValid = true;
             if (!ordinals.Add(image.Ordinal))
+            {
                 issues.Add(new("image_duplicate_ordinal", "图片材料顺序标识重复", image.Path));
-            if (!fileIndexes.Add(image.FileIndex))
-                issues.Add(new("image_duplicate_file", "图片材料文件标识重复", image.Path));
+                identityValid = false;
+            }
+            if (image.BlockId is null || !Guid.TryParseExact(image.BlockId, "D", out _) ||
+                !blockIds.Add(image.BlockId))
+            {
+                issues.Add(new("image_occurrence_identity_invalid",
+                    "图片正文 occurrence 缺少唯一有效的 BlockId，未发送图片", image.Path,
+                    image.BlockId));
+                identityValid = false;
+            }
+            if (!identityValid) continue;
             if (image.Kind is not ("Photo" or "InkPreview"))
             {
                 issues.Add(new("image_kind_invalid", "图片材料类型不是 Photo 或 InkPreview", image.Path));
                 continue;
             }
-            if (image.ContentType is not ("image/png" or "image/jpeg"))
-            {
-                var code = image.Path.EndsWith(".webp", StringComparison.OrdinalIgnoreCase)
-                    ? "image_webp_unsupported" : "image_type_unsupported";
-                issues.Add(new(code, "视觉 SDK 仅接受 PNG/JPEG；WebP 或其他类型必须阻断，不转码、不截断", image.Path));
-                continue;
-            }
-            if (image.SizeBytes is < 1 or > NoteDerivedLimits.MaxImageBytes)
-            {
-                issues.Add(new("image_size_limit",
-                    $"图片大小为 {image.SizeBytes} 字节，不符合单图 1-{NoteDerivedLimits.MaxImageBytes} 字节限制；不压缩、不截断",
-                    image.Path));
-                continue;
-            }
-            if (image.Sha256 is not { Length: 64 } ||
-                image.Sha256.Any(character => character is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')))
+            if (!IsLowerSha256(image.Sha256))
             {
                 issues.Add(new("image_hash_invalid", "图片 SHA-256 无效", image.Path));
                 continue;
             }
-            if (image.Sha256 != image.Sha256.ToLowerInvariant())
+            if (image.Kind == "InkPreview" && !IsLowerSha256(image.InkRevisionSha256 ?? "") ||
+                image.Kind == "Photo" && image.InkRevisionSha256 is not null)
             {
-                issues.Add(new("image_hash_invalid", "图片 SHA-256 必须使用小写十六进制", image.Path));
+                issues.Add(new("ink_vector_source_mismatch",
+                    "手写预览必须绑定有效冻结笔迹修订，照片不能声明笔迹修订",
+                    image.Path, image.BlockId));
                 continue;
             }
-            valid.Add(image);
+            if (image.Views.Count == 0)
+            {
+                issues.Add(new("image_views_missing",
+                    "固定图片没有可核验的 whole/overview/tile 派生视图，未发送",
+                    image.Path, image.BlockId));
+                continue;
+            }
+
+            var viewIds = new HashSet<string>(StringComparer.Ordinal);
+            var manifestValid = true;
+            foreach (var view in image.Views)
+            {
+                if (string.IsNullOrWhiteSpace(view.ViewId) || !viewIds.Add(view.ViewId) ||
+                    view.RegionX < 0 || view.RegionY < 0 || view.RegionWidth <= 0 ||
+                    view.RegionHeight <= 0 || view.WidthPixels <= 0 || view.HeightPixels <= 0 ||
+                    (long)view.WidthPixels * view.HeightPixels > capabilities.MaxImagePixels ||
+                    view.SizeBytes < 1 || !IsLowerSha256(view.Sha256) ||
+                    !capabilities.ImageMediaTypes.Contains(view.ContentType, StringComparer.Ordinal) ||
+                    view.ImageTokenEstimatorId != capabilities.ImageTokenEstimatorId ||
+                    !ImageTokenEstimateMatches(view, capabilities.ImageTokenEstimatorId) ||
+                    view.SourceSha256 != image.Sha256 ||
+                    view.InkRevisionSha256 != image.InkRevisionSha256 ||
+                    view.AdapterPolicyRevision != NoteDerivedImageAdapter.PolicyRevision)
+                {
+                    issues.Add(new("image_view_manifest_invalid",
+                        $"派生视图 {view.ViewId} 的来源、区域、格式、尺寸、摘要、估值或策略版本无效",
+                        image.Path, image.BlockId));
+                    manifestValid = false;
+                    break;
+                }
+                if (AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) >
+                    capabilities.MaxBase64ImagePayloadBytes)
+                {
+                    issues.Add(new("image_base64_limit",
+                        $"派生视图 {view.ViewId} 的 Base64 膨胀后超过所选模型单图预算，未发送",
+                        image.Path, image.BlockId));
+                    manifestValid = false;
+                    break;
+                }
+            }
+            if (!manifestValid || !ValidImageViewGeometry(image, issues)) continue;
+
+            foreach (var view in image.Views)
+                valid.Add(image with { View = view });
         }
 
         var batches = new List<IReadOnlyList<NoteDerivedImageInput>>();
         var current = new List<NoteDerivedImageInput>();
-        long currentBytes = 0;
+        var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+            Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                AiTextResponseLimitHandler.MaxRequestBodyBytes));
         foreach (var image in valid)
         {
-            var exceeds = current.Count == NoteDerivedLimits.MaxImagesPerVisionCall ||
-                currentBytes + image.SizeBytes > NoteDerivedLimits.MaxVisionCallBytes;
-            if (exceeds)
+            current.Add(image);
+            if (FitsImageCall(input, current, capabilities, requestBodyCeiling, out _)) continue;
+
+            current.RemoveAt(current.Count - 1);
+            if (current.Count > 0)
             {
                 batches.Add(current.ToArray());
-                current.Clear();
-                currentBytes = 0;
+                current = [image];
             }
-            current.Add(image);
-            currentBytes = checked(currentBytes + image.SizeBytes);
+            else current = [image];
+            if (!FitsImageCall(input, current, capabilities, requestBodyCeiling,
+                    out var estimatedTokens))
+            {
+                issues.Add(new("vision_request_body_budget",
+                    $"单张派生图片与完整提示词组合后的预算超限（估算 token {estimatedTokens}、SDK body {EstimatedSdkBodyBytes(input, current)} 字节）；未发送",
+                    image.Path, image.BlockId));
+                current.Clear();
+            }
         }
         if (current.Count > 0) batches.Add(current.ToArray());
-        if (batches.Count > NoteDerivedLimits.MaxVisionCalls)
-            issues.Add(new("vision_batch_limit",
-                $"材料需要 {batches.Count} 批视觉调用，超过上限 {NoteDerivedLimits.MaxVisionCalls}；未减少、转码或截断任何图片"));
         return batches;
+    }
+
+    private static bool ValidImageViewGeometry(NoteDerivedImageInput image,
+        ICollection<NoteDerivedIssueDto> issues)
+    {
+        if (image.WidthPixels <= 0 || image.HeightPixels <= 0)
+        {
+            issues.Add(new("image_view_manifest_invalid",
+                "固定图片没有有效的 EXIF 归一化源尺寸", image.Path, image.BlockId));
+            return false;
+        }
+
+        foreach (var view in image.Views)
+        {
+            if (view.RegionWidth > image.WidthPixels || view.RegionHeight > image.HeightPixels ||
+                view.RegionX > image.WidthPixels - view.RegionWidth ||
+                view.RegionY > image.HeightPixels - view.RegionHeight)
+            {
+                issues.Add(new("image_view_manifest_invalid",
+                    $"派生视图 {view.ViewId} 的裁切区域超出方向归一化源图边界",
+                    image.Path, image.BlockId));
+                return false;
+            }
+        }
+
+        var whole = image.Views.Where(view => view.Kind == "whole").ToArray();
+        if (whole.Length == 1 && image.Views.Count == 1 &&
+            image.Views[0] == whole[0] && CoversWholeSource(whole[0], image))
+            return true;
+
+        var overview = image.Views.Where(view => view.Kind == "overview").ToArray();
+        var tiles = image.Views.Where(view => view.Kind == "tile").ToArray();
+        if (whole.Length != 0 || overview.Length != 1 || tiles.Length == 0 ||
+            image.Views.Count != overview.Length + tiles.Length ||
+            image.Views[0] != overview[0] || !TilesFollowRowMajorManifestOrder(tiles) ||
+            !CoversWholeSource(overview[0], image) ||
+            !TileUnionCoversSource(tiles, image.WidthPixels, image.HeightPixels) ||
+            !TilesOverlap(tiles))
+        {
+            issues.Add(new("image_view_coverage_invalid",
+                "整图总览或重叠裁片没有证明完整覆盖方向归一化源图",
+                image.Path, image.BlockId));
+            return false;
+        }
+        return true;
+    }
+
+    private static bool TilesFollowRowMajorManifestOrder(
+        IReadOnlyList<NoteDerivedImageView> tiles)
+    {
+        for (var index = 0; index < tiles.Count; index++)
+        {
+            var tile = tiles[index];
+            if (tile.ViewId != $"tile-{index + 1:D4}" ||
+                tile.WidthPixels != tile.RegionWidth ||
+                tile.HeightPixels != tile.RegionHeight)
+                return false;
+            if (index == 0) continue;
+
+            var previous = tiles[index - 1];
+            if (tile.RegionY < previous.RegionY ||
+                tile.RegionY == previous.RegionY && tile.RegionX <= previous.RegionX ||
+                tile.RegionY > previous.RegionY && tile.RegionX != 0)
+                return false;
+        }
+        return true;
+    }
+
+    private static bool CoversWholeSource(NoteDerivedImageView view,
+        NoteDerivedImageInput image) =>
+        view.RegionX == 0 && view.RegionY == 0 &&
+        view.RegionWidth == image.WidthPixels && view.RegionHeight == image.HeightPixels;
+
+    private static bool TileUnionCoversSource(IReadOnlyList<NoteDerivedImageView> tiles,
+        int sourceWidth, int sourceHeight)
+    {
+        var xEdges = tiles.SelectMany(tile => new[]
+                { tile.RegionX, tile.RegionX + tile.RegionWidth })
+            .Append(0).Append(sourceWidth).Distinct().Order().ToArray();
+        for (var edge = 1; edge < xEdges.Length; edge++)
+        {
+            var left = xEdges[edge - 1];
+            var right = xEdges[edge];
+            if (right <= left) continue;
+            var yRanges = tiles.Where(tile => tile.RegionX <= left &&
+                    tile.RegionX + tile.RegionWidth >= right)
+                .Select(tile => (Start: tile.RegionY, End: tile.RegionY + tile.RegionHeight))
+                .OrderBy(range => range.Start).ToArray();
+            var coveredUntil = 0;
+            foreach (var range in yRanges)
+            {
+                if (range.Start > coveredUntil) return false;
+                coveredUntil = Math.Max(coveredUntil, range.End);
+                if (coveredUntil >= sourceHeight) break;
+            }
+            if (coveredUntil < sourceHeight) return false;
+        }
+        return true;
+    }
+
+    private static bool TilesOverlap(IReadOnlyList<NoteDerivedImageView> tiles)
+    {
+        if (tiles.Count < 2) return false;
+        for (var index = 0; index < tiles.Count; index++)
+        {
+            var tile = tiles[index];
+            var hasHorizontalOverlap = tiles.Where((_, otherIndex) => otherIndex != index)
+                .Any(other => tile.RegionY == other.RegionY &&
+                    Math.Min(tile.RegionX + tile.RegionWidth, other.RegionX + other.RegionWidth) >
+                        Math.Max(tile.RegionX, other.RegionX) &&
+                    Math.Min(tile.RegionY + tile.RegionHeight, other.RegionY + other.RegionHeight) >
+                        Math.Max(tile.RegionY, other.RegionY));
+            var hasVerticalOverlap = tiles.Where((_, otherIndex) => otherIndex != index)
+                .Any(other => tile.RegionX == other.RegionX &&
+                Math.Min(tile.RegionX + tile.RegionWidth, other.RegionX + other.RegionWidth) >
+                    Math.Max(tile.RegionX, other.RegionX) &&
+                Math.Min(tile.RegionY + tile.RegionHeight, other.RegionY + other.RegionHeight) >
+                    Math.Max(tile.RegionY, other.RegionY));
+            if (!hasHorizontalOverlap && !hasVerticalOverlap) return false;
+        }
+        return true;
+    }
+
+    private static long EstimatedSdkBodyBytes(NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedImageInput> images)
+    {
+        var stepKey = NoteDerivedPrompts.ImageBatchKey(0);
+        var prompt = NoteDerivedPrompts.ImageEvidence(stepKey, images);
+        var bytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
+        foreach (var image in images)
+        {
+            var view = image.View!;
+            bytes = checked(bytes + AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) +
+                Encoding.UTF8.GetByteCount($"data:{view.ContentType};base64,") + 1024L);
+        }
+        return bytes;
+    }
+
+    private static bool FitsImageCall(NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedImageInput> images, AiModelInputCapabilityDto capabilities,
+        long requestBodyCeiling, out long estimatedTokens)
+    {
+        var prompt = NoteDerivedPrompts.ImageEvidence(NoteDerivedPrompts.ImageBatchKey(0), images);
+        if (!AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
+                prompt, out var promptTokens))
+        {
+            estimatedTokens = long.MaxValue;
+            return false;
+        }
+        long imageTokens = 0;
+        foreach (var image in images)
+            imageTokens = checked(imageTokens + image.View!.EstimatedImageTokens);
+        estimatedTokens = checked(promptTokens + imageTokens +
+            (capabilities.EffectiveOutputTokens ?? capabilities.ProviderMaxOutputTokens ?? 0));
+        return EstimatedSdkBodyBytes(input, images) <= requestBodyCeiling &&
+            capabilities.ContextWindowTokens is { } context && estimatedTokens <= context;
+    }
+
+    private static bool IsLowerSha256(string value) => value.Length == 64 &&
+        value.All(character => character is >= '0' and <= '9' or >= 'a' and <= 'f');
+
+    private static bool ImageTokenEstimateMatches(NoteDerivedImageView view,
+        string? estimatorId)
+    {
+        try
+        {
+            return view.EstimatedImageTokens == AiModelImageTokenEstimator.Estimate(
+                estimatorId!, view.WidthPixels, view.HeightPixels);
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 
     private static void ValidateTranscripts(IReadOnlyList<NoteDerivedTranscriptInput> transcripts,
@@ -469,10 +834,22 @@ internal static class NoteDerivedPrompts
 
     internal static string ImageName(NoteDerivedImageInput image)
     {
-        var extension = Path.GetExtension(image.Path).ToLowerInvariant();
-        var prefix = image.Sha256.Length >= 12 ? image.Sha256[..12] : image.Sha256;
+        var view = image.View;
+        var contentType = view?.ContentType ?? image.ContentType;
+        var extension = contentType switch
+        {
+            "image/png" => ".png",
+            "image/jpeg" => ".jpg",
+            "image/webp" => ".webp",
+            "image/bmp" => ".bmp",
+            "image/gif" => ".gif",
+            _ => Path.GetExtension(image.Path).ToLowerInvariant()
+        };
+        var digest = view?.Sha256 ?? image.Sha256;
+        var prefix = digest.Length >= 12 ? digest[..12] : digest;
         var kind = image.Kind == "Photo" ? "photo" : "ink";
-        return $"{image.Ordinal:D4}-{prefix}-{kind}{extension}";
+        var viewId = view?.ViewId ?? "source";
+        return $"{image.Ordinal:D4}-{prefix}-{kind}-{viewId}{extension}";
     }
 
     internal static string ImageEvidence(string stepKey, IReadOnlyList<NoteDerivedImageInput> images)
@@ -484,8 +861,21 @@ internal static class NoteDerivedPrompts
         text.AppendLine("请按以下清单逐图分析；图片将以清单顺序作为视觉输入：");
         foreach (var image in images)
         {
-            text.AppendLine($"- {ImageName(image)} | source={image.Path} | sha256={image.Sha256} | " +
-                $"kind={image.Kind} | contentType={image.ContentType} | size={image.SizeBytes}");
+            var view = image.View;
+            text.AppendLine($"- {ImageName(image)} | occurrence={image.Ordinal} | blockId={image.BlockId} | " +
+                $"source={image.Path} | sourceSha256={image.Sha256} | sourceContentType={image.ContentType} | " +
+                $"sourceSize={image.SizeBytes} | viewId={view?.ViewId ?? "source"} | " +
+                $"viewKind={view?.Kind ?? "whole"} | region={view?.RegionX ?? 0},{view?.RegionY ?? 0}," +
+                $"{view?.RegionWidth ?? image.WidthPixels},{view?.RegionHeight ?? image.HeightPixels} | " +
+                $"derivedSha256={view?.Sha256 ?? image.Sha256} | " +
+                $"contentType={view?.ContentType ?? image.ContentType} | " +
+                $"size={view?.SizeBytes ?? image.SizeBytes} | " +
+                $"imageTokenEstimator={view?.ImageTokenEstimatorId ?? "unknown"} | " +
+                $"estimatedImageTokens={view?.EstimatedImageTokens.ToString() ?? "unknown"}");
+            if (!string.IsNullOrWhiteSpace(image.BeforeText))
+                text.AppendLine($"  正文前文：{image.BeforeText}");
+            if (!string.IsNullOrWhiteSpace(image.AfterText))
+                text.AppendLine($"  正文后文：{image.AfterText}");
         }
         text.AppendLine();
         text.AppendLine("输出要求：逐图给出可核验的完整证据记录，明确图片名称；最终给出本批图片的共同信息汇总。");

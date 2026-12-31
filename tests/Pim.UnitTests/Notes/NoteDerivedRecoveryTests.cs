@@ -126,6 +126,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         await _provider.StartAsync();
 
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("derived-recovery"))
+            .WithSyntheticAiInputCapabilities()
             .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
@@ -783,7 +784,11 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                     providerAttempted = true,
                     requestBodyCaptured = true,
                     responseBodyComplete = true,
-                    imageInputsStored = true
+                    imageInputsStored = true,
+                    providerRequestBodyBytes = 4096,
+                    providerRequestBodySha256 = NoteDerivedFixture.Digest([0xA1, 0xB2]),
+                    visionMaterialManifestHash = NoteDerivedFixture.Digest([0xC3, 0xD4]),
+                    providerRequestImageManifestSha256 = NoteDerivedFixture.Digest([0xC3, 0xD4])
                 })
             };
             db.AiRequestLogs.Add(receipt);

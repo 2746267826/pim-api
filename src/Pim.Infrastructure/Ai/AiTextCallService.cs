@@ -78,12 +78,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         AiVisionDestinationConsent destination, string sourceObjectType, string sourceObjectId, string purpose,
         CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
+            beforeProviderDispatch = null, AiModelInputCapabilityDto? inputCapabilities = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
         return await CallCoreAsync(owner, request, null, null, destination, scope, null, ct,
-            beforeProviderDispatch);
+            beforeProviderDispatch, inputCapabilities);
     }
 
     /// <summary>
@@ -94,29 +94,33 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         IReadOnlyList<AiAudioContextInput> audio, AiVisionDestinationConsent destination,
         string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
+            beforeProviderDispatch = null, AiModelInputCapabilityDto? inputCapabilities = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
         ValidateAudioContext(owner, audio);
         return await CallCoreAsync(owner, request, null, audio, destination, scope, null, ct,
-            beforeProviderDispatch);
+            beforeProviderDispatch, inputCapabilities);
     }
 
     internal async Task<AiTextCallResultDto> CallVisionForOwnerAsync(Guid owner, AiVisionCallRequest request,
         string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
+            beforeProviderDispatch = null,
+        AiModelInputCapabilityDto? inputCapabilities = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
         if (request.ExpectedUserId != owner) throw new DomainException(40301, "会话已改变，图片未发送；请重新核对账号");
         if (request.Consent?.Confirmed != true)
             throw new DomainException(40001, "请先核对本次图片、模型与目标地址，并明确同意发送图片");
+        var images = inputCapabilities is null
+            ? AiVisionMaterialService.Decode(request)
+            : AiVisionMaterialService.Decode(request, inputCapabilities);
         return await CallCoreAsync(owner,
             new(request.ClientRequestId, request.ExpectedUserId, request.Prompt, request.SystemPrompt, request.ModelId),
-            AiVisionMaterialService.Decode(request), null, request.Consent, scope, null, ct,
-            beforeProviderDispatch);
+            images, null, request.Consent, scope, null, ct,
+            beforeProviderDispatch, inputCapabilities);
     }
 
     private async Task<AiTextCallResultDto> CallCoreAsync(Guid userId, AiTextCallRequest request,
@@ -124,7 +128,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         AiVisionDestinationConsent? consent, OwnerCallScope? scope, AiPurpose? purpose,
         CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch)
+            beforeProviderDispatch,
+        AiModelInputCapabilityDto? visionInputCapabilities = null)
     {
         var vision = images is not null;
         var audioMode = audio is not null;
@@ -166,6 +171,20 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         else if (!profile.Enabled || !AiModelCapabilityFlags.Has(profile.Capabilities,
                      vision ? AiModelCapability.Vision : AiModelCapability.Text))
             configurationError = "模型未启用或未声明对应能力";
+        else if (visionInputCapabilities is not null &&
+            (visionInputCapabilities.Status != "documented" ||
+             visionInputCapabilities.ProviderRequestBodyMaxBytes is not > 0 ||
+             visionInputCapabilities.ApplicationRequestBodyCeilingBytes is not > 0 ||
+             visionInputCapabilities.ContextWindowTokens is not > 0 ||
+             visionInputCapabilities.ProviderMaxOutputTokens is not > 0 ||
+             string.IsNullOrWhiteSpace(visionInputCapabilities.DocumentedOutputLimitParameter) ||
+             string.IsNullOrWhiteSpace(visionInputCapabilities.TextTokenEstimatorId) ||
+             profile.MaxOutputTokens > visionInputCapabilities.ProviderMaxOutputTokens))
+            configurationError = "所选模型的 provider 正文、上下文、输出参数或校准 tokenizer 预算未知；旧整理结果保持可读";
+        else if (visionInputCapabilities is not null && profile is not null &&
+            !FitsDocumentedContextBudget(request, images, audio, profile,
+                visionInputCapabilities, out var contextBudgetIssue))
+            configurationError = contextBudgetIssue;
         else if (vision && visionMaterials is null) configurationError = "图片材料存储尚不可用";
         else
         {
@@ -211,6 +230,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 providerAttempted = false,
                 preparationOwnerToken = preparingVision ? Guid.NewGuid().ToString("N") : null,
                 preparationHeartbeatAt = preparingVision ? started.ToString("O") : null,
+                inputCapabilities = scope is null ? null : visionInputCapabilities,
                 imageEncoding = vision ? "sha256-reference" : null,
                 audioEncoding = audioMode ? "sha256-reference" : null,
                 audioInputsReferenced = audio?.Count ?? 0,
@@ -272,7 +292,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             var preparationOwnerToken = AiCallRecovery.TryGetPreparationOwnerToken(row, out var token) ? token : null;
             try
             {
-                await visionMaterials!.StoreForOwnerAsync(userId, imageRows, images!, ct, preparationOwnerToken);
+                await visionMaterials!.StoreForOwnerAsync(userId, imageRows, images!, ct,
+                    preparationOwnerToken, visionInputCapabilities);
                 if (!await CompleteVisionPreparationAsync(row, preparationOwnerToken, scheduledProvider,
                         profile?.TimeoutSeconds ?? 60, ct))
                     throw new VisionPreparationLeaseLostException();
@@ -315,7 +336,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
 
         return await ExecuteProviderAsync(row, activeProfile, key!, messages, images, imageRows,
             audio, consent, recordFormat, vision, audioMode, ct, beforeProviderDispatch,
-            recovery: false, cancelQueuedOnCancellation: true);
+            recovery: false, cancelQueuedOnCancellation: true,
+            visionInputCapabilities: visionInputCapabilities);
     }
 
     /// <summary>
@@ -406,10 +428,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
 
         try
         {
-            var recovered = await RebuildRecoveryInputAsync(row, vision, owner, ct);
+            var inputCapabilities = ReadInputCapabilities(row.MetadataJson);
+            var recovered = await RebuildRecoveryInputAsync(row, vision, owner, ct, inputCapabilities);
             await ExecuteProviderAsync(row, profile, key, recovered.Messages, recovered.Images,
                 recovered.ImageRows, null, null, recordFormat, vision, false, ct, null,
-                recovery: true, cancelQueuedOnCancellation: false);
+                recovery: true, cancelQueuedOnCancellation: false,
+                visionInputCapabilities: inputCapabilities);
         }
         catch (Exception error) when (error is InvalidDataException or DomainException or IOException or
             JsonException or InvalidOperationException or KeyNotFoundException)
@@ -428,8 +452,70 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             "普通Provider请求的持久化元数据损坏，未发送模型；请明确发起新调用", false, ct);
     }
 
+    private static bool FitsDocumentedContextBudget(AiTextCallRequest request,
+        IReadOnlyList<AiVisionInput>? images, IReadOnlyList<AiAudioContextInput>? audio,
+        AiModelProfileEntity profile, AiModelInputCapabilityDto capabilities,
+        out string issue)
+    {
+        if (!AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
+                request.SystemPrompt is { Length: > 0 }
+                    ? request.SystemPrompt + "\n" + request.Prompt
+                    : request.Prompt, out var textTokens))
+        {
+            issue = "所选 hosted API 没有可执行且经校准的文本 token estimator；提交前上下文预算未知";
+            return false;
+        }
+        long audioTokens = 0;
+        if (audio is { Count: > 0 })
+        {
+            var maxAudioBase64PayloadBytes = capabilities.MaxBase64AudioPayloadBytes;
+            if (!AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
+                    audio.Select(item => item.Bytes.LongLength).ToArray(), out audioTokens))
+            {
+                issue = "所选模型没有可执行的音频 token estimator；提交前上下文预算无法核对";
+                return false;
+            }
+            if (capabilities.AudioMediaTypes.Count == 0 ||
+                maxAudioBase64PayloadBytes is not > 0 ||
+                audio.Any(item => !capabilities.AudioMediaTypes.Contains(item.ContentType,
+                        StringComparer.Ordinal) ||
+                    AiVisionMaterialService.Base64PayloadByteCount(item.Bytes.LongLength) >
+                        maxAudioBase64PayloadBytes.Value))
+            {
+                issue = "实际录音格式或 Base64 膨胀后超出所选模型已知预算；未发送";
+                return false;
+            }
+        }
+        if (images is not null && images.Any(image =>
+                image.ImageTokenEstimatorId != capabilities.ImageTokenEstimatorId ||
+                image.EstimatedImageTokens is null))
+        {
+            issue = "实际视觉输入缺少与所选模型匹配的图片 token 估值回执";
+            return false;
+        }
+
+        try
+        {
+            var imageTokens = images?.Sum(image => image.EstimatedImageTokens ?? 0) ?? 0;
+            var outputTokens = capabilities.EffectiveOutputTokens ?? profile.MaxOutputTokens;
+            if (capabilities.ContextWindowTokens is { } context &&
+                checked(textTokens + imageTokens + audioTokens + outputTokens) <= context)
+            {
+                issue = string.Empty;
+                return true;
+            }
+        }
+        catch (OverflowException)
+        {
+        }
+
+        issue = "文本、图片、录音估值与预留输出 token 合计超过所选模型 context window；未发送";
+        return false;
+    }
+
     private async Task<RecoveredProviderInput> RebuildRecoveryInputAsync(
-        AiRequestLogEntity row, bool vision, Guid owner, CancellationToken ct)
+        AiRequestLogEntity row, bool vision, Guid owner, CancellationToken ct,
+        AiModelInputCapabilityDto? inputCapabilities)
     {
         if (!vision)
             return new(ParsePersistedMessages(row.RequestMessagesJson, null), null, []);
@@ -437,15 +523,16 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             throw new InvalidDataException("vision material service unavailable");
         var imageRows = await db.AiCallImages.AsNoTracking().Where(x => x.LogId == row.Id)
             .OrderBy(x => x.Index).ToListAsync(ct);
-        if (imageRows.Count is < 1 or > AiVisionMaterialService.MaxImages ||
+        if (imageRows.Count < 1 || inputCapabilities is null &&
+            (imageRows.Count > AiVisionMaterialService.MaxImages ||
             !imageRows.Select((image, index) => image.Index == index).All(x => x) ||
             imageRows.Any(x => x.ObjectKey is null || string.IsNullOrWhiteSpace(x.ProviderKey) ||
                 x.ProviderId is null || x.ContentType is not ("image/png" or "image/jpeg") ||
                 x.SizeBytes is < 1 or > AiVisionMaterialService.MaxImageBytes ||
                 !AiVisionMaterialService.IsSha256(x.Sha256)) ||
-            imageRows.Sum(x => x.SizeBytes) > AiVisionMaterialService.MaxTotalBytes)
+            imageRows.Sum(x => x.SizeBytes) > AiVisionMaterialService.MaxTotalBytes))
             throw new InvalidDataException("vision materials are not fully stored");
-        await visionMaterials.ValidateForRecoveryAsync(owner, row.Id, imageRows, ct);
+        await visionMaterials.ValidateForRecoveryAsync(owner, row.Id, imageRows, ct, inputCapabilities);
         VerifyVisionMaterialBinding(row, imageRows);
         var inputs = new Dictionary<Guid, AiVisionInput>();
         foreach (var image in imageRows)
@@ -687,6 +774,25 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
     }
 
+    private static AiModelInputCapabilityDto? ReadInputCapabilities(string? metadata)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(metadata ?? "{}");
+            if (!document.RootElement.TryGetProperty("inputCapabilities", out var capabilities) ||
+                capabilities.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                return null;
+            if (capabilities.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("persisted input capability snapshot is not an object");
+            return JsonSerializer.Deserialize<AiModelInputCapabilityDto>(capabilities.GetRawText(), Json)
+                ?? throw new InvalidDataException("persisted input capability snapshot is empty");
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException("persisted model input capability snapshot is invalid", error);
+        }
+    }
+
     private static List<ChatMessage> ParsePersistedMessages(string json,
         IReadOnlyDictionary<Guid, AiVisionInput>? images, IReadOnlyList<Guid>? expectedImageIds = null)
     {
@@ -760,7 +866,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
             beforeProviderDispatch,
-        bool recovery, bool cancelQueuedOnCancellation)
+        bool recovery, bool cancelQueuedOnCancellation,
+        AiModelInputCapabilityDto? visionInputCapabilities = null)
     {
         var owner = row.UserId ?? throw new InvalidOperationException(
             "A persisted AI request must have an owner before provider execution");
@@ -845,8 +952,13 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                         return await dispatch();
                     });
                 };
+            var requestBodyCeiling = visionInputCapabilities is null
+                ? AiTextResponseLimitHandler.MaxRequestBodyBytes
+                : Math.Min(visionInputCapabilities.ApplicationRequestBodyCeilingBytes,
+                    visionInputCapabilities.ProviderRequestBodyMaxBytes!.Value);
             using var wire = new AiTextWireCapture(audio: audio,
-                beforeProviderDispatch: guardedBeforeProviderDispatch);
+                beforeProviderDispatch: guardedBeforeProviderDispatch,
+                maxRequestBytes: requestBodyCeiling);
             AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key);
             activeWire = wire;
             // The note task's custom dispatch path persists the same marker under its owner lease.
@@ -865,6 +977,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 if (vision)
                 {
                     materialsReady = true;
+                    if (visionInputCapabilities is not null)
+                        wire.SetImageInputCapabilities(visionInputCapabilities.ImageMediaTypes,
+                            visionInputCapabilities.MaxBase64ImagePayloadBytes);
                     wire.SetImages(imageRows.Select((x, index) => new AiVisionAuditImage(x.Id,
                         $"data:{images![index].ContentType};base64,{Convert.ToBase64String(images[index].Bytes)}")).ToArray());
                     wire.SetImageMaterialManifestHash(AiVisionMaterialService.MaterialBindingHash(
@@ -872,6 +987,13 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     if (!recovery)
                         foreach (var image in images!) messages[^1].Contents.Add(new DataContent(image.Bytes, image.ContentType));
                 }
+                if (audioMode && visionInputCapabilities is not null)
+                    wire.SetAudioInputCapabilities(visionInputCapabilities.AudioMediaTypes,
+                        visionInputCapabilities.MaxBase64AudioPayloadBytes);
+                if (visionInputCapabilities is not null)
+                    wire.SetDocumentedOutputLimitParameter(
+                        visionInputCapabilities.DocumentedOutputLimitParameter!,
+                        activeProfile.MaxOutputTokens);
                 using var client = clients.Create(new(activeProfile.BaseUrl, activeProfile.Model, key,
                     activeProfile.TimeoutSeconds, activeProfile.MaxOutputTokens));
                 var response = await client.Client.GetResponseAsync(messages,
@@ -980,10 +1102,11 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 if (wire.RequestRejected)
                 {
                     row.Status = "failed";
-                    row.ErrorCode = audioMode ? "audio_manifest_mismatch" : "image_manifest_mismatch";
-                    row.ErrorMessage = audioMode
-                        ? "SDK音频清单与固定材料不一致，本次未发送模型"
-                        : "SDK图片清单与固定材料不一致，本次未发送模型";
+                    row.ErrorCode = wire.RequestRejectionCode ??
+                        (audioMode ? "audio_manifest_mismatch" : "image_manifest_mismatch");
+                    row.ErrorMessage = wire.RequestRejectionMessage ??
+                        (audioMode ? "SDK音频清单与固定材料不一致，本次未发送模型" :
+                            "SDK图片清单与固定材料不一致，本次未发送模型");
                 }
                 if (wire.ProviderAttempted) AiRequestBilling.Record(row, wire.ResponseBody ?? row.ResponseRawJson);
                 row.MetadataJson = JsonSerializer.Serialize(new { recordFormat, transportRetries = 0,
@@ -1002,6 +1125,18 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     outcomeKnown,
                     imageEncoding = vision ? "sha256-reference" : null, destinationConsent = consent,
                     imageInputsStored = vision ? imageRows.All(x => x.ObjectKey is not null) : (bool?)null,
+                    imageTokenEstimates = images?.Select(image => new
+                    {
+                        image.Name,
+                        image.ContentType,
+                        image.Sha256,
+                        sizeBytes = image.Bytes.LongLength,
+                        image.ImageTokenEstimatorId,
+                        image.EstimatedImageTokens,
+                        image.WidthPixels,
+                        image.HeightPixels
+                    }).ToArray(),
+                    inputCapabilities = visionInputCapabilities,
                     audioEncoding = audioMode ? "sha256-reference" : null,
                     audioInputsReferenced = audio?.Count ?? 0,
                     audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray() ?? [],

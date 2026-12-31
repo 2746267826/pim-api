@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -180,41 +181,101 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task RealSdkVisionBodyAboveLegacyTwelveMibReachesTransportAndCaptureBindsImageIdentity()
+    public async Task RealSdkVisionBodyAboveLegacyTwelveMibIsRejectedAndAuditBindsTheSameBody()
     {
-        // A single image expands past the old aggregate transport cap after Base64 encoding.
-        // The fake provider exercises the real SDK serializer and HTTP pipeline.
+        var imageBytes = CreatePaddedPng(9 * 1024 * 1024);
+        var digest = Convert.ToHexString(SHA256.HashData(imageBytes)).ToLowerInvariant();
+        var request = await Request();
+        request = request with
+        {
+            ClientRequestId = Guid.NewGuid(),
+            Prompt = "Inspect the full image",
+            ImageCount = 1,
+            Images = [new("large-photo.png", "image/png", Convert.ToBase64String(imageBytes))]
+        };
+        await EnsureOwnerAsync();
+        var capabilities = new AiModelInputCapabilityDto("documented", ["image/png"],
+            16L * 1024 * 1024, [], null, 20L * 1024 * 1024,
+            AiTextResponseLimitHandler.HardMaxBytes, 120_000, 8_192,
+            "max_completion_tokens", "synthetic-test-utf8-byte-count-v1", [],
+            MaxImagePixels: 8_388_608,
+            ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId);
+
+        var result = await Caller().CallVisionForOwnerAsync(_user.UserId!.Value, request,
+            "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
+            inputCapabilities: capabilities);
+
+        Assert.Equal(AiRequestStatus.Failed, result.Status);
+        Assert.Equal(0, _wire.Calls);
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
+        Assert.Equal("request_body_too_large", log.ErrorCode);
+        Assert.Equal(imageBytes.LongLength, (await Materials.ListAsync(log.Id, default)).Single().SizeBytes);
+        Assert.Equal(digest, (await Materials.ListAsync(log.Id, default)).Single().Sha256);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        var bodyBytes = metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64();
+        Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        Assert.True(bodyBytes <= capabilities.ProviderRequestBodyMaxBytes!.Value);
+        var bodySha256 = metadata.RootElement.GetProperty("providerRequestBodySha256").GetString();
+        Assert.NotNull(bodySha256);
+        Assert.Equal(64, bodySha256.Length);
+        Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.Equal(metadata.RootElement.GetProperty("visionMaterialManifestHash").GetString(),
+            metadata.RootElement.GetProperty("providerRequestImageManifestSha256").GetString());
+    }
+
+    [Fact]
+    public async Task RealSdkVisionBodyAboveSelectedProfileBudgetIsRejectedBeforeTransport()
+    {
         var imageBytes = new byte[9 * 1024 * 1024];
         FirstPng.CopyTo(imageBytes, 0);
         var imageId = Guid.NewGuid();
         var dataUrl = "data:image/png;base64," + Convert.ToBase64String(imageBytes);
-        using var capture = new AiTextWireCapture([new(imageId, dataUrl)]);
-        const string imageManifestSha256 = "53b074eb2187e6cb9570c40ee00fb33b16a2586e42ff2440a7f9414eb24a5c64";
-        capture.SetImageMaterialManifestHash(imageManifestSha256);
+        using var capture = new AiTextWireCapture([new(imageId, dataUrl)],
+            maxRequestBytes: 20L * 1024 * 1024);
+        capture.SetImageInputCapabilities(["image/png"], 16L * 1024 * 1024);
+        capture.SetDocumentedOutputLimitParameter("max_completion_tokens", 64);
+        var imageManifestHash = Convert.ToHexString(SHA256.HashData(new byte[] { 1, 2 }))
+            .ToLowerInvariant();
+        capture.SetImageMaterialManifestHash(imageManifestHash);
         using var client = new AiProfileChatClientFactory(_wire).Create(new(
             "https://synthetic-provider.invalid/v1/", "fixture-vision", "synthetic-key", 60, 64));
         var message = new ChatMessage(ChatRole.User, "Inspect the full image");
         message.Contents.Add(new DataContent(imageBytes, "image/png"));
 
-        var response = await client.Client.GetResponseAsync([message],
-            new ChatOptions { MaxOutputTokens = 64 }, default);
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.Client.GetResponseAsync(
+            [message], new ChatOptions { MaxOutputTokens = 64 }, default));
 
-        Assert.Equal("完整视觉回执", response.Text);
-        Assert.Equal(1, _wire.Calls);
-        Assert.True(capture.ProviderAttempted);
-        Assert.Contains("pim-ai-image:" + imageId.ToString("D"), capture.RequestBody,
-            StringComparison.Ordinal);
-        Assert.DoesNotContain("data:image", capture.RequestBody, StringComparison.Ordinal);
-        var actualBodyBytes = Encoding.UTF8.GetBytes(_wire.Bodies.Single());
-        Assert.Equal<long?>(actualBodyBytes.LongLength, capture.ProviderRequestBodyBytes);
-        Assert.Equal(Convert.ToHexString(SHA256.HashData(actualBodyBytes)).ToLowerInvariant(),
-            capture.ProviderRequestBodySha256);
-        Assert.Equal(imageManifestSha256, capture.ImageMaterialManifestSha256);
-        using var actualBody = JsonDocument.Parse(_wire.Bodies.Single());
-        var sentDataUrl = actualBody.RootElement.GetProperty("messages")[0]
-            .GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString();
-        Assert.Equal(dataUrl, sentDataUrl);
-        Assert.True(Encoding.UTF8.GetByteCount(_wire.Bodies.Single()) > 12 * 1024 * 1024);
+        Assert.Equal(0, _wire.Calls);
+        Assert.True(capture.RequestRejected);
+        Assert.True(capture.RequestBodyTooLarge);
+        Assert.False(capture.ProviderAttempted);
+        Assert.True(capture.ProviderRequestBodyBytes.HasValue);
+        var capturedBytes = capture.ProviderRequestBodyBytes.GetValueOrDefault();
+        Assert.True(capturedBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        Assert.True(capturedBytes <= 20L * 1024 * 1024);
+        Assert.NotNull(capture.ProviderRequestBodySha256);
+        Assert.Equal(64, capture.ProviderRequestBodySha256.Length);
+        Assert.Equal(imageManifestHash, capture.ImageMaterialManifestSha256);
+    }
+
+    [Fact]
+    public async Task RealSdkRequestIsRejectedWhenDocumentedOutputLimitFieldIsNotSerialized()
+    {
+        using var capture = new AiTextWireCapture();
+        capture.SetDocumentedOutputLimitParameter("max_tokens", 64);
+        using var client = new AiProfileChatClientFactory(_wire).Create(new(
+            "https://synthetic-provider.invalid/v1/", "fixture-vision", "synthetic-key", 60, 64));
+        var message = new ChatMessage(ChatRole.User, "Check the output budget field");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.Client.GetResponseAsync(
+            [message], new ChatOptions { MaxOutputTokens = 64 }, default));
+
+        Assert.Equal(0, _wire.Calls);
+        Assert.True(capture.RequestRejected);
+        Assert.Equal("output_limit_parameter_mismatch", capture.RequestRejectionCode);
+        Assert.False(capture.ProviderAttempted);
+        Assert.Null(capture.ProviderRequestBodyBytes);
     }
 
     [Theory]
@@ -353,5 +414,44 @@ public sealed class AiVisionCallTests : IDisposable
                 base.GetResponseAsync(messages.Select(x => new ChatMessage(x.Role, x.Text)), options, ct);
         }
     }
+    private static byte[] CreatePaddedPng(int totalBytes)
+    {
+        var chunkDataLength = totalBytes - FirstPng.Length - 12;
+        if (chunkDataLength < 2) throw new ArgumentOutOfRangeException(nameof(totalBytes));
+        var data = new byte[chunkDataLength];
+        data[0] = (byte)'H';
+        data[1] = 0;
+        data.AsSpan(2).Fill((byte)'x');
+        using var output = new MemoryStream(totalBytes);
+        output.Write(FirstPng.AsSpan(0, FirstPng.Length - 12));
+        Span<byte> length = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(length, (uint)data.Length);
+        output.Write(length);
+        var type = "tEXt"u8;
+        output.Write(type);
+        output.Write(data);
+        Span<byte> checksum = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(checksum, Crc32(type, data));
+        output.Write(checksum);
+        output.Write(FirstPng.AsSpan(FirstPng.Length - 12));
+        return output.ToArray();
+    }
+
+    private static uint Crc32(ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
+    {
+        var crc = uint.MaxValue;
+        foreach (var value in type) crc = Crc32Byte(crc, value);
+        foreach (var value in data) crc = Crc32Byte(crc, value);
+        return ~crc;
+    }
+
+    private static uint Crc32Byte(uint crc, byte value)
+    {
+        crc ^= value;
+        for (var bit = 0; bit < 8; bit++)
+            crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xedb88320U : crc >> 1;
+        return crc;
+    }
+
     public void Dispose() => _db.Dispose();
 }

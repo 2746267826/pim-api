@@ -276,7 +276,7 @@ public sealed class AiModelSettingsService(PimDbContext db, ISecretProtector sec
         row.Capabilities == AiModelCapabilityFlags.Transcription
             ? AiAsrPromptTemplate.Normalize(row.AsrPrompt).Revision
             : null,
-        row.ProviderConnectionId);
+        row.ProviderConnectionId, AiModelInputCapabilityCatalog.Describe(row));
     private static AiModelSettingsDto Map(AiModelRuntimeEntity row) => new(row.Revision, row.Enabled,
         row.TextModelId, row.VisionModelId, row.TranscriptionModelId, row.NoteOrganizationModelId,
         row.NoteTodoModelId, row.CalendarPlanningModelId, row.CallContentRetentionDays);

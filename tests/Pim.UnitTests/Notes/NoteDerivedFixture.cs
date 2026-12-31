@@ -3,6 +3,8 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Pim.Core.Ai;
+using Pim.Infrastructure.Ai;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
 
@@ -11,8 +13,8 @@ namespace Pim.UnitTests.Notes;
 internal static class NoteDerivedFixture
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    internal static readonly byte[] PhotoBytes = CreateRgbaPng(214, 73, 52, 255);
-    internal static readonly byte[] InkBytes = CreateRgbaPng(32, 91, 176, 255);
+    internal static readonly byte[] PhotoBytes = CreateRgbaPng(2, 2, 214, 73, 52, 255);
+    internal static readonly byte[] InkBytes = CreateRgbaPng(320, 180, 255, 255, 255, 255);
 
     internal static Material CreateMaterial(bool withAudio = true, int audioSamples = 160,
         byte[]? audio = null, string audioFormat = "wav", bool withVisuals = true, int photoCount = 1)
@@ -204,38 +206,74 @@ internal static class NoteDerivedFixture
     internal static NoteDerivedInputSnapshot Snapshot(Material material, IReadOnlyList<NoteDerivedImageInput>? images = null,
         IReadOnlyList<NoteDerivedTranscriptInput>? transcripts = null, IReadOnlyList<NoteDerivedIssueDto>? issues = null)
     {
-        return new(Guid.NewGuid(), material.NoteId, material.Request.VersionId, null, null,
+        return new NoteDerivedInputSnapshot(Guid.NewGuid(), material.NoteId, material.Request.VersionId, null, null,
             Digest(Encoding.UTF8.GetBytes(material.Request.InputJson)),
             Digest(Encoding.UTF8.GetBytes(material.Request.ManifestJson)),
             "Derived fixture", material.Markdown,
-            [new(0, Guid.NewGuid(), material.Markdown)], transcripts ?? [], images ?? [], issues ?? []);
+            [new(0, Guid.NewGuid(), material.Markdown)], transcripts ?? [], images ?? [], issues ?? [])
+        { InputCapabilities = SyntheticCapabilities };
     }
+
+    internal static AiModelInputCapabilityDto SyntheticCapabilities { get; } = new(
+        "documented", ["image/png", "image/jpeg", "image/webp"], 40_000_000,
+        ["audio/wav", "audio/mpeg"], 40_000_000,
+        48L * 1024 * 1024, 64L * 1024 * 1024, 120_000, 8_192,
+        "max_completion_tokens", "synthetic-test-utf8-byte-count-v1", [],
+        MaxImagePixels: 8_388_608,
+        ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
+        AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion);
 
     internal static NoteDerivedImageInput Image(int ordinal, int fileIndex, string kind, string sha256,
         long sizeBytes, string? path = null)
     {
         var extension = ".png";
-        return new(ordinal, fileIndex, path ?? $"assets/{ordinal:D4}-{kind.ToLowerInvariant()}{extension}",
-            kind, sha256, sizeBytes, "image/png", Guid.NewGuid().ToString("D"));
+        var image = new NoteDerivedImageInput(ordinal, fileIndex,
+            path ?? $"assets/{ordinal:D4}-{kind.ToLowerInvariant()}{extension}",
+            kind, sha256, sizeBytes, "image/png", Guid.NewGuid().ToString("D"),
+            InkRevisionSha256: kind == "InkPreview" ? sha256 : null);
+        var tokens = AiModelImageTokenEstimator.Estimate(
+            AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId, 64, 64);
+        var view = new NoteDerivedImageView("whole", "whole", 0, 0, 64, 64, 64, 64,
+            "image/png", sizeBytes, sha256,
+            AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId, tokens,
+            sha256, image.InkRevisionSha256,
+            NoteDerivedImageAdapter.PolicyRevision);
+        return image with
+        {
+            WidthPixels = 64,
+            HeightPixels = 64,
+            Views = [view]
+        };
     }
 
     internal static string Digest(byte[] bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-    private static byte[] CreateRgbaPng(byte red, byte green, byte blue, byte alpha)
+    internal static byte[] CreateRgbaPng(int width, int height, byte red, byte green,
+        byte blue, byte alpha)
     {
         using var output = new MemoryStream();
         output.Write([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
         var header = new byte[13];
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0), 1);
-        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), 1);
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(0), (uint)width);
+        BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), (uint)height);
         header[8] = 8;
         header[9] = 6;
         WriteChunk(output, "IHDR"u8, header);
         using (var compressed = new MemoryStream())
         {
             using (var zlib = new ZLibStream(compressed, CompressionLevel.SmallestSize, leaveOpen: true))
-                zlib.Write([0, red, green, blue, alpha]);
+            {
+                var row = new byte[1 + width * 4];
+                for (var x = 0; x < width; x++)
+                {
+                    row[1 + x * 4] = red;
+                    row[2 + x * 4] = green;
+                    row[3 + x * 4] = blue;
+                    row[4 + x * 4] = alpha;
+                }
+                for (var y = 0; y < height; y++) zlib.Write(row);
+            }
             WriteChunk(output, "IDAT"u8, compressed.ToArray());
         }
         WriteChunk(output, "IEND"u8, []);

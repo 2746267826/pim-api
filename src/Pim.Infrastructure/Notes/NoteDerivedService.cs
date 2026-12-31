@@ -28,6 +28,7 @@ public sealed class NoteDerivedService(
     ISecretProtector secrets,
     IConfiguration configuration,
     IOptions<NoteDerivedAudioContextOptions> audioContext,
+    IAiModelInputCapabilityResolver inputCapabilities,
     ILogger<NoteDerivedService> logger)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -83,10 +84,11 @@ public sealed class NoteDerivedService(
         var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
         var allowAudioContext = hasRecordings &&
             await AudioContextAllowedAsync(request.Consent, ct);
-        await ValidateDestinationAsync(request.Consent, hasImages, allowAudioContext, ct);
+        var selectedProfile = await ValidateDestinationAsync(request.Consent, hasImages,
+            allowAudioContext, ct);
         var built = await snapshots.BuildAsync(owner, version, inputSha, manifestSha,
             request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext,
-            request.Organization);
+            request.Organization, inputCapabilities.Describe(selectedProfile));
         var snapshot = built.Snapshot;
         var plan = new NoteDerivedPlanner(audioContext.Value).Build(snapshot);
         var state = await store.CreateTaskAsync(owner, request, plan, fingerprint, ct,
@@ -832,7 +834,8 @@ public sealed class NoteDerivedService(
             images, issues);
     }
 
-    private async Task ValidateDestinationAsync(NoteDerivedGenerationConsent? consent, bool hasImages,
+    private async Task<Pim.Infrastructure.Data.Entities.AiModelProfileEntity> ValidateDestinationAsync(
+        NoteDerivedGenerationConsent? consent, bool hasImages,
         bool hasAudioContext,
         CancellationToken ct, bool requireConfirmed = true)
     {
@@ -850,6 +853,7 @@ public sealed class NoteDerivedService(
             throw Conflict("派生目标配置已变化，请刷新并重新确认");
         if (!CredentialAvailable(profile.ApiKeySecret))
             throw Conflict("派生模型凭据当前不可用，请管理员重新保存");
+        return profile;
     }
 
     private async Task<bool> AudioContextAllowedAsync(NoteDerivedGenerationConsent? consent,
@@ -875,7 +879,7 @@ public sealed class NoteDerivedService(
                 .Where(value => AiModelCapabilityFlags.Has(profile.Capabilities, value))
                 .Select(value => value.ToString()).ToArray();
             return new(profile.Id, profile.Revision, profile.Name, profile.Model, profile.BaseUrl,
-                capabilities, BackgroundProcessingAvailable);
+                capabilities, BackgroundProcessingAvailable, inputCapabilities.Describe(profile));
         }
         catch (Exception error) when (error is CryptographicException or FormatException)
         {

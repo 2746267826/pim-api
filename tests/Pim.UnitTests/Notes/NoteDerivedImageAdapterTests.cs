@@ -1,0 +1,154 @@
+using System.Buffers.Binary;
+using Pim.Infrastructure.Notes;
+using SkiaSharp;
+using Xunit;
+
+namespace Pim.UnitTests.Notes;
+
+public sealed class NoteDerivedImageAdapterTests
+{
+    [Fact]
+    public void WebpPhotoIsTranscodedWhenTheSelectedProfileAcceptsPngOnly()
+    {
+        var source = CreateWebp();
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/png"]
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/webp",
+            source, null, capabilities);
+
+        var view = Assert.Single(adaptation.Views);
+        Assert.Equal("image/png", view.View.ContentType);
+        Assert.NotEqual(NoteDerivedFixture.Digest(source), view.View.Sha256);
+        Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256);
+        using var decoded = SKBitmap.Decode(view.Bytes) ??
+            throw new InvalidDataException("The transcoded image did not decode");
+        Assert.Equal(2, decoded.Width);
+        Assert.Equal(2, decoded.Height);
+    }
+
+    [Fact]
+    public void PixelAdaptationKeepsTheAcceptedAndEncodableSourceFormat()
+    {
+        var source = CreateWebp(1500, 1000);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/png", "image/webp"],
+            MaxImagePixels = 1_000_000
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/webp",
+            source, null, capabilities);
+
+        Assert.Equal(new[] { "overview", "tile", "tile" },
+            adaptation.Views.Select(view => view.View.Kind));
+        Assert.All(adaptation.Views, view => Assert.Equal("image/webp",
+            view.View.ContentType));
+    }
+
+    [Fact]
+    public void ExifOrientationRotatesTheModelViewAndPreservesItsSourceIdentity()
+    {
+        var source = CreateJpegWithRightTopOrientation();
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/png"]
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/jpeg",
+            source, null, capabilities);
+
+        Assert.Equal(150, adaptation.WidthPixels);
+        Assert.Equal(100, adaptation.HeightPixels);
+        Assert.Equal("RightTop", adaptation.EncodedOrigin);
+        var view = Assert.Single(adaptation.Views);
+        Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256);
+        Assert.Equal("image/png", view.View.ContentType);
+        using var decoded = SKBitmap.Decode(view.Bytes) ??
+            throw new InvalidDataException("The oriented image did not decode");
+        Assert.Equal(150, decoded.Width);
+        Assert.Equal(100, decoded.Height);
+        Assert.True(decoded.GetPixel(25, 50).Blue > decoded.GetPixel(25, 50).Red);
+        Assert.True(decoded.GetPixel(125, 50).Red > decoded.GetPixel(125, 50).Blue);
+    }
+
+    [Fact]
+    public void OversizedPhotoGetsOverviewAndOverlappingTilesWithinModelPixelBudget()
+    {
+        var source = NoteDerivedFixture.CreateRgbaPng(1500, 1000, 40, 80, 120, 255);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxImagePixels = 1_000_000
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/png",
+            source, null, capabilities);
+
+        Assert.Equal(1500, adaptation.WidthPixels);
+        Assert.Equal(1000, adaptation.HeightPixels);
+        Assert.Equal(new[] { "overview", "tile", "tile" },
+            adaptation.Views.Select(view => view.View.Kind));
+        Assert.All(adaptation.Views, view =>
+            Assert.True((long)view.View.WidthPixels * view.View.HeightPixels <=
+                capabilities.MaxImagePixels));
+        var tiles = adaptation.Views.Where(view => view.View.Kind == "tile").ToArray();
+        Assert.Equal(0, tiles[0].View.RegionX);
+        Assert.Equal(500, tiles[1].View.RegionX);
+        Assert.True(tiles[0].View.RegionX + tiles[0].View.RegionWidth >
+            tiles[1].View.RegionX);
+        Assert.All(adaptation.Views, view =>
+            Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256));
+    }
+
+    private static byte[] CreateWebp(int width = 2, int height = 2)
+    {
+        using var bitmap = new SKBitmap(width, height);
+        bitmap.Erase(new SKColor(41, 127, 209));
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Webp, 100);
+        return encoded?.ToArray() ??
+            throw new InvalidOperationException("The WebP fixture could not be encoded");
+    }
+
+    private static byte[] CreateJpegWithRightTopOrientation()
+    {
+        const int width = 100;
+        const int height = 150;
+        using var bitmap = new SKBitmap(width, height);
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+            bitmap.SetPixel(x, y, y < height / 2 ? SKColors.Red : SKColors.Blue);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Jpeg, 100);
+        var jpeg = encoded?.ToArray() ??
+            throw new InvalidOperationException("The JPEG fixture could not be encoded");
+
+        var payload = new byte[32];
+        "Exif\0\0"u8.CopyTo(payload);
+        var tiff = payload.AsSpan(6);
+        "II"u8.CopyTo(tiff);
+        BinaryPrimitives.WriteUInt16LittleEndian(tiff[2..], 42);
+        BinaryPrimitives.WriteUInt32LittleEndian(tiff[4..], 8);
+        BinaryPrimitives.WriteUInt16LittleEndian(tiff[8..], 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(tiff[10..], 0x0112);
+        BinaryPrimitives.WriteUInt16LittleEndian(tiff[12..], 3);
+        BinaryPrimitives.WriteUInt32LittleEndian(tiff[14..], 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(tiff[18..], 6);
+        BinaryPrimitives.WriteUInt32LittleEndian(tiff[22..], 0);
+
+        var segment = new byte[payload.Length + 4];
+        segment[0] = 0xFF;
+        segment[1] = 0xE1;
+        BinaryPrimitives.WriteUInt16BigEndian(segment.AsSpan(2),
+            checked((ushort)(payload.Length + 2)));
+        payload.CopyTo(segment.AsSpan(4));
+
+        var result = new byte[jpeg.Length + segment.Length];
+        jpeg.AsSpan(0, 2).CopyTo(result);
+        segment.CopyTo(result.AsSpan(2));
+        jpeg.AsSpan(2).CopyTo(result.AsSpan(2 + segment.Length));
+        return result;
+    }
+}

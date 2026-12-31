@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai.Asr.Mimo;
@@ -29,24 +30,27 @@ public sealed class NoteDerivedSnapshotBuilder(
         NoteMaterialVersionDto version, string inputSha, string manifestSha,
         Guid? asrTaskId, bool waitForAsr, bool allowIncompleteAsr, CancellationToken ct,
         bool allowAudioContext = false,
-        NoteDerivedOrganizationConfiguration? organization = null)
+        NoteDerivedOrganizationConfiguration? organization = null,
+        AiModelInputCapabilityDto? inputCapabilities = null)
     {
         using var document = JsonDocument.Parse(version.InputJson);
         var input = document.RootElement;
         var note = input.GetProperty("note");
         var noteTitle = note.GetProperty("title").GetString() ?? "未命名笔记";
         var textBlocks = new List<NoteDerivedTextInput>();
-        var imageBlocks = new Dictionary<string, string>(StringComparer.Ordinal);
+        var imageOccurrences = new List<(int Ordinal, Guid BlockId, string Path, string Kind,
+            string ContentType, string? InkRevisionSha256, string? InkJson)>();
         var issues = new List<NoteDerivedIssueDto>();
         var blockOrdinal = 0;
         foreach (var block in note.GetProperty("blocks").EnumerateArray())
         {
+            var ordinal = blockOrdinal++;
             var blockId = block.GetProperty("id").GetGuid();
             var kind = block.GetProperty("kind").GetString();
             if (kind == "markdown")
             {
                 var text = block.GetProperty("text").GetString() ?? "";
-                textBlocks.Add(new(blockOrdinal++, blockId, text));
+                textBlocks.Add(new(ordinal, blockId, text));
                 continue;
             }
             if (kind == "photo")
@@ -59,14 +63,19 @@ public sealed class NoteDerivedSnapshotBuilder(
                     "image/webp" => "webp",
                     _ => "bin"
                 };
-                imageBlocks[$"assets/{assetId:D}.{extension}"] = blockId.ToString("D");
+                imageOccurrences.Add((ordinal, blockId,
+                    $"assets/{assetId:D}.{extension}", "Photo",
+                    block.GetProperty("mimeType").GetString() ?? "application/octet-stream",
+                    null, null));
                 continue;
             }
             if (kind == "ink")
             {
                 var ink = block.GetProperty("ink");
-                var path = $"assets/{blockId:D}-{NoteMaterialManifestValidator.Hash(ink.GetRawText())}.png";
-                imageBlocks[path] = blockId.ToString("D");
+                var inkRevisionSha256 = NoteMaterialManifestValidator.Hash(ink.GetRawText());
+                var path = $"assets/{blockId:D}-{inkRevisionSha256}.png";
+                imageOccurrences.Add((ordinal, blockId, path, "InkPreview", "image/png",
+                    inkRevisionSha256, ink.GetRawText()));
             }
         }
 
@@ -107,20 +116,72 @@ public sealed class NoteDerivedSnapshotBuilder(
         }
 
         var images = new List<NoteDerivedImageInput>();
-        var ordinal = 0;
-        foreach (var file in version.Upload.Files.Where(x => x.Kind is "Photo" or "InkPreview"))
+        var imageFiles = version.Upload.Files.Where(x => x.Kind is "Photo" or "InkPreview")
+            .ToDictionary(x => x.Path, StringComparer.Ordinal);
+        foreach (var occurrence in imageOccurrences.OrderBy(x => x.Ordinal))
         {
-            imageBlocks.TryGetValue(file.Path, out var blockId);
-            if (blockId is null)
-                issues.Add(new("image_unmapped", "图片文件未对应固定原稿中的照片/手写块", file.Path));
-            images.Add(new(ordinal++, file.Index, file.Path, file.Kind, file.Sha256, file.SizeBytes,
-                ContentType(file.Path), blockId));
+            var beforeText = textBlocks.Where(text => text.Ordinal < occurrence.Ordinal)
+                .OrderByDescending(text => text.Ordinal).FirstOrDefault()?.Text;
+            var afterText = textBlocks.Where(text => text.Ordinal > occurrence.Ordinal)
+                .OrderBy(text => text.Ordinal).FirstOrDefault()?.Text;
+            if (!imageFiles.TryGetValue(occurrence.Path, out var file))
+            {
+                issues.Add(new("image_missing", "固定原稿声明的图片不存在于材料清单",
+                    occurrence.Path, occurrence.BlockId.ToString("D")));
+                continue;
+            }
+            if (file.Kind != occurrence.Kind)
+                issues.Add(new("image_kind_mismatch", "图片材料类型与固定正文块类型不一致",
+                    occurrence.Path, occurrence.BlockId.ToString("D")));
+            var source = new NoteDerivedImageInput(occurrence.Ordinal, file.Index, file.Path,
+                file.Kind, file.Sha256, file.SizeBytes, occurrence.ContentType,
+                occurrence.BlockId.ToString("D"), beforeText, afterText,
+                occurrence.InkRevisionSha256);
+            if (inputCapabilities?.Status == "documented" &&
+                inputCapabilities.MaxImagePixels is > 0 &&
+                !string.IsNullOrWhiteSpace(inputCapabilities.ImageTokenEstimatorId))
+            {
+                try
+                {
+                    var bytes = await materials.ReadImageBytesAsync(owner,
+                        version.Upload.VersionId, file.Index, ct);
+                    var adaptation = NoteDerivedImageAdapter.Build(file.Kind,
+                        occurrence.ContentType, bytes, occurrence.InkJson, inputCapabilities);
+                    images.Add(source with
+                    {
+                        WidthPixels = adaptation.WidthPixels,
+                        HeightPixels = adaptation.HeightPixels,
+                        EncodedOrigin = adaptation.EncodedOrigin,
+                        Views = adaptation.Views.Select(view => view.View).ToArray()
+                    });
+                }
+                catch (NoteDerivedImageAdaptationException error)
+                {
+                    issues.Add(new(error.Code, error.Message, occurrence.Path,
+                        occurrence.BlockId.ToString("D")));
+                }
+                catch (DomainException error)
+                {
+                    issues.Add(new(error.ErrorCode == 40901 ? "image_source_mismatch" :
+                        "image_unreadable", "无法读取固定图片来源：" + error.Message,
+                        occurrence.Path, occurrence.BlockId.ToString("D")));
+                }
+                catch (Exception error) when (error is IOException or InvalidDataException or
+                    UnauthorizedAccessException)
+                {
+                    issues.Add(new("image_unreadable", "读取固定图片来源失败：" + error.Message,
+                        occurrence.Path, occurrence.BlockId.ToString("D")));
+                }
+            }
+            else
+            {
+                images.Add(source);
+            }
         }
-        foreach (var path in imageBlocks.Keys.Where(path =>
-                     version.Upload.Files.All(file =>
-                         !string.Equals(file.Path, path, StringComparison.Ordinal))))
-            issues.Add(new("image_missing", "固定原稿声明的图片不存在于材料清单", path,
-                imageBlocks[path]));
+        var referencedPaths = imageOccurrences.Select(occurrence => occurrence.Path)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var file in imageFiles.Values.Where(file => !referencedPaths.Contains(file.Path)))
+            issues.Add(new("image_unmapped", "图片文件未对应固定原稿中的照片/手写块", file.Path));
 
         var recordings = input.GetProperty("recordings").GetArrayLength();
         var audio = new List<NoteDerivedAudioInput>();
@@ -346,7 +407,9 @@ public sealed class NoteDerivedSnapshotBuilder(
             Audio = audio,
             OrganizationMode = organization?.Mode ?? NoteOrganizationMode.Auto,
             OrganizationInstruction = organization?.Instruction ?? string.Empty,
-            StructuredOutput = organization is not null
+            StructuredOutput = organization is not null,
+            InputCapabilities = inputCapabilities,
+            DocumentFileIndex = markdownFiles.Length == 1 ? markdownFiles[0].Index : null
         };
         return new(snapshot, awaitingAsr);
     }

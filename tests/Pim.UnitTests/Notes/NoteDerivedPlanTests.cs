@@ -1,4 +1,7 @@
+using System.Text;
+using Pim.Core.Ai;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Notes;
 using Xunit;
 
@@ -7,49 +10,423 @@ namespace Pim.UnitTests.Notes;
 public sealed class NoteDerivedPlanTests
 {
     [Fact]
+    public void MimoCatalogDocumentsContextAndImageEstimatorWithoutClaimingHostedTextTokenizer()
+    {
+        var capabilities = AiModelInputCapabilityCatalog.Describe(
+            AiModelInputCapabilityCatalog.MimoEndpoint, "mimo-v2.6-pro");
+
+        Assert.Equal("documented", capabilities.Status);
+        Assert.Equal(1_000_000, capabilities.ContextWindowTokens);
+        Assert.Equal(128_000, capabilities.ProviderMaxOutputTokens);
+        Assert.Null(capabilities.TextTokenEstimatorId);
+        Assert.Equal(AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
+            capabilities.ImageTokenEstimatorId);
+        Assert.Contains(capabilities.Evidence,
+            evidence => evidence.Uri.Contains("summary/model", StringComparison.Ordinal));
+        Assert.Contains(capabilities.Evidence,
+            evidence => evidence.Uri.Contains("multimodal-understanding/image-understanding",
+                StringComparison.Ordinal));
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(
+            NoteDerivedFixture.CreateMaterial(withAudio: false)) with { InputCapabilities = capabilities });
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "model_request_body_budget_unknown");
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "model_text_token_estimator_unknown");
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind is NoteDerivedStepKind.ImageEvidence or
+                NoteDerivedStepKind.RecordSynthesis or NoteDerivedStepKind.AnalysisSynthesis);
+    }
+
+    [Theory]
+    [InlineData(2048, 4096, 8192)]
+    [InlineData(4096, 4096, 8100)]
+    [InlineData(1, 1, 9)]
+    public void MimoImageTokenEstimatorReproducesPublishedAlgorithm(int width, int height,
+        long expectedTokens)
+    {
+        var estimated = AiModelImageTokenEstimator.Estimate(
+            AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId, width, height);
+
+        Assert.Equal(expectedTokens, estimated);
+    }
+
+    [Fact]
+    public void Base64PayloadEstimateIncludesPaddingAndFourToThreeExpansion()
+    {
+        Assert.Equal(0, AiVisionMaterialService.Base64PayloadByteCount(0));
+        Assert.Equal(4, AiVisionMaterialService.Base64PayloadByteCount(1));
+        Assert.Equal(4, AiVisionMaterialService.Base64PayloadByteCount(2));
+        Assert.Equal(4, AiVisionMaterialService.Base64PayloadByteCount(3));
+        Assert.Equal(50_000_000,
+            AiVisionMaterialService.Base64PayloadByteCount(37_500_000));
+        Assert.Equal(50_000_004,
+            AiVisionMaterialService.Base64PayloadByteCount(37_500_001));
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(-1L)]
+    public void NonPositiveDocumentedContextWindowBlocksBeforePlanning(long contextWindowTokens)
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ContextWindowTokens = contextWindowTokens
+        };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [NoteDerivedFixture.Image(0, 2, "Photo", NoteDerivedFixture.Digest([1]), 128)]) with
+        {
+            InputCapabilities = capabilities
+        });
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "model_context_window_unknown");
+        Assert.Empty(plan.Steps);
+    }
+
+    [Fact]
+    public void EffectiveOutputReservationAboveProviderMaximumBlocksBeforePlanning()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            EffectiveOutputTokens = 8_193
+        };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material) with
+        {
+            InputCapabilities = capabilities
+        });
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "model_output_budget_exceeded");
+        Assert.Empty(plan.Steps);
+    }
+
+    [Fact]
     public void AllImagesAreKeptInStableSdkBatchesAndSynthesisKeysAreExact()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         var images = Enumerable.Range(0, 9).Select(index => NoteDerivedFixture.Image(
             index, index + 2, index % 2 == 0 ? "Photo" : "InkPreview",
-            NoteDerivedFixture.Digest([(byte)index]), 2 * 1024 * 1024)).ToArray();
+            NoteDerivedFixture.Digest([(byte)index]), 3 * 1024 * 1024)).ToArray();
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, images));
 
         Assert.Equal(new[]
         {
             "image-batch:0001", "image-batch:0002", "image-batch:0003",
+            "image-batch:0004", "image-batch:0005",
             "record-synthesis", "analysis-synthesis"
         }, plan.Steps.Select(x => x.Key));
-        Assert.Equal(new[] { 4, 4, 1 }, plan.Steps.Take(3).Select(x => x.Images.Count));
-        Assert.Equal(9, plan.Steps.Take(3).SelectMany(x => x.Images).Select(x => x.Ordinal)
+        Assert.Equal(new[] { 2, 2, 2, 2, 1 },
+            plan.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
+                .Select(x => x.Images.Count));
+        Assert.Equal(9, plan.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
+            .SelectMany(x => x.Images).Select(x => x.Ordinal)
             .Distinct().Count());
-        Assert.Equal(["image-batch:0001", "image-batch:0002", "image-batch:0003"],
+        Assert.Equal(["image-batch:0001", "image-batch:0002", "image-batch:0003",
+                "image-batch:0004", "image-batch:0005"],
             plan.Steps.Single(x => x.Key == "record-synthesis").DependsOn);
         Assert.Equal(["record-synthesis"],
             plan.Steps.Single(x => x.Key == "analysis-synthesis").DependsOn);
         Assert.Equal(9, plan.InitialCoverage.Photos + plan.InitialCoverage.InkPreviews);
-        Assert.Equal(3, plan.InitialCoverage.VisionBatches);
+        Assert.Equal(5, plan.InitialCoverage.VisionBatches);
         Assert.Empty(plan.InitialCoverage.Issues);
     }
 
     [Fact]
-    public void WebpAndOversizedImagesBlockWithoutTranscodeOrTruncation()
+    public void WebpAndSourcesAboveLegacyImageLimitRemainPlannableWhenDerivedViewsFit()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var photo = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 12 * 1024 * 1024, "assets/photo.webp") with
+        {
+            ContentType = "image/webp"
+        };
+        var photoView = photo.Views.Single() with { SizeBytes = 2 * 1024 * 1024 };
+        var ink = NoteDerivedFixture.Image(1, 3, "InkPreview",
+            NoteDerivedFixture.Digest([2]), 12 * 1024 * 1024);
+        var inkView = ink.Views.Single() with { SizeBytes = 2 * 1024 * 1024 };
         var images = new[]
         {
-            NoteDerivedFixture.Image(0, 2, "Photo", NoteDerivedFixture.Digest([1]), 128,
-                "assets/photo.webp") with { ContentType = "image/webp" },
-            NoteDerivedFixture.Image(1, 3, "InkPreview", NoteDerivedFixture.Digest([2]),
-                NoteDerivedLimits.MaxImageBytes + 1)
+            photo with { Views = [photoView] },
+            ink with { Views = [inkView] }
         };
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, images));
 
-        Assert.Contains(plan.InitialCoverage.Issues, x => x.Code == "image_webp_unsupported");
-        Assert.Contains(plan.InitialCoverage.Issues, x => x.Code == "image_size_limit");
-        Assert.DoesNotContain(plan.Steps, x => x.Kind == NoteDerivedStepKind.ImageEvidence);
+        Assert.DoesNotContain(plan.InitialCoverage.Issues, x =>
+            x.Code is "image_webp_unsupported" or "image_size_limit");
+        Assert.Single(plan.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence));
         Assert.Equal(2, plan.InitialCoverage.Photos + plan.InitialCoverage.InkPreviews);
-        Assert.False(plan.InitialCoverage.Complete);
+        Assert.Empty(plan.InitialCoverage.Issues);
+    }
+
+    [Fact]
+    public void RepeatedAssetOccurrencesKeepTheirOwnOrderAndBlockIdentity()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var first = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128, "assets/shared.png");
+        var second = first with
+        {
+            Ordinal = 2,
+            BlockId = Guid.NewGuid().ToString("D"),
+            BeforeText = "Between image blocks",
+            AfterText = "Text after the repeated occurrence"
+        };
+        first = first with
+        {
+            BeforeText = "Text before the first occurrence",
+            AfterText = "Between image blocks"
+        };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [second, first]));
+
+        var images = plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence)
+            .SelectMany(step => step.Images).ToArray();
+        Assert.Equal(new[] { 0, 2 }, images.Select(image => image.Ordinal));
+        Assert.Equal(new[] { first.BlockId, second.BlockId }, images.Select(image => image.BlockId));
+        Assert.All(images, image => Assert.Equal("assets/shared.png", image.Path));
+        var prompt = NoteDerivedPrompts.ImageEvidence("image-batch:0001", images);
+        Assert.Contains("Text before the first occurrence", prompt, StringComparison.Ordinal);
+        Assert.Contains("Between image blocks", prompt, StringComparison.Ordinal);
+        Assert.Contains("Text after the repeated occurrence", prompt, StringComparison.Ordinal);
+        Assert.True(prompt.IndexOf("Text before the first occurrence", StringComparison.Ordinal) <
+            prompt.IndexOf("Text after the repeated occurrence", StringComparison.Ordinal));
+        Assert.Empty(plan.InitialCoverage.Issues);
+    }
+
+    [Fact]
+    public void ImageViewOutsideOrientedSourceBoundsIsRejectedBeforeBatching()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128);
+        var invalidView = image.Views.Single() with { RegionX = 63, RegionWidth = 2 };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [invalidView] }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_manifest_invalid");
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind == NoteDerivedStepKind.ImageEvidence);
+    }
+
+    [Fact]
+    public void ImageTileUnionWithAHoleIsRejectedBeforeBatching()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128);
+        var overview = View(image, "overview", "overview", 0, 0, 64, 64, 64, 64);
+        var left = View(image, "tile-0001", "tile", 0, 0, 32, 64, 32, 64);
+        var right = View(image, "tile-0002", "tile", 33, 0, 31, 64, 31, 64);
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [overview, left, right] }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_coverage_invalid");
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind == NoteDerivedStepKind.ImageEvidence);
+    }
+
+    [Fact]
+    public void ImageTilesMustOverlapEvenWhenTheirUnionCoversTheSource()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128);
+        var overview = View(image, "overview", "overview", 0, 0, 64, 64, 64, 64);
+        var left = View(image, "tile-0001", "tile", 0, 0, 32, 64, 32, 64);
+        var right = View(image, "tile-0002", "tile", 32, 0, 32, 64, 32, 64);
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [overview, left, right] }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_coverage_invalid");
+    }
+
+    [Fact]
+    public void ImageTileCoverageCannotRelyOnlyOnDiagonalOverlap()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128);
+        var overview = View(image, "overview", "overview", 0, 0, 200, 200, 100, 100);
+        var topLeft = View(image, "tile-0001", "tile", 0, 0, 120, 120, 120, 120);
+        var topRight = View(image, "tile-0002", "tile", 100, 0, 100, 100, 100, 100);
+        var bottomLeft = View(image, "tile-0003", "tile", 0, 100, 100, 100, 100, 100);
+        var bottomRight = View(image, "tile-0004", "tile", 100, 100, 100, 100, 100, 100);
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with
+            {
+                WidthPixels = 200,
+                HeightPixels = 200,
+                Views = [overview, topLeft, topRight, bottomLeft, bottomRight]
+            }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_coverage_invalid");
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind == NoteDerivedStepKind.ImageEvidence);
+    }
+
+    [Fact]
+    public void ImageTilesMustPreserveRowMajorManifestOrder()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128);
+        var overview = View(image, "overview", "overview", 0, 0, 64, 64, 32, 32);
+        var left = View(image, "tile-0001", "tile", 0, 0, 40, 64, 40, 64);
+        var right = View(image, "tile-0002", "tile", 24, 0, 40, 64, 40, 64);
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [overview, right, left] }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_coverage_invalid");
+    }
+
+    [Fact]
+    public void DerivedViewReceiptMustBindTheSourceAndAdapterPolicyRevision()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 128);
+        var changed = image.Views.Single() with
+        {
+            SourceSha256 = NoteDerivedFixture.Digest([2])
+        };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [changed] }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_manifest_invalid");
+
+        var policyChanged = image.Views.Single() with
+        {
+            AdapterPolicyRevision = "stale-adapter-policy-v1"
+        };
+        var policyPlan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [policyChanged] }]));
+        Assert.Contains(policyPlan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_manifest_invalid");
+    }
+
+    [Fact]
+    public void InkDerivedViewMustBindTheFrozenInkRevision()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "InkPreview",
+            NoteDerivedFixture.Digest([1]), 128);
+        var changedRevision = NoteDerivedFixture.Digest([2]);
+        var changedView = image.Views.Single() with
+        {
+            InkRevisionSha256 = changedRevision
+        };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
+            [image with { Views = [changedView] }]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "image_view_manifest_invalid");
+    }
+
+    [Fact]
+    public void InkViewsUseFrozenVectorAndBindMatchingPreviewIdentity()
+    {
+        const string inkJson = "{\"width\":1500,\"height\":1000,\"strokes\":[]}";
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxImagePixels = 1_000_000
+        };
+        var firstPreview = NoteDerivedFixture.CreateRgbaPng(1500, 1000, 255, 255, 255, 255);
+        var secondPreview = NoteDerivedFixture.CreateRgbaPng(1500, 1000, 24, 42, 180, 255);
+
+        var first = NoteDerivedImageAdapter.Build("InkPreview", "image/png",
+            firstPreview, inkJson, capabilities);
+        var second = NoteDerivedImageAdapter.Build("InkPreview", "image/png",
+            secondPreview, inkJson, capabilities);
+
+        Assert.Equal(1500, first.WidthPixels);
+        Assert.Equal(1000, first.HeightPixels);
+        Assert.Equal(new[] { "overview", "tile", "tile" },
+            first.Views.Select(view => view.View.Kind));
+        var tiles = first.Views.Where(view => view.View.Kind == "tile").ToArray();
+        Assert.Equal(0, tiles[0].View.RegionX);
+        Assert.Equal(500, tiles[1].View.RegionX);
+        Assert.True(tiles[0].View.RegionX + tiles[0].View.RegionWidth >
+            tiles[1].View.RegionX);
+        Assert.Equal(NoteDerivedFixture.Digest(firstPreview),
+            first.Views[0].View.SourceSha256);
+        Assert.Equal(NoteDerivedFixture.Digest(secondPreview),
+            second.Views[0].View.SourceSha256);
+        var inkRevision = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(inkJson));
+        Assert.All(first.Views, view => Assert.Equal(inkRevision, view.View.InkRevisionSha256));
+        Assert.All(second.Views, view => Assert.Equal(inkRevision, view.View.InkRevisionSha256));
+        Assert.Equal(first.Views.Count, second.Views.Count);
+        for (var index = 0; index < first.Views.Count; index++)
+            Assert.True(first.Views[index].Bytes.SequenceEqual(second.Views[index].Bytes));
+    }
+
+    [Fact]
+    public void InkPreviewCanvasMustMatchTheFrozenVectorCanvas()
+    {
+        var preview = NoteDerivedFixture.CreateRgbaPng(320, 180, 255, 255, 255, 255);
+        var error = Assert.Throws<NoteDerivedImageAdaptationException>(() =>
+            NoteDerivedImageAdapter.Build("InkPreview", "image/png", preview,
+                "{\"width\":640,\"height\":360,\"strokes\":[]}",
+                NoteDerivedFixture.SyntheticCapabilities));
+
+        Assert.Equal("ink_preview_vector_mismatch", error.Code);
+    }
+
+    [Fact]
+    public void InvalidInkVectorProducesASpecificAdaptationFailure()
+    {
+        var error = Assert.Throws<NoteDerivedImageAdaptationException>(() =>
+            NoteDerivedImageAdapter.Build("InkPreview", "image/png", [1, 2, 3],
+                "{\"width\":320,\"height\":180,\"strokes\":null}",
+                NoteDerivedFixture.SyntheticCapabilities));
+
+        Assert.Equal("ink_vector_invalid", error.Code);
+    }
+
+    [Fact]
+    public void AudioCapabilityMustResolveToExecutableEstimator()
+    {
+        Assert.False(Pim.Infrastructure.Ai.AiModelAudioTokenEstimator.TryEstimate(
+            "provider-claims-an-unknown-audio-estimator", [128, 256], out _));
+    }
+
+    private static NoteDerivedImageView View(NoteDerivedImageInput image, string id,
+        string kind, int x, int y, int regionWidth, int regionHeight,
+        int outputWidth, int outputHeight)
+    {
+        var estimatorId = AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId;
+        return image.Views.Single() with
+        {
+            ViewId = id,
+            Kind = kind,
+            RegionX = x,
+            RegionY = y,
+            RegionWidth = regionWidth,
+            RegionHeight = regionHeight,
+            WidthPixels = outputWidth,
+            HeightPixels = outputHeight,
+            EstimatedImageTokens = AiModelImageTokenEstimator.Estimate(
+                estimatorId, outputWidth, outputHeight)
+        };
     }
 
     [Fact]

@@ -171,37 +171,74 @@ internal static class NoteDerivedReceipts
                 ? actualImages.Where(x => x.LogId == logId).OrderBy(x => x.Index).ToArray()
                 : [];
             var binding = verification.Binding;
+            var log = binding?.AiCallLogId is { } actualLogId
+                ? context.LogsById.GetValueOrDefault(actualLogId)
+                : null;
+            var bodyReceipt = ReadVisionBodyReceipt(log?.MetadataJson);
+            var estimatorIds = step.Images.Select(image => image.View?.ImageTokenEstimatorId)
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Distinct(StringComparer.Ordinal).ToArray();
+            var estimatedImageTokens = step.Images.All(image =>
+                image.View?.EstimatedImageTokens is not null)
+                ? step.Images.Sum(image => image.View!.EstimatedImageTokens)
+                : null;
             batches.Add(new(
                 step.Key,
                 StepStatus(step, verification),
-                step.Images.OrderBy(x => x.Ordinal).Select(ImageSourceId).ToArray(),
+                step.Images.OrderBy(x => x.Ordinal).Select(ImageSourceId)
+                    .Distinct(StringComparer.Ordinal).ToArray(),
                 step.Images.Count,
                 rows.Length,
                 binding,
-                Distinct(verification.Issues)));
+                Distinct(verification.Issues),
+                estimatorIds.Length == 1 ? estimatorIds[0] : null,
+                estimatedImageTokens,
+                log?.PromptTokens,
+                log?.CompletionTokens,
+                log?.TotalTokens,
+                bodyReceipt.Bytes,
+                bodyReceipt.Sha256));
+        }
 
-            foreach (var image in step.Images.OrderBy(x => x.Ordinal))
-            {
-                var imageIssues = IssuesForSource(allIssues, null, image.Path, "image_")
-                    .Concat(verification.Issues)
-                    .ToList();
-                var imageBindings = Bindings(binding);
-                sources.Add(new(
-                    ImageSourceId(image),
-                    image.Kind == "Photo" ? NoteDerivedSourceKind.Photo : NoteDerivedSourceKind.InkPreview,
-                    image.Ordinal,
-                    image.BlockId is { } blockText &&
-                    Guid.TryParseExact(blockText, "D", out var blockId) ? blockId : null,
-                    image.Path,
-                    image.Sha256,
-                    null,
-                    image.SizeBytes,
-                    null,
-                    null,
-                    SourceStatus(imageIssues, imageBindings),
-                    imageBindings,
-                    Distinct(imageIssues)));
-            }
+        foreach (var image in state.Plan.Input.Images.OrderBy(x => x.Ordinal))
+        {
+            var imageSteps = state.Steps.Where(step =>
+                    step.Kind == NoteDerivedStepKind.ImageEvidence &&
+                    step.Images.Any(view => view.Ordinal == image.Ordinal))
+                .ToArray();
+            var imageBindings = imageSteps.Select(step => verifications[step.Key].Binding)
+                .Where(binding => binding is not null).Cast<NoteDerivedReceiptBindingDto>().ToArray();
+            var imageIssues = allIssues.Where(issue => issue.BlockId is { } issueBlockId
+                    ? string.Equals(issueBlockId, image.BlockId, StringComparison.Ordinal)
+                    : issue.SourcePath == image.Path)
+                .Concat(imageSteps.SelectMany(step => verifications[step.Key].Issues))
+                .ToArray();
+            var blockId = image.BlockId is { } blockText &&
+                Guid.TryParseExact(blockText, "D", out var parsedBlockId) ? parsedBlockId : null;
+            sources.Add(new(
+                ImageSourceId(image),
+                image.Kind == "Photo" ? NoteDerivedSourceKind.Photo : NoteDerivedSourceKind.InkPreview,
+                image.Ordinal,
+                blockId,
+                image.Path,
+                image.Sha256,
+                null,
+                image.SizeBytes,
+                null,
+                null,
+                SourceStatus(imageIssues, imageBindings),
+                imageBindings,
+                Distinct(imageIssues),
+                image.Views.Select(view => new NoteDerivedImageViewReceiptDto(
+                    view.ViewId, view.Kind, view.RegionX, view.RegionY, view.RegionWidth,
+                    view.RegionHeight, view.WidthPixels, view.HeightPixels, view.ContentType,
+                    view.SizeBytes, view.Sha256, view.ImageTokenEstimatorId,
+                    view.EstimatedImageTokens, view.SourceSha256,
+                    view.InkRevisionSha256, view.AdapterPolicyRevision)).ToArray(),
+                image.ContentType,
+                image.EncodedOrigin,
+                image.BeforeText,
+                image.AfterText));
         }
 
         foreach (var step in state.Steps.Where(x =>
@@ -313,7 +350,7 @@ internal static class NoteDerivedReceipts
                 "视觉调用的实际输入指纹与固定提示、模型目标和图片清单不一致", stepKey: step.Key);
         if (!CompleteVisionWireMetadata(log.MetadataJson))
             AddIssue(local, "vision_wire_incomplete",
-                "视觉回执缺少 providerAttempted、requestBodyCaptured、responseBodyComplete 或 imageInputsStored 证据",
+                "视觉回执缺少 providerAttempted、requestBodyCaptured、responseBodyComplete、imageInputsStored、实际 SDK 请求体摘要或图片 manifest 绑定证据",
                 step.Key);
         if (string.IsNullOrWhiteSpace(log.ResponseText))
             AddIssue(local, "vision_output_missing", "视觉成功回执没有可核验正文", step.Key);
@@ -1243,11 +1280,31 @@ internal static class NoteDerivedReceipts
             images = step.Images.OrderBy(x => x.Ordinal).Select(x => new
             {
                 Name = NoteDerivedPrompts.ImageName(x),
-                x.ContentType,
-                x.Sha256,
-                size = x.SizeBytes
+                x.Ordinal,
+                x.BlockId,
+                source = new { x.Path, x.ContentType, x.Sha256, size = x.SizeBytes },
+                view = x.View
             })
         }, Json));
+    }
+
+    private static (long? Bytes, string? Sha256) ReadVisionBodyReceipt(string? metadataJson)
+    {
+        if (string.IsNullOrWhiteSpace(metadataJson)) return (null, null);
+        try
+        {
+            using var document = JsonDocument.Parse(metadataJson);
+            var root = document.RootElement;
+            long? bytes = root.TryGetProperty("providerRequestBodyBytes", out var size) &&
+                size.TryGetInt64(out var parsedSize) && parsedSize > 0 ? parsedSize : null;
+            var sha256 = root.TryGetProperty("providerRequestBodySha256", out var digest) &&
+                digest.ValueKind == JsonValueKind.String ? digest.GetString() : null;
+            return (bytes, NoteMaterialManifestValidator.IsDigest(sha256) ? sha256 : null);
+        }
+        catch (JsonException)
+        {
+            return (null, null);
+        }
     }
 
     private static string TextFingerprint(NoteDerivedTaskState state, string purpose, string prompt,
@@ -1534,10 +1591,12 @@ internal static class NoteDerivedReceipts
         {
             var row = rows[index];
             var image = expected[index];
+            var view = image.View;
             if (row.Index != index || !row.Stored ||
                 row.Name != NoteDerivedPrompts.ImageName(image) ||
-                row.Sha256 != image.Sha256 || row.SizeBytes != image.SizeBytes ||
-                row.ContentType != image.ContentType) return false;
+                row.Sha256 != (view?.Sha256 ?? image.Sha256) ||
+                row.SizeBytes != (view?.SizeBytes ?? image.SizeBytes) ||
+                row.ContentType != (view?.ContentType ?? image.ContentType)) return false;
         }
         return true;
     }
@@ -1549,13 +1608,51 @@ internal static class NoteDerivedReceipts
             using var document = JsonDocument.Parse(json);
             var root = document.RootElement;
             return Flag(root, "providerAttempted") && Flag(root, "requestBodyCaptured") &&
-                Flag(root, "responseBodyComplete") && Flag(root, "imageInputsStored");
+                Flag(root, "responseBodyComplete") && Flag(root, "imageInputsStored") &&
+                PositiveLong(root, "providerRequestBodyBytes") &&
+                IsSha256Property(root, "providerRequestBodySha256") &&
+                SameSha256(root, "visionMaterialManifestHash",
+                    "providerRequestImageManifestSha256");
         }
-        catch (JsonException) { return false; }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
 
         static bool Flag(JsonElement root, string name) =>
             root.TryGetProperty(name, out var item) &&
             item.ValueKind == JsonValueKind.True;
+
+        static bool PositiveLong(JsonElement root, string name) =>
+            root.TryGetProperty(name, out var item) &&
+            item.ValueKind == JsonValueKind.Number &&
+            item.TryGetInt64(out var value) && value > 0;
+
+        static bool SameSha256(JsonElement root, string leftName, string rightName) =>
+            root.TryGetProperty(leftName, out var left) &&
+            root.TryGetProperty(rightName, out var right) &&
+            left.ValueKind == JsonValueKind.String &&
+            right.ValueKind == JsonValueKind.String &&
+            IsSha256(left.GetString()) && IsSha256(right.GetString()) &&
+            string.Equals(left.GetString(), right.GetString(), StringComparison.Ordinal);
+
+        static bool IsSha256Property(JsonElement root, string name) =>
+            root.TryGetProperty(name, out var item) &&
+            item.ValueKind == JsonValueKind.String && IsSha256(item.GetString());
+
+        static bool IsSha256(string? value)
+        {
+            if (value is null || value.Length != 64) return false;
+            try
+            {
+                _ = Convert.FromHexString(value);
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
     }
 
     private static void AddIssue(ICollection<NoteDerivedIssueDto> issues,

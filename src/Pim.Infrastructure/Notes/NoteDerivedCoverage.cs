@@ -25,7 +25,7 @@ internal static class NoteDerivedCoverage
             .Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
             .Select(x => x.Key)
             .ToArray();
-        var completedImages = new List<NoteDerivedImageInput>();
+        var completedViewIds = new HashSet<(int Ordinal, string ViewId)>();
         var completedBatchKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var key in batchKeys)
         {
@@ -43,21 +43,27 @@ internal static class NoteDerivedCoverage
             for (var index = 0; index < expected.Length; index++)
             {
                 var image = expected[index];
+                var view = image.View;
                 if (!rowsByIndex.TryGetValue(index, out var row) || !row.Stored ||
                     row.Name != NoteDerivedPrompts.ImageName(image) ||
-                    row.Sha256 != image.Sha256 || row.SizeBytes != image.SizeBytes ||
-                    row.ContentType != image.ContentType)
+                    row.Sha256 != (view?.Sha256 ?? image.Sha256) ||
+                    row.SizeBytes != (view?.SizeBytes ?? image.SizeBytes) ||
+                    row.ContentType != (view?.ContentType ?? image.ContentType))
                 {
                     exact = false;
                     continue;
                 }
-                completedImages.Add(image);
+                completedViewIds.Add((image.Ordinal, view?.ViewId ?? "source"));
             }
             if (exact) completedBatchKeys.Add(key);
         }
 
-        var completedPhotos = completedImages.Count(image => image.Kind == "Photo");
-        var completedInk = completedImages.Count(image => image.Kind == "InkPreview");
+        var completedSources = input.Images.Where(image => image.Views.Count == 0
+                ? completedViewIds.Contains((image.Ordinal, "source"))
+                : image.Views.All(view => completedViewIds.Contains((image.Ordinal, view.ViewId))))
+            .ToArray();
+        var completedPhotos = completedSources.Count(image => image.Kind == "Photo");
+        var completedInk = completedSources.Count(image => image.Kind == "InkPreview");
         var completedTranscripts = input.Transcripts.Count(x =>
             x.LogId is { } logId && completedTranscriptLogIds.Contains(logId) ||
             x.EvidenceId is { } evidenceId && completedTranscriptLogIds.Contains(evidenceId));

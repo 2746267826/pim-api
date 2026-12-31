@@ -432,7 +432,10 @@ public sealed class NoteDerivedJob(
             var version = await materials.GetAsync(owner, state.Request.VersionId, ct);
             var built = await snapshots.BuildAsync(owner, version, state.InputSha256,
                 state.ManifestSha256, state.Request.AsrTaskId,
-                waitForAsr: true, allowIncompleteAsr: false, ct);
+                waitForAsr: true, allowIncompleteAsr: false, ct,
+                allowAudioContext: state.Plan.Input.Audio.Count > 0,
+                organization: state.Request.Organization,
+                inputCapabilities: state.Plan.Input.InputCapabilities);
             var plan = new NoteDerivedPlanner(audioContext.Value).Build(built.Snapshot);
             if (built.AwaitingAsr)
             {
@@ -755,30 +758,99 @@ public sealed class NoteDerivedJob(
 
         if (step.Kind == NoteDerivedStepKind.ImageEvidence)
         {
-            if (step.Images.Count is < 1 or > NoteDerivedLimits.MaxImagesPerVisionCall)
+            if (step.Images.Count < 1)
                 return PreparedCall.Failed(Issue("vision_batch_invalid",
-                    "视觉批次必须包含 1-4 张图片；不自动拆分或截断", step.Key));
-            if (step.Images.Sum(x => x.SizeBytes) > NoteDerivedLimits.MaxVisionCallBytes)
-                return PreparedCall.Failed(Issue("vision_batch_too_large",
-                    "视觉批次合计超过 8MiB；不压缩、不转码、不截断", step.Key));
+                    "视觉批次没有固定的派生图片视图", step.Key));
+            var capabilities = state.Plan.Input.InputCapabilities;
+            if (capabilities?.MaxBase64ImagePayloadBytes is not > 0 ||
+                capabilities.ProviderRequestBodyMaxBytes is not > 0)
+                return PreparedCall.Failed(Issue("model_image_budget_unknown",
+                    "所选模型的单图 Base64 或 provider 请求正文预算未知；保留旧整理结果", step.Key));
 
-            var images = new List<AiVisionImageRequest>(step.Images.Count);
-            foreach (var image in step.Images.OrderBy(x => x.Ordinal))
+            NoteMaterialVersionDto version;
+            try { version = await materials.GetAsync(state.Owner, state.Request.VersionId, ct); }
+            catch (DomainException error)
+            {
+                return PreparedCall.Failed(Issue("material_unavailable",
+                    "固定材料版本不可读取：" + error.Message, step.Key));
+            }
+
+            var adaptedByOrdinal = new Dictionary<int, NoteDerivedImageAdaptation>();
+            foreach (var plannedSource in step.Images.GroupBy(x => x.Ordinal).Select(x => x.First()))
             {
                 byte[] bytes;
-                try { bytes = await materials.ReadImageBytesAsync(state.Owner, state.Request.VersionId,
-                    image.FileIndex, ct); }
+                try
+                {
+                    bytes = await materials.ReadImageBytesAsync(state.Owner,
+                        state.Request.VersionId, plannedSource.FileIndex, ct);
+                }
                 catch (DomainException error)
                 {
-                    return PreparedCall.Failed(Issue(error.ErrorCode == 41301 ? "image_size_limit" :
-                        error.ErrorCode == 40901 ? "image_changed" : "image_unreadable",
-                        error.Message, step.Key, image.Path));
+                    var code = error.ErrorCode == 41301 ? "image_source_resource_limit" :
+                        error.ErrorCode == 40901 ? "image_source_mismatch" : "image_unreadable";
+                    return PreparedCall.Failed(Issue(code, error.Message, step.Key,
+                        plannedSource.Path, plannedSource.BlockId));
                 }
-                if (bytes.Length != image.SizeBytes || Digest(bytes) != image.Sha256)
+                if (bytes.Length != plannedSource.SizeBytes || Digest(bytes) != plannedSource.Sha256)
                     return PreparedCall.Failed(Issue("image_changed",
-                        "图片实际字节与固定材料摘要不一致，未发送", step.Key, image.Path));
-                images.Add(new(NoteDerivedPrompts.ImageName(image), image.ContentType,
-                    Convert.ToBase64String(bytes)));
+                        "图片实际字节与固定材料摘要不一致，未发送", step.Key,
+                        plannedSource.Path, plannedSource.BlockId));
+
+                string? inkJson;
+                try { inkJson = FixedInkJson(version.InputJson, plannedSource); }
+                catch (Exception error) when (error is JsonException or InvalidOperationException or
+                    InvalidDataException or ArgumentOutOfRangeException)
+                {
+                    return PreparedCall.Failed(Issue("ink_vector_source_mismatch",
+                        "固定 note.json 中的图片或笔迹修订与计划来源不一致：" + error.Message,
+                        step.Key, plannedSource.Path, plannedSource.BlockId));
+                }
+
+                NoteDerivedImageAdaptation adaptation;
+                try
+                {
+                    adaptation = NoteDerivedImageAdapter.Build(plannedSource.Kind,
+                        plannedSource.ContentType, bytes, inkJson, capabilities);
+                }
+                catch (NoteDerivedImageAdaptationException error)
+                {
+                    return PreparedCall.Failed(Issue(error.Code, error.Message, step.Key,
+                        plannedSource.Path, plannedSource.BlockId));
+                }
+                var actualViews = adaptation.Views.Select(view => view.View).ToArray();
+                if (adaptation.WidthPixels != plannedSource.WidthPixels ||
+                    adaptation.HeightPixels != plannedSource.HeightPixels ||
+                    adaptation.EncodedOrigin != plannedSource.EncodedOrigin ||
+                    !actualViews.SequenceEqual(plannedSource.Views))
+                    return PreparedCall.Failed(Issue("image_view_manifest_changed",
+                        "实际重新生成的 whole/overview/tile 视图与固定派生计划的尺寸、方向或摘要不一致",
+                        step.Key, plannedSource.Path, plannedSource.BlockId));
+                adaptedByOrdinal.Add(plannedSource.Ordinal, adaptation);
+            }
+
+            var images = new List<AiVisionImageRequest>(step.Images.Count);
+            foreach (var image in step.Images)
+            {
+                if (image.View is null || !adaptedByOrdinal.TryGetValue(image.Ordinal,
+                        out var adaptation))
+                    return PreparedCall.Failed(Issue("image_view_manifest_invalid",
+                        "视觉批次缺少计划中的派生视图身份", step.Key,
+                        image.Path, image.BlockId));
+                var actualView = adaptation.Views.SingleOrDefault(view =>
+                    view.View.ViewId == image.View.ViewId);
+                if (actualView is null || actualView.View != image.View ||
+                    actualView.Bytes.LongLength != image.View.SizeBytes ||
+                    Digest(actualView.Bytes) != image.View.Sha256)
+                    return PreparedCall.Failed(Issue("image_view_receipt_mismatch",
+                        "派生视图实际字节与固定摘要、类型或尺寸不一致", step.Key,
+                        image.Path, image.BlockId));
+                if (AiVisionMaterialService.Base64PayloadByteCount(actualView.Bytes.LongLength) >
+                    capabilities.MaxBase64ImagePayloadBytes.Value)
+                    return PreparedCall.Failed(Issue("image_base64_limit",
+                        "派生视图 Base64 膨胀后超过所选模型单图预算", step.Key,
+                        image.Path, image.BlockId));
+                images.Add(new(NoteDerivedPrompts.ImageName(image), image.View.ContentType,
+                    Convert.ToBase64String(actualView.Bytes)));
             }
             var prompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
             if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
@@ -831,6 +903,41 @@ public sealed class NoteDerivedJob(
             : await LoadAudioContextAsync(state, step.Key, ct);
         if (audio.Issue is not null) return PreparedCall.Failed(audio.Issue);
         return PreparedCall.Text(synthesis.Prompt!, synthesis.Prompt!.Length, audio.Items);
+    }
+
+    private static string? FixedInkJson(string inputJson, NoteDerivedImageInput image)
+    {
+        using var document = JsonDocument.Parse(inputJson);
+        var blocks = document.RootElement.GetProperty("note").GetProperty("blocks");
+        var block = blocks.EnumerateArray().ElementAt(image.Ordinal);
+        if (block.GetProperty("id").GetString() != image.BlockId)
+            throw new InvalidDataException("正文 occurrence BlockId 已改变");
+        var kind = block.GetProperty("kind").GetString();
+        if (image.Kind == "Photo")
+        {
+            if (kind != "photo") throw new InvalidDataException("照片 occurrence 类型已改变");
+            var assetId = block.GetProperty("assetId").GetGuid();
+            var mimeType = block.GetProperty("mimeType").GetString();
+            var extension = mimeType switch
+            {
+                "image/jpeg" => "jpg",
+                "image/png" => "png",
+                "image/webp" => "webp",
+                _ => "bin"
+            };
+            if (mimeType != image.ContentType || image.Path != $"assets/{assetId:D}.{extension}")
+                throw new InvalidDataException("照片资产路径或 MIME 与固定正文块不一致");
+            return null;
+        }
+        if (image.Kind != "InkPreview" || kind != "ink")
+            throw new InvalidDataException("手写 occurrence 类型已改变");
+        var ink = block.GetProperty("ink");
+        var inkJson = ink.GetRawText();
+        var revision = NoteMaterialManifestValidator.Hash(inkJson);
+        if (revision != image.InkRevisionSha256 ||
+            image.Path != $"assets/{image.BlockId}-{revision}.png")
+            throw new InvalidDataException("预览路径与固定笔迹修订摘要不一致");
+        return inkJson;
     }
 
     private async Task<SynthesisPromptCheck> BuildSynthesisPromptAsync(
@@ -1066,7 +1173,7 @@ public sealed class NoteDerivedJob(
                 ModelId: consent.ModelId);
             return await calls.CallVisionForOwnerAsync(owner, request, NoteDerivedPrompts.SourceObjectType,
                 state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct,
-                CanSendAndDispatchAsync);
+                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities);
         }
         var text = new AiTextCallRequest(requestId, owner, prepared.Prompt!, ModelId: consent.ModelId);
         var purpose = step.Kind switch
@@ -1080,10 +1187,10 @@ public sealed class NoteDerivedJob(
         return prepared.Audio.Count > 0
             ? await calls.CallWithAudioForOwnerAsync(owner, text, prepared.Audio, destination,
                 NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct,
-                CanSendAndDispatchAsync)
+                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities)
             : await calls.CallForOwnerAsync(owner, text, destination,
                 NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct,
-                CanSendAndDispatchAsync);
+                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities);
     }
 
     private async Task<StepOutcome> ApplyResultAsync(Guid owner, Guid taskId, string stepKey, Guid requestId,
@@ -1181,17 +1288,17 @@ public sealed class NoteDerivedJob(
             if (step.Kind == NoteDerivedStepKind.ImageEvidence)
             {
                 var actual = await ReadActualImagesAsync(state, ct, receipt.Id);
-                if (actual.Issues.Count > 0)
-                {
-                    await StopWithIssueAsync(owner, taskId, stepKey, actual.Issues[0].Code,
-                        actual.Issues[0].Message, "Failed", ct,
-                        stopTask: false, cancelDependentsOnly: true);
-                    return StepOutcome.Continue;
-                }
                 if (!BatchMatchesExactly(step, receipt.Id, actual.Images))
                 {
                     await StopWithIssueAsync(owner, taskId, stepKey, "vision_evidence_missing",
                         "视觉调用成功回执缺少完整的实际 AiCallImages；不按计划或清单伪造覆盖", "Failed", ct,
+                        stopTask: false, cancelDependentsOnly: true);
+                    return StepOutcome.Continue;
+                }
+                if (actual.Issues.Count > 0)
+                {
+                    await StopWithIssueAsync(owner, taskId, stepKey, actual.Issues[0].Code,
+                        actual.Issues[0].Message, "Failed", ct,
                         stopTask: false, cancelDependentsOnly: true);
                     return StepOutcome.Continue;
                 }
@@ -1873,9 +1980,9 @@ public sealed class NoteDerivedJob(
                 issues.Add(Issue("vision_receipt_missing",
                     "当前视觉步骤的成功日志不可读或缺少完整 wire 证据", stepKey: step.Key));
         }
-        if (verifiedLogIds.Count == 0) return new([], NoteDerivedCoverage.DistinctIssues(issues));
+        if (logs.Count == 0) return new([], NoteDerivedCoverage.DistinctIssues(issues));
         var rows = await db.AiCallImages.AsNoTracking()
-            .Where(x => verifiedLogIds.Contains(x.LogId))
+            .Where(x => stepLogIds.Contains(x.LogId))
             .OrderBy(x => x.LogId).ThenBy(x => x.Index)
             .Select(x => new NoteDerivedActualImage(x.LogId, x.Index, x.Name, x.ContentType,
                 x.SizeBytes, x.Sha256, x.ObjectKey != null && x.ProviderKey != null))
@@ -1896,10 +2003,11 @@ public sealed class NoteDerivedJob(
         {
             var row = rows[index];
             var image = expected[index];
-            if (row.Index != index || !row.Stored ||
+            var view = image.View;
+            if (row.Index != index || !row.Stored || view is null ||
                 row.Name != NoteDerivedPrompts.ImageName(image) ||
-                row.Sha256 != image.Sha256 || row.SizeBytes != image.SizeBytes ||
-                row.ContentType != image.ContentType) return false;
+                row.Sha256 != view.Sha256 || row.SizeBytes != view.SizeBytes ||
+                row.ContentType != view.ContentType) return false;
         }
         return true;
     }
@@ -2151,7 +2259,8 @@ public sealed class NoteDerivedJob(
     }
 
     private static NoteDerivedIssueDto Issue(string code, string message, string? stepKey = null,
-        string? sourcePath = null) => new(code, message, sourcePath, StepKey: stepKey);
+        string? sourcePath = null, string? blockId = null) =>
+        new(code, message, sourcePath, blockId, stepKey);
 
     private sealed record PreparedCall(string? Prompt, IReadOnlyList<AiVisionImageRequest> Images,
         IReadOnlyList<AiAudioContextInput> Audio, int InputCharacters, NoteDerivedIssueDto? Issue)

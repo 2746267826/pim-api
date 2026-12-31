@@ -403,6 +403,39 @@ public sealed class AiSdkTextCallTests : IDisposable
     }
 
     [Fact]
+    public async Task AudioEstimateIsAddedToSharedContextBeforeProviderDispatch()
+    {
+        var model = await Model();
+        await Enable(model);
+        await EnsureOwnerAsync();
+        var bytes = Wave(160);
+        var audio = new AiAudioContextInput("recording-fixture.wav", "audio/wav",
+            Digest([1, 2, 3]), Digest(bytes), bytes.Length, _owner.UserId!.Value,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, 1, 0, 0, 160,
+            "recordings/fixture.wav", bytes);
+        const string prompt = "tiny";
+        var request = new AiTextCallRequest(Guid.NewGuid(), _owner.UserId!.Value,
+            prompt, ModelId: model.Id);
+        var consent = new AiVisionDestinationConsent(model.Id, model.Revision,
+            model.BaseUrl, true);
+        var capabilities = new AiModelInputCapabilityDto("documented", [], null,
+            ["audio/wav"], 50_000_000, 2 * 1024 * 1024, 64 * 1024 * 1024,
+            Encoding.UTF8.GetByteCount(prompt) + model.MaxOutputTokens,
+            model.MaxOutputTokens, "max_completion_tokens",
+            AiModelTextTokenEstimator.SyntheticUtf8ByteCountVersion, [],
+            AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
+            EffectiveOutputTokens: model.MaxOutputTokens);
+
+        var result = await Caller.CallWithAudioForOwnerAsync(_owner.UserId!.Value,
+            request, [audio], consent, "native-note-derived-task", "synthetic-task",
+            "note.derived.record-synthesis", default, inputCapabilities: capabilities);
+
+        Assert.Equal(AiRequestStatus.Blocked, result.Status);
+        Assert.Equal(0, _wire.Calls);
+        Assert.Contains("录音估值", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task AudioContextAuditRedactsCredentialsWhenConfigurationBlocksSend()
     {
         var model = await Model(); await Enable(model); await EnsureOwnerAsync();

@@ -30,6 +30,7 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
 
     public NoteDerivedEndpointsTests() => _factory = AuthRegistrationTestHost.Create(
             AuthRegistrationTestHost.NewDbName("note-derived"))
+        .WithSyntheticAiInputCapabilities()
         .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
             .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
             .UseSetting("ManagedStorage:Root", Path.Combine(_root, "managed-storage"))
