@@ -1203,15 +1203,12 @@ public sealed class McpToolExecutorTests : IDisposable
         Assert.Equal(ParseQuery(Assert.Single(_requests).Query)["clientOperationId"],
             result["clientOperationId"]!.GetValue<string>());
         Assert.Equal("batch-20260901-0001", result["outlookSyncBatchId"]!.GetValue<string>());
-        Assert.Equal("Latest Remote Subject",
-            result["details"]!["data"]!["latestEvent"]!["title"]!.GetValue<string>());
         Assert.Null(result["latestEvent"]!["outlookEventId"]);
         Assert.Null(result["latestEvent"]!["outlookCalendarBindingId"]);
         Assert.Null(result["latestEvent"]!["changeKey"]);
         Assert.Equal("W/\"latest-event\"", result["latestEvent"]!["outlookEtag"]!.GetValue<string>());
-        Assert.Null(result["details"]!["data"]!["latestEvent"]!["outlookEventId"]);
-        Assert.Null(result["details"]!["data"]!["latestEvent"]!["outlookCalendarBindingId"]);
-        Assert.Null(result["details"]!["data"]!["latestEvent"]!["changeKey"]);
+        Assert.Null(result["details"]);
+        Assert.Null(result["raw"]);
     }
 
     [Fact]
@@ -1263,11 +1260,7 @@ public sealed class McpToolExecutorTests : IDisposable
               "code": 2099,
               "error": "Provider response https://provider.invalid/event?token=private",
               "details": {
-                "raw": "provider body included another-secret",
-                "data": {
-                  "outlookSyncBatchId": "batch-20260901-0002",
-                  "status": "error"
-                }
+                "raw": "provider body included another-secret"
               },
               "data": {
                 "status": "error",
