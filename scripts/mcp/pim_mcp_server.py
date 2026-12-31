@@ -54,6 +54,7 @@ from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from mcp.types import CallToolResult
+from mcp.server.context import Context
 
 try:
     import httpx
@@ -1244,8 +1245,15 @@ def _clean_params(**kwargs: Any) -> Dict[str, Any]:
 
 
 def _write_client_operation_id(
-    value: Optional[str], tool_name: str) -> Tuple[str, Optional[str]]:
-    operation_id = value or _generated_write_operation_id(tool_name)
+    value: Optional[str], tool_name: str, context: Optional[Context] = None
+) -> Tuple[str, Optional[str]]:
+    request_id = getattr(context, "request_id", None)
+    if request_id is None and context is not None:
+        request_context = getattr(context, "request_context", None)
+        request_id = getattr(request_context, "request_id", None)
+    if request_id is None:
+        request_id = _current_tool_request_id.get()
+    operation_id = value or _generated_write_operation_id(tool_name, request_id)
     try:
         if UUID(operation_id).int == 0:
             return str(uuid4()), "clientOperationId must not be the all-zero UUID"
@@ -1255,8 +1263,9 @@ def _write_client_operation_id(
         pass
     return operation_id, None
 
-def _generated_write_operation_id(tool_name: str) -> str:
-    request_id = _current_tool_request_id.get()
+def _generated_write_operation_id(tool_name: str, request_id: Optional[str] = None) -> str:
+    if request_id is None:
+        request_id = _current_tool_request_id.get()
     if request_id is None:
         return str(uuid4())
     return str(uuid5(
@@ -2944,9 +2953,10 @@ async def create_event(
     onlineMeetingUrl: Optional[str] = None,
     externalLink: Optional[str] = None,
     clientOperationId: Optional[str] = None,
+    ctx: Context = None,  # type: ignore[assignment]
 ) -> Any:
     """Create a calendar event. Requires write permission create_event. MCP generates and returns clientOperationId when omitted, including unknown/error receipts. Outlook writeback results expose outlookSyncBatchId."""
-    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "create_event")
+    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "create_event", ctx)
     receipt = {"clientOperationId": operation_id}
     if operation_id_error:
         return {**receipt, "error": operation_id_error, "code": 400}
@@ -2994,6 +3004,7 @@ async def update_event(
     clientOperationId: Optional[str] = None,
     expectedEtag: Optional[str] = None,
     expectedUpdatedAt: Optional[str] = None,
+    ctx: Context = None,  # type: ignore[assignment]
 ) -> Any:
     """PATCH only supplied fields; the server owns snapshot merge and ETag reads.
 
@@ -3003,7 +3014,7 @@ async def update_event(
     clientOperationId for application-level retries. Success and error receipts
     include the operation ID, and Outlook writeback receipts include the batch ID.
     """
-    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "update_event")
+    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "update_event", ctx)
     receipt = {"clientOperationId": operation_id}
     if operation_id_error:
         return {**receipt, "error": operation_id_error, "code": 400}
@@ -3065,9 +3076,10 @@ async def delete_event(
     originalEventId: Optional[str] = None,
     clientOperationId: Optional[str] = None,
     expectedEtag: Optional[str] = None,
+    ctx: Context = None,  # type: ignore[assignment]
 ) -> Any:
     """Delete a calendar event (moves to recycle bin). scope=This/Series for repeating events. Requires write permission delete_event. MCP generates and returns clientOperationId when omitted, including unknown/error receipts. Outlook writeback results expose outlookSyncBatchId."""
-    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "delete_event")
+    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "delete_event", ctx)
     receipt = {"clientOperationId": operation_id}
     if operation_id_error:
         return {**receipt, "error": operation_id_error, "code": 400}

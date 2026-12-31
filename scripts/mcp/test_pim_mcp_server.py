@@ -534,7 +534,12 @@ def test_update_event_writes_sparse_patch_without_reading_snapshot(monkeypatch):
     assert result["code"] == 0
     assert len(calls) == 1
     assert calls[0][0] == "PATCH"
-    assert calls[0][3] == {"calendarId": "cal-1", "title": "Renamed"}
+    assert calls[0][3] == {
+        "calendarId": "cal-1",
+        "title": "Renamed",
+        "dtStart": "2026-09-01T09:00:00Z",
+        "dtEnd": "2026-09-01T10:00:00Z",
+    }
 
 
 def test_update_event_generates_operation_id_and_returns_batch_correlation(monkeypatch):
@@ -575,12 +580,11 @@ def test_update_event_request_retransmission_reuses_operation_id_but_new_request
     monkeypatch.setattr(s, "_call_api", fake_call_api)
 
     async def invoke(request_id):
-        result = await s.mcp.call_tool(
-            "update_event",
-            {"eventId": "e1", "title": "Renamed"},
-            context=SimpleNamespace(request_id=request_id),
+        return await s.update_event(
+            eventId="e1",
+            title="Renamed",
+            ctx=SimpleNamespace(request_id=request_id),
         )
-        return result.model_dump(by_alias=True)["structuredContent"]
 
     first = asyncio.run(invoke("rpc-update-51"))
     retry = asyncio.run(invoke("rpc-update-51"))
@@ -718,6 +722,9 @@ def test_call_api_projects_batch_header_into_calendar_write_result(monkeypatch):
             return {"code": 0, "data": {"id": "e1"}}
 
     class FakeAsyncClient:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
         async def __aenter__(self):
             return self
 
