@@ -423,6 +423,8 @@ function ConflictComparison({
             const state = materials[candidate.upload.versionId]
             const summary = safeVersionSummary(state?.material)
             const materialReady = Boolean(summary) && !state?.loading && !state?.error
+            const hasUnresolvedMemberConflicts = candidate.upload.hasConflict &&
+              (Boolean(candidate.upload.conflicts?.length) || candidate.upload.mergedVersionId != null)
             return <ConflictSide
               key={candidate.upload.versionId}
               label="另一份已保存内容"
@@ -450,7 +452,7 @@ function ConflictComparison({
                     size="sm"
                     variant="primary"
                     loading={promotingVersionId === candidate.upload.versionId}
-                    disabled={!materialReady || promoteInFlight}
+                    disabled={!materialReady || promoteInFlight || hasUnresolvedMemberConflicts}
                     onClick={() => onAdopt(candidate.upload.versionId)}
                   >
                     采用这份内容
@@ -472,6 +474,9 @@ function ConflictComparison({
                       ? '另一份内容读取中，暂不能采用。'
                       : '内容暂未读取，暂不能采用；请重新读取后重试。'}
                   </p>
+                )}
+                {hasUnresolvedMemberConflicts && (
+                  <p className="mt-1 text-[11px] text-text-3">这份候选仍有未解决的成员冲突，请先确认云端内容。</p>
                 )}
               </div>}
             />
@@ -546,19 +551,19 @@ function ConflictMemberDetails({
   return <section className="mt-3 space-y-2 rounded-ctl border border-warn-border bg-warn-soft/40 p-2" aria-label="需要确认的内容差异">
     <h5 className="text-[11px] font-semibold text-text-1">需要确认的部分</h5>
     {conflicts.map((conflict) => <div key={`${conflict.kind}/${conflict.memberId}`} className="rounded-ctl border border-border bg-bg p-2">
-      <p className="text-[11px] font-medium text-text-1">{conflictMemberLabel(currentParsed, conflict.memberId)}</p>
+      <p className="text-[11px] font-medium text-text-1">{conflictMemberLabel(currentParsed, conflict.memberId, conflict.kind)}</p>
       <p className="mt-0.5 text-[11px] text-text-3">{conflict.reason}</p>
       <div className="mt-1 grid gap-2 sm:grid-cols-2">
         <div className="min-w-0">
           <p className="text-[10px] text-text-4">服务器当前内容</p>
           <p className="mt-0.5 max-h-24 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-5 text-text-2">
-            {conflictValue(currentParsed, conflict.memberId)}
+            {conflictValue(currentParsed, conflict.memberId, conflict.kind)}
           </p>
         </div>
         <div className="min-w-0">
           <p className="text-[10px] text-text-4">此设备的离线修改</p>
           <p className="mt-0.5 max-h-24 overflow-auto whitespace-pre-wrap break-words text-[11px] leading-5 text-text-2">
-            {conflictValue(candidateParsed, conflict.memberId)}
+            {conflictValue(candidateParsed, conflict.memberId, conflict.kind)}
           </p>
         </div>
       </div>
@@ -577,7 +582,10 @@ function parseConflictMaterial(material: NoteMaterialVersion) {
 function conflictValue(
   parsed: NonNullable<ReturnType<typeof parseConflictMaterial>>,
   memberId: string,
+  kind: string,
 ): string {
+  const property = conflictProperty(parsed, memberId, kind)
+  if (property) return formatConflictProperty(property)
   if (memberId === '$note') {
     const body = parsed.blocks.filter((block) => block.kind === 'markdown')
       .map((block) => block.text).join('\n\n')
@@ -611,7 +619,11 @@ function conflictValue(
 function conflictMemberLabel(
   parsed: NonNullable<ReturnType<typeof parseConflictMaterial>>,
   memberId: string,
+  kind: string,
 ): string {
+  const property = conflictProperty(parsed, memberId, kind)
+  if (property?.scope === 'root') return `根属性：${property.name}`
+  if (property?.scope === 'note') return `笔记扩展属性：${property.name}`
   if (memberId === '$note') return '新篇整体内容'
   if (memberId === '$order') return '正文块顺序'
   const fieldLabels: Record<string, string> = {
@@ -629,6 +641,39 @@ function conflictMemberLabel(
   if (block.kind === 'photo') return '照片材料'
   if (block.kind === 'ink') return '手写材料'
   return '录音块'
+}
+
+type ConflictProperty = { scope: 'root' | 'note'; name: string; exists: boolean; value: unknown }
+
+function conflictProperty(
+  parsed: NonNullable<ReturnType<typeof parseConflictMaterial>>,
+  memberId: string,
+  kind: string,
+): ConflictProperty | null {
+  const scope = kind === 'RootProperty' && memberId.startsWith('$root:')
+    ? 'root'
+    : kind === 'NoteProperty'
+      ? 'note'
+      : null
+  if (!scope) return null
+  const name = scope === 'root' ? memberId.slice('$root:'.length) : memberId
+  try {
+    const input = JSON.parse(parsed.sourceInputJson) as unknown
+    if (!isObjectRecord(input)) return null
+    const source = scope === 'root' ? input : input.note
+    if (!isObjectRecord(source)) return null
+    return { scope, name, exists: hasOwn(source, name), value: source[name] }
+  } catch {
+    return null
+  }
+}
+
+function formatConflictProperty(property: ConflictProperty): string {
+  if (!property.exists) return '此版本未设置'
+  if (property.value === null) return '空值'
+  if (typeof property.value === 'string') return property.value || '空字符串'
+  const formatted = JSON.stringify(property.value, null, 2)
+  return formatted === undefined ? '无法显示' : formatted
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {

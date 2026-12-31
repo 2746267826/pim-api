@@ -1714,6 +1714,82 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task MemberSyncThreeWayMergesUnknownRootAndNoteProperties()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = WithUnknownProperties(baseVersion,
+            "serverRootExtension", "服务器扩展", "serverNoteExtension", "服务器笔记扩展");
+        var currentRequest = new BeginNoteMemberSyncRequest(current.Request.VersionId,
+            baseVersion.Request.VersionId, current.Request.InputJson, current.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, current.Request.NoteId, currentRequest);
+        await UploadAll(store, current);
+        await store.CompleteMemberSyncAsync(_user, current.Request.VersionId);
+
+        var candidate = WithUnknownProperties(baseVersion,
+            "offlineRootExtension", "离线扩展", "offlineNoteExtension", "离线笔记扩展");
+        var candidateRequest = new BeginNoteMemberSyncRequest(candidate.Request.VersionId,
+            baseVersion.Request.VersionId, candidate.Request.InputJson, candidate.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, candidate.Request.NoteId, candidateRequest);
+        await UploadAll(store, candidate);
+        var submitted = await store.CompleteMemberSyncAsync(_user, candidate.Request.VersionId);
+
+        Assert.Equal("Uploaded", submitted.Phase);
+        Assert.False(submitted.HasConflict);
+        var merged = await store.GetCurrentAsync(_user, baseVersion.Request.NoteId);
+        using var input = JsonDocument.Parse(merged.InputJson);
+        Assert.Equal("服务器扩展", input.RootElement.GetProperty("serverRootExtension").GetString());
+        Assert.Equal("离线扩展", input.RootElement.GetProperty("offlineRootExtension").GetString());
+        Assert.Equal("服务器笔记扩展",
+            input.RootElement.GetProperty("note").GetProperty("serverNoteExtension").GetString());
+        Assert.Equal("离线笔记扩展",
+            input.RootElement.GetProperty("note").GetProperty("offlineNoteExtension").GetString());
+    }
+
+    [Fact]
+    public async Task MemberSyncReportsUnknownRootAndNotePropertyConflictsWithoutDroppingCandidate()
+    {
+        var baseVersion = Fixture.Create();
+        var store = Store();
+        await store.BeginAsync(_user, baseVersion.Request);
+        await UploadAll(store, baseVersion);
+        await store.CompleteAsync(_user, baseVersion.Request.VersionId);
+
+        var current = WithUnknownProperties(baseVersion,
+            "sharedRootExtension", "服务器扩展", "sharedNoteExtension", "服务器笔记扩展");
+        var currentRequest = new BeginNoteMemberSyncRequest(current.Request.VersionId,
+            baseVersion.Request.VersionId, current.Request.InputJson, current.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, current.Request.NoteId, currentRequest);
+        await UploadAll(store, current);
+        await store.CompleteMemberSyncAsync(_user, current.Request.VersionId);
+
+        var candidate = WithUnknownProperties(baseVersion,
+            "sharedRootExtension", "离线扩展", "sharedNoteExtension", "离线笔记扩展");
+        var candidateRequest = new BeginNoteMemberSyncRequest(candidate.Request.VersionId,
+            baseVersion.Request.VersionId, candidate.Request.InputJson, candidate.Request.ManifestJson);
+        await store.BeginMemberSyncAsync(_user, candidate.Request.NoteId, candidateRequest);
+        await UploadAll(store, candidate);
+        var submitted = await store.CompleteMemberSyncAsync(_user, candidate.Request.VersionId);
+
+        Assert.Equal("Conflict", submitted.Phase);
+        Assert.True(submitted.HasConflict);
+        Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "$root:sharedRootExtension");
+        Assert.Contains(submitted.Conflicts, conflict => conflict.MemberId == "sharedNoteExtension");
+        Assert.Equal(current.Request.VersionId,
+            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId);
+        using var candidateInput = JsonDocument.Parse(
+            (await store.GetForReadOnlyAsync(_user, candidate.Request.VersionId)).InputJson);
+        Assert.Equal("离线扩展",
+            candidateInput.RootElement.GetProperty("sharedRootExtension").GetString());
+        Assert.Equal("离线笔记扩展",
+            candidateInput.RootElement.GetProperty("sharedNoteExtension").GetString());
+    }
+
+    [Fact]
     public async Task MemberSyncCombinesServerDeletionWithOfflineReorderOfRemainingBlocks()
     {
         var baseVersion = Fixture.Create();
@@ -1798,9 +1874,14 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.Contains("离线新增的兼容内容", autoMergedTexts);
         var candidateBeforeResolve = await store.GetForReadOnlyAsync(_user, offline.Request.VersionId);
         Assert.Contains("离线修改了同一段", ReadMarkdownTexts(candidateBeforeResolve.InputJson));
+        await Error(40901, () => store.PromoteAsync(_user, offline.Request.VersionId,
+            submitted.MergedVersionId));
+        Assert.Equal(submitted.MergedVersionId,
+            (await store.GetCurrentAsync(_user, baseVersion.Request.NoteId)).Upload.VersionId);
 
+        var operationId = Guid.NewGuid();
         var resolved = await store.ResolveConflictAsync(_user, offline.Request.VersionId,
-            submitted.MergedVersionId!.Value);
+            submitted.MergedVersionId!.Value, operationId: operationId);
         Assert.False(resolved.HasConflict);
         Assert.Empty(resolved.Conflicts);
         Assert.Equal(submitted.MergedVersionId, resolved.MergedVersionId);
@@ -1811,6 +1892,11 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
         Assert.DoesNotContain("离线修改了同一段", finalTexts);
         Assert.Equal(candidateBeforeResolve.InputJson,
             (await store.GetForReadOnlyAsync(_user, offline.Request.VersionId)).InputJson);
+        var replay = await Store().ResolveConflictAsync(_user, offline.Request.VersionId,
+            submitted.MergedVersionId.Value, operationId: operationId);
+        Assert.Equal(JsonSerializer.Serialize(resolved, Json), JsonSerializer.Serialize(replay, Json));
+        await Error(40901, () => store.ResolveConflictAsync(_user, offline.Request.VersionId,
+            current.Request.VersionId, operationId: operationId));
     }
 
     [Fact]
@@ -3428,6 +3514,45 @@ public sealed class NoteMaterialUploadStoreTests : IDisposable
             {
                 VersionId = newVersionId ?? fixture.Request.VersionId,
                 InputJson = inputJson, ManifestJson = manifest.ToJsonString(Json)
+            },
+            Content = content
+        };
+    }
+
+    private static Fixture WithUnknownProperties(Fixture source, string rootProperty, string rootValue,
+        string noteProperty, string noteValue)
+    {
+        var versionId = Guid.NewGuid();
+        var input = JsonNode.Parse(source.Request.InputJson)!.AsObject();
+        input["id"] = versionId.ToString("D");
+        input["createdAtMillis"] = 2L;
+        input[rootProperty] = rootValue;
+        var note = input["note"]!.AsObject();
+        var revision = note["revision"]!.GetValue<int>() + 1;
+        note["revision"] = revision;
+        note[noteProperty] = noteValue;
+
+        var inputJson = input.ToJsonString(Json);
+        var noteBytes = Encoding.UTF8.GetBytes(note.ToJsonString(Json));
+        var manifest = JsonNode.Parse(source.Request.ManifestJson)!.AsObject();
+        manifest["versionId"] = versionId.ToString("D");
+        manifest["revision"] = revision;
+        var files = manifest["files"]!.AsArray();
+        var noteIndex = files.Select((file, index) => (file, index))
+            .Single(item => item.file?["path"]?.GetValue<string>() == "note.json").index;
+        var content = source.Content.Select(bytes => bytes.ToArray()).ToList();
+        content[noteIndex] = noteBytes;
+        files[noteIndex]!["sha256"] = Hash(noteBytes);
+        files[noteIndex]!["sizeBytes"] = noteBytes.LongLength;
+        manifest["inputSha256"] = Hash(Encoding.UTF8.GetBytes(inputJson));
+        return source with
+        {
+            Request = source.Request with
+            {
+                VersionId = versionId,
+                BaseVersionId = source.Request.VersionId,
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString(Json),
             },
             Content = content
         };

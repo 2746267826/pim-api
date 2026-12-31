@@ -545,6 +545,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var candidateByPath = candidateFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
 
+        var rootMerge = MergeJsonProperties(baseRoot, currentRoot, candidateRoot,
+            ["schemaVersion", "id", "createdAtMillis", "note", "recordings"]);
         var now = _clock.GetUtcNow();
         var nowMillis = now.ToUnixTimeMilliseconds();
         // Confirming a candidate is not a new user save. The merged content becomes current at
@@ -556,9 +558,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             currentRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid current recordings"),
             candidateRoot["recordings"]?.AsArray() ?? throw new InvalidDataException("Invalid candidate recordings"),
             baseByPath, currentByPath, candidateByPath);
-        if (merged is null && !recordings.Changed) return null;
+        if (merged is null && !rootMerge.Changed && !recordings.Changed) return null;
 
         var newVersionId = Guid.NewGuid();
+        currentRoot = rootMerge.Value;
         currentRoot["schemaVersion"] = 1;
         currentRoot["id"] = newVersionId.ToString("D");
         currentRoot["createdAtMillis"] = nowMillis;
@@ -957,21 +960,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         JsonObject baseNote, JsonObject currentNote, JsonObject candidateNote,
         long? contentSavedAtMillis)
     {
-        var result = currentNote.DeepClone().AsObject();
-        var changed = false;
-        foreach (var field in new[] { "title", "summary", "overview", "tags" })
-        {
-            var baseValue = baseNote[field];
-            var currentValue = currentNote[field];
-            var candidateValue = candidateNote[field];
-            var currentChanged = !JsonEquivalent(baseValue, currentValue);
-            var candidateChanged = !JsonEquivalent(baseValue, candidateValue);
-            if (candidateChanged && !currentChanged)
-            {
-                result[field] = candidateValue?.DeepClone();
-                changed = true;
-            }
-        }
+        var properties = MergeJsonProperties(baseNote, currentNote, candidateNote,
+            ["schemaVersion", "id", "revision", "createdAtMillis", "updatedAtMillis", "blocks"]);
+        var result = properties.Value;
+        var changed = properties.Changed;
 
         var baseBlocks = BlocksById(baseNote);
         var currentBlocks = BlocksById(currentNote);
@@ -1042,6 +1034,59 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return (result, LongAt(result, "revision"));
     }
 
+    private sealed record JsonObjectMerge(JsonObject Value, bool Changed, IReadOnlyList<string> Conflicts);
+
+    private readonly record struct JsonPropertyValue(bool Exists, JsonNode? Value);
+
+    private static JsonObjectMerge MergeJsonProperties(JsonObject baseObject, JsonObject currentObject,
+        JsonObject candidateObject, params string[] excludedProperties)
+    {
+        var result = currentObject.DeepClone().AsObject();
+        var changed = false;
+        var conflicts = new List<string>();
+        var excluded = excludedProperties.ToHashSet(StringComparer.Ordinal);
+        var names = baseObject.Select(item => item.Key)
+            .Concat(currentObject.Select(item => item.Key))
+            .Concat(candidateObject.Select(item => item.Key))
+            .Where(name => !excluded.Contains(name))
+            .Distinct(StringComparer.Ordinal);
+
+        foreach (var name in names)
+        {
+            var baseValue = PropertyAt(baseObject, name);
+            var currentValue = PropertyAt(currentObject, name);
+            var candidateValue = PropertyAt(candidateObject, name);
+            JsonPropertyValue selected;
+            if (PropertyEquivalent(currentValue, candidateValue))
+                selected = currentValue;
+            else if (PropertyEquivalent(baseValue, currentValue))
+                selected = candidateValue;
+            else if (PropertyEquivalent(baseValue, candidateValue))
+                selected = currentValue;
+            else
+            {
+                // The current server value remains visible until the user resolves the
+                // member conflict. The candidate itself remains intact in its original package.
+                selected = currentValue;
+                conflicts.Add(name);
+            }
+
+            if (!PropertyEquivalent(currentValue, selected)) changed = true;
+            if (!selected.Exists)
+                result.Remove(name);
+            else
+                result[name] = selected.Value?.DeepClone();
+        }
+
+        return new(result, changed, conflicts);
+    }
+
+    private static JsonPropertyValue PropertyAt(JsonObject value, string name) =>
+        value.TryGetPropertyValue(name, out var property) ? new(true, property) : new(false, null);
+
+    private static bool PropertyEquivalent(JsonPropertyValue left, JsonPropertyValue right) =>
+        left.Exists == right.Exists && (!left.Exists || JsonEquivalent(left.Value, right.Value));
+
     private static void InsertOrderedAdditions(List<string> resultOrder, List<string> sourceOrder,
         HashSet<string> addedIds)
     {
@@ -1111,15 +1156,19 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var candidateNote = candidateRoot["note"]?.AsObject()
             ?? throw new InvalidDataException("Invalid candidate note metadata");
         var conflicts = new List<NativeNoteMemberConflictDto>();
-        foreach (var field in new[] { "title", "summary", "overview", "tags" })
+        var rootMerge = MergeJsonProperties(baseRoot, currentRoot, candidateRoot,
+            "schemaVersion", "id", "createdAtMillis", "note", "recordings");
+        foreach (var property in rootMerge.Conflicts)
+            conflicts.Add(new($"$root:{property}", "RootProperty",
+                "服务器与离线内容都修改了同一根属性"));
+
+        var noteMerge = MergeJsonProperties(baseNote, currentNote, candidateNote,
+            "schemaVersion", "id", "revision", "createdAtMillis", "updatedAtMillis", "blocks");
+        foreach (var property in noteMerge.Conflicts)
         {
-            var baseValue = baseNote[field];
-            var currentValue = currentNote[field];
-            var candidateValue = candidateNote[field];
-            if (!JsonEquivalent(baseValue, currentValue) &&
-                !JsonEquivalent(baseValue, candidateValue) &&
-                !JsonEquivalent(currentValue, candidateValue))
-                conflicts.Add(new(field, "Field", "服务器与离线内容都修改了该字段"));
+            var kind = property is "title" or "summary" or "overview" or "tags"
+                ? "Field" : "NoteProperty";
+            conflicts.Add(new(property, kind, "服务器与离线内容都修改了同一笔记属性"));
         }
 
         var baseBlocks = BlocksById(baseNote);
@@ -2058,6 +2107,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             {
                 if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
                     throw Conflict("材料版本操作标识已绑定另一项修改");
+                if (receipt.Response is { } response) return response;
                 var replayEntry = Find(ledger, receipt.VersionId);
                 var replayFiles = NoteMaterialManifestValidator.Validate(
                     await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
@@ -2106,7 +2156,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             Current(ledger, entry.NoteId) == versionId)
         {
             ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
-                operationFingerprint, versionId, _clock.GetUtcNow(), versionId);
+                operationFingerprint, versionId, _clock.GetUtcNow(), versionId, operation);
             await SaveLedgerAsync(userId, ledger, ct);
         }
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
@@ -2223,6 +2273,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "选择当前材料版本");
         if (entry.Phase == "Uploading") throw Conflict("材料尚未齐备，不能选为当前版本");
+        if (entry.Phase == "Conflict" && entry.HasConflict &&
+            (entry.Conflicts is { Count: > 0 } || entry.MergedVersionId is not null))
+            throw Conflict("该候选仍有未解决的成员冲突，不能覆盖当前合并结果；请先处理冲突");
         var current = Current(ledger, entry.NoteId);
         if (current != versionId && current != expectedCurrentVersionId)
             throw Conflict("另一端已更新当前版本，请重新查看后再选择；双方材料仍保留");
@@ -2242,7 +2295,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (operationId is { } operation)
         {
             ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
-                operationFingerprint, versionId, _clock.GetUtcNow(), versionId);
+                operationFingerprint, versionId, _clock.GetUtcNow(), versionId, operation);
         }
         await SaveLedgerAsync(userId, ledger, ct);
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
@@ -2281,6 +2334,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             {
                 if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
                     throw Conflict("材料版本操作标识已绑定另一项修改");
+                if (receipt.Response is { } response) return response;
                 var replayEntry = Find(ledger, receipt.VersionId);
                 var replayFiles = NoteMaterialManifestValidator.Validate(
                     await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
@@ -2305,6 +2359,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
                 currentEntry, entry, expectedCurrentVersionId, ct);
+            if (ledger.Versions.TryGetValue(Key(versionId), out var resolvedEntry))
+                entry = resolvedEntry;
             if (merged is { } created)
             {
                 ledger.Versions[Key(created.VersionId)] = created.Entry;
@@ -2320,11 +2376,16 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 Conflicts = [],
             };
             ledger.Versions[Key(versionId)] = entry;
+            NoteMaterialUploadDto? response = null;
             if (operationId is { } operation && operationFingerprint is not null)
+            {
+                response = await DescribeAsync(userId, versionId, entry, ledger, files, ct);
                 ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
                     operationFingerprint, versionId, _clock.GetUtcNow(),
-                    Current(ledger, entry.NoteId) ?? expectedCurrentVersionId);
+                    Current(ledger, entry.NoteId) ?? expectedCurrentVersionId, operation, response);
+            }
             await SaveLedgerAsync(userId, ledger, ct);
+            if (response is not null) return response;
         }
         catch
         {
@@ -4034,7 +4095,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         IReadOnlyList<NativeNoteMemberConflictDto>? Conflicts = null);
 
     private sealed record StoredMaterialEditOperationReceipt(
-        string Fingerprint, Guid VersionId, DateTimeOffset CreatedAt, Guid? ResultVersionId = null);
+        string Fingerprint, Guid VersionId, DateTimeOffset CreatedAt, Guid? ResultVersionId = null,
+        Guid? OperationId = null, NoteMaterialUploadDto? Response = null);
 
     private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);

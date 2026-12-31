@@ -51,6 +51,20 @@ function asMaterialVersion(
   }
 }
 
+function withUnknownProperties(
+  bundle: Awaited<ReturnType<typeof buildMaterialBundle>>,
+  rootValue: string,
+  noteValue: string,
+) {
+  const input = JSON.parse(bundle.inputJson) as {
+    sharedRootExtension?: string
+    note: Record<string, unknown>
+  }
+  input.sharedRootExtension = rootValue
+  input.note.sharedNoteExtension = noteValue
+  return { ...bundle, inputJson: JSON.stringify(input) }
+}
+
 describe('NoteVersionPanel candidate copy', () => {
   afterEach(() => {
     cleanup()
@@ -254,5 +268,72 @@ describe('NoteVersionPanel candidate copy', () => {
     expect(within(conflictDetails).getByText(
       '服务器与离线录音在同一录音成员上存在无法自动合并的修改',
     )).toBeTruthy()
+  })
+
+  it('shows both values for root and note extension property conflicts', async () => {
+    const currentBundle = withUnknownProperties(await buildMaterialBundle({
+      versionId: currentVersionId,
+      noteId,
+      baseVersionId: null,
+      revision: 2,
+      title: '扩展属性冲突',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 300,
+      blocks: [{ id: '88888888-8888-4888-8888-888888888888', kind: 'markdown', text: '服务器正文' }],
+    }), '服务器根扩展', '服务器笔记扩展')
+    const candidateBundle = withUnknownProperties(await buildMaterialBundle({
+      versionId: candidateVersionId,
+      noteId,
+      baseVersionId: currentVersionId,
+      revision: 2,
+      title: '扩展属性冲突',
+      noteCreatedAtMillis: 100,
+      createdAtMillis: 320,
+      blocks: [{ id: '88888888-8888-4888-8888-888888888888', kind: 'markdown', text: '服务器正文' }],
+    }), '离线根扩展', '离线笔记扩展')
+    const current = asMaterialVersion(currentBundle, { isCurrent: true })
+    const candidate = asMaterialVersion(candidateBundle, {
+      hasConflict: true,
+      phase: 'Conflict',
+      conflicts: [
+        { memberId: '$root:sharedRootExtension', kind: 'RootProperty', reason: '根属性发生冲突' },
+        { memberId: 'sharedNoteExtension', kind: 'NoteProperty', reason: '笔记属性发生冲突' },
+      ],
+    })
+
+    render(
+      <NoteVersionPanel
+        mode="conflict"
+        noteId={noteId}
+        versions={[current.upload, candidate.upload]}
+        versionsLoading={false}
+        versionsError={null}
+        refreshIssue={[]}
+        current={current}
+        currentLoading={false}
+        currentError={null}
+        selectedVersionId=""
+        conflictMaterials={{ [candidateVersionId]: { material: candidate, loading: false } }}
+        promoteInFlight={false}
+        promotingVersionId=""
+        resolvingVersionId=""
+        onOpenVersion={() => undefined}
+        onOpenCurrent={() => undefined}
+        onRefresh={() => undefined}
+        onCancelConflict={() => undefined}
+        onPromote={async () => ({ status: 'adopted', message: '' })}
+        onResolveConflict={async () => ({ status: 'confirmed', message: '' })}
+      />,
+    )
+
+    const conflictDetails = screen.getByRole('region', { name: '需要确认的内容差异' })
+    expect(within(conflictDetails).getByText('根属性：sharedRootExtension')).toBeTruthy()
+    expect(within(conflictDetails).getByText('笔记扩展属性：sharedNoteExtension')).toBeTruthy()
+    expect(within(conflictDetails).getByText('服务器根扩展')).toBeTruthy()
+    expect(within(conflictDetails).getByText('离线根扩展')).toBeTruthy()
+    expect(within(conflictDetails).getByText('服务器笔记扩展')).toBeTruthy()
+    expect(within(conflictDetails).getByText('离线笔记扩展')).toBeTruthy()
+    expect(within(conflictDetails).getByRole('button', { name: '采用这份内容' })).toBeDisabled()
+    expect(within(conflictDetails).getByText('这份候选仍有未解决的成员冲突，请先确认云端内容。')).toBeTruthy()
   })
 })
