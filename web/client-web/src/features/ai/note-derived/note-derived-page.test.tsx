@@ -1011,6 +1011,40 @@ it('directs an audio-context authorization failure to the administrator-controll
   expect(screen.queryByRole('link', { name: '重新发起整理' })).toBeNull()
 })
 
+it('offers a new organize flow when a blocked task still has queued steps', async () => {
+  auth.user.role = 'user'
+  const blockedTask: NoteDerivedTask = {
+    ...task,
+    phase: 'Blocked',
+    coverage: { ...coverage, complete: false },
+    issues: [{
+      code: 'provider_issue_code',
+      message: 'blocked input diagnostic',
+      stepKey: 'internal-step-key',
+    }],
+  }
+  derived.tasks.mockResolvedValue([blockedTask])
+  derived.task.mockResolvedValue(blockedTask)
+  derived.steps.mockResolvedValue({ total: 1, offset: 0, items: [{
+    key: 'internal-step-key',
+    kind: 'RecordSynthesis' as never,
+    status: 'Queued',
+    dependsOn: [],
+    attempts: [],
+  }] })
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
+  await userEvent.click(await screen.findByRole('button', { name: /材料有缺口/ }))
+  await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+
+  expect(await screen.findByText('笔记材料或生成目标未通过开始前的核对，任务尚未进入生成步骤。')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '选择此步骤恢复' })).toBeNull()
+  expect(screen.getByRole('link', { name: '调整整理方式' }).getAttribute('href'))
+    .toContain(`/native-notes/processing?noteId=${noteId}&action=organize`)
+  expect(derived.retry).not.toHaveBeenCalled()
+})
+
 it('keeps raw derived phases and attempt diagnostics for admins', async () => {
   const rawTask: NoteDerivedTask = {
     ...task,
@@ -1051,7 +1085,7 @@ it('keeps raw derived phases and attempt diagnostics for admins', async () => {
   expect(screen.getByText('生成服务未能完成这一步，已保存的其他内容仍会保留。')).toBeTruthy()
   expect(screen.queryByText('provider issue diagnostic')).toBeNull()
   expect(screen.queryByText(/provider_issue_code/)).toBeNull()
-  expect(screen.queryByText(/internal/path/)).toBeNull()
+  expect(screen.queryByText('internal/path')).toBeNull()
   expect(screen.queryByText(`任务编号：${rawTask.taskId}`)).toBeNull()
   expect(screen.queryByText('internal-step-key')).toBeNull()
   expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)

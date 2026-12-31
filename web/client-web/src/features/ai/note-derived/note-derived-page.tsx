@@ -730,9 +730,20 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
     {value.issues.length > 0 && <section className="space-y-2" aria-label="需要处理的问题"><h3 className="text-xs font-medium text-text-2">需要处理的问题</h3>{value.issues.map((issue, index) => {
       const presentation = presentNoteDerivedIssue(issue)
       const issueStep = issue.stepKey ? steps.data?.items.find((step) => step.key === issue.stepKey) : undefined
-      const canSelectStep = Boolean(issueStep && issueStep.status !== 'Succeeded' && issueStep.status !== 'Running')
+      const canSelectStep = Boolean(value.isCanonicalInitial && value.phase !== 'Blocked' && issueStep &&
+        issueStep.status !== 'Succeeded' && issueStep.status !== 'Running')
+      let recovery = presentation.recovery
+      let explanation = presentation.explanation
       let nextStep = presentation.nextStep
-      if (presentation.recovery === 'retry-step' && !canSelectStep) {
+      if (presentation.recovery === 'retry-step' && !canSelectStep && value.phase === 'Blocked' &&
+          issueStep?.status === 'Queued') {
+        recovery = 'open-organize'
+        explanation = '笔记材料或生成目标未通过开始前的核对，任务尚未进入生成步骤。'
+        nextStep = '请先处理上方问题，再从笔记重新发起整理。'
+      } else if (presentation.recovery === 'retry-step' && !canSelectStep && !value.isCanonicalInitial) {
+        recovery = 'open-organize'
+        nextStep = '这条历史任务不能从这里恢复；请在笔记的当前材料中重新发起整理。'
+      } else if (presentation.recovery === 'retry-step' && !canSelectStep) {
         if (steps.isPending) {
           nextStep = '正在核对可恢复步骤，请稍后查看或刷新任务状态。'
         } else if (steps.isError) {
@@ -744,17 +755,17 @@ function TaskDetailCard({ taskId, ownerId, serverBinding, showVersionDetails, on
         }
       }
       return <div key={`${issue.code}/${issue.stepKey}/${index}`} className="rounded-ctl border border-border p-3 text-xs leading-5 text-text-2">
-        <p className="font-medium">{presentation.explanation}</p>
+        <p className="font-medium">{explanation}</p>
         <p className="mt-1">{nextStep}</p>
-        {presentation.recovery === 'open-note' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes?note=${encodeURIComponent(value.noteId)}`}>打开笔记</Link>}
-        {presentation.recovery === 'open-asr' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(value.noteId)}&action=transcribe`}>查看转写任务</Link>}
-        {presentation.recovery === 'open-organize' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(value.noteId)}&action=organize`}>调整整理方式</Link>}
-        {presentation.recovery === 'retry-step' && canSelectStep && <Button className="mt-2" size="sm" variant="secondary" disabled={busy} onClick={() => {
+        {recovery === 'open-note' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes?note=${encodeURIComponent(value.noteId)}`}>打开笔记</Link>}
+        {recovery === 'open-asr' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(value.noteId)}&action=transcribe`}>查看转写任务</Link>}
+        {recovery === 'open-organize' && <Link className="mt-2 inline-flex rounded-ctl border border-border px-3 py-1.5 text-xs font-medium text-text-1 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(value.noteId)}&action=organize`}>调整整理方式</Link>}
+        {recovery === 'retry-step' && canSelectStep && <Button className="mt-2" size="sm" variant="secondary" disabled={busy} onClick={() => {
           if (!issue.stepKey) return
           nextRecoveryRequestId.current += 1
           setRecoveryRequest({ stepKey: issue.stepKey, requestId: nextRecoveryRequestId.current })
         }}>选择此步骤恢复</Button>}
-        {(presentation.recovery === 'refresh' || presentation.recovery === 'retry-step' && !canSelectStep) && <Button className="mt-2" size="sm" variant="secondary" onClick={refreshStatus}>刷新任务状态</Button>}
+        {(recovery === 'refresh' || recovery === 'retry-step' && !canSelectStep) && <Button className="mt-2" size="sm" variant="secondary" onClick={refreshStatus}>刷新任务状态</Button>}
       </div>
     })}
     <details className="rounded-ctl border border-border px-3 py-2 text-xs leading-5 text-text-3"><summary className="cursor-pointer font-medium text-text-2">查看诊断</summary><div className="mt-2 space-y-2"><p className="break-all font-mono">任务编号：{value.taskId}</p>{showVersionDetails && <><p className="break-all font-mono">材料来源版本：{value.sourceVersionId}</p><p className="break-all font-mono">输入摘要：{value.inputSha256}</p></>}{value.issues.map((issue, index) => <div key={`diagnostic/${issue.code}/${index}`} className="space-y-1 break-all font-mono"><p>错误码：{issue.code}</p><p>原始说明：{issue.message}</p>{issue.sourcePath && <p>内部路径：{issue.sourcePath}</p>}{issue.blockId && <p>材料块：{issue.blockId}</p>}{issue.stepKey && <p>步骤标识：{issue.stepKey}</p>}</div>)}</div></details>
