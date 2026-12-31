@@ -76,7 +76,9 @@ describe('Web 临时缓存清理', () => {
     expect(otherOwnerDraft.ok).toBe(true)
     if (otherOwnerDraft.ok) expect(modules.drafts.persistStoredDraft(otherOwnerDraft.value).ok).toBe(true)
     const draftKey = modules.drafts.noteDerivedDraftStorageKey(scope)
+    const otherOwnerDraftKey = modules.drafts.noteDerivedDraftStorageKey(otherOwnerScope)
     expect(draftKey).not.toBeNull()
+    expect(otherOwnerDraftKey).not.toBeNull()
 
     modules.unsaved.registerUnsavedDraft({
       id: 'quick-note:draft',
@@ -123,6 +125,7 @@ describe('Web 临时缓存清理', () => {
     expect(localStorage.getItem('pim.refreshToken')).toBe('secret-refresh')
     expect(localStorage.getItem('pim.apiBase')).toBe('https://pim-a.example')
     expect(draftKey ? localStorage.getItem(draftKey) : null).not.toBeNull()
+    expect(otherOwnerDraftKey ? localStorage.getItem(otherOwnerDraftKey) : null).not.toBeNull()
 
     const after = modules.snapshotTemporaryCache(queryClient, scope.ownerId)
     expect(after.unsavedDrafts).toHaveLength(1)

@@ -21,7 +21,9 @@ import { useUnsavedDrafts } from '@/lib/unsaved-drafts'
 import { cn } from '@/lib/utils'
 import {
   clearTemporaryWebCache,
+  recordTemporaryCacheClearFailure,
   snapshotTemporaryCache,
+  temporaryCacheClearFailureMessage,
   type TemporaryCacheClearResult,
 } from './cache-cleanup'
 import { belongsToOtherServer, ordinaryDraftProcessingHref, serverLabel } from './display'
@@ -103,7 +105,8 @@ export function StorageCacheDialog({
       setResult(cleared)
       notifySuccess('临时缓存已清理', `查询 ${cleared.queryEntries} 条 · 缩略图 ${cleared.thumbnailEntries} 项 · 播放器 ${cleared.playerEntries} 项 · 传输历史 ${cleared.transferHistoryEntries} 条`)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '清理临时缓存失败，请稍后重试')
+      recordTemporaryCacheClearFailure(failure)
+      setError(temporaryCacheClearFailureMessage(failure))
       notifyError('清理临时缓存失败')
     } finally {
       setBusy(false)
