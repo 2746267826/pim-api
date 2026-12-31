@@ -952,7 +952,7 @@ it('shows a safe issue explanation and recovery choice while keeping raw diagnos
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
   expect(await screen.findByRole('heading', { name: '当前任务进度' })).toBeTruthy()
   expect(screen.queryAllByText(/VendorPhase/)).toHaveLength(0)
-  expect(screen.getByText('有一个整理步骤未能完成，已有内容仍会保留。')).toBeTruthy()
+  expect(screen.getByText('生成服务未能完成这一步，已保存的其他内容仍会保留。')).toBeTruthy()
   expect(screen.getByRole('button', { name: '选择此步骤恢复' })).toBeTruthy()
   expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
 
@@ -1083,7 +1083,7 @@ it('keeps raw derived phases and attempt diagnostics for admins', async () => {
   expect(screen.getByText('生成服务未能完成这一步，已保存的其他内容仍会保留。')).toBeTruthy()
   expect(screen.getByText('查看诊断').closest('details')?.open).toBe(false)
   await userEvent.click(screen.getByText('查看诊断'))
-  expect(screen.getByText('provider issue diagnostic')).toBeTruthy()
+  expect(screen.getByText('原始说明：provider issue diagnostic')).toBeTruthy()
   expect(screen.getByText(/provider_issue_code/)).toBeTruthy()
   expect(screen.getByText('内部路径：internal/path')).toBeTruthy()
   expect(screen.getByText('步骤标识：internal-step-key')).toBeTruthy()
