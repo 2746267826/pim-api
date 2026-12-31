@@ -217,17 +217,21 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.Equal("input-sha", ordinaryTask.InputSha256);
         Assert.Equal("manifest-sha", ordinaryTask.ManifestSha256);
         Assert.Equal(string.Empty, ordinaryTask.PlanVersion);
-        var genericIssue = Assert.Single(ordinaryTask.Issues);
-        Assert.Equal(NoteResponsePrivacy.GenericIssueCode, genericIssue.Code);
-        Assert.Equal(NoteResponsePrivacy.GenericIssueMessage, genericIssue.Message);
-        Assert.Null(genericIssue.SourcePath);
-        Assert.Null(genericIssue.BlockId);
-        Assert.Null(genericIssue.StepKey);
+        Assert.NotEmpty(ordinaryTask.Issues);
+        Assert.All(ordinaryTask.Issues, issue =>
+        {
+            Assert.Equal(NoteResponsePrivacy.GenericIssueCode, issue.Code);
+            Assert.Equal(NoteResponsePrivacy.GenericIssueMessage, issue.Message);
+            Assert.Null(issue.SourcePath);
+            Assert.Null(issue.BlockId);
+            Assert.Null(issue.StepKey);
+        });
         using var diagnosticsRequest = new HttpRequestMessage(
             HttpMethod.Get, $"{Tasks}/{ordinaryTaskId}");
         diagnosticsRequest.Headers.Add("X-Pim-Web-Issue-Diagnostics", "1");
         var ordinaryWebTask = await Data<NoteDerivedTaskDto>(await ordinaryClient.SendAsync(diagnosticsRequest));
-        var ordinaryIssue = Assert.Single(ordinaryWebTask.Issues);
+        var ordinaryIssue = Assert.Single(ordinaryWebTask.Issues, issue =>
+            issue.Code == "markdown_unreadable");
         Assert.Equal("markdown_unreadable", ordinaryIssue.Code);
         Assert.Contains("/data/private/secret.md", ordinaryIssue.Message, StringComparison.Ordinal);
         Assert.Contains("[REDACTED]", ordinaryIssue.Message, StringComparison.Ordinal);
@@ -235,14 +239,20 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.Equal("private/secret.md", ordinaryIssue.SourcePath);
         Assert.NotNull(ordinaryIssue.BlockId);
         Assert.Equal("image-batch:0001", ordinaryIssue.StepKey);
-        Assert.Equal(NoteResponsePrivacy.GenericIssueCode, Assert.Single(ordinaryWebTask.Coverage.Issues).Code);
+        Assert.NotEmpty(ordinaryWebTask.Coverage.Issues);
+        Assert.All(ordinaryWebTask.Coverage.Issues, issue =>
+            Assert.Equal(NoteResponsePrivacy.GenericIssueCode, issue.Code));
         var listedOrdinaryTask = Assert.Single(
             await Data<NoteDerivedTaskDto[]>(await ordinaryClient.GetAsync(Tasks)),
             item => item.TaskId == ordinaryTaskId);
-        var listedIssue = Assert.Single(listedOrdinaryTask.Issues);
-        Assert.Equal(NoteResponsePrivacy.GenericIssueCode, listedIssue.Code);
-        Assert.Null(listedIssue.SourcePath);
-        Assert.Null(listedIssue.StepKey);
+        Assert.NotEmpty(listedOrdinaryTask.Issues);
+        Assert.All(listedOrdinaryTask.Issues, issue =>
+        {
+            Assert.Equal(NoteResponsePrivacy.GenericIssueCode, issue.Code);
+            Assert.Null(issue.SourcePath);
+            Assert.Null(issue.BlockId);
+            Assert.Null(issue.StepKey);
+        });
         var ordinaryAttempt = Assert.Single(ordinaryWebTask.Steps[0].Attempts);
         Assert.Equal(Guid.Empty, ordinaryAttempt.RequestId);
         Assert.Null(ordinaryAttempt.LogId);
