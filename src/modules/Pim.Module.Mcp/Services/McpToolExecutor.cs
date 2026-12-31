@@ -553,7 +553,8 @@ public sealed class McpToolExecutor
 
         var shaped = ExposeCalendarWritebackError(
             spec.Name,
-            ShapeResponse(raw.Status, raw.Text, raw.ContentType, raw.Data, addAuthHint: _httpContext is null));
+            ShapeResponse(raw.Status, raw.Text, raw.ContentType, raw.Data, addAuthHint: _httpContext is null),
+            raw.Status);
         if (shaped is JsonObject shapedObject && redact)
         {
             if (shapedObject.TryGetPropertyValue("data", out var dataNode) && dataNode is not null)
@@ -588,12 +589,10 @@ public sealed class McpToolExecutor
     ];
 
     /// <summary>
-    /// The REST API returns 409/502 with an ApiResponse envelope whose actionable writeback
-    /// receipt lives under <c>data</c>. MCP keeps the full envelope in <c>details</c> for
-    /// compatibility, but calendar write tools must also expose the receipt fields directly:
-    /// clients need latestEvent/latestEtag/noChangesApplied without unwrapping a second layer.
+    /// Calendar write errors carry actionable receipt fields under <c>data</c>. MCP exposes
+    /// those fields directly, preserves the HTTP status, and discards raw response details.
     /// </summary>
-    private static JsonNode? ExposeCalendarWritebackError(string toolName, JsonNode? shaped)
+    private static JsonNode? ExposeCalendarWritebackError(string toolName, JsonNode? shaped, int httpStatus)
     {
         if (!CalendarWritebackTools.Contains(toolName)
             || shaped is not JsonObject envelope)
@@ -604,10 +603,15 @@ public sealed class McpToolExecutor
         if (envelope.TryGetPropertyValue("error", out var errorNode)
             && errorNode is JsonValue)
         {
-            var status = GetInt(envelope, "code");
-            envelope["error"] = status is >= 400 and <= 599
-                ? $"Calendar write failed with HTTP {status}."
-                : "Calendar write failed.";
+            if (httpStatus is >= 400 and <= 599)
+            {
+                envelope["code"] = httpStatus;
+                envelope["error"] = $"Calendar write failed with HTTP {httpStatus}.";
+            }
+            else
+            {
+                envelope["error"] = "Calendar write failed.";
+            }
         }
 
         JsonObject? data = null;
