@@ -5,6 +5,7 @@ import {
   type StoredAiDraftSummary,
 } from '@/features/ai/note-derived/draft-storage'
 import { uploadEngine } from '@/features/files/upload-engine'
+import { recordClientDiagnosticFailure } from '@/lib/client-diagnostics'
 import {
   clearObjectUrlCache,
   objectUrlCacheCounts,
@@ -34,6 +35,50 @@ export interface TemporaryCacheClearResult {
   readonly preservedUnsavedDrafts: number
   readonly preservedAiDrafts: number
   readonly clearedAt: string
+}
+
+const cacheClearFailureTypes = {
+  QuotaExceededError: {
+    code: 'quota-exceeded',
+    message: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+  },
+  SecurityError: {
+    code: 'permission-denied',
+    message: '浏览器拒绝访问本机缓存（SecurityError）',
+  },
+  InvalidStateError: {
+    code: 'invalid-state',
+    message: '本机缓存当前不可用（InvalidStateError）',
+  },
+  AbortError: {
+    code: 'aborted',
+    message: '浏览器中止了缓存清理（AbortError）',
+  },
+} as const
+
+function cacheClearFailureType(failure: unknown) {
+  const name = failure && typeof failure === 'object' && 'name' in failure &&
+    typeof failure.name === 'string'
+    ? failure.name
+    : ''
+  return cacheClearFailureTypes[name as keyof typeof cacheClearFailureTypes] ?? {
+    code: 'unknown',
+    message: '清理临时缓存失败（未知本机错误）',
+  }
+}
+
+/** Persist an allowlisted local failure category without error text, content, credentials or URLs. */
+export function recordTemporaryCacheClearFailure(failure: unknown): void {
+  const failureType = cacheClearFailureType(failure)
+  recordClientDiagnosticFailure({
+    method: 'LOCAL',
+    path: `/client/storage-cache/clear/${failureType.code}`,
+    kind: 'unknown',
+  })
+}
+
+export function temporaryCacheClearFailureMessage(failure: unknown): string {
+  return cacheClearFailureType(failure).message
 }
 
 function isQueryInUse(query: { getObserversCount: () => number }): boolean {
