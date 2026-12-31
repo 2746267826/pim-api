@@ -1848,6 +1848,24 @@ public sealed class NoteAsrTests : IAsyncLifetime
             var receipt = await db.AiRequestLogs.AsNoTracking().SingleAsync(x =>
                 x.UserId == _owner && x.ClientRequestId == recovered.Steps[0].Current.RequestId);
             Assert.Equal(receiptStatus, receipt.Status);
+            var evidenceRows = await db.NoteAsrSegmentEvidence.AsNoTracking()
+                .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync();
+            if (receiptStatus == "succeeded")
+            {
+                var evidenceId = Assert.IsType<Guid>(segment.EvidenceId);
+                Assert.Equal(evidenceId, recovered.Steps[0].Current.EvidenceId);
+                var evidence = Assert.Single(evidenceRows);
+                Assert.Equal(evidenceId, evidence.Id);
+                Assert.Equal(task.AttemptId, evidence.AttemptId);
+                Assert.Equal("adaptive", evidence.ReceiptKind);
+                Assert.Equal(segment.Transcript, evidence.ResultText);
+            }
+            else
+            {
+                Assert.Null(segment.EvidenceId);
+                Assert.Null(recovered.Steps[0].Current.EvidenceId);
+                Assert.Empty(evidenceRows);
+            }
         }
     }
 

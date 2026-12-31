@@ -180,7 +180,9 @@ public sealed class NoteAsrJob(NoteAsrTaskStore tasks, NoteMaterialUploadStore m
                     await MarkAsync("Blocked", "请求标识已被另一条调用占用，请核对记录后明确恢复", true);
                     return;
                 }
-                if (receipt.Status is not ("queued" or "running"))
+                var recoverAdaptiveSuccess = attemptSnapshot is not null &&
+                    receipt.Status == "succeeded";
+                if (!recoverAdaptiveSuccess && receipt.Status is not ("queued" or "running"))
                 {
                     var recovered = AiCallAudit.Result(receipt, true);
                     await RecordAsync(recovered, providerDispatchStarted: receipt.Status != "blocked");
