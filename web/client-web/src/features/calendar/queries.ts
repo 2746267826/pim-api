@@ -1,8 +1,22 @@
 import { type InfiniteData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { deferredIntervalMs, standardIntervalMs } from '@/lib/polling'
 import { useApiBaseBinding } from '@/lib/use-api-base-binding'
+import { resolveApiBaseBinding } from '@/lib/apiBase'
 import { useAuth } from '@/features/auth/auth-context'
 import { calendarsApi, checklistApi, domainProjectsApi, eventsApi, layersApi, remindersApi, reportsApi, segmentsApi, taskBooksApi, taskTimerApi, tasksApi } from './api'
+import {
+  cacheEvents,
+  cacheTaskChecklistItem,
+  cacheTaskBooks,
+  cacheTaskChecklist,
+  cacheTasks,
+  removeCachedEvents,
+  removeCachedTasks,
+  replaceCachedEventWindow,
+  replaceCachedTasks,
+  removeCachedTaskChecklistItem,
+  type LocalCalendarSearchScope,
+} from '@/features/search/local-calendar-search'
 import type { components } from '@/api/generated/calendar'
 import type { PagedResult, TaskResponse, TasksPagedParams } from './types'
 import { TASK_STATUS } from './types'
@@ -19,6 +33,8 @@ export const calendarKeys = {
   tasks: (params: TasksPagedParams) => ['calendar', 'tasks', 'paged', params] as const,
   taskDetail: (ownerId: string, serverBinding: string, taskId: string) =>
     ['calendar', 'tasks', 'detail', ownerId, serverBinding, taskId] as const,
+  taskChecklist: (ownerId: string, serverBinding: string, taskId: string) =>
+    ['calendar', 'tasks', 'checklist', ownerId, serverBinding, taskId] as const,
   tasksAll: ['calendar', 'tasks', 'all'] as const,
   layers: (start: string, end: string, layers: string, outlookOnly: boolean) =>
     ['calendar', 'layers', start, end, layers, outlookOnly] as const,
@@ -29,6 +45,16 @@ export const calendarKeys = {
 /** 今日页依赖日历数据：变更后一并失效 */
 const DEPENDENT_PREFIXES = [['today']] as const
 
+function useCalendarSearchScope(): LocalCalendarSearchScope {
+  const { user } = useAuth()
+  const serverBinding = resolveApiBaseBinding(useApiBaseBinding())
+  return { ownerId: user?.id ?? '', serverBinding }
+}
+
+function refreshGlobalSearch() {
+  window.dispatchEvent(new Event('pim:global-search:refresh'))
+}
+
 function invalidateCalendar(qc: ReturnType<typeof useQueryClient>, extra: readonly (readonly string[])[] = []) {
   for (const key of [
     calendarKeys.calendars(),
@@ -38,6 +64,7 @@ function invalidateCalendar(qc: ReturnType<typeof useQueryClient>, extra: readon
     ['calendar', 'events', 'detail'],
     ['calendar', 'tasks', 'paged'],
     ['calendar', 'tasks', 'detail'],
+    ['calendar', 'tasks', 'checklist'],
     ['calendar', 'layers'],
     ['calendar', 'task-segments'],
     ['calendar', 'task-timer'],
@@ -46,6 +73,7 @@ function invalidateCalendar(qc: ReturnType<typeof useQueryClient>, extra: readon
   ]) {
     void qc.invalidateQueries({ queryKey: [...key] })
   }
+  refreshGlobalSearch()
 }
 
 /* ── 查询 hooks ───────────────────────────────────────────── */
@@ -58,19 +86,23 @@ export function useCalendars(kind?: 'calendar' | 'task') {
 }
 
 export function useTaskBooks() {
+  const scope = useCalendarSearchScope()
   return useQuery({
-    queryKey: calendarKeys.taskBooks,
-    queryFn: taskBooksApi.list,
+    queryKey: [...calendarKeys.taskBooks, scope.ownerId, scope.serverBinding],
+    queryFn: async () => {
+      const taskBooks = await taskBooksApi.list()
+      cacheTaskBooks(scope, taskBooks)
+      return taskBooks
+    },
     staleTime: 60_000,
   })
 }
 
 /** 网格需要整个窗口。等所有页到齐再替换缓存，避免切换日期后显示旧窗口的尾页。 */
 export function useEvents(start: string, end: string, enabled = true, calendarId?: string) {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+  const scope = useCalendarSearchScope()
   return useQuery({
-    queryKey: calendarKeys.events(user?.id ?? '', serverBinding, start, end, calendarId),
+    queryKey: calendarKeys.events(scope.ownerId, scope.serverBinding, start, end, calendarId),
     queryFn: async ({ signal }) => {
       const params = { start, end, calendarId, pageSize: 100 }
       const first = await eventsApi.listPaged({ ...params, page: 1 }, { signal })
@@ -83,43 +115,56 @@ export function useEvents(start: string, end: string, enabled = true, calendarId
       }
       if (items.length !== first.totalCount || new Set(items.map((event) => event.id)).size !== items.length)
         throw new Error('日程分页结果不完整，请刷新日历。')
+      replaceCachedEventWindow(scope, `${start}|${end}|${calendarId ?? 'all'}`, items)
       return { items, totalCount: first.totalCount }
     },
-    enabled: enabled && user != null,
+    enabled: enabled && scope.ownerId.length > 0,
     refetchInterval: () => deferredIntervalMs(),
   })
 }
 
-export function useEventDetail(eventId: string | null) {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+export function useEventDetail(eventId: string | null, occurrenceId: string | null = null) {
+  const scope = useCalendarSearchScope()
   return useQuery({
-    queryKey: calendarKeys.eventDetail(user?.id ?? '', serverBinding, eventId ?? ''),
-    queryFn: ({ signal }) => eventsApi.get(eventId!, { signal }),
-    enabled: user != null && eventId != null,
+    queryKey: [...calendarKeys.eventDetail(scope.ownerId, scope.serverBinding, eventId ?? ''), occurrenceId ?? 'series'],
+    queryFn: async ({ signal }) => {
+      const event = await eventsApi.get(eventId!, { signal }, occurrenceId ?? undefined)
+      cacheEvents(scope, [event])
+      return event
+    },
+    enabled: scope.ownerId.length > 0 && eventId != null,
     retry: false,
   })
 }
 
 /** 连续列表在服务端按日历本筛选后分页，首屏和后续页使用同一窗口。 */
 export function useEventsInfinite(start: string, end: string, enabled = true, calendarId?: string) {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+  const scope = useCalendarSearchScope()
   return useInfiniteQuery({
-    queryKey: [...calendarKeys.events(user?.id ?? '', serverBinding, start, end, calendarId), 'infinite'],
-    queryFn: ({ pageParam, signal }) =>
-      eventsApi.listPaged({ start, end, calendarId, page: pageParam, pageSize: 100 }, { signal }),
+    queryKey: [...calendarKeys.events(scope.ownerId, scope.serverBinding, start, end, calendarId), 'infinite'],
+    queryFn: async ({ pageParam, signal }) => {
+      const result = await eventsApi.listPaged(
+        { start, end, calendarId, page: pageParam, pageSize: 100 }, { signal },
+      )
+      cacheEvents(scope, result.items)
+      return result
+    },
     initialPageParam: 1,
     getNextPageParam: (last) => last.page < last.totalPages ? last.page + 1 : undefined,
-    enabled: enabled && user != null,
+    enabled: enabled && scope.ownerId.length > 0,
   })
 }
 
 /** 收件箱侧板（旧版全量分支 + 客户端过滤；标准轮询） */
 export function useInboxTasks() {
+  const scope = useCalendarSearchScope()
   return useQuery({
-    queryKey: calendarKeys.tasksAll,
-    queryFn: () => tasksApi.listAll(),
+    queryKey: [...calendarKeys.tasksAll, scope.ownerId, scope.serverBinding],
+    queryFn: async () => {
+      const tasks = await tasksApi.listAll()
+      replaceCachedTasks(scope, tasks)
+      return tasks
+    },
     refetchInterval: () => standardIntervalMs(),
   })
 }
@@ -160,16 +205,23 @@ export function useTaskTimer(taskId: string | null, running: boolean) {
   })
 }
 
-function useTaskListKey(params: TasksPagedParams, businessDay?: string) {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
-  return [...calendarKeys.tasks(params), user?.id, serverBinding, businessDay] as const
+function useTaskListKey(
+  params: TasksPagedParams,
+  scope: LocalCalendarSearchScope,
+  businessDay?: string,
+) {
+  return [...calendarKeys.tasks(params), scope.ownerId, scope.serverBinding, businessDay] as const
 }
 
 export function useTasksPaged(params: TasksPagedParams, businessDay?: string) {
+  const scope = useCalendarSearchScope()
   return useQuery({
-    queryKey: useTaskListKey(params, businessDay),
-    queryFn: ({ signal }) => tasksApi.listPaged(params, { signal }),
+    queryKey: useTaskListKey(params, scope, businessDay),
+    queryFn: async ({ signal }) => {
+      const result = await tasksApi.listPaged(params, { signal })
+      cacheTasks(scope, result.items)
+      return result
+    },
   })
 }
 
@@ -183,10 +235,15 @@ function collectTaskPages({ pages }: InfiniteData<PagedResult<TaskResponse>>) {
 }
 
 export function useTasksInfinite(params: Omit<TasksPagedParams, 'page'>, businessDay?: string) {
-  const key = useTaskListKey(params, businessDay)
+  const scope = useCalendarSearchScope()
+  const key = useTaskListKey(params, scope, businessDay)
   return useInfiniteQuery({
     queryKey: [...key, 'infinite'],
-    queryFn: ({ pageParam, signal }) => tasksApi.listPaged({ ...params, page: pageParam }, { signal }),
+    queryFn: async ({ pageParam, signal }) => {
+      const result = await tasksApi.listPaged({ ...params, page: pageParam }, { signal })
+      cacheTasks(scope, result.items)
+      return result
+    },
     initialPageParam: 1,
     getNextPageParam: (last) => last.page * last.pageSize < last.totalCount ? last.page + 1 : undefined,
     select: collectTaskPages,
@@ -196,13 +253,29 @@ export function useTasksInfinite(params: Omit<TasksPagedParams, 'page'>, busines
 }
 
 export function useTaskDetail(taskId: string | null) {
-  const { user } = useAuth()
-  const serverBinding = useApiBaseBinding()
+  const scope = useCalendarSearchScope()
   return useQuery({
-    queryKey: calendarKeys.taskDetail(user?.id ?? '', serverBinding, taskId ?? ''),
-    queryFn: ({ signal }) => tasksApi.get(taskId!, { signal }),
-    enabled: user != null && taskId != null,
+    queryKey: calendarKeys.taskDetail(scope.ownerId, scope.serverBinding, taskId ?? ''),
+    queryFn: async ({ signal }) => {
+      const task = await tasksApi.get(taskId!, { signal })
+      cacheTasks(scope, [task])
+      return task
+    },
+    enabled: scope.ownerId.length > 0 && taskId != null,
     retry: false,
+  })
+}
+
+export function useTaskChecklist(taskId: string | null, enabled = true) {
+  const scope = useCalendarSearchScope()
+  return useQuery({
+    queryKey: calendarKeys.taskChecklist(scope.ownerId, scope.serverBinding, taskId ?? ''),
+    queryFn: async ({ signal }) => {
+      const checklist = await checklistApi.list(taskId!, { signal })
+      cacheTaskChecklist(scope, taskId!, checklist)
+      return checklist
+    },
+    enabled: enabled && scope.ownerId.length > 0 && taskId != null,
   })
 }
 
@@ -250,6 +323,7 @@ export function useSetCalendarMutePolicy() {
 
 export function useSaveEvent() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     /* 请求体用契约类型而非 Record<string, unknown>：编译器才能校验必填集
      * （Create/Update 的 isAllDay 可空性不同，Create 可赋给 Update，故取 Create）。 */
@@ -258,51 +332,74 @@ export function useSaveEvent() {
       body: components['schemas']['CreateEventRequest']
       scope?: { scope?: 'this' | 'series'; recurrenceId?: string; originalEventId?: string }
     }) => (input.id ? eventsApi.update(input.id, input.body, input.scope) : eventsApi.create(input.body)),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (event, input) => {
+      if (input.id !== undefined) {
+        removeCachedEvents(scope, { id: input.id, scope: input.scope })
+      }
+      cacheEvents(scope, [event])
+      invalidateCalendar(qc)
+    },
   })
 }
 
 export function useDeleteEvent() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     mutationFn: (input: {
       id: string
       scope?: { scope?: 'this' | 'series'; recurrenceId?: string; originalEventId?: string }
     }) => eventsApi.remove(input.id, input.scope),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (_result, input) => {
+      removeCachedEvents(scope, input)
+      invalidateCalendar(qc)
+    },
   })
 }
 
 export function useSaveTask() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     mutationFn: async (input:
       | { id: string; body: components['schemas']['UpdateTaskRequest'] }
       | { id?: undefined; body: components['schemas']['CreateTaskRequest'] }
     ) => (input.id !== undefined ? tasksApi.update(input.id, input.body) : tasksApi.create(input.body)),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (task) => {
+      cacheTasks(scope, [task])
+      invalidateCalendar(qc)
+    },
   })
 }
 
 export function useDeleteTask() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     mutationFn: (id: string) => tasksApi.remove(id),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (_result, id) => {
+      removeCachedTasks(scope, [id])
+      invalidateCalendar(qc)
+    },
   })
 }
 
 export function useBatchDeleteTasks() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     mutationFn: (ids: string[]) => tasksApi.batchDelete(ids),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (_result, ids) => {
+      removeCachedTasks(scope, ids)
+      invalidateCalendar(qc)
+    },
   })
 }
 
 /** 拖放排期：成功后任务与图层全部失效 */
 export function usePlanTask() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     mutationFn: ({
       id,
@@ -311,7 +408,10 @@ export function usePlanTask() {
       id: string
       body: { plannedStart: string; plannedEnd?: string; estimatedDuration?: string }
     }) => tasksApi.plan(id, body),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (task) => {
+      cacheTasks(scope, [task])
+      invalidateCalendar(qc)
+    },
   })
 }
 
@@ -322,34 +422,54 @@ export function usePlanTask() {
  */
 export function useToggleTaskComplete() {
   const qc = useQueryClient()
+  const scope = useCalendarSearchScope()
   return useMutation({
     mutationFn: ({ task, completed }: { task: TaskResponse; completed: boolean }) =>
       tasksApi.update(task.id, {
         status: completed ? TASK_STATUS.completed : TASK_STATUS.needsAction,
         percentComplete: completed ? 100 : 0,
       }),
-    onSuccess: () => invalidateCalendar(qc),
+    onSuccess: (updated) => {
+      cacheTasks(scope, [updated])
+      invalidateCalendar(qc)
+    },
   })
 }
 
 export function useChecklistMutations() {
   const qc = useQueryClient()
-  const invalidate = (taskId: string) => void qc.invalidateQueries({ queryKey: calendarKeys.segments(taskId) })
+  const scope = useCalendarSearchScope()
+  const invalidate = (taskId: string) => {
+    void qc.invalidateQueries({
+      queryKey: calendarKeys.taskChecklist(scope.ownerId, scope.serverBinding, taskId),
+    })
+    void qc.invalidateQueries({ queryKey: calendarKeys.segments(taskId) })
+    refreshGlobalSearch()
+  }
   return {
     add: useMutation({
       mutationFn: ({ taskId, body }: { taskId: string; body: { title: string; sortOrder?: number } }) =>
         checklistApi.add(taskId, body),
-      onSuccess: (_d, v) => invalidate(v.taskId),
+      onSuccess: (item, v) => {
+        cacheTaskChecklistItem(scope, v.taskId, item)
+        invalidate(v.taskId)
+      },
     }),
     update: useMutation({
       mutationFn: ({ taskId, itemId, body }: { taskId: string; itemId: string; body: { title?: string; isDone?: boolean } }) =>
         checklistApi.update(taskId, itemId, body),
-      onSuccess: (_d, v) => invalidate(v.taskId),
+      onSuccess: (item, v) => {
+        cacheTaskChecklistItem(scope, v.taskId, item)
+        invalidate(v.taskId)
+      },
     }),
     remove: useMutation({
       mutationFn: ({ taskId, itemId }: { taskId: string; itemId: string }) =>
         checklistApi.remove(taskId, itemId),
-      onSuccess: (_d, v) => invalidate(v.taskId),
+      onSuccess: (_result, v) => {
+        removeCachedTaskChecklistItem(scope, v.taskId, v.itemId)
+        invalidate(v.taskId)
+      },
     }),
   }
 }
@@ -414,8 +534,8 @@ export const calendarExtraKeys = {
 }
 
 function useReminderSession() {
-  const { user, hostChannel, browserSession } = useAuth()
-  const enabled = user != null && (hostChannel === 'host' || browserSession != null)
+  const { user, browserSession } = useAuth()
+  const enabled = user != null && browserSession != null
   return {
     ownerId: enabled ? user.id : '',
     server: browserSession?.server ?? '',

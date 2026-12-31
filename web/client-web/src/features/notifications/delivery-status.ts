@@ -14,10 +14,22 @@ export function retryDeliveryMessage(status: string): string {
     case 'Processing':
       return '该投递正在发送中，本次重试未改变队列状态'
     case 'Delivered':
-      return '该投递已送达，本次重试未改变状态'
+      return '客户端已确认送达，本次重试未改变状态'
+    case 'ProviderAccepted':
+      return '推送服务已受理，设备实际显示未确认，本次重试未改变状态'
     case 'Suppressed':
       return '该投递已抑制，本次重试未改变状态'
     default:
       return `该投递当前状态为 ${status}，本次重试未改变队列状态`
   }
+}
+
+export function deliveryStatusLabel(status: string): string {
+  if (status === 'ProviderAccepted') {
+    return '推送服务已受理，设备显示未确认'
+  }
+  if (status === 'Delivered') {
+    return '客户端已确认显示'
+  }
+  return status
 }

@@ -92,7 +92,11 @@ describe('AC-N03-CUR-08 路由定义固定位置', () => {
     expect(paths).toContain('settings/recycle-bin')
     expect(paths).toContain('settings/sync')
     expect(paths).toContain('sync')
-    expect(settingsAdminRoutes.map((route) => route.path)).toEqual(['settings/ai', 'settings/users'])
+    expect(paths).toContain('settings/ai/my-calls')
+    expect(paths).toContain('settings/ai/my-calls/:requestId')
+    expect(settingsAdminRoutes.map((route) => route.path)).toEqual([
+      'settings/ai', 'settings/ai/requests/:requestId', 'settings/users',
+    ])
     expect(filesRoutes.map((route) => route.path)).toEqual(['files'])
     expect(syncRoute).toBeDefined()
     expect(settingsSyncRoute).toBeDefined()
@@ -109,7 +113,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
     expect(sectionsInDom()).toEqual([
       { label: '账户', cards: ['账号安全'] },
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
-      { label: '智能与自动化', cards: ['笔记处理', '通知', 'MCP 连接'] },
+      { label: '智能与自动化', cards: ['笔记处理', '通知', '我的 AI 调用记录', 'MCP 连接'] },
       { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询'] },
       { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },
       { label: '关于', cards: [] },
@@ -145,7 +149,7 @@ describe('AC-N03-CUR-01/02 设置中心分组与目的地（当前主线）', ()
     expect(sectionsInDom()).toEqual([
       { label: '账户', cards: ['账号安全'] },
       { label: '连接', cards: ['服务器', '云盘账户', 'Outlook 日历同步'] },
-      { label: '智能与自动化', cards: ['笔记处理', '通知', 'AI 与 ASR', 'MCP 连接'] },
+      { label: '智能与自动化', cards: ['笔记处理', '通知', 'AI 与 ASR', '我的 AI 调用记录', 'MCP 连接'] },
       { label: '数据', cards: ['文件存储', '存储与缓存', '数据可信度', '日程数据管理', '统一回收站', 'PC 明细查询'] },
       { label: '组织', cards: ['用户管理'] },
       { label: '板块入口', cards: ['展览馆', '状态', '诊断', '设备管理', '应用知识库'] },

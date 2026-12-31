@@ -15,12 +15,19 @@ public enum AiConnectionTestStatus
     Unknown
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum AiConnectionTestExecutionMode
+{
+    Normal,
+    Batch
+}
+
 /// <summary>
 /// Tests an already-saved model revision. It never accepts a draft credential or endpoint, so the
 /// admin UI cannot exercise a configuration that was not persisted and audited first.
 /// </summary>
 public sealed record AiConnectionTestRequest(Guid ClientRequestId, Guid ExpectedRevision,
-    AiModelCapability Capability);
+    AiModelCapability Capability, AiConnectionTestExecutionMode ExecutionMode = AiConnectionTestExecutionMode.Normal);
 
 /// <summary>
 /// Leak-free result: no endpoint credential, raw provider body, request text or Authorization
@@ -40,7 +47,8 @@ public sealed record AiConnectionTestResultDto(
     long DurationMs,
     bool Replayed,
     DateTimeOffset TestedAt,
-    bool ProviderAttempted);
+    bool ProviderAttempted,
+    AiConnectionTestExecutionMode ExecutionMode = AiConnectionTestExecutionMode.Normal);
 
 /// <summary>
 /// Latest evidence per saved model revision and capability. The UI can show a stale revision
@@ -53,4 +61,5 @@ public sealed record AiConnectionTestSummaryDto(
     AiConnectionTestStatus Status,
     DateTimeOffset TestedAt,
     bool ProviderAttempted,
-    Guid LogId);
+    Guid LogId,
+    AiConnectionTestExecutionMode ExecutionMode = AiConnectionTestExecutionMode.Normal);

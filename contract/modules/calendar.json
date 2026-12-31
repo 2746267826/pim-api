@@ -2021,6 +2021,11 @@
             "nullable": true,
             "type": "string"
           },
+          "createdAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "description": {
             "nullable": true,
             "type": "string"
@@ -2222,6 +2227,11 @@
           },
           "undoAvailable": {
             "type": "boolean"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
           },
           "userMessage": {
             "nullable": true,
@@ -4206,6 +4216,11 @@
             "nullable": true,
             "type": "string"
           },
+          "createdAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "description": {
             "nullable": true,
             "type": "string"
@@ -4271,6 +4286,11 @@
             "type": "string"
           },
           "uid": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "nullable": true,
             "type": "string"
           }
         },
@@ -6571,6 +6591,13 @@
               "format": "uuid",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "occurrence",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -6665,6 +6692,14 @@
             "in": "query",
             "name": "expectedEtag",
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedUpdatedAt",
+            "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }

@@ -95,9 +95,9 @@ public sealed record NativeNoteMembersDto(
     long Revision,
     IReadOnlyList<NativeNoteMemberDto> Members);
 
-public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId);
+public sealed record PromoteNoteMaterialVersionRequest(Guid? ExpectedCurrentVersionId, Guid OperationId = default);
 
-public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId);
+public sealed record ResolveNoteMaterialConflictRequest(Guid ExpectedCurrentVersionId, Guid OperationId = default);
 
 public sealed record CloneNoteMaterialVersionRequest(
     Guid? ExpectedCurrentVersionId,
@@ -126,7 +126,9 @@ public sealed record NativeNoteSummaryDto(
     DateTimeOffset CreatedAt,
     DateTimeOffset? LastModifiedAt,
     NativeNoteRecordingSummaryDto Audio,
-    NativeNoteProcessingSummaryDto Processing);
+    NativeNoteProcessingSummaryDto Processing,
+    bool IsPinned = false,
+    bool IsFavorite = false);
 
 public sealed record NativeNotePageDto(int Total, int Offset, IReadOnlyList<NativeNoteSummaryDto> Items,
     string? NextCursor = null);

@@ -1,23 +1,21 @@
 import { Navigate, useLocation } from 'react-router'
 import { LazyOutlet } from './lazy-outlet'
 import { useAuth } from '@/features/auth/auth-context'
-import { getApiBaseIssue, needsServerSetup } from '@/lib/apiBase'
+import { getApiBaseIssue } from '@/lib/apiBase'
 import { ApiBaseMigrationPage } from '@/features/server/api-base-migration-page'
 import { Button, EmptyState, Spinner } from '@/components/ui'
 import { ShieldAlert } from 'lucide-react'
 
-/** 壳内未配置 API 地址 → 强制进入首启向导 */
+/** 阻止使用已保存的远程 HTTP 地址，避免请求静默回落到同源。 */
 export function RequireSetup() {
   const issue = getApiBaseIssue()
   if (issue) return <ApiBaseMigrationPage issue={issue} />
-  if (needsServerSetup()) return <Navigate to="/setup" replace />
   return <LazyOutlet />
 }
 
-/** 认证守卫：未登录重定向 /login（成功后回跳原 URL）；host 通道改用宿主说明页 */
+/** 认证守卫：未登录重定向 /login，成功后回跳原 URL。 */
 export function RequireAuth() {
-  const { user, booting, bootError, retryBoot, hostChannel, hostStatus, hostAuthenticated } =
-    useAuth()
+  const { user, booting, bootError, retryBoot } = useAuth()
   const location = useLocation()
 
   if (booting) {
@@ -26,46 +24,6 @@ export function RequireAuth() {
         <Spinner className="size-6" />
       </div>
     )
-  }
-
-  /*
-   * host 通道（规格 §1/§6.1）：账密表单在宿主里既不可用也不该出现——
-   * 登录由桌面客户端的登录窗口完成。500ms 没有合法 host.state、me 的非 401 失败、
-   * 以及宿主未登录，都在这里给同一张可重试说明；**不**跳 /login，因为那会把
-   * 真实 LoginPage 的账密表单渲染出来（等于退回浏览器登录）。
-   */
-  if (hostChannel === 'host') {
-    if (bootError || hostStatus === 'unavailable') {
-      return (
-        <div className="grid min-h-dvh place-items-center px-4">
-          <EmptyState
-            title="宿主会话未就绪"
-            description="没有收到桌面宿主的会话信息，或启动时无法连接服务。请在桌面客户端里完成登录，然后重试。"
-            action={
-              <Button variant="primary" onClick={retryBoot}>
-                重试
-              </Button>
-            }
-          />
-        </div>
-      )
-    }
-    if (!user) {
-      return (
-        <div className="grid min-h-dvh place-items-center px-4">
-          <EmptyState
-            title={hostAuthenticated ? '正在恢复宿主会话' : '尚未登录'}
-            description="嵌入页面不提供账号密码登录。请使用桌面客户端的登录窗口登录，然后点重试。"
-            action={
-              <Button variant="primary" onClick={retryBoot}>
-                重试
-              </Button>
-            }
-          />
-        </div>
-      )
-    }
-    return <LazyOutlet />
   }
 
   /*

@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -113,6 +114,53 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         Assert.True(result.Diagnostics.ResponseBodyComplete);
         Assert.Equal("none", result.Diagnostics.AbortSource);
         Assert.Equal(1, preset.Calls);
+        var requestLog = await success.Db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.Id == result.LogId);
+        using (var payload = JsonDocument.Parse(requestLog.RequestPayloadJson))
+        {
+            Assert.Equal(ScriptedPreset.Model, payload.RootElement.GetProperty("model").GetString());
+            Assert.Contains("pim-ai-audio:", payload.RootElement.GetRawText());
+            Assert.Equal(preset.LastPromptText,
+                payload.RootElement.GetProperty("messages")[0].GetProperty("content")[1]
+                    .GetProperty("text").GetString());
+        }
+        using (var messages = JsonDocument.Parse(requestLog.RequestMessagesJson))
+        {
+            Assert.Equal("user", messages.RootElement[0].GetProperty("role").GetString());
+            Assert.Equal(preset.LastPromptText,
+                messages.RootElement[0].GetProperty("content")[1].GetProperty("text").GetString());
+        }
+        using (var metadata = JsonDocument.Parse(requestLog.MetadataJson))
+        {
+            Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+        }
+        Assert.DoesNotContain(success.Secrets.Unprotect(success.Profile.ApiKeySecret),
+            JsonSerializer.Serialize(requestLog), StringComparison.Ordinal);
+
+        await using var requestEcho = await InMemoryFixture.CreateAsync();
+        var requestEchoPreset = new ScriptedPreset { EchoCredentialInRequest = true };
+        var requestEchoService = requestEcho.Service(requestEcho.Owner, requestEchoPreset);
+        var requestEchoJob = await requestEchoService.SubmitAsync(requestEcho.Request(), CancellationToken.None);
+        await requestEchoService.ProcessAsync(requestEcho.Owner.UserId!.Value, requestEchoJob.ClientRequestId,
+            CancellationToken.None);
+        var requestEchoLog = await requestEcho.Db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.Id == requestEchoJob.LogId);
+        Assert.True(requestEchoLog.ContentRedacted);
+        Assert.DoesNotContain(requestEcho.Secrets.Unprotect(requestEcho.Profile.ApiKeySecret),
+            JsonSerializer.Serialize(requestEchoLog), StringComparison.Ordinal);
+
+        await using var echoedCredential = await InMemoryFixture.CreateAsync();
+        var echoPreset = new ScriptedPreset { EchoCredentialInResponse = true };
+        var echoService = echoedCredential.Service(echoedCredential.Owner, echoPreset);
+        var echoJob = await echoService.SubmitAsync(echoedCredential.Request(), CancellationToken.None);
+        await echoService.ProcessAsync(echoedCredential.Owner.UserId!.Value, echoJob.ClientRequestId,
+            CancellationToken.None);
+        var echoedLog = await echoedCredential.Db.AiRequestLogs.AsNoTracking()
+            .SingleAsync(x => x.Id == echoJob.LogId);
+        Assert.True(echoedLog.ContentRedacted);
+        Assert.DoesNotContain(echoedCredential.Secrets.Unprotect(echoedCredential.Profile.ApiKeySecret),
+            JsonSerializer.Serialize(echoedLog), StringComparison.Ordinal);
 
         await using var timeout = await InMemoryFixture.CreateAsync();
         var timedOutPreset = new ScriptedPreset
@@ -284,6 +332,91 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             service.SubmitAsync(fixture.Request(), CancellationToken.None));
         Assert.Equal(50302, rejected.ErrorCode);
         Assert.Single(fixture.Db.AiAsrJobs);
+    }
+
+    [Fact]
+    public async Task Duplicate_delivery_loser_does_not_release_the_winners_provider_lease()
+    {
+        await using var fixture = await InMemoryFixture.CreateAsync();
+        var connection = new AiProviderConnectionEntity
+        {
+            Name = "G06 duplicate delivery",
+            NormalizedName = "g06 duplicate delivery",
+            StandardConcurrencyLimit = 1
+        };
+        fixture.Db.AiProviderConnections.Add(connection);
+        fixture.Profile.ProviderConnectionId = connection.Id;
+        await fixture.Db.SaveChangesAsync();
+
+        var preset = new ScriptedPreset
+        {
+            Entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+            Release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        };
+        var scheduler = fixture.ProviderScheduler();
+        var accepted = await fixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler)
+            .SubmitAsync(fixture.Request(), CancellationToken.None);
+        await using var firstFixture = await InMemoryFixture.OpenAsync(fixture);
+        await using var secondFixture = await InMemoryFixture.OpenAsync(fixture);
+        var firstService = firstFixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler);
+        var secondService = secondFixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler);
+        var bothBeforeClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondClaim = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrived = 0;
+        async Task WaitBeforeFirstClaim(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref arrived) == 2) bothBeforeClaim.TrySetResult();
+            await releaseFirstClaim.Task.WaitAsync(ct);
+        }
+        async Task WaitBeforeSecondClaim(CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref arrived) == 2) bothBeforeClaim.TrySetResult();
+            await releaseSecondClaim.Task.WaitAsync(ct);
+        }
+        firstService.BeforeClaimForTests = WaitBeforeFirstClaim;
+        secondService.BeforeClaimForTests = WaitBeforeSecondClaim;
+
+        Task? first = null;
+        Task? second = null;
+        try
+        {
+            first = firstService.ProcessAsync(fixture.Owner.UserId!.Value, accepted.ClientRequestId,
+                CancellationToken.None);
+            second = secondService.ProcessAsync(fixture.Owner.UserId!.Value, accepted.ClientRequestId,
+                CancellationToken.None);
+            await bothBeforeClaim.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            releaseFirstClaim.SetResult();
+            await preset.Entered!.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            releaseSecondClaim.SetResult();
+            var completedDelivery = await Task.WhenAny(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+            await completedDelivery;
+            Assert.Same(second, completedDelivery);
+            Assert.False(first.IsCompleted);
+
+            var lease = await fixture.Db.AiProviderDispatchLeases.AsNoTracking()
+                .SingleAsync(x => x.RequestKey == accepted.ClientRequestId.ToString("N"));
+            Assert.Equal(accepted.LogId, lease.RequestLogId);
+            Assert.Equal("running", lease.Status);
+            Assert.Equal(1, preset.Calls);
+
+            preset.Release!.SetResult();
+            await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+            lease = await fixture.Db.AiProviderDispatchLeases.AsNoTracking()
+                .SingleAsync(x => x.RequestKey == accepted.ClientRequestId.ToString("N"));
+            Assert.Equal("released", lease.Status);
+            Assert.Equal(AiAsrJobStatus.Succeeded,
+                (await fixture.Service(fixture.Owner, preset, dispatchScheduler: scheduler)
+                    .GetAsync(accepted.ClientRequestId, CancellationToken.None)).Status);
+        }
+        finally
+        {
+            releaseFirstClaim.TrySetResult();
+            releaseSecondClaim.TrySetResult();
+            preset.Release!.TrySetResult();
+            if (first is not null) await first;
+            if (second is not null) await second;
+        }
     }
 
     [Fact]
@@ -624,6 +757,15 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             Assert.Equal("succeeded", job.Status);
             Assert.Equal(1, job.AttemptNumber);
             Assert.Null(job.ExecutionExpiresAt);
+            var audit = await check.AiRequestLogs.AsNoTracking().SingleAsync();
+            using var requestPayload = JsonDocument.Parse(audit.RequestPayloadJson);
+            Assert.Contains("pim-ai-audio:", requestPayload.RootElement.GetRawText());
+            Assert.Equal(preset.LastPromptText, requestPayload.RootElement
+                .GetProperty("messages")[0].GetProperty("content")[1]
+                .GetProperty("text").GetString());
+            using var metadata = JsonDocument.Parse(audit.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
         }
 
         // A fresh context and service represent process restart: result is read from durable rows.
@@ -677,6 +819,19 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         var running = worker.ProcessAsync(owner.UserId!.Value, accepted.ClientRequestId,
             CancellationToken.None);
         await preset.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await using (var requestCheck = new PimDbContext(PostgresOptions(database.ConnectionString)))
+        {
+            var sentLog = await requestCheck.AiRequestLogs.AsNoTracking().SingleAsync();
+            Assert.Contains("messages", sentLog.RequestPayloadJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("recordFormat", sentLog.RequestPayloadJson, StringComparison.Ordinal);
+            using var messages = JsonDocument.Parse(sentLog.RequestMessagesJson);
+            Assert.Equal(preset.LastPromptText, messages.RootElement[0].GetProperty("content")[1]
+                .GetProperty("text").GetString());
+            using var metadata = JsonDocument.Parse(sentLog.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+            Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        }
 
         await using (var recoveryDb = new PimDbContext(PostgresOptions(database.ConnectionString)))
         {
@@ -907,10 +1062,11 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
 
     private static AiAsrJobService Service(PimDbContext db, Owner owner, IFileAttachmentStore files,
         ISecretProtector secrets, AiAsrPresetRegistry registry, IAsrJobDispatcher dispatcher,
-        IServiceScopeFactory scopes, AiUsageLimitService? usageLimits = null) =>
+        IServiceScopeFactory scopes, AiUsageLimitService? usageLimits = null,
+        AiProviderDispatchScheduler? dispatchScheduler = null) =>
         new(db, secrets, owner, new AiTextCallGate(), registry,
             new AiAsrMaterialService(db, files, owner, registry), dispatcher, scopes,
-            NullLogger<AiAsrJobService>.Instance, usageLimits);
+            NullLogger<AiAsrJobService>.Instance, usageLimits, dispatchScheduler: dispatchScheduler);
 
     private static ServiceProvider BuildPostgresScopes(string connectionString)
     {
@@ -1061,10 +1217,14 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         }
 
         public AiAsrJobService Service(Owner owner, ScriptedPreset? preset = null,
-            AiUsageLimitService? usageLimits = null) =>
+            AiUsageLimitService? usageLimits = null,
+            AiProviderDispatchScheduler? dispatchScheduler = null) =>
             AiAsrJobServiceTests.Service(Db, owner, Files, Secrets,
                 new AiAsrPresetRegistry([preset ?? new ScriptedPreset()]), Dispatcher,
-                _scopes.GetRequiredService<IServiceScopeFactory>(), usageLimits);
+                _scopes.GetRequiredService<IServiceScopeFactory>(), usageLimits, dispatchScheduler);
+
+        public AiProviderDispatchScheduler ProviderScheduler() =>
+            new(_options, Owner);
 
         public AiAsrCallRequest Request(Owner? owner = null, byte[]? bytes = null) =>
             AiAsrJobServiceTests.Request(owner ?? Owner, Profile, bytes);
@@ -1102,11 +1262,14 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         public AiAsrPresetDto Descriptor => Dto;
         public int Calls { get; private set; }
         public AiModelConnection? LastConnection { get; private set; }
+        public string? LastPromptText { get; private set; }
         public Exception? Failure { get; init; }
         public TaskCompletionSource? Entered { get; init; }
         public TaskCompletionSource? Release { get; init; }
         public bool IgnoreCancellation { get; init; }
         public bool BlockUntilCancelled { get; init; }
+        public bool EchoCredentialInRequest { get; init; }
+        public bool EchoCredentialInResponse { get; init; }
 
         public string NormalizeEndpoint(string value) =>
             value.EndsWith('/') ? value : value + "/";
@@ -1117,13 +1280,41 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         }
 
         public string AuditRequest(byte[] sdkBody, AiModelConnection connection, AiAsrInput audio,
-            Guid audioId, string language, AiAsrPromptSnapshot? prompt = null) => "{}";
+            Guid audioId, string language, AiAsrPromptSnapshot? prompt = null)
+        {
+            if (!EchoCredentialInRequest) return Encoding.UTF8.GetString(sdkBody);
+            var request = JsonNode.Parse(sdkBody)!.AsObject();
+            request["credential_echo"] = connection.ApiKey;
+            return request.ToJsonString();
+        }
 
         public async Task<AiAsrProviderResult> TranscribeAsync(AiModelConnection connection,
             AiAsrInput audio, string language, CancellationToken ct,
             AiAsrPromptSnapshot? prompt = null)
         {
-            if (AiTextWireCapture.Current is { } wire) await wire.AttemptAsync();
+            LastPromptText = prompt?.Text;
+            if (AiTextWireCapture.Current is { } wire)
+            {
+                var requestBody = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    model = connection.Model,
+                    language,
+                    messages = new[]
+                    {
+                        new
+                        {
+                            role = "user",
+                            content = new object[]
+                            {
+                                new { type = "input_audio", audio = $"pim-ai-audio:{audio.Sha256}" },
+                                new { type = "text", text = prompt?.Text ?? "" }
+                            }
+                        }
+                    }
+                });
+                wire.Request(requestBody);
+                await wire.AttemptAsync();
+            }
             Calls++;
             LastConnection = connection;
             Entered?.TrySetResult();
@@ -1134,9 +1325,19 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
             }
             if (BlockUntilCancelled) await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             if (Failure is not null) throw Failure;
-            const string raw = """
-                {"choices":[{"message":{"content":"完整后台转写"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":6,"total_tokens":10}}
-                """;
+            var raw = JsonSerializer.Serialize(new
+            {
+                choices = new[]
+                {
+                    new
+                    {
+                        message = new { content = "完整后台转写" },
+                        finish_reason = "stop"
+                    }
+                },
+                usage = new { prompt_tokens = 4, completion_tokens = 6, total_tokens = 10 },
+                echoed_credential = EchoCredentialInResponse ? connection.ApiKey : null
+            });
             AiTextWireCapture.Current?.Response(Encoding.UTF8.GetBytes(raw));
             return new("完整后台转写", "stop", 4, 6, 10, raw, true, 0.2);
         }

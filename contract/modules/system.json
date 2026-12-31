@@ -55,14 +55,6 @@
             "nullable": true,
             "type": "string"
           },
-          "shellAndroidVersion": {
-            "nullable": true,
-            "type": "string"
-          },
-          "shellWindowsVersion": {
-            "nullable": true,
-            "type": "string"
-          },
           "version": {
             "type": "string"
           },
@@ -786,7 +778,8 @@
           4,
           5,
           6,
-          7
+          7,
+          8
         ],
         "format": "int32",
         "type": "integer",
@@ -798,7 +791,8 @@
           "Daemon",
           "ActivityWatch",
           "KeyStats",
-          "BackgroundJobs"
+          "BackgroundJobs",
+          "SearchIndex"
         ]
       },
       "SystemStatusDetailDto": {

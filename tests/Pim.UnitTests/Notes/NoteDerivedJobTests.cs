@@ -17,6 +17,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
@@ -121,13 +122,42 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                     Interlocked.Decrement(ref _activeAudioBatches);
                 }
             }
-            if (prompt.Contains("独立分析器", StringComparison.Ordinal))
+            if (prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal))
             {
                 lock (_analysisBodies) _analysisBodies.Add(root.GetRawText());
                 _recordAnalysisPrompt = prompt;
-                return Completion(call, "## 独立分析\n\n保留完整记录版本引用并给出独立判断。");
+                return Completion(call, JsonSerializer.Serialize(new
+                {
+                    headline = "独立分析",
+                    introduction = "保留完整记录版本引用并给出独立判断。",
+                    modules = new[]
+                    {
+                        new
+                        {
+                            kind = "text",
+                            title = "判断",
+                            contentMarkdown = "独立分析已完成。"
+                        }
+                    },
+                    recommendations = new[]
+                    {
+                        new
+                        {
+                            kind = "Event",
+                            title = "Schedule follow-up",
+                            description = (string?)null,
+                            priority = 5,
+                            due = (string?)null,
+                            start = (string?)null,
+                            end = (string?)null,
+                            timeZoneId = (string?)null,
+                            sourceReference = "Successful ASR transcript for derived fixture",
+                            actionReference = "Successful ASR transcript"
+                        }
+                    }
+                }));
             }
-            if (prompt.Contains("完整记录整理器", StringComparison.Ordinal))
+            if (prompt.Contains("## 全部 Markdown", StringComparison.Ordinal))
             {
                 lock (_recordBodies) _recordBodies.Add(root.GetRawText());
                 _recordRecordingPrompt = prompt;
@@ -142,13 +172,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                     request.HttpContext.Response.StatusCode = 500;
                     return Completion(call, "synthetic record failure");
                 }
-                return Completion(call, RecordCompletion());
+                return Completion(call, StructuredRecordCompletion());
             }
             if (content.ValueKind == JsonValueKind.Array &&
                 content.EnumerateArray().Any(part => part.TryGetProperty("input_audio", out _)))
                 return Completion(call, "Successful ASR transcript for derived fixture");
             _recordRecordingPrompt = prompt;
-            return Completion(call, RecordCompletion());
+            return Completion(call, StructuredRecordCompletion());
         });
         await _provider.StartAsync();
 
@@ -163,8 +193,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         _client = AuthRegistrationTestHost.Authed(_factory, session.AccessToken);
 
         _generationModel = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
-            new SaveAiModelRequest("Derived text and vision", _provider.Urls.Single() + "/v1/",
-                "derived-model", true, [AiModelCapability.Text, AiModelCapability.Vision],
+            new SaveAiModelRequest("Derived text, vision and audio", _provider.Urls.Single() + "/v1/",
+                "derived-model", true,
+                [AiModelCapability.Text, AiModelCapability.Vision, AiModelCapability.AudioUnderstanding],
                 30, 1024, "synthetic-derived-key")));
         _asrModel = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("Derived ASR", _provider.Urls.Single() + "/v1/",
@@ -203,6 +234,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var segmentsUrl = $"{AsrRoute}/{asr.TaskId}/segments";
         var record = await Data<NoteDerivedVersionDto>(await _client.GetAsync(recordUrl));
         Assert.Equal(RecordCompletion(), record.ContentMarkdown);
+        Assert.Equal("Review the source", Assert.Single(record.Recommendations!).Title);
+        Assert.DoesNotContain("Review the source", record.ContentMarkdown, StringComparison.Ordinal);
         var segments = await Data<NoteAsrSegmentsDto>(await _client.GetAsync(segmentsUrl));
         Assert.Equal("Successful ASR transcript for derived fixture", Assert.Single(segments.Items).Transcript);
 
@@ -290,12 +323,14 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var analysisVersion = Assert.Single(analysisArtifact.Versions);
             Assert.NotEqual(recordVersion.VersionId, analysisVersion.VersionId);
             Assert.NotEqual(recordArtifact.ArtifactId, analysisArtifact.ArtifactId);
-            Assert.Null(recordArtifact.HeadVersionId);
-            Assert.Null(analysisArtifact.HeadVersionId);
+            Assert.Equal(recordVersion.VersionId, recordArtifact.HeadVersionId);
+            Assert.Equal(analysisVersion.VersionId, analysisArtifact.HeadVersionId);
             var analysis = await store.GetVersionAsync(_owner, analysisArtifact.ArtifactId,
                 analysisVersion.VersionId, default);
             Assert.Equal(recordVersion.VersionId, analysis.SourceCompleteRecordVersionId);
             Assert.Equal(task.TaskId, analysis.GenerationTaskId);
+            Assert.Equal("Schedule follow-up",
+                Assert.Single(analysis.Recommendations!).Title);
 
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             Assert.Equal(2, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
@@ -316,6 +351,105 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var calls = _calls;
         await Run(task.TaskId);
         Assert.Equal(calls, _calls);
+    }
+
+    [Fact]
+    public async Task InheritedTextDefaultIsRejectedForAllowlistedAudioContextWithoutAudioUnderstanding()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var db = services.GetRequiredService<PimDbContext>();
+        var runtime = await db.AiModelRuntime.SingleAsync();
+        var profile = await db.AiModelProfiles.SingleAsync(x => x.Id == _generationModel.Id);
+        var originalCapabilities = profile.Capabilities;
+        var originalNoteOrganizationModelId = runtime.NoteOrganizationModelId;
+        try
+        {
+            Assert.Null(runtime.NoteOrganizationModelId);
+            Assert.Equal(_generationModel.Id, runtime.TextModelId);
+            profile.Capabilities = AiModelCapabilityFlags.Text;
+            await db.SaveChangesAsync();
+
+            var service = new NoteDerivedService(
+                services.GetRequiredService<NoteDerivedStore>(),
+                services.GetRequiredService<NoteDerivedJob>(),
+                materials,
+                services.GetRequiredService<NoteAsrTaskStore>(),
+                services.GetRequiredService<NoteAsrService>(),
+                services.GetRequiredService<NoteDerivedSnapshotBuilder>(),
+                db,
+                services.GetRequiredService<ICurrentUserService>(),
+                services.GetRequiredService<ISecretProtector>(),
+                services.GetRequiredService<IConfiguration>(),
+                Options.Create(new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] }));
+            var version = await materials.GetAsync(_owner, material.VersionId, default);
+
+            var rejected = await Assert.ThrowsAsync<DomainException>(() =>
+                service.ResolveDefaultConsentForProcessingAsync(_owner, version, false, default));
+
+            Assert.Equal(40901, rejected.ErrorCode);
+            Assert.Contains("音频理解", rejected.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            profile.Capabilities = originalCapabilities;
+            runtime.NoteOrganizationModelId = originalNoteOrganizationModelId;
+            await db.SaveChangesAsync();
+        }
+    }
+
+    [Fact]
+    public async Task InheritedTextDefaultIsRejectedEvenWhenAudioContextIsNotAllowlisted()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+
+        using var scope = _factory.Services.CreateScope();
+        var services = scope.ServiceProvider;
+        var db = services.GetRequiredService<PimDbContext>();
+        var runtime = await db.AiModelRuntime.SingleAsync();
+        var profile = await db.AiModelProfiles.SingleAsync(x => x.Id == _generationModel.Id);
+        var originalCapabilities = profile.Capabilities;
+        var originalNoteOrganizationModelId = runtime.NoteOrganizationModelId;
+        try
+        {
+            Assert.Null(runtime.NoteOrganizationModelId);
+            Assert.Equal(_generationModel.Id, runtime.TextModelId);
+            profile.Capabilities = AiModelCapabilityFlags.Text;
+            await db.SaveChangesAsync();
+
+            var service = new NoteDerivedService(
+                services.GetRequiredService<NoteDerivedStore>(),
+                services.GetRequiredService<NoteDerivedJob>(),
+                materials,
+                services.GetRequiredService<NoteAsrTaskStore>(),
+                services.GetRequiredService<NoteAsrService>(),
+                services.GetRequiredService<NoteDerivedSnapshotBuilder>(),
+                db,
+                services.GetRequiredService<ICurrentUserService>(),
+                services.GetRequiredService<ISecretProtector>(),
+                services.GetRequiredService<IConfiguration>(),
+                Options.Create(new NoteDerivedAudioContextOptions()));
+            var version = await materials.GetAsync(_owner, material.VersionId, default);
+
+            var rejected = await Assert.ThrowsAsync<DomainException>(() =>
+                service.ResolveDefaultConsentForProcessingAsync(_owner, version, false, default));
+
+            Assert.Equal(40901, rejected.ErrorCode);
+            Assert.Contains("替换或清除", rejected.Message, StringComparison.Ordinal);
+            Assert.Contains("音频理解", rejected.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            profile.Capabilities = originalCapabilities;
+            runtime.NoteOrganizationModelId = originalNoteOrganizationModelId;
+            await db.SaveChangesAsync();
+        }
     }
 
     [Fact]
@@ -1058,6 +1192,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<NoteDerivedJob>(),
             materials,
             scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
+            scope.ServiceProvider.GetRequiredService<NoteAsrService>(),
             scope.ServiceProvider.GetRequiredService<NoteDerivedSnapshotBuilder>(),
             scope.ServiceProvider.GetRequiredService<PimDbContext>(),
             scope.ServiceProvider.GetRequiredService<ICurrentUserService>(),
@@ -1457,12 +1592,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.NotNull(record.LogId);
         Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "analysis-synthesis").Current.Status);
         var artifact = await store.DescribeArtifactAsync(_owner, state.CompleteRecordArtifactId, default);
-        Assert.Null(artifact.HeadVersionId);
         var candidate = Assert.Single(artifact.Versions);
+        Assert.Equal(candidate.VersionId, artifact.HeadVersionId);
         var version = await store.GetVersionAsync(_owner, artifact.ArtifactId, candidate.VersionId, default);
         Assert.Equal(task.TaskId, version.GenerationTaskId);
         Assert.Equal(record.LogId, version.AiCallLogId);
-        Assert.Equal(record.ResultSha256, version.ContentSha256);
+        Assert.Equal(Hash(version.ContentMarkdown), version.ContentSha256);
         Assert.Equal(RecordCompletion(), version.ContentMarkdown);
         Assert.Empty((await store.DescribeArtifactAsync(_owner,
             state.IndependentAnalysisArtifactId, default)).Versions);
@@ -1532,8 +1667,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             state.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
         var record = await store.DescribeArtifactAsync(_owner,
             state.CompleteRecordArtifactId, default);
-        Assert.Single(record.Versions);
-        Assert.Null(record.HeadVersionId);
+        var published = Assert.Single(record.Versions);
+        Assert.Equal(published.VersionId, record.HeadVersionId);
     }
 
     [Theory]
@@ -1804,6 +1939,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<NoteDerivedJob>(),
             _factory.Services.GetRequiredService<NoteMaterialUploadStore>(),
             scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
+            scope.ServiceProvider.GetRequiredService<NoteAsrService>(),
             scope.ServiceProvider.GetRequiredService<NoteDerivedSnapshotBuilder>(),
             scope.ServiceProvider.GetRequiredService<PimDbContext>(),
             scope.ServiceProvider.GetRequiredService<ICurrentUserService>(),
@@ -1859,7 +1995,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private async Task AddRecoveredRecordReceiptAsync(Guid taskId, string checkpointStatus,
         string corruption, string? synthesisCorruption = null)
     {
-        const string recoveredRecord = "## synthetic recovered record\n\nBatch evidence was validated again.";
+        const string recoveredRecord =
+            "{\"title\":\"Synthetic recovered record\",\"tags\":[\"synthetic\"]," +
+            "\"summaryMarkdown\":\"## synthetic recovered record\\n\\n" +
+            "Batch evidence was validated again.\",\"recommendations\":[]}";
         using var scope = _factory.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -2130,6 +2269,29 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         }
         return text.ToString();
     }
+
+    private string StructuredRecordCompletion() => JsonSerializer.Serialize(new
+    {
+        title = "派生测试标题",
+        tags = Array.Empty<string>(),
+        summaryMarkdown = RecordCompletion(),
+        recommendations = new[]
+        {
+            new
+            {
+                kind = "Task",
+                title = "Review the source",
+                description = (string?)null,
+                priority = 5,
+                due = (string?)null,
+                start = (string?)null,
+                end = (string?)null,
+                timeZoneId = (string?)null,
+                sourceReference = "Every source line must remain visible.",
+                actionReference = "Every source line must remain visible."
+            }
+        }
+    });
 
     private static int AudioBatchNumber(string prompt)
     {

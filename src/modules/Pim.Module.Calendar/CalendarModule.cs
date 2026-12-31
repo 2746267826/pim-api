@@ -65,6 +65,8 @@ public class CalendarModule : IModule
 
         services.AddScoped<ISearchProvider, TaskSearchProvider>();
         services.AddScoped<ISearchProvider, EventSearchProvider>();
+        services.AddScoped<ISearchIndexProvider, TaskSearchProvider>();
+        services.AddScoped<ISearchIndexProvider, EventSearchProvider>();
 
         // New lightweight chain (Task 7)
         services.AddScoped<GraphCalendarClient>();
@@ -659,8 +661,10 @@ public class CalendarModule : IModule
             CancellationToken ct) =>
         {
             var (rangeStart, rangeEnd) = EventQueryContract.ParseQueryRange(start, end);
+            var (requestedPage, requestedPageSize) =
+                EventQueryContract.ValidatePagination(page, pageSize);
             var result = await svc.GetEventsPagedAsync(
-                search, calendarId, rangeStart, rangeEnd, page ?? 1, pageSize ?? 20, ct);
+                search, calendarId, rangeStart, rangeEnd, requestedPage, requestedPageSize, ct);
             return Results.Ok(ApiResponse<PagedResult<EventResponse>>.Ok(result));
         })
         .Produces<ApiResponse<PagedResult<EventResponse>>>(200)
@@ -670,9 +674,10 @@ public class CalendarModule : IModule
 
         group.MapGet("/events/{id:guid}", async (
             Guid id,
+            [FromQuery] string? occurrence,
             [FromServices] CalendarService svc,
             CancellationToken ct) =>
-            Results.Ok(ApiResponse<EventResponse>.Ok(await svc.GetEventAsync(id, ct))))
+            Results.Ok(ApiResponse<EventResponse>.Ok(await svc.GetEventAsync(id, occurrence, ct))))
         .Produces<ApiResponse<EventResponse>>(200)
         .Produces(401)
         .Produces<ApiResponse<string>>(404)
@@ -722,6 +727,7 @@ public class CalendarModule : IModule
             [FromQuery] Guid? originalEventId,
             [FromQuery] Guid? clientOperationId,
             [FromQuery] string? expectedEtag,
+            [FromQuery] DateTimeOffset? expectedUpdatedAt,
             [FromServices] CalendarService svc,
             [FromServices] OutlookCalendarWritebackGateway outlookWriteback,
             [FromServices] ICurrentUserService currentUser,
@@ -753,7 +759,11 @@ public class CalendarModule : IModule
                     return MapOutlookWriteResult(outlookResult, created: false);
 
                 return Results.Ok(ApiResponse<EventResponse>.Ok(
-                    await svc.UpdateEventAsync(id, req, scope, originalEventId, ct)));
+                    await svc.UpdateEventAsync(id, req, scope, originalEventId, expectedUpdatedAt, ct)));
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                return Results.Conflict(ApiResponse<string>.Error(02098, "日程已在读取后发生变化，请刷新后重试。"));
             }
             catch (DomainException ex)
             {
@@ -761,6 +771,7 @@ public class CalendarModule : IModule
             }
         })
         .Produces<ApiResponse<EventResponse>>(200)
+        .Produces<ApiResponse<string>>(409)
         .Produces<ApiResponse<OutlookWriteResult>>(403)
         .Produces<ApiResponse<OutlookWriteResult>>(404)
         .Produces<ApiResponse<OutlookWriteResult>>(409)
@@ -807,6 +818,10 @@ public class CalendarModule : IModule
                     ClientOperationId: operationId,
                     UserMessage: "已删除。",
                     NoChangesApplied: false)));
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                return Results.Conflict(ApiResponse<OutlookWriteResult>.Error(02098, "日程已在读取后发生变化，请刷新后重试。"));
             }
             catch (DomainException ex)
             {

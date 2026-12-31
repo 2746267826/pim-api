@@ -27,10 +27,18 @@
     <PackageReference Include="Microsoft.Extensions.AI.OpenAI" Version="10.6.0" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="8.0.11" />
     <PackageReference Include="prometheus-net" Version="8.2.1" />
+    <PackageReference Include="QuestPDF" Version="2024.12.3" />
+    <PackageReference Include="SkiaSharp" Version="2.88.9" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="2.88.9" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\Pim.Core\Pim.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Ai/Resources/j08-audio-understanding-sample.ogg" />
+    <EmbeddedResource Include="Ai/Resources/j08-connection-test-speech.ogg" />
   </ItemGroup>
 
 </Project>

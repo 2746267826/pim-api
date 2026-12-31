@@ -19,6 +19,8 @@ export interface NotificationPreferences {
 export interface NotificationCapabilities {
   webPushConfigured: boolean
   webPushPublicKey: string | null
+  fcmConfigured: boolean
+  wnsConfigured: boolean
   sseEnabled: boolean
   eventTypes: string[]
 }
@@ -48,6 +50,7 @@ export interface NotificationItem {
   isDismissed?: boolean
   isInvalidated?: boolean
   resolvedAt?: string | null
+  isDeviceSuppressed?: boolean
 }
 
 export interface NotificationList {
@@ -105,7 +108,7 @@ export const notificationApi = {
     deviceId: string
     channel: string
     endpoint: string
-    keys: { p256dh: string; auth: string }
+    keys?: { p256dh: string; auth: string }
   }) => apiPost<NotificationSubscription>('/api/v1/notifications/subscriptions', body),
   revoke: (id: string) =>
     apiDelete<NotificationSubscription>(`/api/v1/notifications/subscriptions/${encodeURIComponent(id)}`),
@@ -120,10 +123,21 @@ export const notificationApi = {
     ),
   list: (limit = 50) =>
     apiGet<NotificationList>(`/api/v1/notifications?limit=${limit}`, deviceOptions(notificationDeviceId())),
+  get: (id: string, deviceId = notificationDeviceId()) =>
+    apiGet<NotificationItem>(
+      `/api/v1/notifications/${encodeURIComponent(id)}`,
+      deviceOptions(deviceId),
+    ),
   markRead: (id: string) =>
     apiPost<{ id: string; readAt: string | null }>(
       `/api/v1/notifications/${encodeURIComponent(id)}/read`,
       {},
+    ),
+  localPostAccepted: (id: string, deviceId = notificationDeviceId()) =>
+    apiPost<{ id: string; deviceId: string; localPostAcceptedAt: string }>(
+      `/api/v1/notifications/${encodeURIComponent(id)}/local-post-accepted`,
+      {},
+      deviceOptions(deviceId),
     ),
   markAllRead: () =>
     apiPost<{ updated: number }>('/api/v1/notifications/read-all', {}),

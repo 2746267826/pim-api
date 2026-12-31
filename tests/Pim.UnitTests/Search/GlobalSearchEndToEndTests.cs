@@ -152,7 +152,7 @@ public sealed class GlobalSearchEndToEndTests : IDisposable
             + $"&resultSetRevision={ownerRevision}");
 
         Assert.Equal(HttpStatusCode.Conflict, reuse.StatusCode);
-        Assert.Equal(4001, (await AuthRegistrationTestHost.ReadErrorAsync(reuse)).Code);
+        Assert.Equal(40901, (await AuthRegistrationTestHost.ReadErrorAsync(reuse)).Code);
     }
 
     private WebApplicationFactory<Program> CreateHost()

@@ -6,8 +6,8 @@ import {
   getApiBaseIssue,
   getApiBaseHistory,
   getEditableApiBase,
-  needsServerSetup,
   normalizeApiBaseInput,
+  resolveApiBaseBinding,
   setApiBase,
   validateApiBaseInput,
 } from './apiBase'
@@ -19,6 +19,12 @@ beforeEach(() => {
 })
 
 describe('normalizeApiBaseInput（base 恒为源地址）', () => {
+  it('uses one same-origin cache identity when no API base is configured', () => {
+    expect(resolveApiBaseBinding('', 'https://web.example')).toBe('https://web.example')
+    expect(resolveApiBaseBinding('https://api.example', 'https://web.example'))
+      .toBe('https://api.example')
+  })
+
   it('剥离误带的 /api/v1 后缀（用户常粘贴完整 API URL）', () => {
     expect(normalizeApiBaseInput('https://pim.example.com:15860/api/v1')).toBe('https://pim.example.com:15860')
   })
@@ -185,12 +191,5 @@ describe('validateApiBaseInput（Q04 传输门禁）', () => {
     setApiBase('')
     expect(getApiBaseIssue()).toBeNull()
     expect(apiUrl('/api/v1/status')).toBe('/api/v1/status')
-  })
-})
-
-describe('needsServerSetup（壳内未配置 → 首启向导）', () => {
-  it('非壳环境恒为 false', () => {
-    setApiBase('')
-    expect(needsServerSetup()).toBe(false)
   })
 })

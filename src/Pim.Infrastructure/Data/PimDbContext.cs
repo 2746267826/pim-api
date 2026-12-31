@@ -105,6 +105,10 @@ public class PimDbContext : DbContext
     public DbSet<RecycleBinOperationEntity> RecycleBinOperations => Set<RecycleBinOperationEntity>();
     public DbSet<RecycleBinPurgeIntentEntity> RecycleBinPurgeIntents =>
         Set<RecycleBinPurgeIntentEntity>();
+    public DbSet<SearchIndexStateEntity> SearchIndexStates => Set<SearchIndexStateEntity>();
+    public DbSet<SearchIndexDocumentEntity> SearchIndexDocuments => Set<SearchIndexDocumentEntity>();
+    public DbSet<SearchIndexRunEntity> SearchIndexRuns => Set<SearchIndexRunEntity>();
+    public DbSet<SearchResultSnapshotEntity> SearchResultSnapshots => Set<SearchResultSnapshotEntity>();
 
     public override int SaveChanges()
     {
@@ -415,6 +419,7 @@ public class PimDbContext : DbContext
         modelBuilder.Entity<AiModelRuntimeEntity>(e =>
         {
             e.Property(a => a.Revision).IsConcurrencyToken();
+            e.Property(a => a.CallContentRetentionDays).HasDefaultValue(30);
             e.HasOne<AiModelProfileEntity>().WithMany().HasForeignKey(a => a.TextModelId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<AiModelProfileEntity>().WithMany().HasForeignKey(a => a.VisionModelId).OnDelete(DeleteBehavior.Restrict);
             e.HasOne<AiModelProfileEntity>().WithMany().HasForeignKey(a => a.TranscriptionModelId).OnDelete(DeleteBehavior.Restrict);
@@ -518,6 +523,72 @@ public class PimDbContext : DbContext
             e.Property(x => x.LeaseToken).IsConcurrencyToken();
             e.Property(x => x.CreatedAt).HasDefaultValueSql("now()");
             e.Property(x => x.UpdatedAt).HasDefaultValueSql("now()");
+        });
+        modelBuilder.Entity<SearchIndexStateEntity>(e =>
+        {
+            e.ToTable("search_index_states");
+            e.HasKey(x => new { x.OwnerId, x.Domain });
+            e.Property(x => x.OwnerId).HasColumnName("owner_id");
+            e.Property(x => x.Domain).HasColumnName("domain").HasMaxLength(16);
+            e.Property(x => x.ActiveSearchIndexId).HasColumnName("active_search_index_id");
+            e.Property(x => x.RunningSearchIndexId).HasColumnName("running_search_index_id");
+            e.Property(x => x.Mode).HasColumnName("mode").HasMaxLength(16);
+            e.Property(x => x.Attempt).HasColumnName("attempt").HasDefaultValue(0);
+            e.Property(x => x.RequestId).HasColumnName("request_id").HasMaxLength(128);
+            e.Property(x => x.CorrelationId).HasColumnName("correlation_id").HasMaxLength(128);
+            e.Property(x => x.StartedAt).HasColumnName("started_at");
+            e.Property(x => x.LastSucceededAt).HasColumnName("last_succeeded_at");
+            e.Property(x => x.LastFailedAt).HasColumnName("last_failed_at");
+            e.Property(x => x.ErrorCode).HasColumnName("error_code").HasMaxLength(32);
+            e.Property(x => x.ErrorMessage).HasColumnName("error_message");
+            e.Property(x => x.AffectedCount).HasColumnName("affected_count").HasDefaultValue(0);
+            e.Property(x => x.ContentRevision).HasColumnName("content_revision").HasDefaultValue(0);
+            e.Property(x => x.Revision).HasColumnName("revision").IsConcurrencyToken();
+        });
+        modelBuilder.Entity<SearchIndexDocumentEntity>(e =>
+        {
+            e.ToTable("search_index_documents");
+            e.HasKey(x => new { x.OwnerId, x.Domain, x.SearchIndexId, x.DocumentId });
+            e.Property(x => x.OwnerId).HasColumnName("owner_id");
+            e.Property(x => x.Domain).HasColumnName("domain").HasMaxLength(16);
+            e.Property(x => x.SearchIndexId).HasColumnName("search_index_id");
+            e.Property(x => x.DocumentId).HasColumnName("document_id").HasMaxLength(512);
+            e.Property(x => x.PayloadJson).HasColumnName("payload_json").HasColumnType("jsonb");
+            e.Property(x => x.ContentHash).HasColumnName("content_hash").HasMaxLength(64);
+            e.Property(x => x.IndexedAt).HasColumnName("indexed_at").HasDefaultValueSql("now()");
+            e.HasIndex(x => new { x.OwnerId, x.Domain, x.SearchIndexId });
+        });
+        modelBuilder.Entity<SearchIndexRunEntity>(e =>
+        {
+            e.ToTable("search_index_runs");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).HasColumnName("id");
+            e.Property(x => x.OwnerId).HasColumnName("owner_id");
+            e.Property(x => x.Domain).HasColumnName("domain").HasMaxLength(16);
+            e.Property(x => x.SearchIndexId).HasColumnName("search_index_id");
+            e.Property(x => x.Mode).HasColumnName("mode").HasMaxLength(16);
+            e.Property(x => x.Attempt).HasColumnName("attempt");
+            e.Property(x => x.RequestId).HasColumnName("request_id").HasMaxLength(128);
+            e.Property(x => x.CorrelationId).HasColumnName("correlation_id").HasMaxLength(128);
+            e.Property(x => x.ErrorCode).HasColumnName("error_code").HasMaxLength(32);
+            e.Property(x => x.ErrorMessage).HasColumnName("error_message");
+            e.Property(x => x.StartedAt).HasColumnName("started_at");
+            e.Property(x => x.CompletedAt).HasColumnName("completed_at");
+            e.Property(x => x.AffectedCount).HasColumnName("affected_count").HasDefaultValue(0);
+            e.HasIndex(x => new { x.OwnerId, x.Domain, x.StartedAt });
+            e.HasIndex(x => x.CorrelationId);
+        });
+        modelBuilder.Entity<SearchResultSnapshotEntity>(e =>
+        {
+            e.ToTable("search_result_snapshots");
+            e.HasKey(x => x.Revision);
+            e.Property(x => x.Revision).HasColumnName("revision").HasMaxLength(64);
+            e.Property(x => x.OwnerId).HasColumnName("owner_id");
+            e.Property(x => x.RequestHash).HasColumnName("request_hash").HasMaxLength(64);
+            e.Property(x => x.PayloadJson).HasColumnName("payload_json").HasColumnType("jsonb");
+            e.Property(x => x.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("now()");
+            e.Property(x => x.ExpiresAt).HasColumnName("expires_at");
+            e.HasIndex(x => new { x.OwnerId, x.ExpiresAt });
         });
 
         Assembly[] moduleAssemblies;

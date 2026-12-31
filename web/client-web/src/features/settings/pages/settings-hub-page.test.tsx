@@ -70,6 +70,8 @@ describe('REQ-14 设置中心「账号安全」卡', () => {
 
     expect(sectionOf('服务器')).toBe('连接')
     expect(sectionOf('MCP 连接')).toBe('智能与自动化')
+    expect(sectionOf('我的 AI 调用记录')).toBe('智能与自动化')
+    expect(screen.getByText('我的 AI 调用记录').closest('a')?.getAttribute('href')).toBe('/settings/ai/my-calls')
     expect(sectionOf('数据可信度')).toBe('数据')
 
     // 普通用户不该看到管理员专属入口

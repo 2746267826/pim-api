@@ -202,7 +202,9 @@ public record EventResponse(
     bool RequiresConfirmation = false,
     bool UndoAvailable = false,
     string? UserMessage = null,
-    bool Replayed = false
+    bool Replayed = false,
+    DateTimeOffset? CreatedAt = null,
+    DateTimeOffset? UpdatedAt = null
 );
 
 /// <summary>
@@ -281,7 +283,9 @@ public record TaskResponse(
     List<TaskResponse> SubTasks,
     DateTimeOffset? PlannedEnd = null,
     Guid? TaskBookId = null,
-    int PercentComplete = 0
+    int PercentComplete = 0,
+    DateTimeOffset? CreatedAt = null,
+    DateTimeOffset? UpdatedAt = null
 );
 
 public record MoveTaskRequest(

@@ -5,9 +5,8 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { ApiError, clearTokens, setTokens } from '@/api/client'
 
-const { statusMock, authState } = vi.hoisted(() => ({
+const { statusMock } = vi.hoisted(() => ({
   statusMock: vi.fn<() => Promise<{ needsSetup: boolean }>>(),
-  authState: { hostChannel: 'browser' as 'browser' | 'host' },
 }))
 
 vi.mock('@/api/setup', () => ({
@@ -18,7 +17,7 @@ vi.mock('@/api/setup', () => ({
 }))
 
 vi.mock('./auth-context', () => ({
-  useAuth: () => authState,
+  useAuth: () => ({}),
 }))
 
 import { FirstAdminGate, useFirstAdminGate } from './first-admin-gate'
@@ -42,7 +41,6 @@ function GateProbe() {
 }
 
 beforeEach(() => {
-  authState.hostChannel = 'browser'
   statusMock.mockReset()
   clearTokens()
 })
@@ -98,11 +96,4 @@ describe('Q01 首屏初始化状态守卫', () => {
     expect(screen.queryByText('初始化页')).toBeNull()
   })
 
-  it('host 通道不查询状态，也不提供初始化入口', () => {
-    authState.hostChannel = 'host'
-    renderGate('/first-admin')
-
-    expect(screen.getByText('登录页')).toBeTruthy()
-    expect(statusMock).not.toHaveBeenCalled()
-  })
 })

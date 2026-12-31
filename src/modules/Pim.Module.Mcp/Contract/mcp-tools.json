@@ -1015,7 +1015,7 @@
   },
   {
     "name": "search_calendar_events",
-    "description": "Search calendar events by keyword with optional time range. Returns Event[]. Uses /calendar/events?search and falls back to /search. Omitted ranges use a legal 366-day window centered on now; if only start or end is supplied, the other boundary is filled to keep the same 366-day maximum.",
+    "description": "Search calendar events by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision.",
     "inputSchema": {
       "properties": {
         "q": {
@@ -1055,6 +1055,18 @@
           "default": 20,
           "title": "Pagesize",
           "type": "integer"
+        },
+        "resultSetRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resultsetrevision"
         }
       },
       "required": [
@@ -1066,7 +1078,7 @@
   },
   {
     "name": "search_calendar_tasks",
-    "description": "Search calendar tasks by keyword with optional time range. Returns Task[].",
+    "description": "Search calendar tasks by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision.",
     "inputSchema": {
       "properties": {
         "q": {
@@ -1106,6 +1118,18 @@
           "default": 20,
           "title": "Pagesize",
           "type": "integer"
+        },
+        "resultSetRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resultsetrevision"
         }
       },
       "required": [
@@ -2784,14 +2808,39 @@
   },
   {
     "name": "search_pim",
-    "description": "Global search across PIM events, tasks and native notes. Returns GlobalSearchResult with top-level items plus domain groups; legacy type/limit remain accepted. type comma-separated e.g. 'event,task,note'; files use the separate file search tool.",
+    "description": "Search notes, tasks, and events with unified ordering and snapshot pagination. File search remains a separate tool.",
     "inputSchema": {
       "properties": {
         "q": {
           "title": "Q",
           "type": "string"
         },
-        "type": {
+        "scope": {
+          "default": "all",
+          "title": "Scope",
+          "type": "string"
+        },
+        "match": {
+          "default": "all",
+          "title": "Match",
+          "type": "string"
+        },
+        "sort": {
+          "default": "relevance",
+          "title": "Sort",
+          "type": "string"
+        },
+        "page": {
+          "default": 1,
+          "title": "Page",
+          "type": "integer"
+        },
+        "pageSize": {
+          "default": 20,
+          "title": "Pagesize",
+          "type": "integer"
+        },
+        "noteFields": {
           "anyOf": [
             {
               "type": "string"
@@ -2801,12 +2850,19 @@
             }
           ],
           "default": null,
-          "title": "Type"
+          "title": "Notefields"
         },
-        "limit": {
-          "default": 20,
-          "title": "Limit",
-          "type": "integer"
+        "resultSetRevision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resultsetrevision"
         }
       },
       "required": [
@@ -3301,7 +3357,7 @@
   },
   {
     "name": "update_event",
-    "description": "Update a calendar event. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event. dtStart/dtEnd must be ISO 8601 strings with an explicit UTC offset or Z; date-only and offset-less values are rejected because MCP never guesses a server or device timezone for writes. timeZoneId is source metadata and must be a valid IANA id when supplied (UTC/GMT/Etc/UTC are accepted); omit it to preserve the existing source zone, or send null to clear it to unknown. Windows ids are not accepted. Outlook-bound events are transparently written through the controlled Outlook writeback path using the latest known outlookEtag; pass expectedEtag to require an exact version. A stale ETag returns 409 with latestEvent and is never silently retried. MCP writeback responses omit Outlook/Graph event IDs, binding IDs and change keys, while retaining latestEtag and the actionable conflict receipt. Pass an optional clientOperationId (UUID) to make retries idempotent. All-day writes validate allDayStartDate/allDayEndDateExclusive as a pair; timed events must omit both.",
+    "description": "Update only the event fields explicitly supplied; omitted fields keep their current values. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event. dtStart/dtEnd must be ISO 8601 strings with an explicit UTC offset or Z; date-only and offset-less values are rejected because MCP never guesses a server or device timezone for writes. timeZoneId is source metadata and must be a valid IANA id when supplied (UTC/GMT/Etc/UTC are accepted); omit it to preserve the existing source zone, or send null to clear it to unknown. Windows ids are not accepted. The current event version is sent as expectedUpdatedAt for optimistic concurrency, so an intervening local edit returns 409 instead of being overwritten. For a stored recurrence exception, updatedAt and expectedUpdatedAt carry the series master's version. Outlook-bound events use outlookEtag; pass expectedEtag to require an exact provider version. A stale ETag returns 409 with latestEvent and is never silently retried. MCP writeback responses omit Outlook/Graph event IDs, binding IDs and change keys, while retaining latestEtag and the actionable conflict receipt. Pass an optional clientOperationId (UUID) to make retries idempotent. All-day writes validate allDayStartDate/allDayEndDateExclusive as a pair; timed events must omit both.",
     "inputSchema": {
       "properties": {
         "eventId": {
@@ -3547,14 +3603,23 @@
           ],
           "default": null,
           "title": "Expectedetag"
+        },
+        "expectedUpdatedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expectedupdatedat"
         }
       },
       "required": [
-        "eventId",
-        "calendarId",
-        "title",
-        "dtStart",
-        "dtEnd"
+        "eventId"
       ],
       "title": "update_eventArguments",
       "type": "object"
@@ -5556,7 +5621,7 @@
   },
   {
     "name": "confirm_native_note_suggestion",
-    "description": "Requires write permission confirm_native_note_suggestion. Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent.",
+    "description": "Requires write permission confirm_native_note_suggestion. Confirm a draft task/calendar suggestion and create the corresponding task or event; requestId is idempotent. Set createSeparate=true to explicitly create separately when the source/action identity is not stable or a possible duplicate is detected.",
     "inputSchema": {
       "properties": {
         "noteId": {
@@ -5574,6 +5639,11 @@
         "expectedRevision": {
           "title": "Expected Revision",
           "type": "string"
+        },
+        "createSeparate": {
+          "title": "Create Separate",
+          "type": "boolean",
+          "default": false
         }
       },
       "title": "confirm_native_note_suggestionArguments",

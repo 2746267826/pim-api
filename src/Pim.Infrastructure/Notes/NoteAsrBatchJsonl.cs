@@ -8,12 +8,14 @@ using Pim.Infrastructure.Ai.Asr.Mimo;
 namespace Pim.Infrastructure.Notes;
 
 internal sealed class NoteAsrBatchJsonl(Stream content, long length, string[] customIds,
-    IReadOnlyDictionary<int, NoteAsrProviderAudioDigest> providerAudio) : IAsyncDisposable
+    IReadOnlyDictionary<int, NoteAsrProviderAudioDigest> providerAudio,
+    IReadOnlyDictionary<string, string> requestPayloads) : IAsyncDisposable
 {
     public Stream Content { get; } = content;
     public long Length { get; } = length;
     public string[] CustomIds { get; } = customIds;
     public IReadOnlyDictionary<int, NoteAsrProviderAudioDigest> ProviderAudio { get; } = providerAudio;
+    public IReadOnlyDictionary<string, string> RequestPayloads { get; } = requestPayloads;
 
     public ValueTask DisposeAsync() => Content.DisposeAsync();
 }
@@ -61,6 +63,7 @@ internal static class NoteAsrBatchJsonlReader
         var spool = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920,
             FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
         var providerAudio = new Dictionary<int, NoteAsrProviderAudioDigest>();
+        var requestPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
         long total = 0;
         try
         {
@@ -70,13 +73,17 @@ internal static class NoteAsrBatchJsonlReader
                 {
                     if (step.Samples <= 0 || step.Samples > maxSamplesPerCall)
                         throw new DomainException(40901, "Batch 固定分片超出可信单片预算");
-                    var audio = await materials.ReadAudioRangeAsync(owner, versionId,
-                        NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, ct, maxSamplesPerCall);
-                    providerAudio[step.Index] = new(NoteAsrPlan.ProviderAudioFormat, Digest(audio),
-                        NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step)));
+                    var provider = await NoteAsrProviderAudioReader.ReadAsync(owner, versionId, step, materials,
+                        maxSamplesPerCall, ct);
+                    var audio = provider.Bytes;
+                    var audioSha256 = Digest(audio);
+                    providerAudio[step.Index] = new(provider.Format, audioSha256, provider.DecoderVersion);
                     if (audio.Length < 45 || audio.Length > MimoAudioFormats.MaxDecodedBytes)
                         throw new DomainException(41301, "Batch 服务端音频分片超过50MiB");
-                    var body = CanonicalLine(expectedIds[step.Index], audio, model, prompt, maxCompletionTokens);
+                    var body = CanonicalLine(expectedIds[step.Index], model, prompt, maxCompletionTokens,
+                        MimoAudioFormats.DataUrl(provider.Format, audio), provider.Format);
+                    requestPayloads[expectedIds[step.Index]] = CanonicalLine(expectedIds[step.Index], model,
+                        prompt, maxCompletionTokens, $"pim-ai-audio:{audioSha256}", provider.Format);
                     await writer.WriteAsync(body.AsMemory(), ct);
                     await writer.WriteAsync('\n');
                     total = checked(total + StrictUtf8.GetByteCount(body) + 1);
@@ -87,7 +94,8 @@ internal static class NoteAsrBatchJsonlReader
             total = spool.Length;
             if (total > maxBytes) throw new DomainException(41301, "Batch 服务端生成输入超过总预算，已拒绝且不会自动拆批或发起付费请求");
             spool.Position = 0;
-            return new(spool, total, selected.Select(x => expectedIds[x.Index]).ToArray(), providerAudio);
+            return new(spool, total, selected.Select(x => expectedIds[x.Index]).ToArray(), providerAudio,
+                requestPayloads);
         }
         catch
         {
@@ -144,6 +152,7 @@ internal static class NoteAsrBatchJsonlReader
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var ids = new List<string>(steps.Count);
             var providerAudio = new Dictionary<int, NoteAsrProviderAudioDigest>();
+            var requestPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
             var lines = new BoundedLineReader(spool);
             var lineNumber = 0;
             while (await lines.ReadLineAsync(ct) is { } line)
@@ -181,16 +190,24 @@ internal static class NoteAsrBatchJsonlReader
                 if (segmentIndex < 0 || segmentIndex >= steps.Count)
                     throw new DomainException(40301, "Batch custom_id 不能超出当前账号的 attempt 分片范围");
                 var step = steps[segmentIndex];
-                var trusted = await materials.ReadAudioRangeAsync(owner, versionId,
-                    NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, ct, maxSamplesPerCall);
+                var trustedProvider = await NoteAsrProviderAudioReader.ReadAsync(owner, versionId, step, materials,
+                    maxSamplesPerCall, ct);
+                var trusted = trustedProvider.Bytes;
+                if (parsed.Format != trustedProvider.Format)
+                    throw new DomainException(40301,
+                        $"Batch JSONL 第 {lineNumber} 行音频格式与固定材料不一致，未上传");
                 var uploaded = DecodeAudioDataUrl(parsed.DataUrl, parsed.Format, lineNumber);
-                if (!ValidWav(uploaded) || uploaded.Length != trusted.Length ||
+                if ((!ValidWav(uploaded) && !ValidOgg(uploaded, step.Samples)) ||
+                    uploaded.Length != trusted.Length ||
                     !CryptographicOperations.FixedTimeEquals(SHA256.HashData(uploaded), SHA256.HashData(trusted)) ||
                     !CryptographicOperations.FixedTimeEquals(uploaded, trusted))
                     throw new DomainException(40301,
                         $"Batch JSONL 第 {lineNumber} 行音频与固定材料、分片范围或格式不一致，未上传");
-                providerAudio[segmentIndex] = new(NoteAsrPlan.ProviderAudioFormat, Digest(trusted),
-                    NoteAsrPlan.DecoderVersionFor(NoteAsrPlan.ToSourceSpans(step)));
+                var audioSha256 = Digest(trusted);
+                providerAudio[segmentIndex] = new(trustedProvider.Format, audioSha256,
+                    trustedProvider.DecoderVersion);
+                requestPayloads[parsed.CustomId] = CanonicalLine(parsed.CustomId, expectedModel, expectedPrompt,
+                    maxCompletionTokens, $"pim-ai-audio:{audioSha256}", trustedProvider.Format);
                 ids.Add(parsed.CustomId);
             }
 
@@ -198,7 +215,7 @@ internal static class NoteAsrBatchJsonlReader
                 throw new DomainException(40901, "Batch 输入未完整覆盖本次可信提交范围");
 
             spool.Position = 0;
-            return new NoteAsrBatchJsonl(spool, total, ids.ToArray(), providerAudio);
+            return new NoteAsrBatchJsonl(spool, total, ids.ToArray(), providerAudio, requestPayloads);
         }
         catch
         {
@@ -230,17 +247,18 @@ internal static class NoteAsrBatchJsonlReader
     }
 
     /// <summary>One canonical provider request shared by server generation and the upload validator.</summary>
-    private static string CanonicalLine(string customId, byte[] audio, string model, string prompt,
-        int maxCompletionTokens) =>
+    private static string CanonicalLine(string customId, string model, string prompt,
+        int maxCompletionTokens, string audioData, string audioFormat) =>
         JsonSerializer.Serialize(new
         {
             custom_id = customId,
             method = "POST",
             url = MimoBatchDefaults.ChatCompletionsEndpoint,
-            body = CanonicalBody(audio, model, prompt, maxCompletionTokens)
+            body = CanonicalBody(audioData, audioFormat, model, prompt, maxCompletionTokens)
         });
 
-    private static object CanonicalBody(byte[] audio, string model, string prompt, int maxCompletionTokens) => new
+    private static object CanonicalBody(string audioData, string audioFormat, string model, string prompt,
+        int maxCompletionTokens) => new
     {
         model,
         messages = new object[]
@@ -251,7 +269,7 @@ internal static class NoteAsrBatchJsonlReader
                 content = new object[]
                 {
                     new { type = "input_audio",
-                        input_audio = new { data = MimoAudioFormats.DataUrl("wav", audio), format = "wav" } },
+                        input_audio = new { data = audioData, format = audioFormat } },
                     new { type = "text", text = prompt }
                 }
             }
@@ -303,7 +321,7 @@ internal static class NoteAsrBatchJsonlReader
             data.GetString() is not { } audioData ||
             !audio.TryGetProperty("format", out var formatElement) ||
             formatElement.ValueKind != JsonValueKind.String ||
-            formatElement.GetString() is not { } audioFormat || audioFormat != "wav")
+            formatElement.GetString() is not { } audioFormat || !NoteAsrPlan.IsProviderAudioFormat(audioFormat))
             return false;
         if (textPart.ValueKind != JsonValueKind.Object ||
             !OnlyProperties(textPart, "type", "text") ||
@@ -320,9 +338,14 @@ internal static class NoteAsrBatchJsonlReader
 
     private static byte[] DecodeAudioDataUrl(string value, string format, int lineNumber)
     {
-        const string prefix = "data:audio/wav;base64,";
-        if (format != "wav" || !value.StartsWith(prefix, StringComparison.Ordinal))
-            throw new DomainException(40301, $"Batch JSONL 第 {lineNumber} 行音频格式必须为 WAV");
+        var prefix = format switch
+        {
+            "wav" => "data:audio/wav;base64,",
+            "ogg" => "data:audio/ogg;base64,",
+            _ => throw new DomainException(40301, $"Batch JSONL 第 {lineNumber} 行音频格式不受支持")
+        };
+        if (!value.StartsWith(prefix, StringComparison.Ordinal))
+            throw new DomainException(40301, $"Batch JSONL 第 {lineNumber} 行音频格式与 MIME 不一致");
         var payload = value.AsSpan(prefix.Length);
         const int maxBase64Chars = ((MimoAudioFormats.MaxDecodedBytes + 2) / 3) * 4;
         if (payload.Length == 0 || payload.Length % 4 != 0 || payload.Length > maxBase64Chars)
@@ -342,6 +365,19 @@ internal static class NoteAsrBatchJsonlReader
     private static bool ValidWav(ReadOnlySpan<byte> bytes) =>
         bytes.Length >= 44 && bytes[..4].SequenceEqual("RIFF"u8) && bytes.Slice(8, 8).SequenceEqual("WAVEfmt "u8) &&
         bytes.Slice(36, 4).SequenceEqual("data"u8);
+
+    private static bool ValidOgg(ReadOnlySpan<byte> bytes, long samples)
+    {
+        try
+        {
+            NoteOggOpus.Validate(bytes, samples);
+            return true;
+        }
+        catch (DomainException)
+        {
+            return false;
+        }
+    }
 
     private static int SegmentIndex(string customId)
     {

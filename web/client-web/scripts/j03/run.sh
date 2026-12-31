@@ -43,7 +43,7 @@ docker run -d --name "$api" --network host --add-host batch-api-j03.test:127.0.0
   -e ConnectionStrings__DefaultConnection -e ASPNETCORE_ENVIRONMENT=Test \
   -e ASPNETCORE_URLS=http://127.0.0.1:15993 -e Jwt__PrivateKeyPath=/j03-jwt.pem \
   -e DataProtection__KeysPath=/j03/keys -e DisableHangfire=true \
-  -e NativeNotes__Batch__AllowUnverifiedAudioBatch=true -e NativeNotes__StorageRoot=/j03/notes \
+  -e NativeNotes__StorageRoot=/j03/notes \
   -e ManagedStorage__Root=/j03/binary -e PIM_LOG_DIR=/j03/logs \
   -e PIM_BOOTSTRAP_LOG_PATH=/j03/private/bootstrap.jsonl --entrypoint dotnet "$api" Pim.Api.dll >/dev/null
 unset POSTGRES_PASSWORD ConnectionStrings__DefaultConnection

@@ -11,6 +11,7 @@ using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
+using Pim.Infrastructure.Storage;
 using static Pim.Infrastructure.Ai.AiCallAudit;
 
 namespace Pim.Infrastructure.Ai.Asr;
@@ -18,7 +19,8 @@ namespace Pim.Infrastructure.Ai.Asr;
 public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, ICurrentUserService currentUser,
     AiTextCallGate gate, AiAsrPresetRegistry presets, AiAsrMaterialService materials,
     IRemoteAudioFetcher? remoteAudio = null, AiUsageLimitService? usageLimits = null,
-    AiProviderDispatchScheduler? dispatchScheduler = null)
+    AiProviderDispatchScheduler? dispatchScheduler = null,
+    ManagedBinaryStore? responseContentStore = null)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     public async Task<AiTextCallResultDto> CallAsync(AiAsrCallRequest request, CancellationToken ct)
@@ -241,6 +243,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         {
             BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
         };
+        AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key, sourceUrl.AbsoluteUri);
         string? providerReceipt = null;
         double? reportedSeconds = null;
         try
@@ -271,14 +274,23 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
 
             var connection = new AiModelConnection(endpoint, profile.Model, key!, profile.TimeoutSeconds,
                 profile.MaxOutputTokens);
-            wire.SetAsrAudit(bytes => preset.AuditRequest(bytes, connection, fetched, storedAudio.Id,
-                    request.Language, prompt), fetched.IsRemote ? 512 * 1024 : RequestBudgetBytes(description.MaxAudioBytes));
+            wire.SetAsrAudit(bytes =>
+            {
+                var audited = preset.AuditRequest(bytes, connection, fetched, storedAudio.Id,
+                    request.Language, prompt);
+                if (Uri.TryCreate(fetched.RemoteUrl, UriKind.Absolute, out var remoteUri))
+                    audited = audited.Replace($"pim-ai-audio:{storedAudio.Id:D}",
+                        remoteUri.GetLeftPart(UriPartial.Path), StringComparison.Ordinal);
+                var safe = SafeJson(audited, key, out var requestCredentialRedacted);
+                row.ContentRedacted = row.ContentRedacted == true || requestCredentialRedacted;
+                return safe;
+            }, fetched.IsRemote ? 512 * 1024 : RequestBudgetBytes(description.MaxAudioBytes));
             providerPhase = true;
             var response = await preset.TranscribeAsync(connection, fetched, request.Language, linked.Token, prompt);
             providerReceipt = response.RawJson;
-            row.ResponseText = SanitizeRemoteText(Safe(response.Text, key, out var redacted),
-                audio, out var textUrlRedacted);
-            row.ContentRedacted = redacted || textUrlRedacted;
+            row.ResponseText = AiResponseContentAudit.SanitizeRemoteText(response.Text, audio?.RemoteUrl, key,
+                transcriptText: true, out var responseTextRedacted);
+            row.ContentRedacted = row.ContentRedacted == true || responseTextRedacted;
             row.FinishReason = SafeUrlFinishReason(response.FinishReason);
             row.PromptTokens = Count(response.InputTokens);
             row.CompletionTokens = Count(response.OutputTokens);
@@ -396,8 +408,8 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         {
             try
             {
-                // URL mode persists only allowlisted fields. Provider wire bodies may echo the
-                // signed source URL/query, so they are never copied into durable request/response JSON.
+                // URL mode persists the provider structure after replacing the remote URL and
+                // query values. Authentication headers are never part of this captured body.
                 if (wire.RequestRejected)
                 {
                     row.Status = "failed";
@@ -410,20 +422,48 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 {
                     row.Status = "failed";
                     row.ErrorCode = "response_too_large";
-                    row.ErrorMessage = "ASR响应超过4MiB，未保存为完整结果";
+                    row.ErrorMessage = $"ASR响应超过 {wire.ResponseLimitBytes} 字节的单次审计上限；已接收部分状态已记录";
                     abortSource = "response_too_large";
                     outcomeKnown = false;
                 }
                 if (wire.ProviderAttempted || providerReceipt is not null)
                     AiRequestBilling.Record(row, providerReceipt ?? wire.ResponseBody,
                         audio is null ? null : MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
-                row.ErrorMessage = SanitizeRemoteText(row.ErrorMessage, audio, out _);
-                row.ResponseRawJson = UrlResponseAudit(row);
+                row.ErrorMessage = AiResponseContentAudit.SanitizeRemoteText(row.ErrorMessage, audio?.RemoteUrl, key,
+                    transcriptText: false, out _);
+                if (wire.ResponseBody is { } providerBody)
+                {
+                    var safeProviderBody = SanitizeRemotePayload(ValidJson(providerBody), audio, key, out var responseRedacted);
+                    row.ResponseRawJson = safeProviderBody;
+                    row.ContentRedacted = row.ContentRedacted == true || responseRedacted;
+                }
+                else
+                {
+                    row.ResponseRawJson = UrlResponseAudit(row);
+                }
+                if (wire.RequestBody is { } providerRequest)
+                {
+                    var safeProviderRequest = SanitizeRemotePayload(providerRequest, audio, key, out var requestRedacted);
+                    row.RequestPayloadJson = safeProviderRequest;
+                    row.ContentRedacted = row.ContentRedacted == true || requestRedacted;
+                    try
+                    {
+                        using var requestDocument = JsonDocument.Parse(safeProviderRequest);
+                        row.RequestMessagesJson = requestDocument.RootElement.ValueKind == JsonValueKind.Object &&
+                            requestDocument.RootElement.TryGetProperty("messages", out var messages)
+                            ? messages.GetRawText() : row.RequestMessagesJson;
+                    }
+                    catch (JsonException)
+                    {
+                        // Keep the audited wire payload even if a vendor adapter emits non-JSON.
+                    }
+                }
+                AiResponseContentAudit.ApplyToLog(row, wire);
                 row.MetadataJson = UrlMetadata(audio, storedAudio?.ObjectKey is not null,
                     !circuitBlocked && !wire.RequestRejected && (wire.ProviderAttempted || providerPhase),
                     wire.RequestBody is not null,
-                    wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
-                    abortSource, outcomeKnown, upstreamStatus);
+                    wire.ResponseBodyComplete, reportedSeconds, wire.ResponseTooLarge,
+                    abortSource, outcomeKnown, upstreamStatus, wire);
             }
             finally
             {
@@ -438,7 +478,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         string UrlMetadata(AiAsrInput? fetched, bool audioStored, bool? attempted,
             bool requestCaptured, bool responseComplete, double? seconds, bool tooLarge,
             string currentAbortSource = "none", bool currentOutcomeKnown = false,
-            int? currentUpstreamStatus = null) =>
+            int? currentUpstreamStatus = null, AiTextWireCapture? wire = null) =>
             JsonSerializer.Serialize(new
             {
                 recordFormat = "sdk-asr-url-v1",
@@ -459,8 +499,13 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 providerAttempted = attempted,
                 requestBodyCaptured = requestCaptured,
                 responseBodyComplete = responseComplete,
+                responseLimitBytes = wire?.ResponseLimitBytes,
                 reportedAudioSeconds = seconds,
                 responseTooLarge = tooLarge,
+                responseStorageFailure = wire?.ResponseStorageFailed == true,
+                responseStorageFailureKind = wire?.ResponseStorageFailureKind,
+                responseContent = AiResponseContentAudit.Reference(wire, row.Id),
+                responseContentRedacted = wire?.ResponseContentRedacted == true,
                 abortSource = currentAbortSource,
                 outcomeKnown = currentOutcomeKnown,
                 gatewayStatus = (int?)null,
@@ -530,7 +575,20 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         var fingerprint = Hash(fingerprintJson);
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var old = await FindAsync(owner, request.ClientRequestId, ct);
-        if (old is not null) return await ReplayAsync(owner, old, fingerprint, ct);
+        AiRequestLogEntity? queuedReplay = null;
+        if (old is { Status: "queued" } && taskId is { } queuedTaskId)
+        {
+            if (old.InputHash != fingerprint || old.Purpose != "ai.asr-call" ||
+                old.SourceObjectType != "native-note-asr-task" ||
+                old.SourceObjectId != queuedTaskId.ToString() ||
+                dispatchScheduler is null || profile.ProviderConnectionId is null ||
+                old.ProviderConnectionId != profile.ProviderConnectionId)
+                throw new DomainException(40901, "排队中的ASR调用身份或固定输入已变化，未发送服务商");
+
+            queuedReplay = await db.AiRequestLogs.SingleAsync(x =>
+                x.Id == old.Id && x.UserId == owner, ct);
+        }
+        else if (old is not null) return await ReplayAsync(owner, old, fingerprint, ct);
         string? key = null; string? configurationError = null;
         if (runtime?.Enabled != true || !profile.Enabled ||
             (profile.Capabilities & AiModelCapabilityFlags.Transcription) == 0)
@@ -542,10 +600,12 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         }
         var gateEntered = false;
         AiProviderDispatchLease? dispatchLease = null;
+        var ownsDispatchLease = false;
+        Guid? responseLogId = null;
         try
         {
             var now = DateTimeOffset.UtcNow;
-            var row = new AiRequestLogEntity { UserId = owner, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
+            var row = queuedReplay ?? new AiRequestLogEntity { UserId = owner, ClientRequestId = request.ClientRequestId, InputHash = fingerprint,
                 Module = taskId is null ? "system" : "notes", Purpose = "ai.asr-call",
                 SourceObjectType = taskId is null ? "ai-model" : "native-note-asr-task", SourceObjectId = (taskId ?? profile.Id).ToString(),
                 Provider = description.Id, Model = profile.Model, ModelProfileId = profile.Id, ModelProfileName = profile.Name,
@@ -560,35 +620,93 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     ? now.AddSeconds(profile.TimeoutSeconds + 60) : null,
                 AttemptNumber = 1, MaxAttempts = 1,
                 ErrorCode = configurationError is null ? null : "configuration_unavailable", ErrorMessage = configurationError };
-            var storedAudio = AiAsrMaterialService.Describe(row.Id, audio);
-            row.RequestMessagesJson = JsonSerializer.Serialize(new[] { new { kind = "audio-input", reference = $"pim-ai-audio:{storedAudio.Id:D}",
-                audio.Format, audio.Sha256, sizeBytes = audio.Bytes.Length, language = request.Language } }, Json);
-            row.RequestPayloadJson = JsonSerializer.Serialize(new { recordFormat = "sdk-asr-v1", presetId = description.Id, presetVersion = description.Version,
-                model = profile.Model, endpoint = operation, language = request.Language,
-                promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
-                promptTemplateRevision = prompt.TemplateRevision, stream = false,
-                noteAudioProvenance }, Json);
-            row.MetadataJson = Metadata(false, configurationError is null ? null : false, false, false, null, false);
-            db.AiRequestLogs.Add(row); db.AiCallAudio.Add(storedAudio);
-            try
+            responseLogId = row.Id;
+            AiCallAudioEntity storedAudio;
+            if (queuedReplay is not null)
             {
-                await db.SaveChangesAsync(ct);
+                storedAudio = await db.AiCallAudio.SingleOrDefaultAsync(x => x.LogId == row.Id, ct)
+                    ?? throw new DomainException(40901, "排队中的ASR调用缺少固定音频记录，未发送服务商");
+                if (storedAudio.Format != audio.Format || storedAudio.SizeBytes != audio.Bytes.Length ||
+                    storedAudio.Sha256 != audio.Sha256)
+                    throw new DomainException(40901, "排队中的ASR调用音频快照已变化，未发送服务商");
             }
-            catch (DbUpdateException)
+            else
             {
-                db.Entry(row).State = EntityState.Detached; db.Entry(storedAudio).State = EntityState.Detached;
-                var winner = await FindAsync(owner, request.ClientRequestId, ct); if (winner is null) throw;
-                return await ReplayAsync(owner, winner, fingerprint, ct);
+                storedAudio = AiAsrMaterialService.Describe(row.Id, audio);
+                row.RequestMessagesJson = JsonSerializer.Serialize(new[] { new { kind = "audio-input", reference = $"pim-ai-audio:{storedAudio.Id:D}",
+                    audio.Format, audio.Sha256, sizeBytes = audio.Bytes.Length, language = request.Language } }, Json);
+                row.RequestPayloadJson = JsonSerializer.Serialize(new { recordFormat = "sdk-asr-v1", presetId = description.Id, presetVersion = description.Version,
+                    model = profile.Model, endpoint = operation, language = request.Language,
+                    promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
+                    promptTemplateRevision = prompt.TemplateRevision, stream = false,
+                    noteAudioProvenance }, Json);
+                row.MetadataJson = Metadata(false, configurationError is null ? null : false, false, false, null, false);
+                db.AiRequestLogs.Add(row); db.AiCallAudio.Add(storedAudio);
+                try
+                {
+                    await db.SaveChangesAsync(ct);
+                }
+                catch (DbUpdateException)
+                {
+                    db.Entry(row).State = EntityState.Detached; db.Entry(storedAudio).State = EntityState.Detached;
+                    var winner = await FindAsync(owner, request.ClientRequestId, ct); if (winner is null) throw;
+                    return await ReplayAsync(owner, winner, fingerprint, ct);
+                }
             }
-            if (configurationError is not null) return Result(row, false);
+            if (configurationError is not null)
+            {
+                if (queuedReplay is not null && queuedReplay.ProviderConnectionId is { } queuedConnectionId)
+                {
+                    await dispatchScheduler!.CancelQueuedAsync(queuedConnectionId, queuedReplay.Id.ToString("N"));
+                    row.Status = "blocked";
+                    row.ErrorCode = "configuration_unavailable";
+                    row.ErrorMessage = configurationError;
+                    row.FinishedAt = DateTimeOffset.UtcNow;
+                    row.MetadataJson = Metadata(false, false, false, false, null, false);
+                    return await FinishAsync(row);
+                }
+                return Result(row, false);
+            }
             if (profile.ProviderConnectionId is { } connectionId && dispatchScheduler is not null)
             {
                 dispatchLease = await dispatchScheduler.AcquireAsync(connectionId, row.Id, row.Id.ToString("N"),
                     row.SourceObjectType + ":" + row.SourceObjectId, AiProviderDispatchKinds.Standard,
-                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct);
-                row.Status = "running";
-                row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(profile.TimeoutSeconds + 60);
-                await db.SaveChangesAsync(ct);
+                    TimeSpan.FromSeconds(profile.TimeoutSeconds + 60), ct,
+                    cancelQueuedOnCancellation: taskId is null);
+                if (taskId is null)
+                {
+                    row.Status = "running";
+                    row.ExecutionExpiresAt = DateTimeOffset.UtcNow.AddSeconds(profile.TimeoutSeconds + 60);
+                    await db.SaveChangesAsync(ct);
+                }
+                else
+                {
+                    var startedAt = DateTimeOffset.UtcNow;
+                    var claimed = 0;
+                    if (db.Database.IsRelational())
+                    {
+                        claimed = await db.AiRequestLogs.Where(x => x.Id == row.Id && x.UserId == owner &&
+                                x.Purpose == "ai.asr-call" && x.Status == "queued")
+                            .ExecuteUpdateAsync(update => update
+                                .SetProperty(x => x.Status, "running")
+                                .SetProperty(x => x.ExecutionExpiresAt,
+                                    startedAt.AddSeconds(profile.TimeoutSeconds + 60)), ct);
+                    }
+                    else if (row.Status == "queued")
+                    {
+                        claimed = 1;
+                    }
+                    if (claimed != 1)
+                    {
+                        var current = await FindAsync(owner, request.ClientRequestId, ct)
+                            ?? throw new DomainException(40901, "ASR调用状态已变化，未发送服务商");
+                        return await ReplayAsync(owner, current, fingerprint, ct);
+                    }
+                    row.Status = "running";
+                    row.ExecutionExpiresAt = startedAt.AddSeconds(profile.TimeoutSeconds + 60);
+                    if (!db.Database.IsRelational()) await db.SaveChangesAsync(ct);
+                }
+                ownsDispatchLease = true;
             }
             else if (!gate.TryEnter(asr: true))
             {
@@ -605,6 +723,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
             {
                 BeforeFirstSend = () => AiPricingService.MarkSentAsync(db, row, DateTimeOffset.UtcNow, linked.Token)
             };
+            AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key);
             var prepared = false;
             var abortSource = "none";
             var outcomeKnown = false;
@@ -646,6 +765,7 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                     outcomeKnown = true;
                 }
             }
+
             catch (AiProviderSendRejectedException)
             {
                 row.Status = "blocked";
@@ -752,8 +872,18 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 if (wire.RequestBody is { } sent)
                 {
                     row.RequestPayloadJson = SafeJson(sent, key, out var redacted);
-                    using var json = JsonDocument.Parse(sent); var messageRedacted = false;
-                    if (json.RootElement.TryGetProperty("messages", out var messages)) row.RequestMessagesJson = SafeJson(messages.GetRawText(), key, out messageRedacted);
+                    var messageRedacted = false;
+                    try
+                    {
+                        using var json = JsonDocument.Parse(sent);
+                        if (json.RootElement.ValueKind == JsonValueKind.Object &&
+                            json.RootElement.TryGetProperty("messages", out var messages))
+                            row.RequestMessagesJson = SafeJson(messages.GetRawText(), key, out messageRedacted);
+                    }
+                    catch (JsonException)
+                    {
+                        // Retain the full audited request if an adapter emits non-JSON.
+                    }
                     row.ContentRedacted = row.ContentRedacted == true || redacted || messageRedacted;
                 }
                 if (wire.ResponseBody is { } received || parsedResponse is not null)
@@ -778,36 +908,54 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
                 {
                     row.Status = "failed";
                     row.ErrorCode = "response_too_large";
-                    row.ErrorMessage = "ASR响应超过4MiB，未保存为完整结果";
+                    row.ErrorMessage = $"ASR响应超过 {wire.ResponseLimitBytes} 字节的单次审计上限；已接收部分状态已记录";
                     abortSource = "response_too_large";
                     outcomeKnown = false;
                 }
                 if (wire.ProviderAttempted || parsedResponse is not null)
                     AiRequestBilling.Record(row, row.ResponseRawJson, MimoMultimodalResponseParser.EstimateAudioSeconds(audio));
+                AiResponseContentAudit.ApplyToLog(row, wire);
                 row.MetadataJson = Metadata(storedAudio.ObjectKey is not null, wire.ProviderAttempted || parsedResponse is not null, wire.RequestBody is not null,
-                    wire.ResponseBody is not null, reportedSeconds, wire.ResponseTooLarge,
-                    abortSource, outcomeKnown, upstreamStatus);
+                    wire.ResponseBodyComplete, reportedSeconds, wire.ResponseTooLarge,
+                    abortSource, outcomeKnown, upstreamStatus, wire);
                 result = await FinishAsync(row);
             }
             return result!;
         }
         finally
         {
-            if (dispatchLease is not null) await dispatchScheduler!.ReleaseAsync(dispatchLease);
+            if (dispatchLease is not null && ownsDispatchLease)
+                await dispatchScheduler!.ReleaseAsync(dispatchLease);
             if (gateEntered) gate.Exit(asr: true);
         }
 
         string Metadata(bool audioStored, bool? attempted, bool requestCaptured, bool responseComplete, double? seconds,
             bool tooLarge, string currentAbortSource = "none", bool currentOutcomeKnown = false,
-            int? currentUpstreamStatus = null) => JsonSerializer.Serialize(new {
+            int? currentUpstreamStatus = null, AiTextWireCapture? wire = null) => JsonSerializer.Serialize(new {
             recordFormat = "sdk-asr-v1", asrPresetId = description.Id, asrPresetVersion = description.Version, language = request.Language,
             promptRevision = prompt.Revision, promptSha256 = prompt.Sha256,
             promptTemplateRevision = prompt.TemplateRevision, promptTemplateSha256 = prompt.TemplateSha256,
             audioEncoding = "sha256-reference", audioStored, providerAttempted = attempted,
-            requestBodyCaptured = requestCaptured, responseBodyComplete = responseComplete, reportedAudioSeconds = seconds,
-            responseTooLarge = tooLarge, transportRetries = 0, destinationConsent = request.Consent,
+            requestBodyCaptured = requestCaptured, responseBodyComplete = responseComplete,
+            responseLimitBytes = wire?.ResponseLimitBytes, reportedAudioSeconds = seconds,
+            responseTooLarge = tooLarge, responseStorageFailure = wire?.ResponseStorageFailed == true,
+            responseStorageFailureKind = wire?.ResponseStorageFailureKind,
+            responseContent = AiResponseContentAudit.Reference(wire, responseLogId ?? Guid.Empty),
+            responseContentRedacted = wire?.ResponseContentRedacted == true,
+            transportRetries = 0, destinationConsent = request.Consent,
             abortSource = currentAbortSource, outcomeKnown = currentOutcomeKnown,
             gatewayStatus = (int?)null, upstreamStatus = currentUpstreamStatus }, Json);
+    }
+
+    internal async Task CancelQueuedForOwnerAsync(Guid owner, Guid taskId, Guid requestId,
+        CancellationToken ct)
+    {
+        if (dispatchScheduler is null) return;
+        var row = await db.AiRequestLogs.AsNoTracking().SingleOrDefaultAsync(x =>
+            x.UserId == owner && x.ClientRequestId == requestId && x.Purpose == "ai.asr-call" &&
+            x.SourceObjectType == "native-note-asr-task" && x.SourceObjectId == taskId.ToString(), ct);
+        if (row is not { Status: "queued", ProviderConnectionId: { } connectionId }) return;
+        await dispatchScheduler.CancelQueuedAsync(connectionId, row.Id.ToString("N"));
     }
 
     private static long RequestBudgetBytes(int maxDecodedBytes) =>
@@ -964,27 +1112,16 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
     {
         if (usageLimits is not null) await usageLimits.EvaluateReceiptAsync(row);
     }
-    private static string SanitizeRemoteText(string? value, AiAsrInput? audio, out bool redacted)
+    private static string SanitizeRemotePayload(string value, AiAsrInput? audio, string? credential, out bool redacted)
     {
-        redacted = false;
-        if (value is null || audio?.RemoteUrl is not { } remoteUrl) return value ?? "";
-        var safe = value;
-        foreach (var sensitive in RemoteSensitiveVariants(remoteUrl))
-        {
-            if (sensitive.Length == 0) continue;
-            if (safe.Contains(sensitive, StringComparison.Ordinal))
-            {
-                safe = safe.Replace(sensitive, "[REDACTED_REMOTE_AUDIO_URL]", StringComparison.Ordinal);
-                redacted = true;
-            }
-            var encoded = JsonEncodedText.Encode(sensitive).ToString();
-            if (encoded != sensitive && safe.Contains(encoded, StringComparison.Ordinal))
-            {
-                safe = safe.Replace(encoded, "[REDACTED_REMOTE_AUDIO_URL]", StringComparison.Ordinal);
-                redacted = true;
-            }
-        }
-        return safe;
+        var safeValue = SafeJson(value, credential, out var credentialRedacted);
+        redacted = credentialRedacted;
+        if (audio?.RemoteUrl is not { } remoteUrl ||
+            !Uri.TryCreate(remoteUrl, UriKind.Absolute, out _)) return safeValue;
+        var safePayload = AiResponseContentAudit.SanitizeRemoteJsonPayload(safeValue, remoteUrl,
+            out var remoteRedacted);
+        redacted |= remoteRedacted;
+        return safePayload;
     }
     private string UrlResponseAudit(AiRequestLogEntity row) => JsonSerializer.Serialize(new
     {
@@ -1001,44 +1138,6 @@ public sealed class AiAsrCallService(PimDbContext db, ISecretProtector secrets, 
         errorCode = row.ErrorCode,
         providerWireBodyPersisted = false
     }, Json);
-    private static IReadOnlyList<string> RemoteSensitiveVariants(string remoteUrl)
-    {
-        var values = new List<string> { remoteUrl };
-        if (!Uri.TryCreate(remoteUrl, UriKind.Absolute, out var uri)) return values;
-        var withoutQuery = uri.GetLeftPart(UriPartial.Path);
-        if (!string.Equals(withoutQuery, remoteUrl, StringComparison.Ordinal)) values.Add(withoutQuery);
-        values.Add(uri.AbsolutePath);
-        foreach (var segment in uri.Segments.Select(x => x.Trim('/')).Where(x => x.Length > 0))
-            values.Add(segment);
-        if (uri.Query.Length > 1)
-        {
-            values.Add(uri.Query);
-            values.Add(uri.Query[1..]);
-            foreach (var pair in uri.Query[1..].Split('&', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var separator = pair.IndexOf('=');
-                values.Add(pair);
-                if (separator > 0) values.Add(pair[..separator]);
-                var raw = separator < 0 ? pair : pair[(separator + 1)..];
-                values.Add(raw);
-                try { values.Add(Uri.UnescapeDataString(raw)); }
-                catch (UriFormatException) { }
-            }
-        }
-        var variants = new List<string>();
-        foreach (var value in values.Where(value => value.Length > 0))
-        {
-            variants.Add(value);
-            var json = JsonSerializer.Serialize(value).Trim('"');
-            variants.Add(json);
-            variants.Add(json.Replace("/", "\\/", StringComparison.Ordinal));
-            variants.Add(Uri.EscapeDataString(value));
-        }
-        return variants.Where(value => value.Length > 0)
-            .Distinct(StringComparer.Ordinal)
-            .OrderByDescending(value => value.Length)
-            .ToArray();
-    }
     private static string? NormalizeExpectedSha256(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;

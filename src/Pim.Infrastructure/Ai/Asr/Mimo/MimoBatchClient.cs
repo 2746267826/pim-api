@@ -1,7 +1,11 @@
+using System.ClientModel;
+using System.ClientModel.Primitives;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using OpenAI;
+using OpenAI.Batch;
 
 namespace Pim.Infrastructure.Ai.Asr.Mimo;
 
@@ -77,7 +81,8 @@ public sealed class MimoBatchClient
 
     /// <summary>Creates one batch. A timeout/transport failure without a verified id is UNKNOWN, never retried.</summary>
     public async Task<MimoBatchCreateOutcome> CreateBatchAsync(string inputFileId, string endpoint, string name,
-        string? completionWindow = null, CancellationToken ct = default)
+        string? completionWindow = null, CancellationToken ct = default,
+        Func<Task>? beforeDispatch = null)
     {
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(inputFileId) || inputFileId.Length > 200 || inputFileId.Any(char.IsControl))
@@ -97,28 +102,46 @@ public sealed class MimoBatchClient
             completion_window = window,
             name
         });
-        using var request = new HttpRequestMessage(HttpMethod.Post, Api("v1/batches"))
-        {
-            Content = new StringContent(payload, Encoding.UTF8, "application/json")
-        };
         using var callerScope = AiProviderCircuitBreaker.EnterCallerScopeIfUnscoped(ct);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(_options.CreateTimeout);
         var sendStarted = false;
+        if (beforeDispatch is not null) await beforeDispatch();
+        sendStarted = true;
         try
         {
-            sendStarted = true;
-            using var response = await SendAsync(request, timeout.Token);
-            if ((int)response.StatusCode is >= 500 or 408)
-                return new MimoBatchCreateOutcome.Unknown("create_upstream_unavailable");
-            EnsureSuccess(response, "创建Batch任务");
             try
             {
-                using var document = JsonDocument.Parse(await ReadBoundedAsync(response, timeout.Token),
+                var options = new OpenAIClientOptions
+                {
+                    Endpoint = new Uri(_apiRoot, "v1/"),
+                    Transport = new HttpClientPipelineTransport(_http),
+                    RetryPolicy = new ClientRetryPolicy(0),
+                    NetworkTimeout = _options.CreateTimeout
+                };
+#pragma warning disable OPENAI001
+                var client = new BatchClient(new ApiKeyCredential(RequireApiKey()), options);
+#pragma warning restore OPENAI001
+                using var content = BinaryContent.Create(BinaryData.FromString(payload));
+                var requestOptions = new RequestOptions { CancellationToken = timeout.Token };
+                var operation = await client.CreateBatchAsync(content, false, requestOptions);
+                var response = operation.GetRawResponse();
+                if ((int)response.Status is >= 500 or 408)
+                    return new MimoBatchCreateOutcome.Unknown("create_upstream_unavailable");
+                if ((int)response.Status is >= 300 and <= 399)
+                    throw new MimoBatchException(50204, "Batch服务返回重定向，已拒绝跟随，避免凭据泄漏");
+                var responseBody = Encoding.UTF8.GetString(
+                    ReadBounded(response.Content, _options.MaxResponseBytes).Span);
+                using var document = JsonDocument.Parse(responseBody,
                     new JsonDocumentOptions { MaxDepth = 64 });
-                return new MimoBatchCreateOutcome.Known(ParseBatch(document.RootElement));
+                return new MimoBatchCreateOutcome.Known(ParseBatch(document.RootElement), responseBody);
             }
-            catch (Exception error) when (error is JsonException or MimoBatchException or InvalidOperationException or FormatException)
+            catch (MimoBatchException error) when (error.ErrorCode is 41301 or 50205)
+            {
+                // The create may have succeeded; without a verified handle this is UNKNOWN.
+                return new MimoBatchCreateOutcome.Unknown("create_response_unverified");
+            }
+            catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)
             {
                 // The request may already have created a batch; without a verified id this is UNKNOWN.
                 return new MimoBatchCreateOutcome.Unknown("create_response_unverified");
@@ -133,28 +156,41 @@ public sealed class MimoBatchClient
         {
             return new MimoBatchCreateOutcome.Unknown("create_timeout");
         }
+        catch (ClientResultException error) when (error.Status is >= 300 and <= 399)
+        {
+            throw new MimoBatchException(50204, "Batch服务返回重定向，已拒绝跟随，避免凭据泄漏");
+        }
+        catch (ClientResultException error) when (error.Status is 408 or >= 500)
+        {
+            return new MimoBatchCreateOutcome.Unknown("create_upstream_unavailable");
+        }
+        catch (ClientResultException error) when (error.Status is >= 400 and <= 499)
+        {
+            throw new MimoBatchException(50205,
+                $"创建Batch任务返回HTTP {error.Status}，本次未自动重试");
+        }
+        catch (ClientResultException error) when (error.InnerException is HttpRequestException)
+        {
+            return new MimoBatchCreateOutcome.Unknown("create_transport_unknown");
+        }
         catch (HttpRequestException)
         {
             return new MimoBatchCreateOutcome.Unknown("create_transport_unknown");
         }
     }
 
-    /// <summary>
-    /// Audio Batch is not upstream-verified. Callers must explicitly enable the capability
-    /// config before submitting a batch that contains audio.
-    /// </summary>
-    public void EnsureAudioBatchAllowed(bool containsAudio)
-    {
-        if (containsAudio && !_options.AudioBatchEnabled)
-            throw new MimoBatchException(42212, "MiMo Batch音频能力尚未验证，拒绝提交音频批次");
-    }
+    private string RequireApiKey() => _http.DefaultRequestHeaders.Authorization is
+        { Scheme: var scheme, Parameter: { Length: > 0 } parameter } &&
+        string.Equals(scheme, "Bearer", StringComparison.OrdinalIgnoreCase)
+            ? parameter
+            : throw new MimoBatchException(42209, "Batch凭据不可用，未发送创建请求");
 
-    /// <summary>Gated overload for audio-containing batches; keeps the original signature compatible.</summary>
-    public Task<MimoBatchCreateOutcome> CreateBatchAsync(string inputFileId, string endpoint, string name,
-        string? completionWindow, bool containsAudio, CancellationToken ct)
+    private static ReadOnlyMemory<byte> ReadBounded(BinaryData content, long maxBytes)
     {
-        EnsureAudioBatchAllowed(containsAudio);
-        return CreateBatchAsync(inputFileId, endpoint, name, completionWindow, ct);
+        var bytes = content.ToMemory();
+        if (bytes.Length > maxBytes)
+            throw new MimoBatchException(41301, "Batch响应超过大小上限，未保存");
+        return bytes;
     }
 
     public async Task<MimoBatchRef> GetBatchAsync(string batchId, CancellationToken ct)

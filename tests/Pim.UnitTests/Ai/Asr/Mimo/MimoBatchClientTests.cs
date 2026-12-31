@@ -76,6 +76,41 @@ public sealed class MimoBatchClientTests
     }
 
     [Fact]
+    public async Task Create_RunsDurableDispatchMarkerBeforeOneSdkRequest()
+    {
+        var markerCommitted = false;
+        var (client, handler) = Create((request, _) =>
+        {
+            Assert.True(markerCommitted);
+            Assert.Equal("Bearer synthetic-key", request.Headers.Authorization?.ToString());
+            return Task.FromResult(Json(HttpStatusCode.OK, BatchJson("batch-marker", "validating", null)));
+        });
+
+        var outcome = await client.CreateBatchAsync("file-1", "/v1/chat/completions", "marked",
+            beforeDispatch: () =>
+            {
+                markerCommitted = true;
+                return Task.CompletedTask;
+            });
+
+        Assert.IsType<MimoBatchCreateOutcome.Known>(outcome);
+        Assert.Single(handler.Requests);
+        Assert.Equal("/v1/batches", Assert.Single(handler.Requests).Path);
+    }
+
+    [Fact]
+    public async Task Create_DispatchMarkerFailurePreventsTheProviderRequest()
+    {
+        var (client, handler) = Create((_, _) => throw new InvalidOperationException("should not send"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.CreateBatchAsync("file-1", "/v1/chat/completions", "unmarked",
+                beforeDispatch: () => throw new InvalidOperationException("marker failed")));
+
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public async Task CreateTimeout_ReturnsUnknownWithoutRetry()
     {
         var (client, handler) = Create(async (_, ct) =>
@@ -186,21 +221,14 @@ public sealed class MimoBatchClientTests
     }
 
     [Fact]
-    public async Task AudioBatchGate_DeniesByDefault_AndAllowsOnlyExplicitConfig()
+    public async Task AudioBatch_IsAllowedWithoutIntegrationFlag()
     {
         var (client, handler) = Create((_, _) => Task.FromResult(Json(HttpStatusCode.OK,
             BatchJson("batch_1", "validating", null))));
-        var error = Assert.Throws<MimoBatchException>(() => client.EnsureAudioBatchAllowed(true));
-        Assert.Equal(42212, error.ErrorCode);
-        client.EnsureAudioBatchAllowed(false);
-        Assert.Empty(handler.Requests);
-
-        var (enabled, enabledHandler) = Create((_, _) => Task.FromResult(Json(HttpStatusCode.OK,
-            BatchJson("batch_2", "validating", null))), audioBatchEnabled: true);
-        var outcome = await enabled.CreateBatchAsync("file-1", "/v1/chat/completions", "audio", "24h",
-            containsAudio: true, ct: default);
+        var outcome = await client.CreateBatchAsync("file-1", "/v1/chat/completions", "audio", "24h",
+            ct: default);
         Assert.IsType<MimoBatchCreateOutcome.Known>(outcome);
-        Assert.Single(enabledHandler.Requests);
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
@@ -351,8 +379,7 @@ public sealed class MimoBatchClientTests
 
     private static (MimoBatchClient Client, StubHandler Handler) Create(
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder,
-        TimeSpan? createTimeout = null, long maxResponseBytes = 64L * 1024 * 1024,
-        bool audioBatchEnabled = false)
+        TimeSpan? createTimeout = null, long maxResponseBytes = 64L * 1024 * 1024)
     {
         var handler = new StubHandler(responder);
         var http = new HttpClient(handler)
@@ -362,8 +389,7 @@ public sealed class MimoBatchClientTests
         };
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "synthetic-key");
         return (new MimoBatchClient(http, new MimoBatchClientOptions(http.BaseAddress!,
-            createTimeout ?? TimeSpan.FromSeconds(5), maxResponseBytes,
-            AudioBatchEnabled: audioBatchEnabled)), handler);
+            createTimeout ?? TimeSpan.FromSeconds(5), maxResponseBytes)), handler);
     }
 
     private static HttpResponseMessage Json(HttpStatusCode status, object body) =>

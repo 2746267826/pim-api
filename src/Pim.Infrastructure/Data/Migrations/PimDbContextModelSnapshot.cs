@@ -662,6 +662,11 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(16)")
                         .HasColumnName("id");
 
+                    b.Property<int>("CallContentRetentionDays")
+                        .HasColumnType("integer")
+                        .HasColumnName("call_content_retention_days")
+                        .HasDefaultValue(30);
+
                     b.Property<Guid?>("CalendarPlanningModelId")
                         .HasColumnType("uuid")
                         .HasColumnName("calendar_planning_model_id");
@@ -2893,6 +2898,250 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.ToTable("recycle_bin_purge_intents");
                 });
 
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.SearchIndexDocumentEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("Domain")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("domain");
+
+                    b.Property<Guid>("SearchIndexId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("search_index_id");
+
+                    b.Property<string>("DocumentId")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("document_id");
+
+                    b.Property<string>("PayloadJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("payload_json");
+
+                    b.Property<string>("ContentHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("content_hash");
+
+                    b.Property<DateTimeOffset>("IndexedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("indexed_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.HasKey("OwnerId", "Domain", "SearchIndexId", "DocumentId");
+
+                    b.HasIndex("OwnerId", "Domain", "SearchIndexId");
+
+                    b.ToTable("search_index_documents");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.SearchIndexRunEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("Domain")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("domain");
+
+                    b.Property<Guid>("SearchIndexId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("search_index_id");
+
+                    b.Property<string>("Mode")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("mode");
+
+                    b.Property<int>("Attempt")
+                        .HasColumnType("integer")
+                        .HasColumnName("attempt");
+
+                    b.Property<string>("RequestId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("request_id");
+
+                    b.Property<string>("CorrelationId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("correlation_id");
+
+                    b.Property<string>("ErrorCode")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("error_code");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasColumnType("text")
+                        .HasColumnName("error_message");
+
+                    b.Property<DateTimeOffset>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("completed_at");
+
+                    b.Property<int>("AffectedCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("affected_count")
+                        .HasDefaultValue(0);
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("OwnerId", "Domain", "StartedAt");
+
+                    b.HasIndex("CorrelationId");
+
+                    b.ToTable("search_index_runs");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.SearchIndexStateEntity", b =>
+                {
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("Domain")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("domain");
+
+                    b.Property<Guid?>("ActiveSearchIndexId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("active_search_index_id");
+
+                    b.Property<Guid?>("RunningSearchIndexId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("running_search_index_id");
+
+                    b.Property<string>("Mode")
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)")
+                        .HasColumnName("mode");
+
+                    b.Property<int>("Attempt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("attempt")
+                        .HasDefaultValue(0);
+
+                    b.Property<string>("RequestId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("request_id");
+
+                    b.Property<string>("CorrelationId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)")
+                        .HasColumnName("correlation_id");
+
+                    b.Property<DateTimeOffset?>("StartedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("started_at");
+
+                    b.Property<DateTimeOffset?>("LastSucceededAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_succeeded_at");
+
+                    b.Property<DateTimeOffset?>("LastFailedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_failed_at");
+
+                    b.Property<string>("ErrorCode")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("error_code");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasColumnType("text")
+                        .HasColumnName("error_message");
+
+                    b.Property<int>("AffectedCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("affected_count")
+                        .HasDefaultValue(0);
+
+                    b.Property<int>("ContentRevision")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasColumnName("content_revision")
+                        .HasDefaultValue(0);
+
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer")
+                        .HasColumnName("revision");
+
+                    b.HasKey("OwnerId", "Domain");
+
+                    b.ToTable("search_index_states");
+                });
+
+            modelBuilder.Entity("Pim.Infrastructure.Data.Entities.SearchResultSnapshotEntity", b =>
+                {
+                    b.Property<string>("Revision")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("revision");
+
+                    b.Property<Guid>("OwnerId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("owner_id");
+
+                    b.Property<string>("RequestHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("request_hash");
+
+                    b.Property<string>("PayloadJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb")
+                        .HasColumnName("payload_json");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at")
+                        .HasDefaultValueSql("now()");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("expires_at");
+
+                    b.HasKey("Revision");
+
+                    b.HasIndex("OwnerId", "ExpiresAt");
+
+                    b.ToTable("search_result_snapshots");
+                });
+
             modelBuilder.Entity("Pim.Infrastructure.Data.Entities.RefreshTokenEntity", b =>
                 {
                     b.Property<Guid>("Id")
@@ -3240,6 +3489,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("character varying(300)")
                         .HasColumnName("last_error_message");
 
+                    b.Property<string>("ProviderMessageId")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("provider_message_id");
+
+                    b.Property<DateTimeOffset?>("ProviderAcceptedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("provider_accepted_at");
+
                     b.Property<string>("LockedBy")
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")
@@ -3437,6 +3695,7 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.Property<Guid>("UserId").HasColumnType("uuid").HasColumnName("user_id");
                     b.Property<string>("DeviceId").IsRequired().HasMaxLength(160).HasColumnType("character varying(160)").HasColumnName("device_id");
                     b.Property<DateTimeOffset?>("DeliveredAt").HasColumnType("timestamp with time zone").HasColumnName("delivered_at");
+                    b.Property<DateTimeOffset?>("LocalPostAcceptedAt").HasColumnType("timestamp with time zone").HasColumnName("local_post_accepted_at");
                     b.Property<DateTimeOffset?>("ClickedAt").HasColumnType("timestamp with time zone").HasColumnName("clicked_at");
                     b.Property<DateTimeOffset?>("DismissedAt").HasColumnType("timestamp with time zone").HasColumnName("dismissed_at");
                     b.Property<DateTimeOffset?>("SuppressedAt").HasColumnType("timestamp with time zone").HasColumnName("suppressed_at");
@@ -8386,6 +8645,25 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("event_id");
 
+                    b.Property<Guid?>("RecreationSourceTargetId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("recreation_source_target_id");
+
+                    b.Property<string>("StableItemKey")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("stable_item_key");
+
+                    b.Property<string>("SourceReference")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("source_reference");
+
+                    b.Property<string>("ActionReference")
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)")
+                        .HasColumnName("action_reference");
+
                     b.Property<Guid>("ExtractionId")
                         .HasColumnType("uuid")
                         .HasColumnName("extraction_id");
@@ -8415,10 +8693,19 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("integer")
                         .HasColumnName("priority");
 
+                    b.Property<int?>("RecommendationIndex")
+                        .HasColumnType("integer")
+                        .HasColumnName("recommendation_index");
+
                     b.Property<Guid>("Revision")
                         .IsConcurrencyToken()
                         .HasColumnType("uuid")
                         .HasColumnName("revision");
+
+                    b.Property<string>("Resolution")
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("resolution");
 
                     b.Property<string>("SourceContentSha256")
                         .IsRequired()
@@ -8481,15 +8768,17 @@ namespace Pim.Infrastructure.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("EventId")
-                        .IsUnique()
-                        .HasFilter("\"event_id\" IS NOT NULL");
+                    b.HasIndex("EventId");
 
                     b.HasIndex("ExtractionId");
 
-                    b.HasIndex("TaskId")
+                    b.HasIndex("TaskId");
+
+                    b.HasIndex("UserId", "NoteId", "StableItemKey", "CreatedAt");
+
+                    b.HasIndex("UserId", "ArtifactVersionId", "RecommendationIndex")
                         .IsUnique()
-                        .HasFilter("\"task_id\" IS NOT NULL");
+                        .HasFilter("\"recommendation_index\" IS NOT NULL");
 
                     b.HasIndex("UserId", "ConfirmRequestId")
                         .IsUnique()
@@ -8506,6 +8795,64 @@ namespace Pim.Infrastructure.Data.Migrations
                     b.HasIndex("UserId", "NoteId", "Status", "UpdatedAt");
 
                     b.ToTable("note_task_suggestions");
+                });
+
+            modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionLinkEntity", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid")
+                        .HasColumnName("id");
+
+                    b.Property<bool>("IsCurrent")
+                        .HasColumnType("boolean")
+                        .HasColumnName("is_current");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("kind");
+
+                    b.Property<DateTimeOffset>("LinkedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("linked_at");
+
+                    b.Property<Guid>("NoteId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("note_id");
+
+                    b.Property<DateTimeOffset?>("ReplacedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("replaced_at");
+
+                    b.Property<string>("Resolution")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasColumnName("resolution");
+
+                    b.Property<Guid>("SuggestionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("suggestion_id");
+
+                    b.Property<Guid>("TargetId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("target_id");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("user_id");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("SuggestionId")
+                        .IsUnique()
+                        .HasFilter("\"is_current\" = TRUE");
+
+                    b.HasIndex("UserId", "NoteId", "TargetId");
+
+                    b.ToTable("note_task_suggestion_links");
                 });
 
             modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionExtractionEntity", b =>
@@ -8550,16 +8897,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnName("finished_at");
 
                     b.Property<string>("ModelEndpoint")
-                        .IsRequired()
                         .HasMaxLength(2048)
                         .HasColumnType("character varying(2048)")
                         .HasColumnName("model_endpoint");
 
-                    b.Property<Guid>("ModelProfileId")
+                    b.Property<Guid?>("ModelProfileId")
                         .HasColumnType("uuid")
                         .HasColumnName("model_profile_id");
 
-                    b.Property<Guid>("ModelRevision")
+                    b.Property<Guid?>("ModelRevision")
                         .HasColumnType("uuid")
                         .HasColumnName("model_revision");
 
@@ -8614,6 +8960,13 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")
                         .HasColumnName("source_manifest_sha256");
+
+                    b.Property<string>("SourceKind")
+                        .IsRequired()
+                        .HasMaxLength(32)
+                        .HasColumnType("character varying(32)")
+                        .HasDefaultValue("TextModel")
+                        .HasColumnName("source_kind");
 
                     b.Property<DateTimeOffset?>("StartedAt")
                         .HasColumnType("timestamp with time zone")
@@ -11017,6 +11370,18 @@ namespace Pim.Infrastructure.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Extraction");
+
+                });
+
+            modelBuilder.Entity("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionLinkEntity", b =>
+                {
+                    b.HasOne("Pim.Module.NoteTaskSuggestions.Entities.NoteTaskSuggestionEntity", "Suggestion")
+                        .WithMany("Links")
+                        .HasForeignKey("SuggestionId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Suggestion");
                 });
 
             modelBuilder.Entity("Pim.Module.PcTracker.Entities.ActivityCategoryRuleEntity", b =>

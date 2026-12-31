@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 'react-router'
 import { NAV_GROUPS } from '@/app/nav'
 import { StorageCachePage } from '@/features/settings/pages/storage-cache-page'
 import { NoteDerivedPage } from './note-derived-page'
@@ -21,6 +21,7 @@ const auth = vi.hoisted(() => ({ user: { id: '11111111-1111-4111-8111-1111111111
 const derived = vi.hoisted(() => ({
   sources: vi.fn(), destinations: vi.fn(), limits: vi.fn(), tasks: vi.fn(), task: vi.fn(), steps: vi.fn(),
   start: vi.fn(), stop: vi.fn(), retry: vi.fn(), artifacts: vi.fn(), artifact: vi.fn(), version: vi.fn(), saveManual: vi.fn(), select: vi.fn(),
+  editHistory: vi.fn(), undoEditHistory: vi.fn(), redoEditHistory: vi.fn(),
 }))
 const assistant = vi.hoisted(() => ({
   noteAsrTasks: vi.fn(), noteAsrDestinations: vi.fn(), asrRouteConfig: vi.fn(), asrRoutingNodes: vi.fn(),
@@ -32,11 +33,12 @@ const taskSuggestions = vi.hoisted(() => ({
   update: vi.fn(), confirm: vi.fn(), dismiss: vi.fn(),
 }))
 const calendarApi = vi.hoisted(() => ({ list: vi.fn() }))
+const taskBookApi = vi.hoisted(() => ({ list: vi.fn() }))
 vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => auth }))
 vi.mock('./api', () => ({ noteDerivedApi: derived }))
 vi.mock('../api', () => ({ aiApi: assistant }))
 vi.mock('./note-task-suggestions/api', () => ({ noteTaskSuggestionsApi: taskSuggestions }))
-vi.mock('@/features/calendar/api', () => ({ calendarsApi: calendarApi }))
+vi.mock('@/features/calendar/api', () => ({ calendarsApi: calendarApi, taskBooksApi: taskBookApi }))
 
 const owner = auth.user.id
 const noteId = '22222222-2222-4222-8222-222222222222'
@@ -117,12 +119,34 @@ const version: NoteDerivedVersion = {
   aiCallLogId: null, modelProfileId: destinationId, modelRevision: destinationRevision, modelEndpoint: destination.endpoint,
   coverage, hasConflict: false, createdAt: '2026-10-29T00:00:00Z', isHead: false,
 }
+const overviewRevision = 'abababab-abab-4bab-8bab-abababababab'
+const overviewArtifact: NoteDerivedArtifact = {
+  ...artifact,
+  kind: 'IndependentAnalysis',
+  revision: overviewRevision,
+  headVersionId: versionId,
+  versions: [{ ...artifact.versions[0]!, isHead: true }],
+}
+const overviewVersion: NoteDerivedVersion = {
+  ...version,
+  kind: 'IndependentAnalysis',
+  isHead: true,
+  contentMarkdown: '# 课堂结论\n\n本节内容说明。\n\n## 主线\n\n第一步',
+  overviewHeadline: '课堂结论',
+  overviewIntroduction: '本节内容说明。',
+  overviewModules: [{ key: 'route', kind: 'text', title: '主线', contentMarkdown: '第一步' }],
+}
 
 let client: QueryClient
+let pageRouter: ReturnType<typeof createMemoryRouter> | null = null
 function page() {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } })
   const entry = `${window.location.pathname}${window.location.search}`
-  return render(<MemoryRouter initialEntries={[entry]}><QueryClientProvider client={client}><NoteDerivedPage /></QueryClientProvider></MemoryRouter>)
+  pageRouter?.dispose()
+  pageRouter = createMemoryRouter([
+    { path: '*', element: <QueryClientProvider client={client}><NoteDerivedPage /></QueryClientProvider> },
+  ], { initialEntries: [entry] })
+  return render(<RouterProvider router={pageRouter} />)
 }
 async function chooseSource() {
   const label = auth.user.role === 'admin' ? '材料版本' : '选择笔记内容'
@@ -149,6 +173,15 @@ beforeEach(() => {
   derived.artifacts.mockResolvedValue([]); derived.version.mockResolvedValue(version)
   derived.saveManual.mockResolvedValue({ artifact, versionId, hasConflict: true })
   derived.select.mockResolvedValue({ ...artifact, headVersionId: versionId })
+  derived.editHistory.mockResolvedValue({ revision: overviewRevision, canUndo: true, canRedo: false })
+  derived.undoEditHistory.mockImplementation(async (_noteId: string, operation: { operationId: string }) => ({
+    revision: overviewRevision, canUndo: false, canRedo: true,
+    confirmedOperationId: operation.operationId,
+  }))
+  derived.redoEditHistory.mockImplementation(async (_noteId: string, operation: { operationId: string }) => ({
+    revision: overviewRevision, canUndo: true, canRedo: false,
+    confirmedOperationId: operation.operationId,
+  }))
   assistant.noteAsrTasks.mockResolvedValue([])
   assistant.noteAsrDestinations.mockResolvedValue({ total: 0, items: [] })
   assistant.asrRouteConfig.mockResolvedValue({
@@ -162,8 +195,9 @@ beforeEach(() => {
   assistant.asrRoutingAttempts.mockResolvedValue([])
   taskSuggestions.list.mockResolvedValue({ total: 0, items: [] })
   calendarApi.list.mockResolvedValue([])
+  taskBookApi.list.mockResolvedValue([])
 })
-afterEach(() => { cleanup(); client?.clear() })
+afterEach(() => { cleanup(); pageRouter?.dispose(); pageRouter = null; client?.clear() })
 
 it('loads ordinary sources without version controls and never calls admin model settings', async () => {
   auth.user.role = 'user'
@@ -174,8 +208,8 @@ it('loads ordinary sources without version controls and never calls admin model 
   expect(screen.getByText('选择笔记内容后，按需转写录音或直接整理。')).toBeTruthy()
   expect(screen.getByText('隐私与处理说明').closest('details')?.open).toBe(false)
   await chooseSource()
-  expect(screen.getByText('这份内容没有录音，可直接整理成完整记录和分析。')).toBeTruthy()
-  expect(screen.queryByText('先完成录音转写，再整理成完整记录和分析。')).toBeNull()
+  expect(screen.getByText('这份内容没有录音，可直接生成总结和概览。')).toBeTruthy()
+  expect(screen.queryByText('先完成录音转写，再生成总结和概览。')).toBeNull()
   expect(screen.getByRole('heading', { name: '选择笔记内容' }).previousElementSibling).toBeNull()
   expect(screen.queryByRole('combobox', { name: '材料版本' })).toBeNull()
   expect(screen.queryByText('零录音版本')).toBeNull()
@@ -241,7 +275,7 @@ it('shows the ordinary-user ASR start entry on native notes without admin model 
   page()
   await chooseSource()
   expect(await screen.findByText('启动录音转写')).toBeTruthy()
-  expect(screen.getByText('先完成录音转写，再整理成完整记录和分析。')).toBeTruthy()
+  expect(screen.getByText('先完成录音转写，再生成总结和概览。')).toBeTruthy()
   expect(screen.getByRole('heading', { name: '选择笔记内容' }).previousElementSibling).toBeNull()
   expect(screen.queryByText(/固定材料版本/)).toBeNull()
   expect(screen.queryByText(/当前固定版本/)).toBeNull()
@@ -272,7 +306,7 @@ it('uses the task-list selection as the sole completed ASR choice for generation
   await chooseSource()
 
   expect(await screen.findByText('已选用完整成功结果，可直接继续整理；如需其他结果可在任务列表中切换。')).toBeTruthy()
-  expect(screen.queryByText('先完成录音转写，再整理成完整记录和分析。')).toBeNull()
+  expect(screen.queryByText('先完成录音转写，再生成总结和概览。')).toBeNull()
   expect(screen.queryByRole('combobox', { name: '同版本已完成 ASR' })).toBeNull()
   expect(screen.getByText('重新转写（可选）').closest('details')?.open).toBe(false)
   const consent = screen.getByRole('checkbox', { name: /确认将上述材料发送至上方所选生成目标/ }) as HTMLInputElement
@@ -281,7 +315,7 @@ it('uses the task-list selection as the sole completed ASR choice for generation
   await chooseDestination()
   expect(consent.disabled).toBe(false)
   await userEvent.click(consent)
-  await userEvent.click(screen.getByRole('button', { name: /生成完整记录与分析/ }))
+  await userEvent.click(screen.getByRole('button', { name: /生成总结与概览/ }))
   await waitFor(() => expect(derived.start).toHaveBeenCalledOnce())
   expect(derived.start.mock.calls[0]?.[0]).toEqual(expect.objectContaining({ asrTaskId: succeededAsrTask.taskId }))
 })
@@ -300,7 +334,7 @@ it('requires fresh consent after switching ASR tasks away and back', async () =>
   await chooseDestination()
 
   const consent = screen.getByRole('checkbox', { name: /确认将上述材料发送至上方所选生成目标/ }) as HTMLInputElement
-  const generate = screen.getByRole('button', { name: /生成完整记录与分析/ }) as HTMLButtonElement
+  const generate = screen.getByRole('button', { name: /生成总结与概览/ }) as HTMLButtonElement
   expect(screen.getByRole('combobox', { name: '本次生成目标' }).textContent).toContain('合成共享目标')
   expect(consent.disabled).toBe(false)
   await userEvent.click(consent)
@@ -375,7 +409,7 @@ it('does not authorize generation from a succeeded ASR task with failed segments
 
   expect(await screen.findByText(/请在转写任务列表中选择当前内容完整成功的结果/)).toBeTruthy()
   expect((screen.getByRole('checkbox', { name: /确认将上述材料发送至上方所选生成目标/ }) as HTMLInputElement).disabled).toBe(true)
-  expect((screen.getByRole('button', { name: /生成完整记录与分析/ }) as HTMLButtonElement).disabled).toBe(true)
+  expect((screen.getByRole('button', { name: /生成总结与概览/ }) as HTMLButtonElement).disabled).toBe(true)
   expect(derived.start).not.toHaveBeenCalled()
 })
 
@@ -559,13 +593,13 @@ it('does not include synthesis until every failed audio prerequisite is selected
   await userEvent.click(audioSteps[0]!)
   expect(await screen.findByText(/本次将重发 1 个步骤/)).toBeTruthy()
   expect(screen.getByText(/要恢复下游步骤，还需选择未成功的前序：录音批次整理/)).toBeTruthy()
-  expect(screen.getByRole('checkbox', { name: /完整记录整理/ }).hasAttribute('disabled')).toBe(true)
+  expect(screen.getByRole('checkbox', { name: /总结生成/ }).hasAttribute('disabled')).toBe(true)
   expect(derived.retry).not.toHaveBeenCalled()
 
   await userEvent.click(audioSteps[1]!)
   expect(await screen.findByText(/本次将重发 4 个步骤/)).toBeTruthy()
   expect(screen.getByText(/其中 2 个下游缺口会一并恢复/)).toBeTruthy()
-  expect(screen.getByRole('checkbox', { name: /完整记录整理/ }).hasAttribute('disabled')).toBe(false)
+  expect(screen.getByRole('checkbox', { name: /总结生成/ }).hasAttribute('disabled')).toBe(false)
   await userEvent.click(screen.getByRole('checkbox', { name: /确认恢复以上 4 个步骤/ }))
   await userEvent.click(screen.getByRole('button', { name: '恢复已确认步骤' }))
 
@@ -771,7 +805,7 @@ it('requires exact destination consent and creates with a persisted UUID intent'
   expect((checkbox as HTMLInputElement).disabled).toBe(false)
   const taskListReadsBeforeStart = derived.tasks.mock.calls.length
   await userEvent.click(checkbox)
-  await userEvent.click(screen.getByRole('button', { name: /生成完整记录与分析/ }))
+  await userEvent.click(screen.getByRole('button', { name: /生成总结与概览/ }))
   await waitFor(() => expect(derived.start).toHaveBeenCalledOnce())
   const body = derived.start.mock.calls[0]?.[0]
   expect(body).toEqual(expect.objectContaining({
@@ -791,7 +825,7 @@ it('requires exact destination consent and creates with a persisted UUID intent'
 it('shows generated candidates and requires an explicit head selection before manual editing', async () => {
   derived.artifacts.mockResolvedValue([artifact])
   page(); await chooseSource()
-  expect(await screen.findByText('完整记录')).toBeTruthy()
+  expect(await screen.findByText('总结')).toBeTruthy()
   expect(await screen.findByText('等待明确选择')).toBeTruthy()
   await waitFor(() => expect(derived.version).toHaveBeenCalled())
   expect(screen.queryByRole('button', { name: '采用这份整理结果' })).toBeNull()
@@ -851,8 +885,8 @@ it('keeps version history and internal processing identifiers out of the ordinar
 
   page(); await chooseSource()
   expect(await screen.findByRole('combobox', { name: '选择笔记内容' })).toBeTruthy()
-  expect(await screen.findByText('从笔记提取任务与日程建议')).toBeTruthy()
-  expect(screen.getByText(/只从当前内容的正文提取/)).toBeTruthy()
+  expect(await screen.findByText('总结中的任务与日程建议')).toBeTruthy()
+  expect(screen.getByText(/直接导入当前固定派生版本已保存的结构化推荐/)).toBeTruthy()
   await userEvent.click(screen.getByRole('combobox', { name: '选择笔记内容' }))
   expect(screen.queryByRole('option', { name: /历史材料不应出现/ })).toBeNull()
   expect(screen.getByRole('option', { name: /零录音材料/ })).toBeTruthy()
@@ -1050,7 +1084,7 @@ it('ignores a historical version in an ordinary-user processing link', async () 
 
   page()
 
-  expect(await screen.findByText('这份内容没有录音，可直接整理成完整记录和分析。')).toBeTruthy()
+  expect(await screen.findByText('这份内容没有录音，可直接生成总结和概览。')).toBeTruthy()
   expect(screen.queryByText('历史材料不应出现')).toBeNull()
   expect(screen.queryByText(new RegExp(historySource.versionId))).toBeNull()
 })
@@ -1194,7 +1228,7 @@ it('shows the selected new result instead of an existing local draft and restore
 
   page(); await chooseSource()
 
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor)
   await userEvent.type(editor, '当前内容的本机旧草稿')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
@@ -1211,7 +1245,7 @@ it('mounts task suggestions only for the selected owned artifact version', async
   derived.artifacts.mockResolvedValue([artifact])
   page(); await chooseSource()
 
-  expect(await screen.findByText('从笔记提取任务与日程建议')).toBeTruthy()
+  expect(await screen.findByText('总结中的任务与日程建议')).toBeTruthy()
   await waitFor(() => expect(taskSuggestions.list).toHaveBeenCalledWith(noteId, expect.any(AbortSignal)))
   expect(derived.version).toHaveBeenCalledWith(artifactId, versionId, expect.any(AbortSignal))
 })
@@ -1234,9 +1268,9 @@ it('keeps a dirty local draft across selecting a new server version and reload',
   derived.select.mockResolvedValue({ ...headArtifact, revision: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', headVersionId: nextVersionId })
 
   const first = page(); await chooseSource()
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor); await userEvent.type(editor, '不能因选择新版本而丢失的本机全文')
-  await userEvent.click(screen.getByRole('combobox', { name: '完整记录版本历史' }))
+  await userEvent.click(screen.getByRole('combobox', { name: '总结版本历史' }))
   const versionOptions = await screen.findAllByRole('option')
   await userEvent.click(versionOptions[1]!)
   await userEvent.click(await screen.findByRole('button', { name: '明确设为当前版本' }))
@@ -1244,14 +1278,14 @@ it('keeps a dirty local draft across selecting a new server version and reload',
   first.unmount()
 
   page(); await chooseSource()
-  expect((await screen.findByLabelText('完整记录正文') as HTMLTextAreaElement).value).toBe('不能因选择新版本而丢失的本机全文')
+  expect((await screen.findByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('不能因选择新版本而丢失的本机全文')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
 })
 
 it('keeps multiple consecutive edits after reload using the returned local CAS metadata', async () => {
   derived.artifacts.mockResolvedValue([artifact])
   const first = page(); await chooseSource()
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor)
   await userEvent.type(editor, '第一次输入')
   await userEvent.type(editor, '，第二次输入')
@@ -1259,7 +1293,7 @@ it('keeps multiple consecutive edits after reload using the returned local CAS m
   first.unmount()
 
   page(); await chooseSource()
-  expect((await screen.findByLabelText('完整记录正文') as HTMLTextAreaElement).value).toBe('第一次输入，第二次输入，第三次输入')
+  expect((await screen.findByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('第一次输入，第二次输入，第三次输入')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
 })
 
@@ -1271,7 +1305,7 @@ it('preserves input typed while a manual save is awaiting its receipt', async ()
   derived.saveManual.mockReturnValue(new Promise((resolve) => { resolveSave = resolve }))
 
   page(); await chooseSource()
-  const editor = await screen.findByLabelText('完整记录正文')
+  const editor = await screen.findByLabelText('总结正文')
   await userEvent.clear(editor); await userEvent.type(editor, '保存前文本')
   await userEvent.click(await screen.findByRole('button', { name: '保存为人工修订' }))
   await waitFor(() => expect(derived.saveManual).toHaveBeenCalledOnce())
@@ -1280,6 +1314,168 @@ it('preserves input typed while a manual save is awaiting its receipt', async ()
   resolveSave?.({ artifact: { ...headArtifact, headVersionId: body.revisionId }, versionId: body.revisionId, hasConflict: false, isHead: true })
 
   await screen.findByText(/保存期间的新输入仍保留/)
-  expect((screen.getByLabelText('完整记录正文') as HTMLTextAreaElement).value).toBe('保存前文本，保存期间的新输入')
+  expect((screen.getByLabelText('总结正文') as HTMLTextAreaElement).value).toBe('保存前文本，保存期间的新输入')
   expect(screen.getByText('有未保存修改')).toBeTruthy()
+})
+
+it('clears a confirmed overview save replay after another edit moved the head', async () => {
+  const movedHeadId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const movedArtifact: NoteDerivedArtifact = {
+    ...overviewArtifact,
+    revision: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    headVersionId: movedHeadId,
+    versions: [
+      { ...overviewArtifact.versions[0]!, isHead: false },
+      { ...overviewArtifact.versions[0]!, versionId: movedHeadId, isHead: true },
+    ],
+  }
+  let confirmedOperationId: string | null = null
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+  derived.editHistory.mockImplementation(async (_noteId: string, operationId?: string) => ({
+    revision: movedArtifact.revision,
+    canUndo: true,
+    canRedo: false,
+    confirmedOperationId: operationId === confirmedOperationId ? operationId : null,
+  }))
+  derived.saveManual
+    .mockRejectedValueOnce(new Error('synthetic lost response'))
+    .mockImplementation(async (_artifactId: string, body: { revisionId: string }) => ({
+      artifact: movedArtifact,
+      versionId: body.revisionId,
+      hasConflict: false,
+      isHead: false,
+    }))
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  const headline = await screen.findByLabelText('结论') as HTMLInputElement
+  await userEvent.clear(headline)
+  await userEvent.type(headline, '保留的本机结论')
+  await waitFor(() => expect(derived.saveManual).toHaveBeenCalledOnce())
+  await waitFor(() => expect((screen.getByRole('button', { name: '核对原保存' }) as HTMLButtonElement).disabled).toBe(false))
+
+  const request = derived.saveManual.mock.calls[0]?.[1] as { revisionId: string }
+  confirmedOperationId = request.revisionId
+  await userEvent.click(screen.getByRole('button', { name: '核对原保存' }))
+
+  await waitFor(() => expect(derived.editHistory).toHaveBeenCalledWith(noteId, request.revisionId))
+  expect(await screen.findByText('有未同步修改')).toBeTruthy()
+  expect(screen.getByText('当前服务器版本已变化，草稿保持在本机。')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: '核对原保存' })).toBeNull()
+  expect((screen.getByLabelText('结论') as HTMLInputElement).value).toBe('保留的本机结论')
+  await new Promise((resolve) => setTimeout(resolve, 750))
+  expect(derived.saveManual).toHaveBeenCalledTimes(2)
+})
+
+it('anchors the new overview module form to its add control', async () => {
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  const trigger = screen.getByRole('button', { name: '新增模块' })
+  await userEvent.click(trigger)
+
+  const dialog = screen.getByRole('dialog', { name: '新增概览模块' })
+  expect(trigger.parentElement?.contains(dialog)).toBe(true)
+  expect(screen.getByLabelText('模块正文')).toBeTruthy()
+})
+
+it('uses legacy Markdown when structured fields belong to an older overview version', async () => {
+  const legacyMarkdownVersion: NoteDerivedVersion = {
+    ...overviewVersion,
+    contentMarkdown: '# 新结论\n\n新说明\n\n## 新模块\n\n新正文',
+    overviewHeadline: '旧结论',
+    overviewIntroduction: '旧说明',
+    overviewModules: [{ key: 'old-module', kind: 'text', title: '旧模块', contentMarkdown: '旧正文' }],
+  }
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(legacyMarkdownVersion)
+  window.history.replaceState({}, '', `/native-notes/processing?noteId=${noteId}&view=overview`)
+
+  page()
+
+  expect(await screen.findByText('新结论')).toBeTruthy()
+  expect(screen.getByText('新说明')).toBeTruthy()
+  expect(screen.getByText('新模块')).toBeTruthy()
+  expect(screen.getByText('新正文')).toBeTruthy()
+  expect(screen.queryByText('旧结论')).toBeNull()
+})
+
+it('persists the original overview undo operation and verifies its receipt after a lost response', async () => {
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+  derived.artifact.mockResolvedValue(overviewArtifact)
+  let confirmedOperationId: string | null = null
+  derived.editHistory.mockImplementation(async (_noteId: string, operationId?: string) => ({
+    revision: overviewRevision,
+    canUndo: true,
+    canRedo: false,
+    confirmedOperationId: operationId === confirmedOperationId ? operationId : null,
+  }))
+  derived.undoEditHistory.mockRejectedValueOnce(new Error('synthetic lost response'))
+
+  const first = page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  await waitFor(() => expect((screen.getByRole('button', { name: '撤销' }) as HTMLButtonElement).disabled).toBe(false))
+  await userEvent.click(await screen.findByRole('button', { name: '撤销' }))
+  await screen.findByRole('button', { name: '核对原撤销或重做' })
+
+  const storageKey = Object.keys(localStorage).find((key) => key.startsWith('pim.noteDerivedHistoryIntent.v1/'))
+  expect(storageKey).toBeTruthy()
+  const pendingRecord = JSON.parse(localStorage.getItem(storageKey!)!) as {
+    state: string
+    intentId: string
+    requestJson: string
+  }
+  expect(pendingRecord.state).toBe('pending')
+  const intent = JSON.parse(pendingRecord.requestJson) as {
+    operation: { operationId: string }
+  }
+  expect(intent.operation.operationId).toBe(pendingRecord.intentId)
+
+  confirmedOperationId = intent.operation.operationId
+  first.unmount()
+  page(); await chooseSource()
+  await screen.findByRole('button', { name: '核对原撤销或重做' })
+  await userEvent.click(screen.getByRole('button', { name: '核对原撤销或重做' }))
+  await waitFor(() => expect(JSON.parse(localStorage.getItem(storageKey!)!).state).toBe('cleared'))
+  expect(derived.undoEditHistory).toHaveBeenCalledOnce()
+  const submitted = derived.undoEditHistory.mock.calls[0]?.[1] as { operationId: string } | undefined
+  expect(submitted?.operationId).toBe(intent.operation.operationId)
+})
+
+it('does not replay an overview undo against a newer history revision', async () => {
+  derived.artifacts.mockResolvedValue([overviewArtifact])
+  derived.version.mockResolvedValue(overviewVersion)
+  derived.artifact.mockResolvedValue({ ...overviewArtifact, revision: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' })
+  let serverRevision = overviewRevision
+  derived.editHistory.mockImplementation(async (_noteId: string) => ({
+    revision: serverRevision,
+    canUndo: true,
+    canRedo: false,
+    confirmedOperationId: null,
+  }))
+  derived.undoEditHistory.mockRejectedValueOnce(new Error('synthetic lost response'))
+
+  page(); await chooseSource()
+  await userEvent.click(await screen.findByRole('button', { name: '编辑概览' }))
+  await waitFor(() => expect((screen.getByRole('button', { name: '撤销' }) as HTMLButtonElement).disabled).toBe(false))
+  await userEvent.click(await screen.findByRole('button', { name: '撤销' }))
+  await screen.findByRole('button', { name: '核对原撤销或重做' })
+  const storageKey = Object.keys(localStorage).find((key) => key.startsWith('pim.noteDerivedHistoryIntent.v1/'))
+  expect(storageKey).toBeTruthy()
+  const pendingRecord = JSON.parse(localStorage.getItem(storageKey!)!) as {
+    intentId: string
+    requestJson: string
+  }
+  const intent = JSON.parse(pendingRecord.requestJson) as { operation: { operationId: string } }
+  expect(intent.operation.operationId).toBe(pendingRecord.intentId)
+  serverRevision = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+
+  await userEvent.click(screen.getByRole('button', { name: '核对原撤销或重做' }))
+  expect(await screen.findByText('笔记历史已变化；原撤销或重做未执行，请按当前历史重新操作。')).toBeTruthy()
+  expect(derived.undoEditHistory).toHaveBeenCalledOnce()
+  expect(JSON.parse(localStorage.getItem(storageKey!)!).state).toBe('cleared')
 })

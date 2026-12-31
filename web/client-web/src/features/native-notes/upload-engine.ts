@@ -139,7 +139,11 @@ function waitForNetwork(
       onWaiting?.(false)
       resolve()
     }
-    const onAbort = () => { cleanup(); reject(abortFailure()) }
+    const onAbort = () => {
+      cleanup()
+      onWaiting?.(false)
+      reject(abortFailure())
+    }
     const cleanup = () => {
       window.removeEventListener('online', onOnline)
       signal?.removeEventListener('abort', onAbort)

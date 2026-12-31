@@ -184,26 +184,28 @@ export interface paths {
         get: {
             parameters: {
                 query?: {
-                    /** @description 搜索词，最多 200 个字符；按空白拆分为最多 10 个词。 */
+                    /** @description Search text, up to 200 characters and 10 whitespace-separated terms. */
                     q?: string;
-                    /** @description 旧客户端领域参数；保留 task、event、calendar 和 file 的既有兼容行为。 */
-                    type?: string;
-                    /** @description 旧客户端每页数量；1 到 100，超过 100 按 100 处理。 */
-                    limit?: number;
-                    /** @description 领域范围 all、note、task、event 或 calendar；省略时等同 all。 */
+                    /** @description Search scope all, note, task, or event. Files remain on the independent file search endpoint. */
                     scope?: string;
-                    /** @description 匹配方式 all 或 any；省略或空值等同 all。 */
+                    /** @description Match mode all or any. Defaults to all. */
                     match?: string;
-                    /** @description 排序 relevance、recent_edited 或 recent_created。 */
+                    /** @description Unified ordering relevance, recent_edited, or recent_created. */
                     sort?: string;
-                    /** @description 页码，从 1 开始。 */
+                    /** @description One-based page number. Page continuations require resultSetRevision. */
                     page?: number;
-                    /** @description 每页数量 1 到 100，默认 20。 */
+                    /** @description Unified page size from 1 to 100, default 20. */
                     pageSize?: number;
-                    /** @description 笔记字段范围 title、body、transcript、summary、overview、tags 的逗号列表；省略表示全部。 */
+                    /** @description Comma-separated note fields title, body, transcript, summary, overview, and tags. */
                     noteFields?: string;
-                    /** @description 仅 page 大于 1 时可传的结果集版本，必须为 64 位十六进制。跨任务、日程、笔记且所有选中领域成功时，同版本续页取得同一稳定结果集；查询条件或可见内容变化时返回 HTTP 409 / 业务码 4001。scope=notes 的续页继续使用 HTTP 409 / 业务码 40901；page=1 不接受该参数。 */
+                    /** @description Opaque 64-digit snapshot revision returned by page 1. The snapshot expires after 30 minutes. */
                     resultSetRevision?: string;
+                    /** @description Previous first-page revision used to preserve the loaded result window after content refresh. */
+                    previousResultSetRevision?: string;
+                    /** @description Number of results loaded from the previous revision before refresh. */
+                    previousLoadedCount?: number;
+                    /** @description First-page index refresh mode auto or none. Defaults to auto; none reads current indexes. Continuation pages always read the first-page content snapshot. */
+                    refresh?: string;
                 };
                 header?: never;
                 path?: never;
@@ -211,7 +213,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description 搜索成功。跨任务、日程、笔记且所有选中领域成功时，resultSetRevision 绑定用户、范围、查询、匹配、笔记字段、排序、页大小、总数和完整有序结果；同版本续页稳定且不重复。选中领域失败时仍返回 HTTP 200 部分结果，但不返回该版本。scope=notes 的版本语义保持原行为。 */
+                /** @description Unified search results from one persisted content snapshot. A failed domain keeps its independent failure state. */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -220,7 +222,7 @@ export interface paths {
                         "application/json": components["schemas"]["GlobalSearchResultApiResponse"];
                     };
                 };
-                /** @description 参数校验失败，业务码 40001；包括非法分页、排序、匹配、noteFields、scope，以及不是 64 位十六进制的 resultSetRevision。 */
+                /** @description Invalid query, scope, match, sort, pagination, note field selection, or legacy type/limit parameter. */
                 400: {
                     headers: {
                         [name: string]: unknown;
@@ -236,7 +238,7 @@ export interface paths {
                     };
                     content?: never;
                 };
-                /** @description 续页结果集已过期：非笔记范围返回业务码 4001；scope=notes 保留业务码 40901。两者的 HTTP 状态均为 409，客户端应清理旧窗口并从第一页重取。 */
+                /** @description Search result snapshot expired. Restart from page 1. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -244,6 +246,114 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["StringApiResponse"];
                     };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/search/reindex": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SearchReindexRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SearchReindexResultApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/search/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SearchStatusResultApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
                 };
                 426: components["responses"]["PimHttpsRequired"];
                 /** @description Internal Server Error */
@@ -421,6 +531,8 @@ export interface components {
             pageSize: number;
             query: string;
             resultSetRevision?: string | null;
+            /** Format: int32 */
+            retainedThroughPage?: number | null;
             scope: string;
             sort: string;
             /** Format: int32 */
@@ -436,6 +548,7 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        NativeNoteFolderPathSegmentDto: SharedComponents["schemas"]["NativeNoteFolderPathSegmentDto"];
         RecycleBinBatchReceiptDto: {
             action: string;
             /** Format: int32 */
@@ -529,14 +642,78 @@ export interface components {
             message: string;
             retryable: boolean;
         };
+        SearchIndexStatus: {
+            /** Format: int32 */
+            affectedCount: number;
+            /** Format: int32 */
+            attempt: number;
+            correlationId?: string | null;
+            domain: string;
+            errorCode?: string | null;
+            errorMessage?: string | null;
+            hasUsableIndex: boolean;
+            /** Format: date-time */
+            lastFailedAt?: string | null;
+            /** Format: date-time */
+            lastSucceededAt?: string | null;
+            mode?: string | null;
+            requestId?: string | null;
+            /** Format: uuid */
+            runningSearchIndexId?: string | null;
+            /** Format: uuid */
+            searchIndexId?: string | null;
+            /** Format: date-time */
+            startedAt?: string | null;
+            state: string;
+        };
+        SearchReindexDomainResult: {
+            /** Format: int32 */
+            affectedCount: number;
+            /** Format: int32 */
+            attempt: number;
+            /** Format: date-time */
+            completedAt: string;
+            correlationId: string;
+            domain: string;
+            errorCode?: string | null;
+            errorMessage?: string | null;
+            mode: string;
+            requestId: string;
+            /** Format: uuid */
+            searchIndexId?: string | null;
+            /** Format: date-time */
+            startedAt: string;
+            succeeded: boolean;
+        };
+        SearchReindexRequest: {
+            domain: string;
+            mode: string;
+        };
+        SearchReindexResult: {
+            /** Format: date-time */
+            completedAt: string;
+            domains: components["schemas"]["SearchReindexDomainResult"][];
+        };
+        SearchReindexResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["SearchReindexResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
         SearchResult: {
             /** Format: date-time */
             createdAt?: string | null;
             domain?: string;
             eventOccurrence?: components["schemas"]["SearchEventOccurrence"];
+            failure?: components["schemas"]["SearchGroupFailure"];
             fieldLocations?: components["schemas"]["SearchFieldLocation"][] | null;
+            folderPath?: components["schemas"]["NativeNoteFolderPathSegmentDto"][] | null;
             hasConflict?: boolean;
             id: string;
+            isFavorite?: boolean | null;
+            isPinned?: boolean | null;
             matchedFields?: string[] | null;
             moduleName: string;
             /** Format: double */
@@ -549,6 +726,20 @@ export interface components {
             /** Format: date-time */
             updatedAt?: string | null;
             url: string;
+        };
+        SearchStatusResult: {
+            component: string;
+            domains: components["schemas"]["SearchIndexStatus"][];
+            /** Format: date-time */
+            generatedAt: string;
+        };
+        SearchStatusResultApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["SearchStatusResult"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
         };
         StringApiResponse: SharedComponents["schemas"]["StringApiResponse"];
         TodayLinkDto: {

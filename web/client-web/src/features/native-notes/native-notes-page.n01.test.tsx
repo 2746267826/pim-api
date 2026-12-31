@@ -4,7 +4,7 @@
  *
  * 只核原生笔记页对既有只读与本地保护语义的消费边界：
  * 1. 笔记库列表来自服务端读回，文件夹过滤与分页状态不靠本地伪造数据冒充已同步；
- * 2. 本地草稿每次进入笔记页都会恢复为未保存状态，列表刷新不覆盖未提交草稿；
+ * 2. 当前本机草稿会作为未提交状态载入，列表刷新不覆盖未提交内容；
  *    无草稿时核页面提示与读回状态一致；
  * 3. 版本面板只读打开，版本历史来自读回值，不在本片新增恢复写入语义；
  * 4. 加载失败时给出可重试的错误状态，不以旧列表冒充本次读回成功。
@@ -23,7 +23,7 @@ import { NativeNotesPage } from './native-notes-page'
 import type { NativeNoteSummary } from './api'
 import type { NoteMaterialVersion } from './material-model'
 import { noteDraftRegistrations } from './note-draft-protection'
-import { listNoteDrafts, noteDraftStorageKey, saveNoteDraft } from './note-draft-storage'
+import { listNoteDrafts, loadNoteDraft, saveNoteDraft } from './note-draft-storage'
 import { nativeNotesRoutes } from './routes'
 
 const nativeApi = vi.hoisted(() => ({
@@ -49,6 +49,9 @@ const nativeApi = vi.hoisted(() => ({
   asrTasks: vi.fn(),
   asrTask: vi.fn(),
   asrSegments: vi.fn(),
+  recordingMarkers: vi.fn(),
+  updateRecordingMarker: vi.fn(),
+  deleteRecordingMarker: vi.fn(),
   versions: vi.fn(),
   uploadSources: vi.fn(),
   version: vi.fn(),
@@ -68,7 +71,6 @@ const quickApi = vi.hoisted(() => ({
 const authState = vi.hoisted(() => ({
   userId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
   role: 'admin' as 'admin' | 'user',
-  hostChannel: 'browser' as 'browser' | 'host',
   browserSession: null as null | {
     server: string
     isCurrent: () => boolean
@@ -88,7 +90,6 @@ vi.mock('@/features/auth/auth-context', () => ({
       displayName: '合成用户',
       role: authState.role,
     },
-    hostChannel: authState.hostChannel,
     browserSession: authState.browserSession,
   }),
 }))
@@ -209,6 +210,7 @@ function page(initialEntry = '/native-notes') {
       </QueryClientProvider>,
     },
     { path: '/native-notes/processing', element: <p>处理页</p> },
+    { path: '/native-notes/:noteId/overview', element: <p>概览页</p> },
     { path: '/search', element: <p>搜索页</p> },
     { path: '/quick-notes', element: <p>旧记录页</p> },
   ], { initialEntries: [initialEntry] })
@@ -249,7 +251,6 @@ beforeEach(() => {
   }
   authState.userId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   authState.role = 'admin'
-  authState.hostChannel = 'browser'
   authState.browserSession = null
   bindNativeNotesApiMock.mockReturnValue(nativeApi)
   Object.defineProperties(URL, {
@@ -325,6 +326,11 @@ beforeEach(() => {
   })
   nativeApi.moveNote.mockResolvedValue({ noteId, folderId: null, folderPath: [] })
   nativeApi.current.mockResolvedValue(material)
+  nativeApi.recordingMarkers.mockImplementation(async (requestedNoteId: string, recordingId: string) => ({
+    noteId: requestedNoteId, recordingId, sampleRateHz: 16_000, items: [],
+  }))
+  nativeApi.updateRecordingMarker.mockRejectedValue(new Error('N01 只读边界：本片不修改录音标记'))
+  nativeApi.deleteRecordingMarker.mockRejectedValue(new Error('N01 只读边界：本片不删除录音标记'))
   nativeApi.processingStatus.mockResolvedValue({ asr: { taskId: null } })
   nativeApi.asrTasks.mockResolvedValue([])
   nativeApi.asrTask.mockRejectedValue(new Error('合成测试未配置转写任务'))
@@ -366,6 +372,7 @@ describe('AC-N01-01 路由与服务端读回列表', () => {
     expect(nativeNotesRoutes.map((route) => route.path)).toEqual([
       'native-notes',
       'native-notes/processing',
+      'native-notes/:noteId/overview',
     ])
   })
 
@@ -455,8 +462,8 @@ describe('AC-N01-01 路由与服务端读回列表', () => {
   })
 })
 
-describe('AC-N01-02 本地草稿保护边界', () => {
-  it('进入笔记页恢复本机草稿为未保存状态，列表刷新不覆盖未提交草稿', async () => {
+describe('AC-N01-02 本机草稿保护边界', () => {
+  it('本机草稿保持未保存状态，列表刷新不覆盖未提交内容', async () => {
     saveNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
@@ -480,11 +487,11 @@ describe('AC-N01-02 本地草稿保护边界', () => {
     // 刷新只重读服务端列表，不应把编辑器里的未提交草稿替换回服务端正文。
     expect((screen.getByLabelText('笔记标题') as HTMLInputElement).value).toBe('本机未提交草稿')
     expect((screen.getByLabelText('正文块 1') as HTMLTextAreaElement).value).toBe('草稿正文不应被列表刷新覆盖')
-    expect(localStorage.getItem(noteDraftStorageKey({
+    expect(loadNoteDraft({
       ownerId: authState.userId,
       serverBinding: window.location.origin,
       noteId,
-    })!)).toContain('本机未提交草稿')
+    })).toMatchObject({ status: 'ok', draft: { title: '本机未提交草稿' } })
     expect(nativeApi.begin).not.toHaveBeenCalled()
   })
 

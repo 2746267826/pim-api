@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -44,6 +45,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
     private bool _block;
     private bool _truncateFirst;
     private int? _truncateCall;
+    private int? _emptyCall;
+    private string? _responseOverride;
     private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<byte[]> _received = [];
@@ -62,7 +65,15 @@ public sealed class NoteAsrTests : IAsyncLifetime
             var bytes = Convert.FromBase64String(comma);
             lock (_received) _received.Add(bytes);
             Assert.InRange(bytes.Length, 46, 1_920_044);
-            Assert.Equal(bytes.Length - 44, (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40)));
+            if (audio.GetProperty("format").GetString() == "ogg")
+            {
+                Assert.True(bytes.Length >= 4 && bytes[0] == (byte)'O' && bytes[1] == (byte)'g' &&
+                    bytes[2] == (byte)'g' && bytes[3] == (byte)'S');
+            }
+            else
+            {
+                Assert.Equal(bytes.Length - 44, (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(40)));
+            }
             _started.TrySetResult(); if (_block) await _release.Task;
             if (call == _failCall) return Results.StatusCode(503);
             var truncated = (_truncateFirst && call == 1) || call == _truncateCall;
@@ -70,7 +81,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
                 choices = new[] { new { index = 0, finish_reason = truncated ? "length" : "stop",
                     message = new { role = "assistant", content = truncated
                         ? "0-1 | A: 丢弃的截断尾段"
-                        : _truncateFirst ? $"0-1 | A: 合成分片转写 {call}" : "合成分片转写 " + call } } },
+                        : call == _emptyCall ? "   "
+                        : _responseOverride ?? (_truncateFirst ? $"0-1 | A: 合成分片转写 {call}" : "合成分片转写 " + call) } } },
                 usage = new { prompt_tokens = 10, completion_tokens = 5, total_tokens = 15,
                     prompt_tokens_details = new { audio_tokens = 10 } } });
         });
@@ -114,6 +126,134 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.NotFound, (await stranger.GetAsync($"{Route}/{task.TaskId}/segments")).StatusCode);
         Assert.Empty(await Data<NoteAsrTaskDto[]>(await stranger.GetAsync(Route)));
         Assert.Empty((await Data<NoteAsrSourcesDto>(await stranger.GetAsync(Route + "/sources"))).Items);
+    }
+
+    [Fact]
+    public async Task SegmentRetranscriptionSendsOnlyTheSelectedAudioAndPreservesAnEditUntilAdopted()
+    {
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 121));
+        await Upload(fixture);
+        var source = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(source.TaskId);
+        source = await Get(source.TaskId);
+        var before = (await Segments(source.TaskId)).Items;
+        var endpoint = $"{Route}/{source.TaskId}/segments/1";
+        var retry = new RetryNoteAsrRequest(Guid.NewGuid(), _owner, source.Revision, [1], _consent, true);
+        var child = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/retranscribe", retry));
+        Assert.Equal(1, child.TotalSegments);
+        Assert.Equal(1, child.SourceSegmentIndex);
+        Assert.Equal(child.TaskId, (await Data<NoteAsrTaskDto>(
+            await _client.PostAsJsonAsync(endpoint + "/retranscribe", retry))).TaskId);
+        Assert.Equal(HttpStatusCode.Conflict, (await _client.PostAsJsonAsync(
+            $"{Route}/{source.TaskId}/segments/0/retranscribe", retry with { SegmentIndexes = [0] })).StatusCode);
+        source = await Get(source.TaskId);
+        Assert.Equal(HttpStatusCode.Conflict, (await _client.PostAsJsonAsync(endpoint + "/retranscribe",
+            retry with { RetryId = Guid.NewGuid(), ExpectedRevision = source.Revision })).StatusCode);
+        Assert.Equal(before[1].Transcript, (await Segments(source.TaskId)).Items[1].Transcript);
+        await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, source.Revision, "人工修订")));
+
+        await Run(child.TaskId);
+        await Run(child.TaskId);
+        Assert.Equal(4, _calls);
+        Assert.Equal(_received[1], _received[3]);
+        var after = (await Segments(source.TaskId)).Items;
+        Assert.Equal(before[0].Transcript, after[0].Transcript);
+        Assert.Equal(before[2].Transcript, after[2].Transcript);
+        Assert.Equal("人工修订", after[1].Transcript);
+        Assert.Equal("合成分片转写 4", after[1].PendingTranscript);
+        Assert.Equal(before[1].RecordingOffsetSamples, after[1].RecordingOffsetSamples);
+        source = await Get(source.TaskId);
+        await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/transcript-result",
+            new NoteAsrSegmentResultRequest(Guid.NewGuid(), _owner, source.Revision, "new")));
+        var adopted = (await Segments(source.TaskId)).Items[1];
+        Assert.Equal("合成分片转写 4", adopted.Transcript);
+        Assert.Null(adopted.PendingTranscript);
+        Assert.False(adopted.TranscriptManuallyModified);
+    }
+
+    [Fact]
+    public async Task EmptySegmentRetranscriptionClosesChildWithoutPendingTextAndAllowsAnotherRetry()
+    {
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 121));
+        await Upload(fixture);
+        var source = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(source.TaskId);
+        source = await Get(source.TaskId);
+        var original = (await Segments(source.TaskId)).Items[1].Transcript;
+        Assert.False(string.IsNullOrWhiteSpace(original));
+        var endpoint = $"{Route}/{source.TaskId}/segments/1";
+        var retry = new RetryNoteAsrRequest(Guid.NewGuid(), _owner, source.Revision, [1], _consent, true);
+        var child = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/retranscribe", retry));
+
+        source = await Get(source.TaskId);
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, source.Revision, "人工修订")));
+        _emptyCall = _calls + 1;
+        await Run(child.TaskId);
+
+        var segment = (await Segments(source.TaskId)).Items[1];
+        Assert.Equal("Succeeded", segment.RetranscriptionStatus);
+        Assert.Equal("人工修订", segment.Transcript);
+        Assert.Null(segment.PendingTranscript);
+        Assert.True(segment.TranscriptManuallyModified);
+
+        source = await Get(source.TaskId);
+        var next = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/retranscribe",
+            retry with { RetryId = Guid.NewGuid(), ExpectedRevision = source.Revision }));
+        Assert.NotEqual(child.TaskId, next.TaskId);
+        Assert.Equal(1, next.SourceSegmentIndex);
+    }
+
+    [Fact]
+    public async Task RestoringANeverSentNoContentSegmentRequiresAnExplicitRetranscription()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var endpoint = $"{Route}/{task.TaskId}/segments/0";
+        var mark = new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision);
+        var marked = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/no-content", mark));
+        var replay = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/no-content", mark));
+        Assert.Equal(marked.Revision, replay.Revision);
+        Assert.Equal(1, marked.NoContentSegments);
+        Assert.Equal(960_000, marked.CompletedSamples);
+        await Run(task.TaskId);
+        Assert.Single(_received);
+        Assert.Equal(32_044, _received[0].Length);
+        task = await Get(task.TaskId);
+        Assert.Equal("Succeeded", task.Phase);
+        await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(endpoint + "/restore-no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+        var restored = (await Segments(task.TaskId)).Items[0];
+        Assert.Equal("Incomplete", restored.Status);
+        Assert.True(restored.AwaitingExplicitRetranscription);
+        Assert.Null(restored.Transcript);
+        await Run(task.TaskId);
+        Assert.Single(_received);
+    }
+
+    [Fact]
+    public async Task LocalNoContentDispositionDoesNotWaitForProviderReceipt()
+    {
+        var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
+            "/api/v1/native-notes/asr-routing/config"));
+        _ = await Data<NoteAsrRouteConfigDto>(await _client.PutAsJsonAsync(
+            "/api/v1/native-notes/asr-routing/config", new UpdateNoteAsrRouteConfigRequest(
+                current.Revision, NoteAsrRoute.Local, "local-whisper", "test-v1", null, "local-v1")));
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        Assert.Equal(NoteAsrRoute.Local, task.Route);
+
+        task = await Get(task.TaskId);
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+
+        var state = await _factory.Services.GetRequiredService<NoteAsrTaskStore>()
+            .ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.Empty(state.Steps[0].NoContentPendingRequestIds);
     }
 
     [Fact]
@@ -533,13 +673,79 @@ public sealed class NoteAsrTests : IAsyncLifetime
         _block = true; var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61); await Upload(fixture);
         var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
         var running = Run(task.TaskId); await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        await Run(task.TaskId); Assert.Equal(1, _calls);
+        await Run(task.TaskId);
         var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync($"{Route}/{task.TaskId}/stop", null));
         Assert.True(stopped.StopRequested); _release.TrySetResult(); await running;
         task = await Get(task.TaskId); Assert.Equal("Stopped", task.Phase); Assert.Equal(1, task.CompletedSegments); Assert.Equal(1, _calls);
         _block = false;
         _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync($"{Route}/{task.TaskId}/retry", new RetryNoteAsrRequest(Guid.NewGuid(), _owner, task.Revision, [1], _consent, true)));
         await Run(task.TaskId); Assert.Equal(2, _calls); Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+    }
+
+    [Fact]
+    public async Task LateProviderReceiptIsSavedToHistoryWithoutReplacingNoContentDisposition()
+    {
+        _block = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var running = Run(task.TaskId);
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        task = await Get(task.TaskId);
+        var marked = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+        Assert.Equal(1, marked.NoContentSegments);
+        _release.TrySetResult();
+        await running;
+
+        var segment = (await Segments(task.TaskId)).Items[0];
+        Assert.True(segment.NoContentMarked);
+        Assert.Null(segment.Transcript);
+        Assert.Equal(2, segment.Attempts.Count);
+        Assert.Equal("Succeeded", segment.Attempts[0].Status);
+        Assert.NotNull(segment.Attempts[0].LogId);
+        Assert.Equal("NoContent", segment.Attempts[1].Status);
+        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+    }
+
+    [Fact]
+    public async Task LateProviderReceiptAfterNoContentRestoreStaysInHistoryAndDoesNotReplaceRestoredState()
+    {
+        _block = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000);
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var running = Run(task.TaskId);
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        task = await Get(task.TaskId);
+        var marked = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision)));
+        var restored = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/restore-no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, marked.Revision)));
+        Assert.Equal(0, restored.NoContentSegments);
+        _release.TrySetResult();
+        await running;
+
+        var segment = (await Segments(task.TaskId)).Items[0];
+        Assert.False(segment.NoContentMarked);
+        Assert.True(segment.AwaitingExplicitRetranscription);
+        Assert.Null(segment.Transcript);
+        Assert.Equal(3, segment.Attempts.Count);
+        Assert.Equal("Succeeded", segment.Attempts[0].Status);
+        Assert.NotNull(segment.Attempts[0].LogId);
+        Assert.Equal("NoContent", segment.Attempts[1].Status);
+        Assert.Equal("Incomplete", segment.Attempts[2].Status);
+        var refreshed = await Get(task.TaskId);
+        Assert.Null(refreshed.AttemptId);
+        var retry = new RetryNoteAsrRequest(Guid.NewGuid(), _owner, refreshed.Revision, [0], _consent, true);
+        var retriedSegment = await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/retranscribe", retry);
+        Assert.Equal(HttpStatusCode.OK, retriedSegment.StatusCode);
     }
 
     [Fact]
@@ -700,6 +906,8 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var firstAttempt = checkpoint["steps"]![0]!["attempts"]![0]!;
         var secondAttempt = checkpoint["steps"]![1]!["attempts"]![0]!;
         var secondLogId = Guid.Parse(secondAttempt["logId"]!.GetValue<string>());
+        checkpoint["steps"]![0]!["displayedTranscript"] = null;
+        checkpoint["steps"]![1]!["displayedTranscript"] = null;
         firstAttempt["logId"] = null;
         await File.WriteAllTextAsync(TaskPath(task.TaskId), checkpoint.ToJsonString());
         using (var scope = _factory.Services.CreateScope())
@@ -779,7 +987,9 @@ public sealed class NoteAsrTests : IAsyncLifetime
         }
         task = await Get(task.TaskId); Assert.Equal("NeedsAttention", task.Phase);
         Assert.Equal("Incomplete", (await Segments(task.TaskId)).Items[0].Status);
-        await Run(task.TaskId); Assert.Equal(1, _calls);
+        await Run(task.TaskId); await Run(task.TaskId);
+        Assert.Equal(1, _calls);
+        Assert.Equal("Incomplete", (await Segments(task.TaskId)).Items[0].Status);
     }
 
     [Fact]
@@ -1017,7 +1227,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task BusyAsrGateKeepsCurrentAndFollowingSegmentsQueuedForAutomaticResume()
+    public async Task ProviderSchedulerRunsStepsWhenLegacyAsrGateIsAtCapacity()
     {
         var normal = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "busy-note-asr");
         using var client = AuthRegistrationTestHost.Authed(_factory, normal.AccessToken);
@@ -1028,18 +1238,11 @@ public sealed class NoteAsrTests : IAsyncLifetime
         try { await RunAs(normal.UserId, task.TaskId); }
         finally { gate.Exit(asr: true); gate.Exit(asr: true); }
 
-        Assert.Equal(0, _calls);
-        task = await Data<NoteAsrTaskDto>(await client.GetAsync($"{Route}/{task.TaskId}"));
-        Assert.False(task.StopRequested); Assert.Equal("Queued", task.Phase);
-        var queued = await Data<NoteAsrSegmentsDto>(await client.GetAsync($"{Route}/{task.TaskId}/segments"));
-        Assert.Equal(4, queued.Total); Assert.All(queued.Items, segment => Assert.Equal("Queued", segment.Status));
-        using (var scope = _factory.Services.CreateScope())
-            Assert.Equal(0, await scope.ServiceProvider.GetRequiredService<PimDbContext>().AiRequestLogs
-                .CountAsync(x => x.SourceObjectId == task.TaskId.ToString()));
-
-        await RunAs(normal.UserId, task.TaskId);
         task = await Data<NoteAsrTaskDto>(await client.GetAsync($"{Route}/{task.TaskId}"));
         Assert.Equal("Succeeded", task.Phase); Assert.Equal(4, _calls);
+        Assert.Equal(4, task.CompletedSegments);
+        var completed = await Data<NoteAsrSegmentsDto>(await client.GetAsync($"{Route}/{task.TaskId}/segments"));
+        Assert.Equal(4, completed.Total); Assert.All(completed.Items, segment => Assert.Equal("Succeeded", segment.Status));
     }
 
     [Fact]
@@ -1085,7 +1288,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     [Fact]
     public async Task DispatcherResumesPersistedIntentsButSkipsCompletedTasks()
     {
-        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(fixture);
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61); await Upload(fixture);
         var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
         var jobs = new RecordedJobs();
         using var scope = _factory.Services.CreateScope();
@@ -1095,9 +1298,292 @@ public sealed class NoteAsrTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<NoteMaterialUploadStore>(), jobs,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<NoteAsrDispatchJob>.Instance);
         await dispatch.RunAsync(default);
-        var job = Assert.Single(jobs.Items); Assert.Equal(typeof(NoteAsrJob), job.Type);
-        Assert.Equal(_owner, job.Args[0]); Assert.Equal(task.TaskId, job.Args[1]);
+        Assert.Equal(2, jobs.Items.Count);
+        Assert.All(jobs.Items, job => Assert.Equal(typeof(NoteAsrJob), job.Type));
+        Assert.All(jobs.Items, job =>
+        {
+            Assert.Equal(_owner, job.Args[0]);
+            Assert.Equal(task.TaskId, job.Args[1]);
+        });
+        Assert.Equal(new[] { 0, 1 }, jobs.Items.Select(job => (int)job.Args[2]));
         await Run(task.TaskId); jobs.Items.Clear(); await dispatch.RunAsync(default); Assert.Empty(jobs.Items);
+    }
+
+    [Fact]
+    public async Task DuplicateStepDeliveriesShareOneStableDurableClaim()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61); await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        using var scope = _factory.Services.CreateScope();
+        var scheduler = new NoteAsrStepScheduler(
+            scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
+            scope.ServiceProvider.GetRequiredService<PimDbContext>());
+        var claims = await Task.WhenAll(
+            scheduler.TryClaimAsync(_owner, task.TaskId, 0, CancellationToken.None),
+            scheduler.TryClaimAsync(_owner, task.TaskId, 0, CancellationToken.None));
+
+        var claim = Assert.Single(claims.Where(value => value is not null));
+        Assert.Contains("step:" + 0.ToString("D6"), claim!.Snapshot.ClaimKey);
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        Assert.Equal(claim.Snapshot.ClaimKey,
+            checkpoint["steps"]![0]!["dispatchClaimKey"]!.GetValue<string>());
+
+        await scheduler.ReleaseAsync(claim!, CancellationToken.None);
+        checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        Assert.Null(checkpoint["steps"]![0]!["dispatchClaimKey"]);
+    }
+
+    [Fact]
+    public async Task RoutedAttemptChangeInvalidatesThePriorStepClaimIdentity()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(fixture);
+        var (task, _) = await StartMultimodalAsync(fixture, "claim identity");
+        Assert.NotNull(task.AttemptId);
+        using var scope = _factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>();
+        var scheduler = new NoteAsrStepScheduler(
+            scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>(),
+            scope.ServiceProvider.GetRequiredService<PimDbContext>());
+        var first = await scheduler.TryClaimAsync(_owner, task.TaskId, 0, CancellationToken.None);
+        Assert.NotNull(first);
+        Assert.Equal(task.AttemptId, first!.Snapshot.AttemptId);
+        Assert.NotNull(first.Snapshot.FencingToken);
+        Assert.Contains("route-attempt:" + task.AttemptId!.Value.ToString("N"), first.Snapshot.ClaimKey);
+        Assert.Contains("fence:" + first.Snapshot.FencingToken, first.Snapshot.ClaimKey);
+
+        var changedAttempt = Guid.NewGuid();
+        await store.UpdateAsync(_owner, task.TaskId, state => state.AttemptId = changedAttempt,
+            CancellationToken.None);
+        await scheduler.ReleaseAsync(first, CancellationToken.None);
+        var second = await scheduler.TryClaimAsync(_owner, task.TaskId, 0, CancellationToken.None);
+        Assert.NotNull(second);
+        Assert.Equal(changedAttempt, second!.Snapshot.AttemptId);
+        Assert.NotEqual(first.Snapshot.ClaimKey, second.Snapshot.ClaimKey);
+        await scheduler.ReleaseAsync(second, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task LegacyCheckpointWithoutParallelClaimFieldsStillRunsOnce()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        var path = TaskPath(task.TaskId);
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+        var step = checkpoint["steps"]!.AsArray()[0]!.AsObject();
+        step.Remove("executionEpoch");
+        step.Remove("dispatchClaimKey");
+        step.Remove("dispatchClaimedAt");
+        await File.WriteAllTextAsync(path, checkpoint.ToJsonString());
+
+        await Run(task.TaskId);
+
+        Assert.Equal(1, _calls);
+        Assert.Equal("Succeeded", (await Segments(task.TaskId)).Items[0].Status);
+    }
+
+    [Fact]
+    public async Task DifferentStepsRunConcurrentlyAndPersistInFlightResultsAfterStop()
+    {
+        _block = true;
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61); await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+
+        var first = RunStepAs(_owner, task.TaskId, 0);
+        var second = RunStepAs(_owner, task.TaskId, 1);
+        await WaitForProviderCalls(2, TimeSpan.FromSeconds(10));
+
+        var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+        Assert.Equal("Running", checkpoint["steps"]![0]!["attempts"]![0]!["status"]!.GetValue<string>());
+        Assert.Equal("Running", checkpoint["steps"]![1]!["attempts"]![0]!["status"]!.GetValue<string>());
+
+        var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync(Route + "/" + task.TaskId + "/stop", null));
+        Assert.True(stopped.StopRequested);
+        _release.TrySetResult();
+        await Task.WhenAll(first, second);
+
+        var settled = await Get(task.TaskId);
+        Assert.Equal("Stopped", settled.Phase);
+        Assert.Equal(2, settled.CompletedSegments);
+        var segments = await Segments(task.TaskId);
+        Assert.Equal(2, segments.Total);
+        Assert.All(segments.Items, segment => Assert.Equal("Succeeded", segment.Status));
+        Assert.Equal(2, _calls);
+    }
+
+    [Fact]
+    public async Task ProviderCapacityWaitKeepsStepQueuedUntilAdmissionIsAvailable()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        Assert.NotNull(_model.ProviderConnectionId);
+        var connectionId = _model.ProviderConnectionId!.Value;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var limit = await db.AiProviderConnections.AsNoTracking()
+            .Where(connection => connection.Id == connectionId)
+            .Select(connection => connection.StandardConcurrencyLimit)
+            .SingleAsync();
+        var scheduler = scope.ServiceProvider.GetRequiredService<AiProviderDispatchScheduler>();
+        var holders = new List<AiProviderDispatchLease>();
+        Task? worker = null;
+        try
+        {
+            for (var index = 0; index < limit; index++)
+                holders.Add(await scheduler.AcquireAsync(connectionId, null,
+                    "g06-capacity-holder:" + Guid.NewGuid().ToString("N"), "g06-note-test",
+                    AiProviderDispatchKinds.Standard, TimeSpan.FromMinutes(5)));
+
+            worker = RunStepAs(_owner, task.TaskId, 0);
+            await WaitForQueuedProviderLease(task.TaskId, TimeSpan.FromSeconds(10));
+            Assert.Equal(0, _calls);
+            var queued = JsonNode.Parse(await File.ReadAllTextAsync(TaskPath(task.TaskId)))!;
+            Assert.Equal("Queued", queued["steps"]![0]!["attempts"]![0]!["status"]!.GetValue<string>());
+
+            await scheduler.ReleaseAsync(holders[0]);
+            holders.RemoveAt(0);
+            await worker;
+            Assert.Equal(1, _calls);
+            Assert.Equal("Succeeded", (await Segments(task.TaskId)).Items[0].Status);
+        }
+        finally
+        {
+            _release.TrySetResult();
+            if (worker is not null) await worker;
+            foreach (var holder in holders) await scheduler.ReleaseAsync(holder);
+        }
+    }
+
+    [Fact]
+    public async Task QueuedProviderAuditResumesAdmissionAfterWorkerRestart()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        Assert.NotNull(_model.ProviderConnectionId);
+        var connectionId = _model.ProviderConnectionId!.Value;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var tasks = scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>();
+        var limit = await db.AiProviderConnections.AsNoTracking()
+            .Where(connection => connection.Id == connectionId)
+            .Select(connection => connection.StandardConcurrencyLimit)
+            .SingleAsync();
+        var scheduler = scope.ServiceProvider.GetRequiredService<AiProviderDispatchScheduler>();
+        var holders = new List<AiProviderDispatchLease>();
+        Task? interruptedWorker = null;
+        Task? restarted = null;
+        using var interrupted = new CancellationTokenSource();
+        try
+        {
+            for (var index = 0; index < limit; index++)
+                holders.Add(await scheduler.AcquireAsync(connectionId, null,
+                    "g06-restart-capacity-holder:" + Guid.NewGuid().ToString("N"), "g06-note-test",
+                    AiProviderDispatchKinds.Standard, TimeSpan.FromMinutes(5)));
+
+            var firstWorker = RunStepAs(_owner, task.TaskId, 0, interrupted.Token);
+            interruptedWorker = firstWorker;
+            await WaitForQueuedProviderLease(task.TaskId, TimeSpan.FromSeconds(10));
+            interrupted.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => firstWorker);
+
+            var state = await tasks.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+            var requestId = state.Steps[0].Current.RequestId;
+            var receipt = await db.AiRequestLogs.SingleAsync(x => x.UserId == _owner &&
+                x.ClientRequestId == requestId && x.Purpose == "ai.asr-call");
+            var lease = await db.AiProviderDispatchLeases.SingleAsync(x => x.RequestLogId == receipt.Id);
+            Assert.Equal("queued", receipt.Status);
+            Assert.Equal("ai.asr-call", receipt.Purpose);
+            Assert.Equal("native-note-asr-task", receipt.SourceObjectType);
+            Assert.Equal(task.TaskId.ToString(), receipt.SourceObjectId);
+            Assert.Equal(connectionId, receipt.ProviderConnectionId);
+            Assert.False(string.IsNullOrWhiteSpace(receipt.InputHash));
+            Assert.Equal(receipt.Id, lease.RequestLogId);
+            Assert.Equal(receipt.Id.ToString("N"), lease.RequestKey);
+            Assert.NotEqual(requestId.ToString("N"), lease.RequestKey);
+            Assert.Equal("queued", lease.Status);
+            var storedAudio = await db.AiCallAudio.SingleAsync(x => x.LogId == receipt.Id);
+            Assert.Equal(state.Steps[0].Current.ProviderAudioFormat, storedAudio.Format);
+            Assert.Equal(state.Steps[0].Current.ProviderAudioSha256, storedAudio.Sha256);
+            Assert.True(storedAudio.SizeBytes > 0);
+            Assert.Equal("Queued", state.Steps[0].Current.Status);
+            Assert.Equal("Queued", Assert.Single(state.Steps[0].Attempts).Status);
+
+            restarted = RunStepAs(_owner, task.TaskId, 0);
+            await WaitForQueuedProviderLease(task.TaskId, TimeSpan.FromSeconds(10));
+            Assert.Equal(0, _calls);
+
+            await scheduler.ReleaseAsync(holders[0]);
+            holders.RemoveAt(0);
+            await restarted;
+            Assert.Equal(1, _calls);
+            Assert.Equal("Succeeded", (await Segments(task.TaskId)).Items[0].Status);
+            var replayedLeases = await db.AiProviderDispatchLeases.AsNoTracking()
+                .Where(x => x.RequestLogId == receipt.Id).ToListAsync();
+            Assert.Equal(receipt.Id.ToString("N"), Assert.Single(replayedLeases).RequestKey);
+        }
+        finally
+        {
+            interrupted.Cancel();
+            if (interruptedWorker is { IsCompleted: false })
+            {
+                try { await interruptedWorker; }
+                catch (OperationCanceledException) { }
+            }
+            _release.TrySetResult();
+            foreach (var holder in holders) await scheduler.ReleaseAsync(holder);
+            if (restarted is not null) await restarted;
+        }
+    }
+
+    [Fact]
+    public async Task StopWhileWaitingForProviderCapacityCancelsQueuedStepWithoutSending()
+    {
+        var fixture = NoteMaterialUploadStoreTests.Fixture.Create(); await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        Assert.NotNull(_model.ProviderConnectionId);
+        var connectionId = _model.ProviderConnectionId!.Value;
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var limit = await db.AiProviderConnections.AsNoTracking()
+            .Where(connection => connection.Id == connectionId)
+            .Select(connection => connection.StandardConcurrencyLimit)
+            .SingleAsync();
+        var scheduler = scope.ServiceProvider.GetRequiredService<AiProviderDispatchScheduler>();
+        var holders = new List<AiProviderDispatchLease>();
+        Task? worker = null;
+        try
+        {
+            for (var index = 0; index < limit; index++)
+                holders.Add(await scheduler.AcquireAsync(connectionId, null,
+                    "g06-stop-capacity-holder:" + Guid.NewGuid().ToString("N"), "g06-note-test",
+                    AiProviderDispatchKinds.Standard, TimeSpan.FromMinutes(5)));
+
+            worker = RunStepAs(_owner, task.TaskId, 0);
+            await WaitForQueuedProviderLease(task.TaskId, TimeSpan.FromSeconds(10));
+            var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync(
+                Route + "/" + task.TaskId + "/stop", null));
+            Assert.True(stopped.StopRequested);
+
+            await worker;
+            Assert.Equal(0, _calls);
+            var segment = Assert.Single((await Segments(task.TaskId)).Items);
+            Assert.Equal("Cancelled", segment.Status);
+            Assert.DoesNotContain(segment.Attempts, attempt => attempt.Status == "Running");
+            using var verify = _factory.Services.CreateScope();
+            var verifyDb = verify.ServiceProvider.GetRequiredService<PimDbContext>();
+            var requestId = segment.Attempts[0].RequestId;
+            var requestLogId = await verifyDb.AiRequestLogs.AsNoTracking()
+                .Where(log => log.UserId == _owner && log.ClientRequestId == requestId)
+                .Select(log => log.Id).SingleAsync();
+            Assert.Equal("cancelled", await verifyDb.AiProviderDispatchLeases.AsNoTracking()
+                .Where(lease => lease.RequestLogId == requestLogId)
+                .Select(lease => lease.Status).SingleAsync());
+        }
+        finally
+        {
+            _release.TrySetResult();
+            if (worker is not null) await worker;
+            foreach (var holder in holders) await scheduler.ReleaseAsync(holder);
+        }
     }
 
     [Fact]
@@ -1162,9 +1648,26 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
         Assert.Equal("Succeeded", segment.Status);
         Assert.Equal("adaptive", segment.ReceiptKind);
-        Assert.Contains("合成分片转写", segment.Transcript);
+        Assert.Equal("合成分片转写 2\n合成分片转写 3", segment.Transcript);
         Assert.DoesNotContain("丢弃的截断尾段", segment.Transcript);
-        Assert.Contains("30-31 | A: 合成分片转写", segment.Transcript);
+        Assert.Collection(segment.Sentences ?? [],
+            sentence =>
+            {
+                Assert.Equal(0, sentence.StartSeconds);
+                Assert.Equal(1, sentence.EndSeconds);
+                Assert.Equal("合成分片转写 2", sentence.Text);
+                Assert.True(sentence.TimestampEstimated);
+                Assert.NotNull(sentence.SourceRequestId);
+            },
+            sentence =>
+            {
+                Assert.Equal(30, sentence.StartSeconds);
+                Assert.Equal(31, sentence.EndSeconds);
+                Assert.Equal("合成分片转写 3", sentence.Text);
+                Assert.True(sentence.TimestampEstimated);
+                Assert.NotNull(sentence.SourceRequestId);
+            });
+        Assert.Null(segment.SentenceTimelineIssue);
         Assert.Equal(3, segment.Attempts.Count);
         Assert.Equal(3, segment.Attempts.Select(x => x.LogId).Distinct().Count(x => x.HasValue));
         await Run(task.TaskId);
@@ -1242,8 +1745,13 @@ public sealed class NoteAsrTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public async Task RoutedProviderSuccessBeforeEvidenceCommitStaysRunningAndRecoversWithoutProviderCall()
+    [Theory]
+    [InlineData("succeeded", false, "Succeeded")]
+    [InlineData("succeeded", true, "Succeeded")]
+    [InlineData("blocked", true, "Cancelled")]
+    [InlineData("running", true, "Unknown")]
+    public async Task RoutedPersistedReceiptRecoversBeforeStopGuardWithoutProviderCall(
+        string receiptStatus, bool stopRequested, string expectedAttemptState)
     {
         var fixture = NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 60);
         await Upload(fixture);
@@ -1255,39 +1763,115 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var store = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
         var committed = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
         Assert.NotNull(committed.Steps[0].Current.LogId);
+        var committedSegment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.NotNull(committedSegment.Transcript);
+        Assert.NotNull(committedSegment.EvidenceId);
         using (var scope = _factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
             var attempt = await db.NoteAsrAttempts.SingleAsync(x => x.Id == task.AttemptId);
-            attempt.State = "Running";
+            attempt.State = stopRequested ? "Unknown" : "Running";
+            attempt.StopRequested = stopRequested;
             attempt.CompletedSegments = 0;
-            db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
-                .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
+            var receipt = await db.AiRequestLogs.SingleAsync(x =>
+                x.Id == committed.Steps[0].Current.LogId && x.UserId == _owner);
+            receipt.Status = receiptStatus;
+            receipt.FinishedAt = receiptStatus == "running" ? null : DateTimeOffset.UtcNow;
+            receipt.ExecutionExpiresAt = receiptStatus == "running"
+                ? DateTimeOffset.UtcNow.AddMinutes(1) : null;
+            if (receiptStatus == "blocked")
+            {
+                receipt.ErrorCode = "configuration_unavailable";
+                receipt.ErrorMessage = "ASR target is unavailable";
+            }
+            if (receiptStatus == "succeeded")
+                db.NoteAsrSegmentEvidence.RemoveRange(await db.NoteAsrSegmentEvidence
+                    .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync());
             await db.SaveChangesAsync();
+        }
+        static void ClearReceiptCheckpoint(NoteAsrAttempt attempt)
+        {
+            attempt.Status = "Running";
+            attempt.LogId = null;
+            attempt.EvidenceId = null;
+            foreach (var child in attempt.Children) ClearReceiptCheckpoint(child);
         }
         _ = await store.UpdateAsync(_owner, task.TaskId, state =>
         {
             state.CompletionAcknowledged = false;
+            state.StopRequested = stopRequested;
             foreach (var step in state.Steps)
             {
-                step.Current.Status = "Succeeded";
+                ClearReceiptCheckpoint(step.Current);
                 step.Current.ErrorMessage = null;
                 step.Current.EvidenceId = null;
             }
         }, CancellationToken.None);
 
         var window = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
-        Assert.Equal("Running", NoteAsrTaskStore.Describe(window).Phase);
-        Assert.True(NoteAsrTaskStore.Active(window));
-        Assert.Equal("Running", (await Get(task.TaskId)).Phase);
+        if (stopRequested)
+            Assert.True(window.StopRequested);
+        else
+        {
+            Assert.Equal("Running", NoteAsrTaskStore.Describe(window).Phase);
+            Assert.True(NoteAsrTaskStore.Active(window));
+        }
 
-        await Run(task.TaskId);
+        await RunStepAs(_owner, task.TaskId, 0);
 
         Assert.Equal(1, _calls);
-        Assert.Equal("Succeeded", (await Get(task.TaskId)).Phase);
+        Assert.Equal(stopRequested ? "Stopped" : "Succeeded", (await Get(task.TaskId)).Phase);
+        var recovered = await store.ReadAsync(_owner, task.TaskId, CancellationToken.None);
+        Assert.Equal(stopRequested, recovered.StopRequested);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
-        Assert.Equal("Succeeded", segment.Status);
-        Assert.NotNull(segment.EvidenceId);
+        if (receiptStatus == "running")
+        {
+            Assert.Equal("Retranscribing", segment.Status);
+            Assert.Equal("Running", Assert.Single(segment.Attempts).Status);
+        }
+        else if (receiptStatus == "blocked")
+        {
+            Assert.Equal("Cancelled", segment.Status);
+            Assert.Equal("Cancelled", Assert.Single(segment.Attempts).Status);
+        }
+        else
+        {
+            Assert.Equal("Succeeded", segment.Status);
+            Assert.Equal("Succeeded", Assert.Single(segment.Attempts).Status);
+        }
+        Assert.Equal(committedSegment.Transcript, segment.Transcript);
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+            var attempt = await db.NoteAsrAttempts.AsNoTracking()
+                .SingleAsync(x => x.Id == task.AttemptId);
+            Assert.Equal(expectedAttemptState, attempt.State);
+            Assert.Equal(stopRequested, attempt.StopRequested);
+            var receipt = await db.AiRequestLogs.AsNoTracking().SingleAsync(x =>
+                x.UserId == _owner && x.ClientRequestId == recovered.Steps[0].Current.RequestId);
+            Assert.Equal(receiptStatus, receipt.Status);
+            var evidenceRows = await db.NoteAsrSegmentEvidence.AsNoTracking()
+                .Where(x => x.OwnerId == _owner && x.TaskId == task.TaskId).ToListAsync();
+            if (receiptStatus == "succeeded")
+            {
+                var evidenceId = Assert.IsType<Guid>(segment.EvidenceId);
+                Assert.Equal(evidenceId, recovered.Steps[0].Current.EvidenceId);
+                var evidence = Assert.Single(evidenceRows);
+                Assert.Equal(evidenceId, evidence.Id);
+                Assert.Equal(task.AttemptId, evidence.AttemptId);
+                Assert.Equal("adaptive", evidence.ReceiptKind);
+                Assert.Equal(segment.Transcript, evidence.ResultText);
+            }
+            else
+            {
+                Assert.Equal(committedSegment.EvidenceId, segment.EvidenceId);
+                Assert.Null(recovered.Steps[0].Current.EvidenceId);
+                var retainedEvidence = Assert.Single(evidenceRows);
+                Assert.Equal(committedSegment.EvidenceId, retainedEvidence.Id);
+                Assert.Equal(task.AttemptId, retainedEvidence.AttemptId);
+                Assert.Equal("adaptive", retainedEvidence.ReceiptKind);
+            }
+        }
     }
 
     [Theory]
@@ -1349,6 +1933,13 @@ public sealed class NoteAsrTests : IAsyncLifetime
         step["attempts"]![0]!["evidenceId"] = null;
         step["attempts"]![0]!["status"] = "Unknown";
         step["attempts"]![0]!["errorMessage"] = "模拟 checkpoint 写入失败";
+        step["displayedTranscript"] = null;
+        step["machineTranscript"] = null;
+        step["displayedEvidenceId"] = null;
+        step["displayedLogId"] = null;
+        step["displayedReceiptKind"] = null;
+        step["displayedProviderHandle"] = null;
+        step["displayedCoverageJson"] = null;
         checkpoint["stopRequested"] = true;
         checkpoint["completionAcknowledged"] = false;
         await File.WriteAllTextAsync(path, checkpoint.ToJsonString());
@@ -1476,6 +2067,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
 
         var running = Run(task.TaskId);
         Assert.True(await WaitForRunningChild(task.TaskId, TimeSpan.FromSeconds(10)));
+        await _started.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var stopped = await Data<NoteAsrTaskDto>(await _client.PostAsync(
             $"{Route}/{task.TaskId}/stop", null));
         Assert.True(stopped.StopRequested);
@@ -1496,7 +2088,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RoutedCloudOpusDecodeFailureBlocksBeforeProviderWithoutUnknownOrRunningAttempt()
+    public async Task RoutedCloudCompleteOpusUsesOriginalOggWithoutDecoder()
     {
         var multimodal = await Data<AiModelDto>(await _client.PostAsJsonAsync("/api/v1/ai/models",
             new SaveAiModelRequest("多模态解码失败", _provider.Urls.Single() + "/v1/",
@@ -1519,22 +2111,20 @@ public sealed class NoteAsrTests : IAsyncLifetime
         var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, start));
         await Run(task.TaskId);
 
-        Assert.Equal(0, _calls);
+        Assert.Equal(1, _calls);
         var view = await Get(task.TaskId);
-        Assert.True(view.StopRequested);
+        Assert.Equal("Succeeded", view.Phase);
         var segment = Assert.Single((await Segments(task.TaskId)).Items);
-        Assert.Equal("Blocked", segment.Status);
-        Assert.DoesNotContain("Unknown", segment.Status);
-        var blocked = Assert.Single(segment.Attempts);
-        Assert.Equal("Blocked", blocked.Status);
-        Assert.DoesNotContain(_root, blocked.ErrorMessage ?? "");
-        Assert.DoesNotContain("missing-ffmpeg", blocked.ErrorMessage ?? "");
+        Assert.Equal("Succeeded", segment.Status);
+        var attempt = Assert.Single(segment.Attempts);
+        Assert.Equal("ogg", attempt.ProviderAudioFormat);
+        Assert.Equal(fixture.Content[^1], Assert.Single(_received));
         using var scope = _factory.Services.CreateScope();
-        var attempt = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+        var persistedAttempt = await scope.ServiceProvider.GetRequiredService<PimDbContext>()
             .NoteAsrAttempts.AsNoTracking().SingleAsync(x => x.Id == task.AttemptId);
-        Assert.Equal("Failed", attempt.State);
-        Assert.Equal(0, attempt.CompletedSegments);
-        Assert.Equal(1, attempt.FailedSegments);
+        Assert.Equal("Succeeded", persistedAttempt.State);
+        Assert.Equal(1, persistedAttempt.CompletedSegments);
+        Assert.Equal(0, persistedAttempt.FailedSegments);
     }
 
     [Fact]
@@ -1703,6 +2293,262 @@ public sealed class NoteAsrTests : IAsyncLifetime
         Assert.DoesNotContain(derived.Coverage.Issues, x => x.Code.StartsWith("asr_", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task SentenceTimelineAndSpeakerCorrectionsUseRequestScopedIdsAndProtectManualAssignments()
+    {
+        _responseOverride = "0-0.5 | A: 第一句\n0.5-1 | A: 第二句";
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61));
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        task = await Get(task.TaskId);
+
+        var segments = await Segments(task.TaskId);
+        Assert.Equal(2, segments.Items.Count);
+        var firstSegment = segments.Items[0];
+        var secondSegment = segments.Items[1];
+        Assert.Equal(2, firstSegment.Sentences?.Count);
+        Assert.Equal(2, secondSegment.Sentences?.Count);
+        Assert.False(string.IsNullOrWhiteSpace(firstSegment.TranscriptResultIdentity));
+        Assert.NotEqual(firstSegment.TranscriptResultIdentity, secondSegment.TranscriptResultIdentity);
+        Assert.Equal(0, firstSegment.Sentences![0].StartSeconds);
+        Assert.Equal(60, secondSegment.Sentences![0].StartSeconds);
+        Assert.Equal(firstSegment.Sentences[0].SourceRequestId, firstSegment.Sentences[1].SourceRequestId);
+        Assert.NotEqual(firstSegment.Sentences[0].SourceRequestId, secondSegment.Sentences[0].SourceRequestId);
+
+        var speakersPath = $"{Route}/{task.TaskId}/speakers";
+        var initialSpeakers = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        Assert.NotEqual(Guid.Empty, initialSpeakers.Revision);
+        var createTeacher = new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision,
+            initialSpeakers.Revision, "老师");
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(speakersPath, createTeacher));
+        var replayedCreate = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(speakersPath, createTeacher));
+        Assert.Equal(task.Revision, replayedCreate.Revision);
+        Assert.Equal(HttpStatusCode.Conflict, (await _client.PostAsJsonAsync(speakersPath,
+            new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, initialSpeakers.Revision, "学生")))
+            .StatusCode);
+
+        var roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        var teacherId = Assert.Single(roster.Items).SpeakerId;
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(speakersPath,
+            new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, "学生")));
+        roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        var studentId = Assert.Single(roster.Items, item => item.Name == "学生").SpeakerId;
+
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/sentences/{firstSegment.Sentences[0].Id}/speaker",
+            new NoteAsrSpeakerAssignmentRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision,
+                teacherId, ApplyToMatchingModelSpeaker: true)));
+        firstSegment = (await Segments(task.TaskId)).Items[0];
+        Assert.All(firstSegment.Sentences!, sentence => Assert.Equal(teacherId, sentence.SpeakerId));
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/sentences/{firstSegment.Sentences[1].Id}/speaker",
+            new NoteAsrSpeakerAssignmentRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision,
+                Name: "学生")));
+
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{speakersPath}/{studentId}/merge",
+            new NoteAsrSpeakerMergeRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, teacherId)));
+        roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        Assert.Equal(2, Assert.Single(roster.Items).SentenceCount);
+        task = await Data<NoteAsrTaskDto>(await _client.PutAsJsonAsync(
+            $"{speakersPath}/{teacherId}",
+            new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, "讲师")));
+
+        segments = await Segments(task.TaskId);
+        firstSegment = segments.Items[0];
+        secondSegment = segments.Items[1];
+        Assert.All(firstSegment.Sentences!, sentence =>
+        {
+            Assert.Equal(teacherId, sentence.SpeakerId);
+            Assert.Equal("讲师", sentence.SpeakerName);
+            Assert.True(sentence.HasSpeakerOverride);
+        });
+        Assert.Null(secondSegment.Sentences![0].SpeakerId);
+        Assert.Equal("A", secondSegment.Sentences[0].ModelSpeaker);
+        Assert.False(secondSegment.Sentences[0].HasSpeakerOverride);
+
+        var retry = new RetryNoteAsrRequest(Guid.NewGuid(), _owner, task.Revision, [0], _consent, true);
+        var child = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/retranscribe", retry));
+        await Run(child.TaskId);
+        segments = await Segments(task.TaskId);
+        firstSegment = segments.Items[0];
+        Assert.Equal("第一句\n第二句", firstSegment.Transcript);
+        Assert.Equal("第一句\n第二句", firstSegment.PendingTranscript);
+        Assert.All(firstSegment.Sentences!, sentence => Assert.Equal(teacherId, sentence.SpeakerId));
+        Assert.All(firstSegment.PendingSentences!, sentence => Assert.Null(sentence.SpeakerId));
+
+        task = await Get(task.TaskId);
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/transcript-result",
+            new NoteAsrSegmentResultRequest(Guid.NewGuid(), _owner, task.Revision, "current")));
+        firstSegment = (await Segments(task.TaskId)).Items[0];
+        Assert.All(firstSegment.Sentences!, sentence => Assert.Equal(teacherId, sentence.SpeakerId));
+    }
+
+    [Fact]
+    public async Task CompleteBundleKeepsSentenceTimesRecordingRelativeForLaterSegments()
+    {
+        _responseOverride = "0-0.5 | A: 后续录音片中的句子";
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000 * 61));
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+
+        using var response = await _client.GetAsync(
+            $"/api/v1/native-notes/versions/{fixture.Request.VersionId}/complete-bundle");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var archiveStream = new MemoryStream(await response.Content.ReadAsByteArrayAsync());
+        using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read);
+
+        var transcriptEntry = archive.GetEntry("results/transcript.json");
+        Assert.NotNull(transcriptEntry);
+        await using var transcriptStream = transcriptEntry!.Open();
+        var transcript = await JsonSerializer.DeserializeAsync<NoteAsrTranscriptExportDto>(transcriptStream, Json);
+        Assert.NotNull(transcript);
+        Assert.Equal(2, transcript!.Segments.Count);
+        var laterSentence = Assert.Single(transcript.Segments[1].Sentences);
+        Assert.Equal(960_000, laterSentence.RecordingStartSamplesEstimate);
+        Assert.Equal(968_000, laterSentence.RecordingEndSamplesEstimate);
+
+        var markdownEntry = archive.GetEntry("results/transcript.md");
+        Assert.NotNull(markdownEntry);
+        await using var markdownStream = markdownEntry!.Open();
+        using var markdownReader = new StreamReader(markdownStream, Encoding.UTF8);
+        var markdown = await markdownReader.ReadToEndAsync();
+        Assert.Contains("≈01:00.000–01:00.500", markdown, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task SpeakerRegistryChangesResumeAfterTaskCheckpointFailureWithTheSameOperationId()
+    {
+        _responseOverride = "0-0.5 | A: 第一句\n0.5-1 | B: 第二句";
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000));
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        task = await Get(task.TaskId);
+        var segment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal(2, segment.Sentences?.Count);
+        var tasks = _factory.Services.GetRequiredService<NoteAsrTaskStore>();
+        var speakersPath = $"{Route}/{task.TaskId}/speakers";
+
+        var roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        var create = new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, "老师");
+        task = await FailCheckpointOnceThenRetryAsync(tasks, create.OperationId, "create speaker",
+            () => _client.PostAsJsonAsync(speakersPath, create));
+        roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        var teacherId = Assert.Single(roster.Items).SpeakerId;
+        segment = Assert.Single((await Segments(task.TaskId)).Items);
+
+        var assignExistingTeacher = new NoteAsrSpeakerAssignmentRequest(Guid.NewGuid(), _owner,
+            task.Revision, roster.Revision, Name: " 老师 ");
+        task = await FailCheckpointOnceThenRetryAsync(tasks, assignExistingTeacher.OperationId,
+            "assign existing speaker",
+            () => _client.PostAsJsonAsync(
+                $"{Route}/{task.TaskId}/segments/0/sentences/{segment.Sentences![0].Id}/speaker",
+                assignExistingTeacher));
+        var assignedSegment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.Equal(teacherId, assignedSegment.Sentences![0].SpeakerId);
+        Assert.Null(assignedSegment.Sentences[1].SpeakerId);
+        segment = assignedSegment;
+        roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+
+        var assignStudent = new NoteAsrSpeakerAssignmentRequest(Guid.NewGuid(), _owner, task.Revision,
+            roster.Revision, Name: "学生");
+        task = await FailCheckpointOnceThenRetryAsync(tasks, assignStudent.OperationId, "create and assign speaker",
+            () => _client.PostAsJsonAsync(
+                $"{Route}/{task.TaskId}/segments/0/sentences/{segment.Sentences![1].Id}/speaker", assignStudent));
+        roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        var studentId = Assert.Single(roster.Items, speaker => speaker.Name == "学生").SpeakerId;
+
+        var rename = new NoteAsrSpeakerRenameRequest(Guid.NewGuid(), _owner, task.Revision, roster.Revision, "讲师");
+        task = await FailCheckpointOnceThenRetryAsync(tasks, rename.OperationId, "rename speaker",
+            () => _client.PutAsJsonAsync($"{speakersPath}/{teacherId}", rename));
+        roster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+
+        var merge = new NoteAsrSpeakerMergeRequest(Guid.NewGuid(), _owner, task.Revision,
+            roster.Revision, teacherId);
+        task = await FailCheckpointOnceThenRetryAsync(tasks, merge.OperationId, "merge speakers",
+            () => _client.PostAsJsonAsync($"{speakersPath}/{studentId}/merge", merge));
+
+        var finalRoster = await Data<NoteAsrSpeakersDto>(await _client.GetAsync(speakersPath));
+        var teacher = Assert.Single(finalRoster.Items);
+        Assert.Equal("讲师", teacher.Name);
+        Assert.Equal(2, teacher.SentenceCount);
+        var finalSegment = Assert.Single((await Segments(task.TaskId)).Items);
+        Assert.All(finalSegment.Sentences!, sentence => Assert.Equal(teacherId, sentence.SpeakerId));
+    }
+
+    [Fact]
+    public async Task TranscriptEditSessionCoalescesUndoRedoAndPreservesManualClearAsTranscriptState()
+    {
+        _responseOverride = "machine text";
+        var fixture = Patterned(NoteMaterialUploadStoreTests.Fixture.Create(16_000));
+        await Upload(fixture);
+        var task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(Route, Start(fixture)));
+        await Run(task.TaskId);
+        task = await Get(task.TaskId);
+        Assert.Equal("machine text", (await Segments(task.TaskId)).Items[0].Transcript);
+
+        var sessionId = Guid.NewGuid();
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/transcript-edit-session",
+            new NoteAsrTranscriptEditSessionRequest(Guid.NewGuid(), _owner, task.Revision, sessionId)));
+        Assert.Equal(HttpStatusCode.Conflict, (await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/no-content",
+            new NoteAsrSegmentDispositionRequest(Guid.NewGuid(), _owner, task.Revision))).StatusCode);
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, task.Revision, "first edit", sessionId)));
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, task.Revision, "second edit", sessionId)));
+
+        var historyPath = $"/api/v1/native-notes/{fixture.Request.NoteId}/edit-history";
+        var history = await Data<NoteAsrTranscriptHistoryDto>(await _client.GetAsync(historyPath));
+        Assert.True(history.CanUndo);
+        Assert.False(history.CanRedo);
+        var undoOperationId = Guid.NewGuid();
+        history = await Data<NoteAsrTranscriptHistoryDto>(await _client.PostAsJsonAsync(
+            historyPath + "/undo",
+            new NoteAsrTranscriptHistoryOperationRequest(undoOperationId, _owner, history.Revision)));
+        Assert.Equal(undoOperationId, history.ConfirmedOperationId);
+        var confirmedUndo = await Data<NoteAsrTranscriptHistoryDto>(await _client.GetAsync(
+            historyPath + $"?operationId={undoOperationId:D}"));
+        Assert.Equal(undoOperationId, confirmedUndo.ConfirmedOperationId);
+        Assert.Equal("machine text", (await Segments(task.TaskId)).Items[0].Transcript);
+        var redoOperationId = Guid.NewGuid();
+        history = await Data<NoteAsrTranscriptHistoryDto>(await _client.PostAsJsonAsync(
+            historyPath + "/redo",
+            new NoteAsrTranscriptHistoryOperationRequest(redoOperationId, _owner, history.Revision)));
+        Assert.Equal(redoOperationId, history.ConfirmedOperationId);
+        Assert.Equal("second edit", (await Segments(task.TaskId)).Items[0].Transcript);
+
+        task = await Get(task.TaskId);
+        task = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/transcript",
+            new NoteAsrSegmentTranscriptRequest(Guid.NewGuid(), _owner, task.Revision, "", sessionId)));
+        history = await Data<NoteAsrTranscriptHistoryDto>(await _client.GetAsync(historyPath));
+        history = await Data<NoteAsrTranscriptHistoryDto>(await _client.PostAsJsonAsync(
+            historyPath + "/undo",
+            new NoteAsrTranscriptHistoryOperationRequest(Guid.NewGuid(), _owner, history.Revision)));
+        Assert.Equal("machine text", (await Segments(task.TaskId)).Items[0].Transcript);
+        history = await Data<NoteAsrTranscriptHistoryDto>(await _client.PostAsJsonAsync(
+            historyPath + "/redo",
+            new NoteAsrTranscriptHistoryOperationRequest(Guid.NewGuid(), _owner, history.Revision)));
+        var cleared = (await Segments(task.TaskId)).Items[0];
+        Assert.Equal("", cleared.Transcript);
+        Assert.True(cleared.TranscriptManuallyCleared);
+        Assert.False(cleared.NoContentMarked);
+
+        task = await Get(task.TaskId);
+        _ = await Data<NoteAsrTaskDto>(await _client.PostAsJsonAsync(
+            $"{Route}/{task.TaskId}/segments/0/transcript-edit-session/end",
+            new NoteAsrTranscriptEditSessionRequest(Guid.NewGuid(), _owner, task.Revision, sessionId)));
+    }
+
     private async Task ConfigureLocalRoute()
     {
         var current = await Data<NoteAsrRouteConfigDto>(await _client.GetAsync(
@@ -1799,6 +2645,29 @@ public sealed class NoteAsrTests : IAsyncLifetime
     }
     private async Task Upload(NoteMaterialUploadStoreTests.Fixture fixture)
         => await UploadAs(_owner, fixture);
+
+    private async Task<NoteAsrTaskDto> FailCheckpointOnceThenRetryAsync(NoteAsrTaskStore tasks,
+        Guid operationId, string operationName, Func<Task<HttpResponseMessage>> send)
+    {
+        var injected = 0;
+        tasks.CheckpointWriteFailureForTests = state => state.SegmentOperations.ContainsKey(operationId) &&
+            Interlocked.Exchange(ref injected, 1) == 0
+                ? new IOException("synthetic speaker checkpoint failure") : null;
+        try
+        {
+            using var failedResponse = await send();
+            var failureBody = await failedResponse.Content.ReadAsStringAsync();
+            Assert.True(failedResponse.StatusCode == HttpStatusCode.InternalServerError,
+                $"Expected the injected checkpoint failure during {operationName}, but received " +
+                $"{(int)failedResponse.StatusCode} {failedResponse.StatusCode}: {failureBody}");
+        }
+        finally
+        {
+            tasks.CheckpointWriteFailureForTests = null;
+        }
+        Assert.Equal(1, injected);
+        return await Data<NoteAsrTaskDto>(await send());
+    }
     private async Task UploadAs(Guid owner, NoteMaterialUploadStoreTests.Fixture fixture)
     {
         var store = _factory.Services.GetRequiredService<NoteMaterialUploadStore>(); await store.BeginAsync(owner, fixture.Request);
@@ -1818,6 +2687,44 @@ public sealed class NoteAsrTests : IAsyncLifetime
     private async Task Run(Guid id) => await RunAs(_owner, id);
     private async Task RunAs(Guid owner, Guid id)
     { using var scope = _factory.Services.CreateScope(); await scope.ServiceProvider.GetRequiredService<NoteAsrJob>().RunAsync(owner, id, default); }
+    private async Task RunStepAs(Guid owner, Guid id, int stepIndex, CancellationToken ct = default)
+    {
+        using var scope = _factory.Services.CreateScope();
+        await scope.ServiceProvider.GetRequiredService<NoteAsrJob>()
+            .RunStepAsync(owner, id, stepIndex, ct);
+    }
+    private async Task WaitForProviderCalls(int expected, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (Volatile.Read(ref _calls) >= expected) return;
+            await Task.Delay(25);
+        }
+        Assert.True(Volatile.Read(ref _calls) >= expected,
+            $"Expected {expected} provider calls, observed {Volatile.Read(ref _calls)}");
+    }
+    private async Task WaitForQueuedProviderLease(Guid taskId, TimeSpan timeout)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var tasks = scope.ServiceProvider.GetRequiredService<NoteAsrTaskStore>();
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            var state = await tasks.ReadAsync(_owner, taskId, CancellationToken.None);
+            var requestId = state.Steps[0].Current.RequestId;
+            var logId = await db.AiRequestLogs.AsNoTracking().Where(log =>
+                    log.UserId == _owner && log.ClientRequestId == requestId &&
+                    log.Purpose == "ai.asr-call")
+                .Select(log => (Guid?)log.Id).SingleOrDefaultAsync();
+            if (logId is { } id && await db.AiProviderDispatchLeases.AsNoTracking().AnyAsync(lease =>
+                    lease.RequestLogId == id && lease.Status == "queued"))
+                return;
+            await Task.Delay(25);
+        }
+        Assert.Fail("The ASR step did not create a queued provider admission record");
+    }
     private async Task<bool> WaitForRunningChild(Guid id, TimeSpan timeout)
     {
         var tasks = _factory.Services.GetRequiredService<NoteAsrTaskStore>();

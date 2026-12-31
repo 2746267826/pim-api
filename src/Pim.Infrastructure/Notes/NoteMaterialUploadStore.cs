@@ -28,7 +28,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     { MaxVersionBytes = 64L * 1024 * 1024 * 1024, MaxUserReservedBytes = 64L * 1024 * 1024 * 1024, MaxFiles = 100_000 };
     private readonly NoteMaterialUploadOptions _options = options.Value;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private readonly ManagedBinaryStore _binaries = binaries ?? new(Options.Create(new ManagedBinaryOptions { Root = Path.Combine(options.Value.StorageRoot, "binary") }));
+    private readonly ManagedBinaryStore _binaries = (binaries ?? new ManagedBinaryStore(Options.Create(new ManagedBinaryOptions
+    {
+        Root = Path.Combine(options.Value.StorageRoot, "binary"),
+        MaxUserBytes = options.Value.MaxUserReservedBytes
+    }), options, clock)).UseNoteStorage(options.Value);
     private readonly NoteAudioDecoder _audioDecoder = new(options.Value);
     // Fixed stripes keep the process-local gate set bounded; a collision only serializes two
     // unrelated decodes, which is safe because the decoder already has a process-wide cap.
@@ -54,6 +58,49 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     internal int VerifiedFileCacheCount => _verifiedFiles.Count;
     internal int AudioDecodeGateSlotCount => _audioDecodeGates.Length;
+
+    internal async Task<byte[]> DecodeConnectionTestOpusToWavAsync(byte[] source,
+        long maximumSamples, CancellationToken ct)
+    {
+        if (source.Length == 0 || maximumSamples <= 0 ||
+            source.Length > NoteAudioFormats.MaxOpusFileBytes)
+            throw new DomainException(40001, "内置 Ogg 测试样例大小或样本上限无效");
+
+        var path = Path.Combine(Path.GetTempPath(),
+            "pim-j08-audio-" + Guid.NewGuid().ToString("N") + ".ogg");
+        var settings = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            Share = FileShare.None,
+            Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+        };
+        if (!OperatingSystem.IsWindows())
+            settings.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        try
+        {
+            await using (var file = new FileStream(path, settings))
+            {
+                await file.WriteAsync(source, ct);
+                await file.FlushAsync(ct);
+                file.Flush(flushToDisk: true);
+            }
+
+            using var pcm = new MemoryStream();
+            var pcmLength = await _audioDecoder.DecodeOpusFileToPcmAsync(path, pcm,
+                maximumSamples, ct);
+            var pcmBytes = checked((int)pcmLength);
+            var wave = new byte[checked(44 + pcmBytes)];
+            NoteAudioFormats.WriteWavHeader(wave, pcmBytes);
+            pcm.GetBuffer().AsSpan(0, pcmBytes).CopyTo(wave.AsSpan(44));
+            return wave;
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
 
     public async Task<NoteMaterialUploadDto> BeginAsync(Guid userId, BeginNoteMaterialUploadRequest request, CancellationToken ct = default)
     {
@@ -83,7 +130,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                     FailedAt = null,
                 };
                 ledger.Versions[key] = existing;
-                await SaveLedgerAsync(userId, ledger, ct);
+                await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
             }
             return await DescribeAsync(userId, request.VersionId, existing, ledger, files, ct);
         }
@@ -118,7 +165,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             now, now.AddHours(_options.UploadExpiryHours), "Uploading",
             RequestedFolderId: request.FolderId, BundleReservedBytes: bundleReserved);
         ledger.Versions.Add(key, entry);
-        await SaveLedgerAsync(userId, ledger, ct);
+        await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
         return await DescribeAsync(userId, request.VersionId, entry, ledger, files, ct);
     }
 
@@ -186,6 +233,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         CancellationToken ct = default) =>
         GetCoreAsync(userId, versionId, allowRecycled: true, ct);
 
+    public async Task<string> GetVersionTitleAsync(Guid userId, Guid versionId, CancellationToken ct = default)
+    {
+        var version = await GetForReadOnlyAsync(userId, versionId, ct);
+        return ReadTitle(version.InputJson);
+    }
+
     public Task<NoteMaterialVersionDto> GetForMcpAsync(Guid userId, Guid versionId,
         CancellationToken ct = default) =>
         GetForReadOnlyAsync(userId, versionId, ct);
@@ -233,7 +286,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             var status = await processing(userId, item.NoteId, item.VersionId, ct);
             items.Add(new(item.NoteId, item.Title, item.VersionId, item.HasConflict,
-                item.CreatedAt, item.LastModifiedAt, item.Audio, status));
+                item.CreatedAt, item.LastModifiedAt, item.Audio, status, item.IsPinned, item.IsFavorite));
         }
         return new(notes.Total, notes.Offset, items, notes.NextCursor);
     }
@@ -245,7 +298,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         bool HasConflict,
         DateTimeOffset CreatedAt,
         DateTimeOffset? LastModifiedAt,
-        NativeNoteRecordingSummaryDto Audio);
+        NativeNoteRecordingSummaryDto Audio,
+        bool IsPinned = false,
+        bool IsFavorite = false);
 
     internal sealed record NativeNoteListPage(
         int Total,
@@ -278,7 +333,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             .Where(item => item.Parsed != Guid.Empty &&
                 ledger.Versions.TryGetValue(Key(item.Head.Value), out var version) &&
                 version.NoteId == item.Parsed && version.Phase == "Uploaded" &&
-                !IsRecycled(ledger, item.Parsed))
+                !IsRecycled(ledger, item.Parsed) && !IsInDeletedFolder(ledger, item.Parsed))
             .Select(item => (NoteId: item.Parsed, VersionId: item.Head.Value, Entry: ledger.Versions[Key(item.Head.Value)],
                 HasConflict: conflicts.Contains(item.Parsed))).ToArray();
         var ledgerChanged = false;
@@ -310,12 +365,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var request = await RequestAsync(userId, item.VersionId, ct);
             _ = NoteMaterialManifestValidator.Validate(request, ReadLimits);
             var value = ReadMetadata(request.InputJson);
-            page.Add(new(item.NoteId, value.Title, item.VersionId, item.HasConflict,
+            page.Add(new(item.NoteId, CurrentTitle(ledger, item.NoteId, value.Title), item.VersionId, item.HasConflict,
                 value.CreatedAt,
                 item.Entry.ContentSavedAtMillis is { } millis
                     ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
                     : null,
-                value.Audio));
+                value.Audio, ledger.PinnedNotes.Contains(item.NoteId), ledger.FavoriteNotes.Contains(item.NoteId)));
         }
         return new(window.Total, offset, page, window.NextCursor);
     }
@@ -349,7 +404,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             ledgerChanged |= ApplyGeneratedTags(ledger, noteId, request.InputJson);
             result.Add(new NativeNoteSearchSource(noteId, head.Value, request.InputJson,
                 version.ContentSavedAtMillis, version.CreatedAt, true, false,
-                TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray()));
+                TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(),
+                ledger.PinnedNotes.Contains(noteId), ledger.FavoriteNotes.Contains(noteId),
+                FolderPath(ledger, NoteFolderId(ledger, noteId)),
+                ledger.Titles.GetValueOrDefault(Key(noteId))?.Title));
             // A conflict version is a pending candidate that the user can still search. It is
             // never the note's current content and never replaces the head for display metadata.
             foreach (var (pendingKey, conflict) in ledger.Versions
@@ -369,7 +427,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 result.Add(new NativeNoteSearchSource(noteId, pendingVersionId,
                     pendingRequest.InputJson, pending.ContentSavedAtMillis,
                     pending.CreatedAt, false, true,
-                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray()));
+                    TagSummaries(ledger, noteId).Select(tag => tag.Name).ToArray(),
+                    ledger.PinnedNotes.Contains(noteId), ledger.FavoriteNotes.Contains(noteId),
+                    FolderPath(ledger, NoteFolderId(ledger, noteId))));
             }
         }
         if (ledgerChanged) await SaveLedgerAsync(userId, ledger, ct);
@@ -524,6 +584,33 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         {
             "note.json", "document.md",
         };
+        bool AddSourceMaterial(string path, string? sha, string blockId, string kind)
+        {
+            if (!expectedPaths.Add(path))
+            {
+                if (kind != "Photo" && kind != "PhotoOriginal") return false;
+                var existingIndex = manifestFiles.FindIndex(file => file.Path == path);
+                if (existingIndex < 0) return false;
+                var existing = manifestFiles[existingIndex];
+                if (existing.Kind != kind || (sha is not null && existing.Sha256 != sha)) return false;
+                manifestFiles[existingIndex] = existing with { BlockId = null };
+                return true;
+            }
+
+            Guid sourceVersionId;
+            (NoteUploadedMaterial File, int Index) source;
+            if (TryFindMaterialFile(path, sha, currentByPath, out source))
+                sourceVersionId = currentVersionId.Value;
+            else if (TryFindMaterialFile(path, sha, candidateByPath, out source))
+                sourceVersionId = candidateVersionId;
+            else
+                throw new DomainException(40901, "候选兼容材料缺少原始文件，双方原包仍保留");
+
+            manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
+                blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
+                source.File.Samples, null, source.File, source.Index, sourceVersionId));
+            return true;
+        }
         foreach (var block in noteNode["blocks"]!.AsArray())
         {
             var blockObject = block?.AsObject()
@@ -531,6 +618,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             var kind = StringAt(blockObject, "kind");
             var blockId = StringAt(blockObject, "id");
             if (kind == "markdown") continue;
+            if (kind == "audio")
+            {
+                // Audio blocks are represented by their recording marker in document.md.
+                // Their RecordingManifest and AudioChunk files are copied below from the
+                // recording selection, so they must not be treated as image materials here.
+                _ = Guid.Parse(StringAt(blockObject, "recordingId"));
+                continue;
+            }
             string path;
             string? sha = null;
             if (kind == "photo")
@@ -546,6 +641,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }
             else if (kind == "ink")
             {
+                if (IsPreviewUnavailable(blockObject)) continue;
                 var ink = blockObject["ink"] ?? throw new InvalidDataException("Invalid merged ink block");
                 path = $"assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png";
             }
@@ -553,18 +649,22 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             {
                 throw new InvalidDataException("Invalid merged block kind");
             }
-            if (!expectedPaths.Add(path)) return null;
-            Guid sourceVersionId;
-            (NoteUploadedMaterial File, int Index) source;
-            if (TryFindMaterialFile(path, sha, currentByPath, out source))
-                sourceVersionId = currentVersionId.Value;
-            else if (TryFindMaterialFile(path, sha, candidateByPath, out source))
-                sourceVersionId = candidateVersionId;
-            else
-                throw new DomainException(40901, "候选兼容材料缺少原始文件，双方原包仍保留");
-            manifestFiles.Add(new(path, source.File.Kind, source.File.Sha256, source.File.SizeBytes,
-                blockId, source.File.RecordingId, source.File.Segment, source.File.ChunkIndex,
-                source.File.Samples, null, source.File, source.Index, sourceVersionId));
+            var kindToAdd = kind == "photo" ? "Photo" : "InkPreview";
+            if (!AddSourceMaterial(path, sha, blockId, kindToAdd)) return null;
+            if (kind == "photo" && blockObject.TryGetPropertyValue("originalAssetId", out var originalAssetNode) &&
+                originalAssetNode is not null)
+            {
+                var originalAssetId = Guid.Parse(StringAt(blockObject, "originalAssetId"));
+                var originalExtension = StringAt(blockObject, "originalMimeType") switch
+                {
+                    "image/jpeg" => "jpg", "image/png" => "png", "image/webp" => "webp",
+                    _ => throw new InvalidDataException("Invalid merged photo original type"),
+                };
+                var originalPath = $"originals/{originalAssetId:D}.{originalExtension}";
+                if (!AddSourceMaterial(originalPath, StringAt(blockObject, "originalSha256"),
+                        blockId, "PhotoOriginal"))
+                    return null;
+            }
         }
         foreach (var recordingNode in recordings.Recordings)
         {
@@ -675,7 +775,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 await VerifyFileAsync(userId, newVersionId, index, mergedFiles[index], ct);
             var metadata = ReadMetadata(inputJson);
             var entry = new StoredVersion(candidateEntry.NoteId, currentVersionId.Value,
-                fingerprint, reserved, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
+                fingerprint, total, now, now.AddHours(_options.UploadExpiryHours), "Uploaded",
                 ContentSavedAtMillis: candidateEntry.ContentSavedAtMillis,
                 ContentFingerprint: metadata.ContentFingerprint,
                 ContentClockResolved: true,
@@ -717,13 +817,41 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return false;
     }
 
-    private static bool CanReuseMaterial(NoteUploadedMaterial source, NoteUploadedMaterial target) =>
-        source.Path == target.Path && source.Kind == target.Kind &&
-        source.Sha256 == target.Sha256 && source.SizeBytes == target.SizeBytes &&
-        source.RecordingId == target.RecordingId && source.Segment == target.Segment &&
-        source.ChunkIndex == target.ChunkIndex && source.Samples == target.Samples &&
-        (source.BlockId == target.BlockId || source.Kind == "Photo" && target.Kind == "Photo") &&
-        source.AudioFormat == target.AudioFormat;
+    private static void ValidatePhotoOriginalContinuity(JsonObject sourceNote, JsonObject targetNote)
+    {
+        var sourceBlocks = BlocksById(sourceNote);
+        var targetBlocks = BlocksById(targetNote);
+        foreach (var (blockId, sourceBlock) in sourceBlocks)
+        {
+            if (sourceBlock is null || OptionalStringAt(sourceBlock, "kind") != "photo" ||
+                !targetBlocks.TryGetValue(blockId, out var targetBlock) || targetBlock is null ||
+                OptionalStringAt(targetBlock, "kind") != "photo")
+                continue;
+
+            var sourceAssetId = StringAt(sourceBlock, "assetId");
+            var sourceMimeType = StringAt(sourceBlock, "mimeType");
+            var sourceSha256 = StringAt(sourceBlock, "sha256");
+            var targetAssetId = StringAt(targetBlock, "assetId");
+            var targetMimeType = StringAt(targetBlock, "mimeType");
+            var targetSha256 = StringAt(targetBlock, "sha256");
+            var sourceOriginalAssetId = OptionalStringAt(sourceBlock, "originalAssetId");
+            var sourceOriginalMimeType = OptionalStringAt(sourceBlock, "originalMimeType");
+            var sourceOriginalSha256 = OptionalStringAt(sourceBlock, "originalSha256");
+            var targetOriginalAssetId = OptionalStringAt(targetBlock, "originalAssetId");
+            var targetOriginalMimeType = OptionalStringAt(targetBlock, "originalMimeType");
+            var targetOriginalSha256 = OptionalStringAt(targetBlock, "originalSha256");
+            var sourceHasOriginal = sourceOriginalAssetId is not null;
+            var originalMatches = sourceOriginalAssetId == targetOriginalAssetId &&
+                sourceOriginalMimeType == targetOriginalMimeType && sourceOriginalSha256 == targetOriginalSha256;
+            var displayUnchanged = sourceAssetId == targetAssetId &&
+                sourceMimeType == targetMimeType && sourceSha256 == targetSha256;
+            var originalCapturesSourceDisplay = targetOriginalAssetId == sourceAssetId &&
+                targetOriginalMimeType == sourceMimeType && targetOriginalSha256 == sourceSha256;
+
+            if (sourceHasOriginal ? !originalMatches : !displayUnchanged && !originalCapturesSourceDisplay)
+                throw Invalid("续写照片必须保留其原图；编辑照片时需将当前显示图保全为原图，已删除照片可留在历史版本");
+        }
+    }
 
     private async Task<Stream> OpenMergeSourcePartAsync(Guid userId, MergeMaterialFile file,
         int part, long length, CancellationToken ct)
@@ -772,13 +900,57 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             if (kind == "ink")
             {
                 var ink = item["ink"] ?? throw new InvalidDataException("Invalid merged ink block");
-                parts.Add($"![手写卡片](assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png)" +
-                    "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+                if (IsPreviewUnavailable(item))
+                    parts.Add("手写卡片预览暂不可用（可编辑原稿保存在 note.json 中）");
+                else
+                    parts.Add($"![手写卡片](assets/{blockId}-{NoteMaterialManifestValidator.Hash(ink.ToJsonString())}.png)" +
+                        "\n<!-- 可编辑笔迹、身份和尺寸保存在同包 note.json 中 -->");
+                continue;
+            }
+            if (kind == "audio")
+            {
+                var recordingId = Guid.Parse(StringAt(item, "recordingId"));
+                parts.Add($"<!-- audio-block:{blockId:D}:{recordingId:D} -->");
                 continue;
             }
             throw new InvalidDataException("Invalid merged block kind");
         }
         return string.Join("\n\n", parts);
+    }
+
+    private static List<MergedRecording> SelectMergedRecordings(
+        JsonObject mergedNote, JsonObject currentRoot, JsonObject candidateRoot)
+    {
+        var currentRecordings = RecordingsById(currentRoot["recordings"]);
+        var candidateRecordings = RecordingsById(candidateRoot["recordings"]);
+        var selected = currentRecordings
+            .Select(item => new MergedRecording(item.Key, item.Value, FromCandidate: false))
+            .ToList();
+        var seen = currentRecordings.Keys.ToHashSet();
+        foreach (var block in mergedNote["blocks"]!.AsArray())
+        {
+            var item = block?.AsObject() ?? throw new InvalidDataException("Invalid merged block");
+            if (StringAt(item, "kind") != "audio") continue;
+            var recordingId = Guid.Parse(StringAt(item, "recordingId"));
+            if (!seen.Add(recordingId)) continue;
+            if (!candidateRecordings.TryGetValue(recordingId, out var recording))
+                throw new InvalidDataException("Merged audio block references a missing recording");
+            selected.Add(new(recordingId, recording, FromCandidate: true));
+        }
+        return selected;
+    }
+
+    private static Dictionary<Guid, JsonObject> RecordingsById(JsonNode? node)
+    {
+        var recordings = new Dictionary<Guid, JsonObject>();
+        if (node is not JsonArray array) return recordings;
+        foreach (var item in array)
+        {
+            var recording = item?.AsObject() ?? throw new InvalidDataException("Invalid recording metadata");
+            var id = Guid.Parse(StringAt(recording, "id"));
+            recordings[id] = recording;
+        }
+        return recordings;
     }
 
     private static (JsonObject Note, long Revision)? MergeCompatibleNote(
@@ -1264,6 +1436,15 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static string? OptionalStringAt(JsonObject item, string name) =>
         item[name] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
 
+    private static bool IsPreviewUnavailable(JsonObject item)
+    {
+        if (!item.TryGetPropertyValue("previewUnavailable", out var value) || value is null)
+            return false;
+        if (value is JsonValue jsonValue && jsonValue.TryGetValue<bool>(out var unavailable))
+            return unavailable;
+        throw new InvalidDataException("Invalid ink preview state");
+    }
+
     private static long LongAt(JsonObject item, string name) =>
         item[name] is JsonValue value && value.TryGetValue<long>(out var number) ? number : 0;
 
@@ -1288,6 +1469,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         string? BlockId, string? RecordingId, int? Segment, int? ChunkIndex, long? Samples,
         byte[]? Generated, NoteUploadedMaterial? SourceFile = null, int SourceIndex = 0,
         Guid SourceVersionId = default);
+
+    private sealed record MergedRecording(Guid Id, JsonObject Value, bool FromCandidate);
 
     public async Task<NoteMaterialVersionDto> GetCurrentAsync(Guid userId, Guid noteId, CancellationToken ct = default)
     {
@@ -1424,16 +1607,28 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 clone.ExpectedCurrentVersionId != sourceVersionId)))
             throw Conflict("当前材料版本已变化或来源不是当前完整版本，请重新读取后再编辑");
         var source = await RequestAsync(userId, sourceVersionId, ct);
+        var sourceRoot = JsonNode.Parse(source.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid source material metadata");
+        var targetRoot = JsonNode.Parse(request.InputJson)?.AsObject()
+            ?? throw new InvalidDataException("Invalid target material metadata");
+        var sourceNote = sourceRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid source note metadata");
+        var targetNote = targetRoot["note"]?.AsObject()
+            ?? throw new InvalidDataException("Invalid target note metadata");
+        ValidatePhotoOriginalContinuity(sourceNote, targetNote);
         var sourceFiles = NoteMaterialManifestValidator.Validate(source, ReadLimits);
         var sourceByPath = sourceFiles.Select((file, index) => (File: file, Index: index))
             .ToDictionary(item => item.File.Path, StringComparer.Ordinal);
-        var requiredSourceFiles = preserveSourceMaterials
-            ? sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest" or "Photo" or "InkPreview")
-            : Enumerable.Empty<NoteUploadedMaterial>();
-        foreach (var sourceFile in requiredSourceFiles)
+        // Recordings are append-only source material across note edits. Photos and ink previews
+        // are validated from the target note and may be edited or removed in a new version.
+        foreach (var sourceFile in sourceFiles.Where(file => file.Kind is "AudioChunk" or "RecordingManifest"))
         {
-            if (!files.Any(file => CanReuseMaterial(sourceFile, file)))
-                throw Invalid("续写材料必须完整保留原版本的音频、照片与手写预览；请从当前版本重新载入原稿");
+            if (!files.Any(file => file.Path == sourceFile.Path && file.Kind == sourceFile.Kind &&
+                    file.Sha256 == sourceFile.Sha256 && file.SizeBytes == sourceFile.SizeBytes &&
+                    file.RecordingId == sourceFile.RecordingId && file.Segment == sourceFile.Segment &&
+                    file.ChunkIndex == sourceFile.ChunkIndex && file.Samples == sourceFile.Samples &&
+                    file.BlockId == sourceFile.BlockId && file.AudioFormat == sourceFile.AudioFormat))
+                throw Invalid("续写材料必须完整保留原版本的录音；请从当前版本重新载入原稿");
         }
         var key = Key(request.VersionId);
         if (!ledger.Versions.TryGetValue(key, out var targetEntry))
@@ -1457,7 +1652,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             Directory.CreateDirectory(VersionFolder(userId, request.VersionId));
             await WriteAsync(Path.Combine(VersionFolder(userId, request.VersionId), "request.json"), request, ct);
             ledger.Versions.Add(key, targetEntry);
-            await SaveLedgerAsync(userId, ledger, ct);
+            await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
         }
         else if (targetEntry.Fingerprint != fingerprint)
             throw Conflict("同一材料版本已经绑定到另一份固定输入，原版本保留");
@@ -1475,15 +1670,22 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 FailedAt = null,
             };
             ledger.Versions[key] = targetEntry;
-            await SaveLedgerAsync(userId, ledger, ct);
+            await ReserveVersionAsync(userId, ledger, request.VersionId, files, ct);
         }
 
         for (var targetIndex = 0; targetIndex < files.Count; targetIndex++)
         {
             ct.ThrowIfCancellationRequested();
             var targetFile = files[targetIndex];
+            var sharedPhotoReference = targetFile.Kind is "Photo" or "PhotoOriginal" &&
+                targetFile.BlockId is null;
             if (!sourceByPath.TryGetValue(targetFile.Path, out var sourceFile) ||
-                !CanReuseMaterial(sourceFile.File, targetFile))
+                sourceFile.File.Kind != targetFile.Kind || sourceFile.File.Sha256 != targetFile.Sha256 ||
+                sourceFile.File.SizeBytes != targetFile.SizeBytes || sourceFile.File.RecordingId != targetFile.RecordingId ||
+                sourceFile.File.Segment != targetFile.Segment || sourceFile.File.ChunkIndex != targetFile.ChunkIndex ||
+                sourceFile.File.Samples != targetFile.Samples ||
+                (!sharedPhotoReference && sourceFile.File.BlockId != targetFile.BlockId) ||
+                sourceFile.File.AudioFormat != targetFile.AudioFormat)
                 continue;
             await VerifyFileAsync(userId, sourceVersionId, sourceFile.Index, sourceFile.File, ct);
             for (var partIndex = 0; partIndex < PartCount(targetFile); partIndex++)
@@ -1510,6 +1712,21 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
 
     public async Task WriteBundleAsync(Guid userId, Guid versionId, Stream output,
         CancellationToken ct = default, IReadOnlyDictionary<string, string>? resultFiles = null)
+        => await WriteBundleCoreAsync(userId, versionId, output, resultFiles, ct);
+
+    public async Task WriteCompleteBundleAsync(Guid userId, Guid versionId,
+        NoteAsrTranscriptExportResult? transcript, Stream output, CancellationToken ct = default)
+    {
+        var resultFiles = transcript is null ? null : new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["results/transcript.json"] = JsonSerializer.Serialize(transcript.Transcript, Json),
+            ["results/transcript.md"] = transcript.Markdown,
+        };
+        await WriteBundleCoreAsync(userId, versionId, output, resultFiles, ct);
+    }
+
+    private async Task WriteBundleCoreAsync(Guid userId, Guid versionId, Stream output,
+        IReadOnlyDictionary<string, string>? resultFiles, CancellationToken ct)
     {
         // Keep the lifecycle lock for the whole export. A per-file check would allow a purge to
         // begin after the manifest was written and leave a partial archive containing old data.
@@ -1603,7 +1820,6 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await using var entryStream = archiveEntry.Open();
             await CopyVerifiedFileAsync(userId, versionId, index, file, entryStream, ct);
         }
-
         var input = JsonNode.Parse(request.InputJson)?.AsObject()
             ?? throw new InvalidDataException("Invalid native note metadata");
         var note = input["note"]?.AsObject()
@@ -1629,7 +1845,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         resultsDirectory.LastWriteTime = timestamp;
         foreach (var (path, content) in resultFiles ?? new Dictionary<string, string>())
         {
-            if (path is not ("results/summary.md" or "results/analysis.md" or "results/transcript.md"))
+            if (path is not ("results/summary.md" or "results/analysis.md" or
+                "results/transcript.md" or "results/transcript.json"))
                 throw new InvalidDataException("Native note result path is not supported");
             await WriteMetadataAsync(archive, path, content, timestamp, ct);
         }
@@ -1826,12 +2043,27 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// A real concurrent head change is still recorded as a conflict candidate.
     /// </summary>
     public async Task<NoteMaterialUploadDto> CompleteAsync(Guid userId, Guid versionId,
-        bool makeCurrent, CancellationToken ct = default)
+        bool makeCurrent, CancellationToken ct = default, Guid? operationId = null)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
         await PruneAsync(userId, ledger, ct);
         var entry = Find(ledger, versionId);
+        var operationFingerprint = operationId is null
+            ? null : MaterialPromotionFingerprint(versionId, entry.BaseVersionId);
+        if (operationId is { } replayId)
+        {
+            if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
+            if (ledger.EditOperationReceipts.TryGetValue(Key(replayId), out var receipt))
+            {
+                if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
+                    throw Conflict("材料版本操作标识已绑定另一项修改");
+                var replayEntry = Find(ledger, receipt.VersionId);
+                var replayFiles = NoteMaterialManifestValidator.Validate(
+                    await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
+                return await DescribeAsync(userId, receipt.VersionId, replayEntry, ledger, replayFiles, ct);
+            }
+        }
         RequireActive(ledger, entry.NoteId, "完成材料上传");
         if (entry.Phase == "Failed")
             throw Conflict("失败版本必须重新开始上传后才能完成");
@@ -1843,6 +2075,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         entry = (await EnsureBundleAsync(userId, ledger, versionId, entry, request, files, ct)).Entry;
         if (entry.Phase == "Uploading")
         {
+            await SynchronizeRecordingMarkersFromMaterialAsync(userId, entry.NoteId, request.InputJson, ct);
             var current = Current(ledger, entry.NoteId);
             var conflict = current != entry.BaseVersionId;
             var firstCurrent = current is null && !conflict;
@@ -1866,6 +2099,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (!entry.ContentClockResolved)
         {
             entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
+            await SaveLedgerAsync(userId, ledger, ct);
+        }
+        if (operationId is { } operation && operationFingerprint is not null &&
+            entry.BaseVersionId is not null && entry.Phase == "Uploaded" &&
+            Current(ledger, entry.NoteId) == versionId)
+        {
+            ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
+                operationFingerprint, versionId, _clock.GetUtcNow(), versionId);
             await SaveLedgerAsync(userId, ledger, ct);
         }
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
@@ -1961,10 +2202,24 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     }
 
     public async Task<NoteMaterialUploadDto> PromoteAsync(Guid userId, Guid versionId,
-        Guid? expectedCurrentVersionId, CancellationToken ct = default)
+        Guid? expectedCurrentVersionId, CancellationToken ct = default, Guid? operationId = null)
     {
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
+        var operationFingerprint = MaterialPromotionFingerprint(versionId, expectedCurrentVersionId);
+        if (operationId is { } replayId)
+        {
+            if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
+            if (ledger.EditOperationReceipts.TryGetValue(Key(replayId), out var receipt))
+            {
+                if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
+                    throw Conflict("材料版本操作标识已绑定另一项修改");
+                var replayEntry = Find(ledger, receipt.VersionId);
+                var replayFiles = NoteMaterialManifestValidator.Validate(
+                    await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
+                return await DescribeAsync(userId, receipt.VersionId, replayEntry, ledger, replayFiles, ct);
+            }
+        }
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "选择当前材料版本");
         if (entry.Phase == "Uploading") throw Conflict("材料尚未齐备，不能选为当前版本");
@@ -1984,8 +2239,25 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             AssignInitialNoteFolder(ledger, entry.NoteId, request.FolderId);
         if (!entry.ContentClockResolved)
             entry = await ResolveContentClockAsync(userId, ledger, versionId, ct);
+        if (operationId is { } operation)
+        {
+            ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
+                operationFingerprint, versionId, _clock.GetUtcNow(), versionId);
+        }
         await SaveLedgerAsync(userId, ledger, ct);
         return await DescribeAsync(userId, versionId, entry, ledger, files, ct);
+    }
+
+    public async Task<Guid?> GetMaterialEditOperationResultVersionIdAsync(Guid userId, Guid operationId,
+        string expectedFingerprint, CancellationToken ct = default)
+    {
+        if (operationId == Guid.Empty || string.IsNullOrWhiteSpace(expectedFingerprint)) return null;
+        await using var lease = await LockAsync(userId, ct);
+        var ledger = await LoadLedgerAsync(userId, ct, readOnly: true);
+        if (!ledger.EditOperationReceipts.TryGetValue(Key(operationId), out var receipt)) return null;
+        if (!string.Equals(receipt.Fingerprint, expectedFingerprint, StringComparison.Ordinal))
+            throw Conflict("材料版本操作标识已绑定另一项修改");
+        return receipt.ResultVersionId ?? receipt.VersionId;
     }
 
     /// <summary>
@@ -1994,12 +2266,27 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     /// changes keep the current text. Other pending candidates stay untouched.
     /// </summary>
     public async Task<NoteMaterialUploadDto> ResolveConflictAsync(Guid userId, Guid versionId,
-        Guid expectedCurrentVersionId, CancellationToken ct = default)
+        Guid expectedCurrentVersionId, CancellationToken ct = default, Guid? operationId = null)
     {
         if (expectedCurrentVersionId == Guid.Empty)
             throw Invalid("必须指定当前云端版本");
         await using var lease = await LockAsync(userId, ct);
         var ledger = await LoadLedgerAsync(userId, ct);
+        var operationFingerprint = operationId is null
+            ? null : MaterialResolutionFingerprint(versionId, expectedCurrentVersionId);
+        if (operationId is { } replayId)
+        {
+            if (replayId == Guid.Empty) throw Invalid("材料版本操作标识无效");
+            if (ledger.EditOperationReceipts.TryGetValue(Key(replayId), out var receipt))
+            {
+                if (!string.Equals(receipt.Fingerprint, operationFingerprint, StringComparison.Ordinal))
+                    throw Conflict("材料版本操作标识已绑定另一项修改");
+                var replayEntry = Find(ledger, receipt.VersionId);
+                var replayFiles = NoteMaterialManifestValidator.Validate(
+                    await RequestAsync(userId, receipt.VersionId, ct), ReadLimits);
+                return await DescribeAsync(userId, receipt.VersionId, replayEntry, ledger, replayFiles, ct);
+            }
+        }
         var entry = Find(ledger, versionId);
         RequireActive(ledger, entry.NoteId, "确认冲突候选");
         if (entry.Phase != "Conflict" || !entry.HasConflict)
@@ -2013,10 +2300,11 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             await VerifyFileAsync(userId, versionId, index, files[index], ct);
 
         var currentEntry = Find(ledger, current.Value);
-        var merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
-            currentEntry, entry, expectedCurrentVersionId, ct);
+        (Guid VersionId, StoredVersion Entry)? merged = null;
         try
         {
+            merged = await TryCreateCompatibleMergeAsync(userId, ledger, versionId,
+                currentEntry, entry, expectedCurrentVersionId, ct);
             if (merged is { } created)
             {
                 ledger.Versions[Key(created.VersionId)] = created.Entry;
@@ -2032,6 +2320,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 Conflicts = [],
             };
             ledger.Versions[Key(versionId)] = entry;
+            if (operationId is { } operation && operationFingerprint is not null)
+                ledger.EditOperationReceipts[Key(operation)] = new StoredMaterialEditOperationReceipt(
+                    operationFingerprint, versionId, _clock.GetUtcNow(),
+                    Current(ledger, entry.NoteId) ?? expectedCurrentVersionId);
             await SaveLedgerAsync(userId, ledger, ct);
         }
         catch
@@ -2133,6 +2425,37 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 // Retry the ensure/read pair once.
             }
         }
+    }
+
+    internal async Task<byte[]> ReadAudioFileAsync(Guid owner, Guid versionId, int fileIndex,
+        string expectedPath, string expectedSha256, NoteAudioFormat expectedFormat,
+        long expectedSamples, long maxBytes, CancellationToken ct)
+    {
+        if (maxBytes <= 0) throw Invalid("录音文件读取上限无效");
+        await using var lease = await LockAsync(owner, ct);
+        var ledger = await LoadLedgerAsync(owner, ct);
+        var entry = Find(ledger, versionId);
+        RequireActive(ledger, entry.NoteId, "读取固定录音文件");
+        if (entry.Phase == "Uploading") throw Conflict("材料尚未提交完整");
+        var file = FileAt(NoteMaterialManifestValidator.Validate(
+            await RequestAsync(owner, versionId, ct), ReadLimits), fileIndex);
+        if (file.Kind != "AudioChunk" || file.Path != expectedPath || file.Sha256 != expectedSha256 ||
+            (file.AudioFormat ?? NoteAudioFormat.Wav) != expectedFormat || file.Samples != expectedSamples)
+            throw new DomainException(40901, "固定录音来源与材料版本不一致");
+        if (file.SizeBytes <= 0 || file.SizeBytes > maxBytes)
+            throw new DomainException(41301, "固定录音文件超过供应商单次音频上限");
+        await VerifyFileAsync(owner, versionId, fileIndex, file, ct);
+        using var output = new MemoryStream(checked((int)file.SizeBytes));
+        for (var part = 0; part < PartCount(file); part++)
+        {
+            await using var stream = File.OpenRead(PartFile(owner, versionId, fileIndex, part));
+            await stream.CopyToAsync(output, ct);
+        }
+        var bytes = output.ToArray();
+        if (bytes.Length != file.SizeBytes ||
+            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), Convert.FromHexString(file.Sha256)))
+            throw Conflict("固定录音材料在读取期间发生变化");
+        return bytes;
     }
 
     internal async Task<byte[]> ReadAudioRangeAsync(Guid owner, Guid versionId,
@@ -2362,8 +2685,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
                 : versions.FirstOrDefault(item => item.Value.Phase == "Uploaded");
             if (string.IsNullOrEmpty(titleEntry.Key))
                 titleEntry = versions[0];
-            var title = ReadTitle((await RequestAsync(userId,
-                Guid.ParseExact(titleEntry.Key, "D"), ct)).InputJson);
+            var title = CurrentTitle(ledger, noteId, ReadTitle((await RequestAsync(userId,
+                Guid.ParseExact(titleEntry.Key, "D"), ct)).InputJson));
             var conflicts = versions.Count(item =>
                 item.Value.HasConflict || item.Value.Phase == "Conflict");
             items.Add(new NativeNoteMcpNoteSummaryDto(
@@ -2423,7 +2746,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         var titleVersionId = Guid.ParseExact(titleEntry.Key, "D");
         var titleRequest = await RequestAsync(userId, titleVersionId, ct);
-        var title = ReadTitle(titleRequest.InputJson);
+        var title = CurrentTitle(ledger, noteId, ReadTitle(titleRequest.InputJson));
         var versionEntries = entries.Take(versionLimit).ToList();
         if (currentVersionId is { } currentVersion)
         {
@@ -2627,13 +2950,20 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             return await DeletedItemAsync(userId, noteId, ledger, ct)
                 ?? throw new DomainException(40401, "笔记不存在或已永久删除");
 
+        RequireRecordingStopped(ledger, noteId);
         var now = NextLifecycleTime(ledger, noteId);
         var stored = await ReadDeletionAsync(userId, noteId, ledger, now, ct)
             ?? throw new DomainException(40401, "笔记不存在或上传已过期");
-        ledger.Notes[Key(noteId)] = new StoredNoteState("Recycled", now, now);
-        ledger.DeletedNotes[Key(noteId)] = stored;
+        StageNoteDeletion(ledger, stored);
         await SaveLedgerAsync(userId, ledger, ct);
         return Public(stored);
+    }
+
+    private static void StageNoteDeletion(Ledger ledger, StoredNoteDeletion stored)
+    {
+        var key = Key(stored.NoteId);
+        ledger.Notes[key] = new StoredNoteState("Recycled", stored.DeletedAt, stored.DeletedAt);
+        ledger.DeletedNotes[key] = stored;
     }
 
     public Task<bool> RestoreSoftDeletedAsync(
@@ -2834,6 +3164,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (currentStatus == targetStatus)
             return new NativeNoteMcpRecycleDto(currentStatus, RevisionOf(ledger, noteId), UpdatedAtOf(ledger, noteId));
 
+        if (recycled) RequireRecordingStopped(ledger, noteId);
         var now = NextLifecycleTime(ledger, noteId);
         if (!recycled && NoteDeletedAt(ledger, noteId) is { } deletedAt)
         {
@@ -3016,13 +3347,13 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         }
         if (Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() != file.Sha256)
             throw Invalid("材料文件摘要不匹配，未接受为完整版本");
-        if (file.Kind is "Photo" or "InkPreview")
+        if (file.Kind is "Photo" or "PhotoOriginal" or "InkPreview")
         {
             var mime = ImageFileSignature.Detect(header.AsSpan(0, headerLength));
             var valid = file.Path.EndsWith(".png", StringComparison.Ordinal) && mime == "image/png" ||
                 file.Path.EndsWith(".jpg", StringComparison.Ordinal) && mime == "image/jpeg" ||
                 file.Path.EndsWith(".webp", StringComparison.Ordinal) && mime == "image/webp";
-            if (!valid) throw Invalid("照片或手写预览图的文件类型与固定材料不一致");
+            if (!valid) throw Invalid("照片、照片原图或手写预览图的文件类型与固定材料不一致");
         }
         if (file.Kind == "AudioChunk")
         {
@@ -3319,7 +3650,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         catch (UnauthorizedAccessException) { }
     }
 
-    private Task<NoteMaterialUploadDto> DescribeAsync(Guid userId, Guid versionId, StoredVersion entry,
+    private async Task<NoteMaterialUploadDto> DescribeAsync(Guid userId, Guid versionId, StoredVersion entry,
         Ledger ledger, IReadOnlyList<NoteUploadedMaterial> files, CancellationToken ct)
     {
         var current = Current(ledger, entry.NoteId);
@@ -3333,8 +3664,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             }).ToArray();
             return new NoteMaterialUploadFileDto(index, file.Path, file.Kind, file.Sha256, file.SizeBytes, PartCount(file), uploaded);
         }).ToArray();
-        return Task.FromResult(new NoteMaterialUploadDto(versionId, entry.NoteId, entry.BaseVersionId, current,
-            entry.Phase, entry.CreatedAt, entry.ExpiresAt, current == versionId, entry.HasConflict, Limits, described)
+        return new NoteMaterialUploadDto(versionId, entry.NoteId, entry.BaseVersionId, current,
+            entry.Phase, entry.CreatedAt, entry.ExpiresAt, current == versionId, entry.HasConflict,
+            await GetLimitsAsync(userId, ct), described)
         {
             LastModifiedAt = entry.ContentSavedAtMillis is { } millis
                 ? DateTimeOffset.FromUnixTimeMilliseconds(millis)
@@ -3343,7 +3675,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
             FailedAt = entry.FailedAt,
             MergedVersionId = entry.MergedVersionId,
             Conflicts = entry.Conflicts ?? [],
-        });
+        };
     }
 
     private async Task PruneAsync(Guid userId, Ledger ledger, CancellationToken ct)
@@ -3384,12 +3716,14 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     {
         if (!_options.IsValid()) throw new DomainException(50301, "笔记存储配置无效，请联系管理员");
         var folder = UserFolder(userId);
-        Directory.CreateDirectory(folder);
+        try { Directory.CreateDirectory(folder); }
+        catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error)) { throw ManagedBinaryStore.DiskFull(); }
         var path = Path.Combine(folder, lockName);
         for (var attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error)) { throw ManagedBinaryStore.DiskFull(); }
             catch (IOException) when (attempt < 100) { await Task.Delay(50, ct); }
             catch (IOException) { throw new DomainException(50301, "本账号的材料操作尚在进行，请稍后重试"); }
         }
@@ -3412,6 +3746,10 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         return File.Exists(path) ? path : LegacyPartFile(userId, versionId, file, part);
     }
     private static string Key(Guid id) { if (id == Guid.Empty) throw Invalid("标识无效"); return id.ToString("D"); }
+    internal static string MaterialPromotionFingerprint(Guid versionId, Guid? expectedCurrentVersionId) =>
+        $"material-promotion:{versionId:D}:{expectedCurrentVersionId?.ToString("D") ?? "none"}";
+    internal static string MaterialResolutionFingerprint(Guid versionId, Guid expectedCurrentVersionId) =>
+        $"material-resolution:{versionId:D}:{expectedCurrentVersionId:D}";
     private Task<BeginNoteMaterialUploadRequest> RequestAsync(Guid userId, Guid versionId, CancellationToken ct) =>
         ReadAsync<BeginNoteMaterialUploadRequest>(Path.Combine(VersionFolder(userId, versionId), "request.json"), ct);
     private async Task<Ledger> LoadLedgerAsync(Guid userId, CancellationToken ct, bool readOnly = false)
@@ -3474,7 +3812,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         if (!readOnly) await PurgeAsync(userId, ledger, ct);
         return ledger;
     }
-    private Task SaveLedgerAsync(Guid userId, Ledger value, CancellationToken ct) => WriteAsync(Path.Combine(UserFolder(userId), "ledger.json"), value, ct);
+    private Task SaveLedgerAsync(Guid userId, Ledger value, CancellationToken ct) =>
+        _binaries.CommitNoteLedgerAsync(userId,
+            () => WriteAsync(Path.Combine(UserFolder(userId), "ledger.json"), value, ct), ct);
     private static async Task<T> ReadAsync<T>(string path, CancellationToken ct)
     {
         await using var stream = File.OpenRead(path);
@@ -3484,13 +3824,17 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         WriteFileAsync(path, stream => JsonSerializer.SerializeAsync(stream, value, Json, ct), ct);
     private static async Task WriteFileAsync(string path, Func<FileStream, Task> write, CancellationToken ct)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             { await write(stream); await stream.FlushAsync(ct); stream.Flush(flushToDisk: true); }
             File.Move(temp, path, overwrite: true);
+        }
+        catch (IOException error) when (ManagedBinaryStore.IsDiskFull(error))
+        {
+            throw ManagedBinaryStore.DiskFull();
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
@@ -3498,6 +3842,8 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
     private static StoredVersion Find(Ledger ledger, Guid id) => ledger.Versions.TryGetValue(Key(id), out var entry)
         ? entry : throw new DomainException(40401, "材料版本不存在或已过期");
     private static Guid? Current(Ledger ledger, Guid noteId) => ledger.Heads.TryGetValue(Key(noteId), out var id) ? id : null;
+    private static string CurrentTitle(Ledger ledger, Guid noteId, string fallback) =>
+        ledger.Titles.TryGetValue(Key(noteId), out var title) ? title.Title : fallback;
     private static string ReadTitle(string inputJson)
     {
         return ReadMetadata(inputJson).Title;
@@ -3651,6 +3997,12 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, StoredDeletedFolder> DeletedFolders { get; init; } = new(StringComparer.Ordinal);
         public HashSet<Guid> PurgedFolderIds { get; init; } = [];
         public Dictionary<string, Guid> NoteFolders { get; init; } = new(StringComparer.Ordinal);
+        public HashSet<Guid> PinnedNotes { get; init; } = [];
+        public HashSet<Guid> FavoriteNotes { get; init; } = [];
+        public Dictionary<Guid, StoredRecordingLease> RecordingLeases { get; init; } = [];
+        public Dictionary<string, StoredBulkAttempt> BulkAttempts { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredOrganizationPreferences> OrganizationPreferences { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredTitleState> Titles { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredTag> Tags { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, Guid[]> NoteTags { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredDeletedTag> DeletedTags { get; init; } = new(StringComparer.Ordinal);
@@ -3658,6 +4010,7 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         public Dictionary<string, string> ManualTagAssignmentFingerprints { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredTagAlias> TagAliases { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteState> Notes { get; init; } = new(StringComparer.Ordinal);
+        public Dictionary<string, StoredMaterialEditOperationReceipt> EditOperationReceipts { get; init; } = new(StringComparer.Ordinal);
         public Dictionary<string, StoredNoteDeletion> DeletedNotes { get; init; } = new(StringComparer.Ordinal);
         public HashSet<Guid> PurgedNoteIds { get; init; } = [];
         public int SchemaVersion { get; init; } = 2;
@@ -3679,6 +4032,9 @@ public sealed partial class NoteMaterialUploadStore(IOptions<NoteMaterialUploadO
         string? BundleResultsSha256 = null,
         Guid? MergedVersionId = null,
         IReadOnlyList<NativeNoteMemberConflictDto>? Conflicts = null);
+
+    private sealed record StoredMaterialEditOperationReceipt(
+        string Fingerprint, Guid VersionId, DateTimeOffset CreatedAt, Guid? ResultVersionId = null);
 
     private sealed record StoredFolder(Guid FolderId, Guid? ParentFolderId, string Name,
         DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
@@ -3721,4 +4077,8 @@ internal sealed record NativeNoteSearchSource(
     DateTimeOffset CreatedAt,
     bool IsCurrent,
     bool Pending,
-    IReadOnlyList<string>? OrganizationTags = null);
+    IReadOnlyList<string>? OrganizationTags = null,
+    bool IsPinned = false,
+    bool IsFavorite = false,
+    IReadOnlyList<NativeNoteFolderPathSegmentDto>? FolderPath = null,
+    string? CurrentTitle = null);

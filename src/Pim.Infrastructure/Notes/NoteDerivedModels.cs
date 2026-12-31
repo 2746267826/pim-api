@@ -5,7 +5,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v3";
+    internal const string PlanVersion = "note-derived-v6";
     internal const int MaxImages = 32;
     internal const int MaxImagesPerVisionCall = 4;
     internal const int MaxImageBytes = 4 * 1024 * 1024;
@@ -25,6 +25,10 @@ internal static class NoteDerivedLimits
 
 internal sealed record NoteDerivedTextInput(int Ordinal, Guid BlockId, string Text);
 
+internal sealed record NoteDerivedTranscriptSentenceInput(
+    string Id, double StartSeconds, double EndSeconds, string Text,
+    string? ModelSpeaker = null, string? SpeakerName = null, bool HasSpeakerOverride = false);
+
 internal sealed record NoteDerivedTranscriptInput(
     int Ordinal,
     int AsrSegmentIndex,
@@ -43,7 +47,9 @@ internal sealed record NoteDerivedTranscriptInput(
     string? ProviderHandle = null,
     long RecordingOffsetSamples = 0,
     long TimelineOffsetSamples = 0,
-    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null);
+    IReadOnlyList<NoteAsrSourceSpanDto>? SourceSpans = null,
+    string? MachineText = null,
+    IReadOnlyList<NoteDerivedTranscriptSentenceInput>? Sentences = null);
 
 internal sealed record NoteDerivedImageInput(
     int Ordinal,
@@ -88,6 +94,9 @@ internal sealed record NoteDerivedInputSnapshot(
     IReadOnlyList<NoteDerivedIssueDto> Issues)
 {
     public IReadOnlyList<NoteDerivedAudioInput> Audio { get; init; } = [];
+    public NoteOrganizationMode OrganizationMode { get; init; } = NoteOrganizationMode.Auto;
+    public string OrganizationInstruction { get; init; } = string.Empty;
+    public bool StructuredOutput { get; init; }
 }
 
 internal sealed record NoteDerivedPlanStep(
@@ -172,6 +181,10 @@ internal sealed class NoteDerivedArtifactState
     public NoteDerivedArtifactKind Kind { get; set; }
     public Guid HeadRevision { get; set; } = Guid.NewGuid();
     public Guid? HeadVersionId { get; set; }
+    // Set only by a shared-history operation that successfully moved the head. Older
+    // artifact files omit this optional field and therefore remain readable.
+    public Guid? HeadOperationId { get; set; }
+    public Guid? ModelBaselineVersionId { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
@@ -192,6 +205,13 @@ internal sealed class NoteDerivedVersionState
     public Guid SourceVersionId { get; set; }
     public Guid? GenerationTaskId { get; set; }
     public required string ContentMarkdown { get; set; }
+    public string? TitleSuggestion { get; set; }
+    public List<string> Tags { get; set; } = [];
+    public List<NoteDerivedOverviewModuleDto> OverviewModules { get; set; } = [];
+    public string? OverviewHeadline { get; set; }
+    public string? OverviewIntroduction { get; set; }
+    public string? OverviewFingerprint { get; set; }
+    public List<NoteDerivedTaskSuggestionDraft>? Recommendations { get; set; }
     public required string ContentSha256 { get; set; }
     public required string InputSha256 { get; set; }
     public required string ManifestSha256 { get; set; }
@@ -222,7 +242,15 @@ internal sealed record NoteDerivedVersionDraft(
     Guid? ModelProfileId,
     Guid? ModelRevision,
     string? ModelEndpoint,
-    NoteDerivedCoverageDto? Coverage);
+    NoteDerivedCoverageDto? Coverage)
+{
+    public string? TitleSuggestion { get; init; }
+    public IReadOnlyList<string> Tags { get; init; } = [];
+    public IReadOnlyList<NoteDerivedOverviewModuleDto> OverviewModules { get; init; } = [];
+    public string? OverviewHeadline { get; init; }
+    public string? OverviewIntroduction { get; init; }
+    public IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations { get; init; }
+}
 
 internal sealed record NoteDerivedManualRevisionDraft(
     Guid VersionId,

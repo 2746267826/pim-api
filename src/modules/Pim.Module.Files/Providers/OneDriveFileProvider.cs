@@ -121,6 +121,9 @@ public sealed class OneDriveFileProvider(IServiceProvider services) : IFileProvi
 
     public bool SupportsSharing => true;
 
+    public IStorageUsageProvider? CreateStorageReader(FileProviderContext context) =>
+        new OneDriveStorageReader(services, context);
+
     public Task<IFileProviderSession> OpenSessionAsync(
         FileProviderContext context,
         CancellationToken ct = default)
@@ -145,6 +148,17 @@ public sealed class OneDriveFileProvider(IServiceProvider services) : IFileProvi
         public IFileShareManager? Shares { get; } = new OneDriveShareManager(services, context);
 
         public IIncrementalChangeSource? Changes { get; } = new OneDriveChangeSource(services, context);
+    }
+}
+
+public sealed class OneDriveStorageReader(IServiceProvider services, FileProviderContext context) : IStorageUsageProvider
+{
+    public async Task<RemoteStorageUsage> ReadStorageAsync(FileProviderContext _, CancellationToken ct)
+    {
+        var token = await context.AccessToken(ct);
+        var drive = await services.GetRequiredService<IOneDriveGraphClient>().GetDriveAsync(token, ct);
+        return new("onedrive-drive-" + drive.DriveType, drive.QuotaUsed, drive.QuotaTotal, drive.QuotaRemaining,
+            drive.QuotaDeleted, null, drive.QuotaState);
     }
 }
 

@@ -13,6 +13,11 @@ function summary(overrides: Partial<NoteLibrarySource> = {}): NoteLibrarySource 
     hasConflict: false,
     createdAt: '2026-10-20T09:30:00Z',
     lastModifiedAt: '2026-11-03T08:00:00Z',
+    folderId: null,
+    folderPath: [],
+    tags: [],
+    isPinned: false,
+    isFavorite: false,
     audio: {
       recordingCount: 2,
       totalSamples: 1_040_000,
@@ -34,13 +39,19 @@ function summary(overrides: Partial<NoteLibrarySource> = {}): NoteLibrarySource 
 
 describe('native note library model', () => {
   it('maps title, creation time, last modification time, cumulative recording duration and per-note processing states', () => {
-    const [entry] = groupNoteLibrary([summary({ hasConflict: true })])
+    const [entry] = groupNoteLibrary([summary({
+      hasConflict: true,
+      isPinned: true,
+      isFavorite: true,
+    })])
 
     expect(entry).toMatchObject({
       noteId,
       title: '课堂笔记',
       currentVersionId: versionId,
       hasConflict: true,
+      isPinned: true,
+      isFavorite: true,
       createdAt: '2026-10-20T09:30:00Z',
       lastModifiedAt: '2026-11-03T08:00:00Z',
       audio: {

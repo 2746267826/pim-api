@@ -536,7 +536,9 @@ export interface paths {
                     limit?: number;
                     before?: number;
                 };
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -803,7 +805,9 @@ export interface paths {
         get: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -831,7 +835,9 @@ export interface paths {
         put: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -931,7 +937,9 @@ export interface paths {
                 query?: {
                     after?: number;
                 };
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path?: never;
                 cookie?: never;
             };
@@ -1207,6 +1215,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/notifications/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/notifications/{id}/clicked": {
         parameters: {
             query?: never;
@@ -1219,7 +1283,9 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
@@ -1282,7 +1348,9 @@ export interface paths {
         post: {
             parameters: {
                 query?: never;
-                header?: never;
+                header?: {
+                    "X-Pim-Device-Id"?: string;
+                };
                 path: {
                     id: string;
                 };
@@ -1297,6 +1365,72 @@ export interface paths {
                     };
                     content: {
                         "application/json": components["schemas"]["NotificationDismissResponseApiResponse"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/notifications/{id}/local-post-accepted": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Records a client-reported local notification handoff acceptance after the platform notification framework accepts the handoff. This timestamp does not confirm operating-system rendering or human visibility. The receipt is stored per device and does not change delivered_at, click, or dismiss state. For notes.summary_ready reported by a server-classified Web device, the server also marks the account notification as read and suppresses pending or retrying deliveries for other devices. Android device receipts only record local_post_accepted_at and never mark the account notification as read. Other categories only record the per-device receipt, and the Web consumer separately calls the account read endpoint after display to preserve its existing behavior. */
+        post: {
+            parameters: {
+                query?: never;
+                header: {
+                    "X-Pim-Device-Id": string;
+                };
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["NotificationLocalPostAcceptedResponseApiResponse"];
                     };
                 };
                 /** @description Bad Request */
@@ -1451,10 +1585,6 @@ export interface components {
             /** Format: date-time */
             checkedAt?: string | null;
             error?: string | null;
-            shellAndroidUrl?: string | null;
-            shellAndroidVersion?: string | null;
-            shellWindowsUrl?: string | null;
-            shellWindowsVersion?: string | null;
             windowsUrl?: string | null;
             windowsVersion?: string | null;
         };
@@ -1462,7 +1592,7 @@ export interface components {
             channel: string;
             deviceId: string;
             endpoint: string;
-            keys: components["schemas"]["NotificationSubscriptionKeysDto"];
+            keys?: components["schemas"]["NotificationSubscriptionKeysDto"];
         };
         DaemonHeartbeatDto: {
             activityWatchState: components["schemas"]["DaemonSourceState"];
@@ -1599,9 +1729,11 @@ export interface components {
         };
         NotificationCapabilitiesDto: {
             eventTypes: string[];
+            fcmConfigured: boolean;
             sseEnabled: boolean;
             webPushConfigured: boolean;
             webPushPublicKey?: string | null;
+            wnsConfigured: boolean;
         };
         NotificationCapabilitiesDtoApiResponse: {
             /** Format: int32 */
@@ -1699,6 +1831,7 @@ export interface components {
             detailUrl?: string | null;
             /** Format: uuid */
             id: string;
+            isDeviceSuppressed?: boolean;
             isDismissed?: boolean;
             isInvalidated?: boolean;
             isRead: boolean;
@@ -1706,6 +1839,14 @@ export interface components {
             readAt?: string | null;
             /** Format: date-time */
             resolvedAt?: string | null;
+            /** Format: uuid */
+            sourceNoteId?: string | null;
+            /** Format: uuid */
+            sourceObjectId?: string | null;
+            /** Format: uuid */
+            sourceRunId?: string | null;
+            /** Format: uuid */
+            sourceVersionId?: string | null;
             title: string;
             type: string;
         };
@@ -1726,6 +1867,21 @@ export interface components {
             /** Format: int32 */
             code: number;
             data?: components["schemas"]["NotificationListResponse"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        NotificationLocalPostAcceptedResponse: {
+            deviceId: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: date-time */
+            localPostAcceptedAt: string;
+        };
+        NotificationLocalPostAcceptedResponseApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["NotificationLocalPostAcceptedResponse"];
             message: string;
             /** Format: date-time */
             timestamp: string;

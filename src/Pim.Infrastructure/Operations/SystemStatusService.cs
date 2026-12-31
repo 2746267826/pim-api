@@ -42,6 +42,7 @@ public sealed class SystemStatusService : ISystemStatusService
         components.Add(await BuildDatabaseComponentAsync(checkedAt, ct));
         components.Add(await BuildWindowsDaemonComponentAsync(checkedAt, ct));
         components.Add(await BuildBackgroundJobsComponentAsync(ct));
+        components.Add(await BuildSearchIndexComponentAsync(checkedAt, ct));
 
         var status = components
             .OrderByDescending(c => GetSeverityRank(c.Status))
@@ -238,6 +239,48 @@ public sealed class SystemStatusService : ISystemStatusService
                 ["enqueued"] = summary.Enqueued.ToString(),
                 ["scheduled"] = summary.Scheduled.ToString(),
                 ["failed"] = summary.Failed.ToString()
+            });
+    }
+
+    private async Task<StatusComponentDto> BuildSearchIndexComponentAsync(
+        DateTimeOffset checkedAt, CancellationToken ct)
+    {
+        var ownerId = _db.CurrentUserId;
+        List<SearchIndexStateEntity> states = ownerId is null
+            ? []
+            : await _db.SearchIndexStates.AsNoTracking()
+                .Where(state => state.OwnerId == ownerId)
+                .ToListAsync(ct);
+        var failed = states.Count(state => state.ErrorCode is not null);
+        var failedWithoutIndex = states.Count(state =>
+            state.ErrorCode is not null && state.ActiveSearchIndexId is null);
+        var rebuilding = states.Count(state => state.RunningSearchIndexId is not null);
+        var ready = states.Count(state => state.ActiveSearchIndexId is not null);
+        var status = failedWithoutIndex > 0
+            ? PimHealthStatus.Critical
+            : failed > 0 || rebuilding > 0
+                ? PimHealthStatus.Warning
+                : PimHealthStatus.Healthy;
+        var message = status switch
+        {
+            PimHealthStatus.Critical => "至少一个搜索领域没有可用索引，且最近一次刷新失败。",
+            PimHealthStatus.Warning => "搜索索引正在刷新或保留旧索引等待领域重试。",
+            _ when ready == 0 => "搜索索引将在首次查询时按领域建立。",
+            _ => "搜索索引可用。"
+        };
+        return new StatusComponentDto(
+            "search-index",
+            "搜索索引",
+            StatusComponentKind.SearchIndex,
+            status,
+            message,
+            checkedAt,
+            new Dictionary<string, string>
+            {
+                ["readyDomains"] = ready.ToString(),
+                ["rebuildingDomains"] = rebuilding.ToString(),
+                ["failedDomains"] = failed.ToString(),
+                ["failedWithoutIndexDomains"] = failedWithoutIndex.ToString()
             });
     }
 

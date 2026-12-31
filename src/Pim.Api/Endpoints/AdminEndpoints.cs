@@ -4,6 +4,8 @@ using Pim.Api.Services;
 using Pim.Core.Common;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Auth;
+using Pim.Infrastructure.Storage;
+using Pim.Module.Files.Services;
 
 namespace Pim.Api.Endpoints;
 
@@ -165,5 +167,22 @@ public static class AdminEndpoints
         .Produces(401)
         .Produces(403)
         .Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/users/{id:guid}/storage", async (Guid id, FileProviderStorageService storage, CancellationToken ct) =>
+            Results.Ok(ApiResponse<AccountStorageAdminDto>.Ok(await storage.GetAdminAsync(id, ct))))
+            .Produces<ApiResponse<AccountStorageAdminDto>>(200).Produces(401).Produces(403)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(500);
+
+        group.MapPut("/users/{id:guid}/storage", async (Guid id, StorageQuotaChange request,
+            FileProviderStorageService storage, CancellationToken ct) =>
+            Results.Ok(ApiResponse<StorageQuotaOperationDto>.Ok(await storage.ChangeAdminAsync(id, request, ct))))
+            .Produces<ApiResponse<StorageQuotaOperationDto>>(200).Produces(400).Produces(401).Produces(403)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(500);
+
+        group.MapGet("/users/{id:guid}/storage/operations/{operationId:guid}", async (Guid id, Guid operationId,
+            FileProviderStorageService storage, CancellationToken ct) =>
+            Results.Ok(ApiResponse<StorageQuotaOperationDto>.Ok(await storage.GetAdminOperationAsync(id, operationId, ct))))
+            .Produces<ApiResponse<StorageQuotaOperationDto>>(200).Produces(401).Produces(403)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(500);
     }
 }

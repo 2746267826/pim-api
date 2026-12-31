@@ -12,8 +12,6 @@ import {
   markAuthSessionChanged,
   subscribeToSharedSession,
 } from '@/lib/auth-session-revision'
-import { detectHostChannel } from '@/lib/host-channel'
-import { getHostSession } from '@/lib/host-session'
 import { STORAGE_KEYS, getString, remove, setString } from '@/lib/storage'
 import {
   captureClientDiagnosticScope,
@@ -284,14 +282,7 @@ async function rawFetch(path: string, init: RawInit, opts: FetchOptions): Promis
   } else if (isBinary) {
     headers.set('Content-Type', init.contentType ?? 'application/octet-stream')
   }
-  /*
-   * host 通道（规格 §6.1）：令牌不在页面里，页面**不读 storage、也不加 Authorization**。
-   * Bearer 由 Windows 宿主的请求头过滤器加在允许的 /api/ 请求上，所以这里连
-   * getAccessToken() 都不能调用（那会读 pim.accessToken）。
-   * 基址用文档 origin（见 apiBase.apiUrl 的 host 分支），不用 localStorage 的 pim.apiBase。
-   */
-  const host = detectHostChannel() === 'host'
-  if (!host && (opts.auth ?? true) && !headers.has('Authorization')) {
+  if ((opts.auth ?? true) && !headers.has('Authorization')) {
     const token = opts.browserSession ? boundBrowserCredentials?.accessToken : getAccessToken()
     if (token) headers.set('Authorization', `Bearer ${token}`)
   }
@@ -328,7 +319,7 @@ type RefreshStatus = 'ok' | 'failed' | 'unauthorized' | 'session-changed'
 
 interface AuthSessionSnapshot {
   revision: number
-  channel: 'browser' | 'host'
+  channel: 'browser'
   binding: string
   accessToken?: string
   refreshToken?: string
@@ -359,28 +350,14 @@ export function resetRefreshState(): void {
 }
 
 function authSessionBinding(): string {
-  if (detectHostChannel() === 'host') {
-    const origin = typeof window === 'undefined' ? 'no-origin' : window.location.origin
-    const handshake = getHostSession()?.handshake
-    return `host:${origin}:${handshake?.handshakeId ?? 'none'}:${handshake?.authenticated ?? false}`
-  }
-  return `browser:${getApiBase()}`
+  return 'browser:' + getApiBase()
 }
 
 function captureAuthSession(browserSession?: BrowserRequestSession): AuthSessionSnapshot {
-  const channel = detectHostChannel()
-  if (channel === 'host') {
-    // Host credentials stay outside page storage by contract.
-    return {
-      revision: authSessionRevision(),
-      channel,
-      binding: authSessionBinding(),
-    }
-  }
   return {
     revision: authSessionRevision(),
-    channel,
-    binding: browserSession ? `browser:${browserSession.server}` : authSessionBinding(),
+    channel: 'browser',
+    binding: browserSession ? 'browser:' + browserSession.server : authSessionBinding(),
     // This opaque pair is the browser-side auth-session identity. It is held in
     // memory only and is never included in errors or logs.
     accessToken: browserSession ? boundBrowserCredentials?.accessToken : getAccessToken(),
@@ -389,12 +366,10 @@ function captureAuthSession(browserSession?: BrowserRequestSession): AuthSession
 }
 
 function sessionStillCurrent(snapshot: AuthSessionSnapshot): boolean {
-  if (detectHostChannel() !== snapshot.channel) return false
   return authSessionRevision() === snapshot.revision
     && authSessionBinding() === snapshot.binding
-    && (snapshot.channel === 'host'
-      || (getAccessToken() === snapshot.accessToken
-        && getRefreshToken() === snapshot.refreshToken))
+    && getAccessToken() === snapshot.accessToken
+    && getRefreshToken() === snapshot.refreshToken
 }
 
 function refreshResult(
@@ -413,24 +388,6 @@ async function doRefresh(
   snapshot: AuthSessionSnapshot,
   signal?: AbortSignal,
 ): Promise<RefreshResult> {
-  /*
-   * host 通道（规格 §6.2）：页面没有 refresh token，也不回退浏览器端点。
-   * 发一条 `page.refresh`，等匹配 requestId 的 `host.refresh.result`，最长 8 秒。
-   * 只有 ok:true 才算刷新成功；invalid/transient/unauthenticated/超时都算失败，
-   * 但**不清令牌、不广播浏览器登出**（会话只由 host.session.ended 结束）。
-   */
-  if (detectHostChannel() === 'host') {
-    const session = getHostSession()
-    if (!session) return refreshResult('failed', snapshot)
-    const outcome = await session.refresh()
-    if (!sessionStillCurrent(snapshot)) {
-      return { status: 'session-changed', session: snapshot }
-    }
-    return {
-      status: outcome === 'ok' ? 'ok' : 'failed',
-      session: captureAuthSession(),
-    }
-  }
   const refreshToken = snapshot.refreshToken
   if (!refreshToken) return refreshResult('unauthorized', snapshot, 401)
   if (signal?.aborted) return refreshResult('failed', snapshot, 0)
@@ -542,14 +499,6 @@ function throwRefreshFailure(result: RefreshResult): never {
   if (result.status === 'session-changed' || !sessionStillCurrent(result.session)) {
     // The current credentials belong to a newer session; never clear or replay them.
     throw new ApiError('登录会话已切换，请重新发起请求', 401, 401)
-  }
-  /*
-   * host 通道不得清令牌/广播浏览器登出（规格 §6.2）：页面上的令牌 storage 本来
-   * 就不该被碰；会话结束只由匹配当前 handshakeId 的 `host.session.ended` 表示。
-   * 请求本身失败，由调用方显示可重试错误或宿主未登录说明。
-   */
-  if (result.session.channel === 'host') {
-    throw new ApiError('宿主会话刷新失败，请重试或重新登录', 401, 401)
   }
   if (result.status === 'failed') {
     // 503/network/timeout are temporary: keep the current credential pair and
@@ -839,19 +788,23 @@ export function apiPutBinary<T>(
 export interface BlobFetchOptions {
   /**
    * 401 时是否复用统一刷新（与 apiFetch 同一套单飞）并重放一次。
-   * 默认 false = 浏览器通道今天的行为（只贴一次 Bearer、不刷新），缩略图等场景保持原样；
-   * ICS 导出等必须走统一传输的下载通道显式打开（PW-08）。
-   * host 通道忽略本开关：页面没有 refresh token，401 一律走同一套宿主刷新（规格 §6.2）。
+   * 默认 false 只贴一次 Bearer、不刷新，缩略图等场景保持原样。ICS 导出等必须走
+   * 统一传输的下载通道显式打开（PW-08）。
    */
   refreshOn401?: boolean
+  /** Optional authenticated request details for server-generated exports. */
+  method?: 'GET' | 'POST'
+  body?: BodyInit
+  headers?: HeadersInit
   /** Guard the download and any 401 replay against the initiating workspace session. */
   assertActive?: () => void
 }
 
 export interface BoundedDownloadOptions extends BlobFetchOptions {
-  expectedFilename: string
+  expectedFilename?: string
   maxBytes?: number
   expectedContentType?: string
+  allowedContentTypes?: readonly string[]
 }
 
 export interface BoundedDownload {
@@ -892,9 +845,10 @@ export async function fetchBoundedDownload(
     throw error
   }
 
-  const expectedType = (opts.expectedContentType ?? 'application/zip').toLowerCase()
+  const acceptedTypes = opts.allowedContentTypes?.map(type => type.toLowerCase()) ??
+    [(opts.expectedContentType ?? 'application/zip').toLowerCase()]
   const actualType = (res.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase()
-  if (actualType !== expectedType) {
+  if (!actualType || !acceptedTypes.includes(actualType)) {
     discardDownloadBody(res)
     throw new ApiError('下载内容类型不匹配，未保存文件', -1, res.status)
   }
@@ -906,7 +860,7 @@ export async function fetchBoundedDownload(
     discardDownloadBody(res)
     throw error
   }
-  if (filename !== opts.expectedFilename || !isSafeDownloadFilename(filename)) {
+  if ((opts.expectedFilename !== undefined && filename !== opts.expectedFilename) || !isSafeDownloadFilename(filename)) {
     discardDownloadBody(res)
     throw new ApiError('下载文件名与固定材料版本不匹配，未保存文件', -1, res.status)
   }
@@ -960,7 +914,7 @@ export async function fetchBoundedDownload(
   if (total === 0 || (declaredLength !== undefined && total !== declaredLength)) {
     throw new ApiError('下载长度与响应标头不一致，未保存文件', -1, res.status)
   }
-  return { blob: new Blob(chunks, { type: expectedType }), filename }
+  return { blob: new Blob(chunks, { type: actualType }), filename }
 }
 
 async function fetchDownloadResponse(
@@ -970,31 +924,34 @@ async function fetchDownloadResponse(
 ): Promise<Response> {
   const requestOptions = { signal, assertActive: opts.assertActive }
   assertRequestActive(requestOptions)
-  const host = detectHostChannel() === 'host'
-  const requestSession = (opts.refreshOn401 || host) ? captureAuthSession() : undefined
+  const requestSession = opts.refreshOn401 ? captureAuthSession() : undefined
   const authHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = {}
-    // host 通道：页面不读令牌也不带 Authorization（Bearer 由宿主请求头过滤器加）
-    if (host) return headers
     const token = getAccessToken()
     if (token) headers.Authorization = `Bearer ${token}`
     return headers
   }
-  let res = await fetch(apiUrl(path), { headers: authHeaders(), signal })
+  const requestInit: RequestInit = {
+    method: opts.method ?? 'GET',
+    body: opts.body,
+    headers: { ...authHeaders(), ...Object.fromEntries(new Headers(opts.headers).entries()) },
+    signal,
+  }
+  let res = await fetch(apiUrl(path), requestInit)
   try {
     assertRequestActive(requestOptions)
   } catch (error) {
     discardDownloadBody(res)
     throw error
   }
-  if (res.status === 401 && (opts.refreshOn401 || host)) {
+  if (res.status === 401 && opts.refreshOn401) {
     discardDownloadBody(res)
     assertRequestActive(requestOptions)
     const refreshed = await refreshOnce(requestSession ?? captureAuthSession(), signal)
     assertRequestActive(requestOptions)
     if (refreshed.status !== 'ok') throwRefreshFailure(refreshed)
     if (!sessionStillCurrent(refreshed.session)) throwRefreshFailure(refreshed)
-    res = await fetch(apiUrl(path), { headers: authHeaders(), signal })
+    res = await fetch(apiUrl(path), { ...requestInit, headers: { ...authHeaders(), ...Object.fromEntries(new Headers(opts.headers).entries()) } })
     try {
       assertRequestActive(requestOptions)
     } catch (error) {
@@ -1003,10 +960,37 @@ async function fetchDownloadResponse(
     }
   }
   if (!res.ok) {
-    discardDownloadBody(res)
-    throw new ApiError(`下载失败（HTTP ${res.status}）`, -1, res.status)
+    throw await downloadResponseError(res)
   }
   return res
+}
+
+async function downloadResponseError(response: Response): Promise<ApiError> {
+  const fallback = `下载失败（HTTP ${response.status}）`
+  if (!(response.headers.get('content-type') ?? '').toLowerCase().includes('json')) {
+    discardDownloadBody(response)
+    return new ApiError(fallback, -1, response.status)
+  }
+
+  try {
+    const body: unknown = await response.json()
+    if (body && typeof body === 'object') {
+      const envelope = body as Record<string, unknown>
+      const message = typeof envelope.message === 'string' && envelope.message.trim()
+        ? envelope.message.slice(0, 4096)
+        : typeof envelope.detail === 'string' && envelope.detail.trim()
+          ? envelope.detail.slice(0, 4096)
+          : fallback
+      const code = typeof envelope.code === 'number' && Number.isSafeInteger(envelope.code)
+        ? envelope.code
+        : -1
+      return new ApiError(message, code, response.status)
+    }
+  } catch {
+    discardDownloadBody(response)
+  }
+
+  return new ApiError(fallback, -1, response.status)
 }
 
 function parseDownloadFilename(disposition: string | null): string {

@@ -1,24 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link, useSearchParams } from 'react-router'
-import { Play, RefreshCw, ShieldCheck, Square } from 'lucide-react'
-import { Button, Card, EmptyState, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
+import { Link, useBlocker, useParams, useSearchParams } from 'react-router'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
+import { ArrowDown, ArrowUp, MoreHorizontal, Play, Plus, Redo2, RefreshCw, ShieldCheck, Square, Trash2, Undo2 } from 'lucide-react'
+import { Button, Card, Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader, EmptyState, Input, Label, PageHeader, Select, Skeleton, StatusBadge, Textarea } from '@/components/ui'
 import { useAuth } from '@/features/auth/auth-context'
 import { formatTime } from '@/lib/datetime'
+import { notificationApi } from '@/features/notifications/api'
 import { aiApi, type NoteAsrTask } from '../api'
 import { createAiRequestId } from '../request-id'
 import { NoteAsrStartPanel } from '../note-asr-start-panel'
 import { NoteAsrOwnerTasks } from '../note-asr-owner-tasks'
 import { NoteProcessingPanel } from '../note-processing/note-processing-panel'
+import { NoteExportDialog } from '@/features/native-notes/note-export-dialog'
 import {
   noteDerivedApi,
   type NoteDerivedArtifact,
+  type NoteDerivedEditHistory,
   type NoteDerivedDestination,
+  type NoteDerivedEditHistoryOperation,
   type NoteDerivedLimits,
   type NoteDerivedSource,
   type NoteDerivedSteps,
   type NoteDerivedTask,
   type NoteDerivedVersion,
+  type NoteOrganizationMode,
   type RetryNoteDerived,
   type SaveNoteDerivedManual,
   type StartNoteDerived,
@@ -26,14 +33,18 @@ import {
 import {
   canAdoptSelectedVersion,
   canonicalServerBinding,
+  clearOverviewHistoryIntent,
   clearStoredIntent,
   createStoredDraft,
   editStoredDraft,
   loadStoredDraft,
+  loadOverviewHistoryIntent,
   persistStoredDraft,
   reserveAndPersistIntent,
+  reserveOverviewHistoryIntent,
   type NoteDerivedArtifactKind,
   type NoteDerivedDraftScope,
+  type PendingOverviewHistoryIntent,
   type StoredNoteDerivedDraft,
 } from './draft-storage'
 import { pendingArtifactVersion } from './pending-artifact-version'
@@ -44,6 +55,12 @@ import {
   type ManualSaveSnapshot,
 } from './draft-protection'
 import { NoteTaskSuggestionsPanel } from './note-task-suggestions'
+import {
+  noteSearchExcerpt,
+  noteSearchFieldLabel,
+  parseNoteSearchTarget,
+  type NoteSearchTarget,
+} from '@/features/search/note-result-target'
 
 const phaseNames: Record<string, string> = {
   Queued: '等待处理',
@@ -57,12 +74,18 @@ const phaseNames: Record<string, string> = {
 const stepNames: Record<string, string> = {
   ImageEvidence: '图片证据',
   AudioBatchEvidence: '录音批次整理',
-  RecordSynthesis: '完整记录整理',
-  AnalysisSynthesis: '独立分析',
+  RecordSynthesis: '总结生成',
+  AnalysisSynthesis: '概览生成',
 }
 const kindNames: Record<NoteDerivedArtifactKind, string> = {
-  CompleteRecord: '完整记录',
-  IndependentAnalysis: '独立分析',
+  CompleteRecord: '总结',
+  IndependentAnalysis: '概览',
+}
+const organizationNames: Record<NoteOrganizationMode, string> = {
+  Auto: '自动',
+  Class: '课堂',
+  Meeting: '会议',
+  General: '通用',
 }
 const authorNames = { Model: '模型生成', User: '人工修订' } as const
 const failureText = (error: unknown, showVersionDetails: boolean, fallback: string) =>
@@ -117,7 +140,17 @@ export function NoteDerivedPage() {
 function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBinding: string; role?: string }) {
   const canViewVersions = role === 'admin'
   const qc = useQueryClient()
+  const { noteId: routeNoteId } = useParams<{ noteId?: string }>()
   const [searchParams, setSearchParams] = useSearchParams()
+  const searchTarget = useMemo(() => parseNoteSearchTarget(searchParams), [searchParams])
+  const derivedSearchKind = searchTarget?.field === 'record' || searchTarget?.field === 'summary'
+    ? 'CompleteRecord'
+    : searchTarget?.field === 'analysis' || searchTarget?.field === 'overview'
+      ? 'IndependentAnalysis'
+      : null
+  const overviewRoute = Boolean(routeNoteId)
+  const overviewView = searchParams.get('view') === 'summary' ? 'summary' : 'overview'
+  const overviewMode = overviewRoute || searchParams.has('view')
   const asrSection = useRef<HTMLElement>(null)
   const organizeSection = useRef<HTMLElement>(null)
   const [sourcePage, setSourcePage] = useState(0)
@@ -134,7 +167,9 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
   const sources = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'sources', sourcePage], queryFn: ({ signal }) => noteDerivedApi.sources(sourcePage, signal) })
   const destinations = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'destinations', 'NoteOrganization'], queryFn: ({ signal }) => noteDerivedApi.destinations('NoteOrganization', signal) })
   const limits = useQuery({ queryKey: ['note-derived', ownerId, serverBinding, 'limits'], queryFn: ({ signal }) => noteDerivedApi.limits(signal) })
-  const requestedNoteId = searchParams.get('noteId') ?? ''
+  const requestedNoteId = routeNoteId ?? searchParams.get('noteId') ?? ''
+  const requestedNotificationId = searchParams.get('notificationId') ?? ''
+  const requestedRunId = searchParams.get('runId') ?? ''
   const requestedAction = searchParams.get('action')
   const visibleSources = useMemo(() => {
     const items = sources.data?.items ?? []
@@ -250,15 +285,31 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
       ? reusableAsr ? '已有可复用的成功转写，可直接整理；也可以先检查其他转写任务。'
         : activeAsr ? '录音正在转写中；完成后可复用结果，也可以先查看任务进度。'
           : failedAsr ? '已有转写未完整成功；可查看原因并重试，或重新转写后再整理。'
-            : '先完成录音转写，再整理成完整记录和分析。'
-      : canViewVersions ? '该版本没有录音，可直接整理成完整记录和分析。' : '这份内容没有录音，可直接整理成完整记录和分析。'
+            : '先完成录音转写，再生成总结和概览。'
+      : canViewVersions ? '该版本没有录音，可直接生成总结和概览。' : '这份内容没有录音，可直接生成总结和概览。'
     : canViewVersions ? '选择固定版本后，按需转写录音或直接整理。' : '选择笔记内容后，按需转写录音或直接整理。'
+  const artifactKinds = overviewMode
+    ? [overviewView === 'summary' ? 'CompleteRecord' : 'IndependentAnalysis'] as const
+    : ['CompleteRecord', 'IndependentAnalysis'] as const
+  const contentPath = routeNoteId ? `/native-notes/${encodeURIComponent(routeNoteId)}/overview` : '/native-notes/processing'
+  const viewPath = (view: 'summary' | 'overview') => {
+    const query = new URLSearchParams()
+    if (!routeNoteId) query.set('noteId', requestedNoteId)
+    query.set('view', view)
+    return `${contentPath}?${query.toString()}`
+  }
 
   return <div className="space-y-5">
-      <PageHeader title="继续处理这篇笔记" subtitle={processingSubtitle} actions={<>
+      <PageHeader title={overviewMode ? '笔记总结与概览' : '继续处理这篇笔记'} subtitle={overviewMode ? '查看已处理内容，并在概览页直接编辑结构化模块。' : processingSubtitle} actions={<>
       <Link className="inline-flex h-8 items-center justify-center rounded-ctl px-3 text-[13px] font-medium text-text-2 transition-colors hover:bg-surface hover:text-text-1 focus-visible:outline-2 focus-visible:outline-primary-ring" to={`/native-notes${returnQuery ? `?${returnQuery}` : ''}`}>返回所选笔记</Link>
       <Button variant="secondary" size="sm" onClick={refresh}><RefreshCw className="size-4" aria-hidden />刷新</Button>
     </>} />
+    {requestedNoteId && <nav aria-label="笔记内容页签" className="flex flex-wrap gap-2 rounded-ctl border border-border bg-bg p-2">
+      <Link className="rounded-ctl px-3 py-2 text-sm text-text-2 hover:bg-surface" to={`/native-notes?note=${encodeURIComponent(requestedNoteId)}`}>原始内容</Link>
+      <Link className="rounded-ctl px-3 py-2 text-sm text-text-2 hover:bg-surface" to={`/native-notes/processing?noteId=${encodeURIComponent(requestedNoteId)}&action=transcribe`}>转写</Link>
+      <Link className={`rounded-ctl px-3 py-2 text-sm ${overviewMode && overviewView === 'summary' ? 'bg-primary/10 font-medium text-primary' : 'text-text-2 hover:bg-surface'}`} to={viewPath('summary')}>总结</Link>
+      <Link className={`rounded-ctl px-3 py-2 text-sm ${overviewMode && overviewView === 'overview' ? 'bg-primary/10 font-medium text-primary' : 'text-text-2 hover:bg-surface'}`} to={viewPath('overview')}>概览</Link>
+    </nav>}
     <details className="rounded-ctl border border-info-border bg-info-soft px-4 py-3 text-sm text-text-2">
       <summary className="flex cursor-pointer items-center gap-2 font-medium"><ShieldCheck className="size-4 shrink-0 text-info" aria-hidden />隐私与处理说明</summary>
       <div className="mt-2 space-y-1 pl-6 text-xs leading-5 text-text-3">
@@ -307,8 +358,12 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
 
         {source && <NoteProcessingPanel key={`processing-${source.versionId}`} ownerId={ownerId}
           serverBinding={serverBinding} noteId={source.noteId} versionId={source.versionId}
+          useCurrentMaterial={!canViewVersions && source.isCurrent}
           showVersionDetails={canViewVersions}
           onChanged={() => refresh()} />}
+
+        {source && <OrganizationPreferencesControl ownerId={ownerId}
+          serverBinding={serverBinding} noteId={source.noteId} />}
 
         {source && source.recordings > 0 && <section ref={asrSection} tabIndex={-1} aria-label="录音转写" className="space-y-3 rounded-ctl border border-primary/20 bg-primary/5 p-4 outline-none sm:p-5">
           <div><h2 className="text-base font-semibold text-text-1">{reusableAsr ? '已有成功转写' : '1 · 先完成录音转写'}</h2><p className="mt-1 text-sm text-text-3">{reusableAsr ? '已选用完整成功结果，可直接继续整理；如需其他结果可在任务列表中切换。' : activeAsr ? '当前转写完成后即可复用；暂不需要重复启动。' : failedAsr ? '查看失败任务，重试或重新转写；只有完整成功的结果可用于整理。' : '完成转写后，可选择成功结果用于笔记整理。'}</p></div>
@@ -336,7 +391,7 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
             }} />)}
         </section>}
         {source && <section ref={organizeSection} tabIndex={-1} aria-label="整理生成" className="space-y-3 rounded-ctl border border-border p-4 outline-none sm:p-5">
-          <div><h2 className="text-base font-semibold text-text-1">{source.recordings > 0 ? '2 · 整理并生成' : '1 · 整理并生成'}</h2><p className="mt-1 text-sm text-text-3">{canViewVersions ? '生成完整记录与独立分析；原笔记和已选版本保持不变。' : '生成完整记录与独立分析；原笔记和当前内容保持不变。'}</p></div>
+          <div><h2 className="text-base font-semibold text-text-1">{source.recordings > 0 ? '2 · 整理并生成' : '1 · 整理并生成'}</h2><p className="mt-1 text-sm text-text-3">{canViewVersions ? '生成总结与概览；原笔记和已选版本保持不变。' : '生成总结与概览；原笔记和当前内容保持不变。'}</p></div>
           {source.recordings > 0 && <p className="rounded-ctl bg-surface p-3 text-sm text-text-2">
             {canViewVersions
               ? '仅使用当前固定版本已成功的转写。若转写仍在处理中，可稍后返回；本页不会自动启动生成。若账号已开启自动笔记处理，材料完成事件可能已按持续授权创建任务，可在处理状态中核对。'
@@ -393,17 +448,109 @@ function Workspace({ ownerId, serverBinding, role }: { ownerId: string; serverBi
       本机 AI 草稿关联的结果版本已不在服务器返回的列表中；请核对当前可用版本，草稿仍保留在本机。
     </p>}
     {noteId && <div className="grid gap-5 lg:grid-cols-2">
-      {(['CompleteRecord', 'IndependentAnalysis'] as const).map((kind) => {
+      {artifactKinds.map((kind) => {
         const artifact = artifacts.data?.find((item) => item.kind === kind)
         if (!artifact) return <Card key={kind} className="p-5"><EmptyState title={kindNames[kind]} description={canViewVersions
           ? '任务生成完成后，候选版本会出现在这里；需要明确选择后才成为当前选用版本。'
           : '任务生成完成后，新结果会出现在这里；采用后才成为当前内容。'} /></Card>
         return <ArtifactCard key={`${artifact.artifactId}/${artifact.revision}`} artifact={artifact} ownerId={ownerId}
           serverBinding={serverBinding} showVersionDetails={canViewVersions} onChanged={refreshArtifacts}
-          focusedVersionId={requestedArtifactVersionId} />
+          focusedVersionId={requestedArtifactVersionId}
+          searchTarget={derivedSearchKind === kind ? searchTarget : null}
+          notificationId={artifact.kind === 'CompleteRecord' ? requestedNotificationId : undefined}
+          expectedRunId={artifact.kind === 'CompleteRecord' ? requestedRunId : undefined} />
       })}
     </div>}
   </div>
+}
+
+function OrganizationPreferencesControl({ ownerId, serverBinding, noteId }: {
+  ownerId: string
+  serverBinding: string
+  noteId: string
+}) {
+  const queryClient = useQueryClient()
+  const queryKey = ['note-derived', ownerId, serverBinding, 'organization-preferences', noteId]
+  const preferences = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => noteDerivedApi.organizationPreferences(noteId, signal),
+  })
+  const [open, setOpen] = useState(false)
+  const [mode, setMode] = useState<NoteOrganizationMode>('Auto')
+  const [instruction, setInstruction] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!open || !preferences.data) return
+    setMode(preferences.data.mode)
+    setInstruction(preferences.data.instruction)
+    setError('')
+  }, [open, preferences.data])
+
+  async function save() {
+    if (!preferences.data) return
+    setBusy(true)
+    setError('')
+    try {
+      const saved = await noteDerivedApi.saveOrganizationPreferences(noteId, {
+        expectedRevision: preferences.data.revision,
+        mode,
+        instruction,
+      })
+      queryClient.setQueryData(queryKey, saved)
+      setOpen(false)
+    } catch (saveError) {
+      setError(saveError instanceof Error ? saveError.message : '保存失败，请刷新后重试')
+      if (saveError instanceof Error && saveError.message) {
+        await preferences.refetch().catch(() => undefined)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <section className="flex flex-wrap items-center justify-between gap-3 rounded-ctl border border-border bg-bg px-4 py-3" aria-label="本篇整理方式">
+    <div>
+      <h2 className="text-sm font-medium text-text-1">本篇整理方式</h2>
+      {preferences.isPending ? <p className="mt-1 text-xs text-text-3">正在读取偏好…</p>
+        : preferences.isError || !preferences.data ? <p className="mt-1 text-xs text-crit">整理偏好读取失败</p>
+          : <p className="mt-1 text-xs text-text-3">{organizationNames[preferences.data.mode]}；保存只影响下一次整理</p>}
+    </div>
+    <div className="flex items-center gap-2">
+      {preferences.isError && <Button size="sm" variant="ghost" onClick={() => void preferences.refetch()}>重试读取</Button>}
+      <Button size="sm" variant="secondary" disabled={!preferences.data} onClick={() => setOpen(true)}>更改整理方式</Button>
+    </div>
+    <Dialog open={open} onOpenChange={(value) => { if (!busy) setOpen(value) }}>
+      <DialogContent showClose={!busy}>
+        <DialogHeader title="更改本篇整理方式" description="保存偏好不会启动模型。本次已开始的任务继续使用启动时固定的方式。" />
+        <DialogBody className="space-y-4">
+          <div className="space-y-1">
+            <Label htmlFor="note-organization-mode">整理方式</Label>
+            <Select id="note-organization-mode" ariaLabel="整理方式" value={mode}
+              options={[
+                { value: 'Auto', label: '自动判断' },
+                { value: 'Class', label: '课堂' },
+                { value: 'Meeting', label: '会议' },
+                { value: 'General', label: '通用' },
+              ]} onValueChange={(value) => setMode(value as NoteOrganizationMode)} />
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="note-organization-instruction">补充要求（可选）</Label>
+            <Textarea id="note-organization-instruction" value={instruction}
+              maxLength={20000} rows={7} onChange={(event) => setInstruction(event.target.value)}
+              placeholder="例如，突出公式推导，区分已定事项与待确认问题" />
+          </div>
+          {error && <p role="alert" className="text-sm text-crit">{error}</p>}
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="secondary" disabled={busy} onClick={() => setOpen(false)}>取消</Button>
+          <Button variant="primary" loading={busy} disabled={busy || !preferences.data}
+            onClick={() => void save()}>保存偏好</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </section>
 }
 
 function StartTaskCard({ ownerId, serverBinding, role, source, destinations, defaultModelId, destinationsError, asrTasks, selectedAsrTaskId, asrSelectionRevision, asrLoading, limits, onCreated }: {
@@ -534,7 +681,7 @@ function StartTaskCard({ ownerId, serverBinding, role, source, destinations, def
     {storageError && <p role="alert" className="rounded-ctl bg-warn-soft p-3 text-xs leading-5 text-warn">{storageError}</p>}
     {pending && <div className="space-y-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><p>{canViewVersions ? `已有创建意图 ${pending.intentId}，还没有确认服务端结果。刷新或丢响应时必须用同一标识核对。` : '已有一次创建请求尚未确认。刷新或丢失响应后，请先核对原提交。'}</p><Button size="sm" onClick={() => void reconcile()} disabled={busy || !pending.requestJson}>核对原提交</Button></div>}
     {message && <p role="alert" className="rounded-ctl bg-surface p-3 text-sm text-text-2">{message}</p>}
-    <div className="flex flex-wrap gap-2"><Button variant="primary" loading={busy} disabled={!ready || consentedTo !== approvalWithSelection} onClick={() => void start()}><Play className="size-4" aria-hidden />生成完整记录与分析</Button></div>
+    <div className="flex flex-wrap gap-2"><Button variant="primary" loading={busy} disabled={!ready || consentedTo !== approvalWithSelection} onClick={() => void start()}><Play className="size-4" aria-hidden />生成总结与概览</Button></div>
   </Card>
 }
 
@@ -706,17 +853,23 @@ function retryScope(selected: string[], items: NoteDerivedSteps['items'],
   return items.filter((step) => included.has(step.key)).map((step) => step.key)
 }
 
-function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, onChanged, focusedVersionId }: {
+function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, onChanged, focusedVersionId, searchTarget, notificationId, expectedRunId }: {
   artifact: NoteDerivedArtifact
   ownerId: string
   serverBinding: string
   showVersionDetails: boolean
   onChanged: () => void
   focusedVersionId?: string
+  searchTarget?: NoteSearchTarget | null
+  notificationId?: string
+  expectedRunId?: string
 }) {
+  const runVersionId = expectedRunId
+    ? artifact.versions.find((item) => item.generationTaskId === expectedRunId)?.versionId
+    : undefined
   const initialVersionId = focusedVersionId && artifact.versions.some((item) => item.versionId === focusedVersionId)
     ? focusedVersionId
-    : artifact.headVersionId ?? artifact.versions[0]?.versionId ?? ''
+    : runVersionId ?? artifact.headVersionId ?? artifact.versions[0]?.versionId ?? ''
   const [selectedVersionId, setSelectedVersionId] = useState(initialVersionId)
   const appliedFocus = useRef(focusedVersionId)
   useEffect(() => {
@@ -725,6 +878,11 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
     if (!focusedVersionId) return
     if (artifact.versions.some((item) => item.versionId === focusedVersionId)) setSelectedVersionId(focusedVersionId)
   }, [artifact.versions, focusedVersionId])
+  useEffect(() => {
+    if (!runVersionId) return
+    if (artifact.versions.find((item) => item.versionId === selectedVersionId)?.generationTaskId === expectedRunId) return
+    setSelectedVersionId(runVersionId)
+  }, [artifact.versions, expectedRunId, runVersionId, selectedVersionId])
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const version = useQuery({
@@ -733,6 +891,16 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
     enabled: Boolean(selectedVersionId),
   })
   const selectedSummary = artifact.versions.find((item) => item.versionId === selectedVersionId)
+  const readAttempt = useRef<string | null>(null)
+  useEffect(() => {
+    if (!notificationId || !expectedRunId || version.isPending || version.isError || !version.data ||
+        version.data.generationTaskId !== expectedRunId || version.data.contentMarkdown.trim().length === 0 ||
+        readAttempt.current === notificationId) return
+    readAttempt.current = notificationId
+    void notificationApi.markRead(notificationId).catch(() => {
+      if (readAttempt.current === notificationId) readAttempt.current = null
+    })
+  }, [expectedRunId, notificationId, version.data, version.isError, version.isPending])
   const pendingSummary = showVersionDetails ? undefined : pendingArtifactVersion(artifact)
   const showingPending = Boolean(selectedSummary && !selectedSummary.isHead)
   const headVersionId = artifact.headVersionId
@@ -813,8 +981,10 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
         </div>
       </div>
     )}
+    {selectedSummary?.isHead && <NoteExportDialog noteId={artifact.noteId}
+      defaultSection={artifact.kind === 'CompleteRecord' ? 'summary' : 'overview'} />}
     {version.isPending ? <Skeleton className="h-40" /> : version.isError ? <p role="alert" className="text-sm text-text-2">{showVersionDetails ? '版本读取失败' : '内容读取失败'}：{failureText(version.error, showVersionDetails, '请刷新核对。')}</p>
-      : version.data ? <ArtifactEditor key={`${artifact.revision}/${version.data.versionId}`} artifact={artifact} version={version.data} ownerId={ownerId} serverBinding={serverBinding} showVersionDetails={showVersionDetails} onChanged={onChanged} /> : null}
+      : version.data ? <ArtifactEditor key={`${artifact.revision}/${version.data.versionId}`} artifact={artifact} version={version.data} ownerId={ownerId} serverBinding={serverBinding} showVersionDetails={showVersionDetails} onChanged={onChanged} onVersionSaved={setSelectedVersionId} searchTarget={searchTarget} /> : null}
     {version.data && <NoteTaskSuggestionsPanel
       key={`task-suggestions-${artifact.artifactId}/${version.data.versionId}`}
       userId={ownerId} serverBinding={serverBinding} noteId={artifact.noteId}
@@ -823,13 +993,758 @@ function ArtifactCard({ artifact, ownerId, serverBinding, showVersionDetails, on
   </Card>
 }
 
-function ArtifactEditor({ artifact, version, ownerId, serverBinding, showVersionDetails, onChanged }: {
+function ArtifactEditor(props: {
   artifact: NoteDerivedArtifact
   version: NoteDerivedVersion
   ownerId: string
   serverBinding: string
   showVersionDetails: boolean
   onChanged: () => void
+  onVersionSaved: (versionId: string) => void
+  searchTarget?: NoteSearchTarget | null
+}) {
+  return props.artifact.kind === 'IndependentAnalysis'
+    ? <OverviewArtifactEditor {...props} />
+    : <SummaryArtifactEditor {...props} />
+}
+
+type OverviewModule = NonNullable<NoteDerivedVersion['overviewModules']>[number]
+const overviewModuleNames: Record<string, string> = {
+  text: '文字卡片', bullets: '要点列表', comparison: '比较表',
+  formula: '公式', quote: '引用', timeline: '时间线',
+}
+type OverviewDraft = { headline: string; introduction: string; modules: OverviewModule[] }
+type OverviewVersion = NoteDerivedVersion & {
+  overviewHeadline?: string | null
+  overviewIntroduction?: string | null
+}
+type OverviewManualRevision = SaveNoteDerivedManual & {
+  overviewModules: OverviewModule[]
+  overviewHeadline: string
+  overviewIntroduction: string
+  editSessionId?: string
+}
+type OverviewHistoryIntent = {
+  noteId: string
+  redo: boolean
+  operation: NoteDerivedEditHistoryOperation
+}
+
+function isOverviewHistoryIntent(value: unknown): value is OverviewHistoryIntent {
+  if (!value || typeof value !== 'object') return false
+  const intent = value as Record<string, unknown>
+  if (typeof intent.noteId !== 'string' || !intent.noteId.trim() || typeof intent.redo !== 'boolean' ||
+      !intent.operation || typeof intent.operation !== 'object') return false
+  const operation = intent.operation as Record<string, unknown>
+  return typeof operation.operationId === 'string' && Boolean(operation.operationId.trim()) &&
+    typeof operation.expectedUserId === 'string' && Boolean(operation.expectedUserId.trim()) &&
+    typeof operation.expectedHistoryRevision === 'string' && Boolean(operation.expectedHistoryRevision.trim())
+}
+
+function parseOverviewMarkdown(markdown: string, fallbackModules: readonly OverviewModule[] = []): OverviewDraft {
+  const lines = markdown.replace(/\r/g, '').split('\n')
+  const headlineIndex = lines.findIndex((line) => line.startsWith('# '))
+  const headline = headlineIndex >= 0 ? lines[headlineIndex]!.slice(2).trim() : ''
+  const sectionIndexes = lines.flatMap((line, index) => line.startsWith('## ') ? [index] : [])
+  const firstSection = sectionIndexes[0] ?? lines.length
+  const introductionLines = lines.slice(headlineIndex >= 0 ? headlineIndex + 1 : 0, firstSection)
+  const introduction = introductionLines.join('\n').trim()
+  const usedKeys = new Set<string>()
+  const reservedKeys = new Set(fallbackModules.map((module) => module.key))
+  let nextGeneratedKey = 1
+  const modules = sectionIndexes.map((sectionIndex, index) => {
+    const nextIndex = sectionIndexes[index + 1] ?? lines.length
+    const title = lines[sectionIndex]!.slice(3).trim()
+    const fallback = fallbackModules.find((candidate) =>
+      !usedKeys.has(candidate.key) && candidate.title === title)
+    let key = fallback?.key
+    while (!key || usedKeys.has(key) || (!fallback && reservedKeys.has(key))) {
+      key = `overview-${String(nextGeneratedKey++).padStart(4, '0')}`
+    }
+    usedKeys.add(key)
+    return {
+      key,
+      kind: fallback?.kind || 'text',
+      title,
+      contentMarkdown: lines.slice(sectionIndex + 1, nextIndex).join('\n').trim(),
+    }
+  })
+  return { headline, introduction, modules: modules.length ? modules : [...fallbackModules] }
+}
+
+function overviewFromVersion(version: NoteDerivedVersion): OverviewDraft {
+  const structured = version as OverviewVersion
+  const modules = [...(version.overviewModules ?? [])]
+  const parsed = parseOverviewMarkdown(version.contentMarkdown, modules)
+  const structuredDraft = {
+    headline: structured.overviewHeadline?.trim() || parsed.headline || '概览',
+    introduction: structured.overviewIntroduction?.trim() || parsed.introduction || '概览说明',
+    modules,
+  }
+  const markdown = version.contentMarkdown.replace(/\r\n/g, '\n').trimEnd()
+  const structuredMarkdown = overviewMarkdown(structuredDraft).replace(/\r\n/g, '\n').trimEnd()
+  if (markdown && markdown !== structuredMarkdown) {
+    return {
+      headline: parsed.headline || '概览',
+      introduction: parsed.introduction ||
+        (parsed.modules.length ? '概览说明' : markdown),
+      modules: parsed.modules,
+    }
+  }
+  return {
+    ...structuredDraft,
+    modules: modules.length ? modules : parsed.modules,
+  }
+}
+
+function parseStoredOverview(text: string, fallback: OverviewDraft): OverviewDraft {
+  try {
+    const value: unknown = JSON.parse(text)
+    if (value && typeof value === 'object') {
+      const candidate = value as Partial<OverviewDraft>
+      if (typeof candidate.headline === 'string' && typeof candidate.introduction === 'string' &&
+          Array.isArray(candidate.modules) && candidate.modules.every((module) =>
+            Boolean(module) && typeof module.key === 'string' && typeof module.kind === 'string' &&
+            typeof module.title === 'string' && typeof module.contentMarkdown === 'string')) {
+        return { headline: candidate.headline, introduction: candidate.introduction,
+          modules: candidate.modules as OverviewModule[] }
+      }
+    }
+  } catch {
+    // Older local drafts stored the generated Markdown. Parse that representation below.
+  }
+  const parsed = parseOverviewMarkdown(text, fallback.modules)
+  return {
+    headline: parsed.headline || fallback.headline,
+    introduction: parsed.introduction || fallback.introduction,
+    modules: parsed.modules,
+  }
+}
+
+function serializeOverviewDraft(draft: OverviewDraft): string {
+  return JSON.stringify(draft)
+}
+
+function overviewMarkdown(draft: OverviewDraft): string {
+  const parts = [`# ${draft.headline}`, draft.introduction]
+  for (const module of draft.modules) parts.push(`## ${module.title}`, module.contentMarkdown)
+  return parts.join('\n\n').trimEnd()
+}
+
+function validateOverviewDraft(draft: OverviewDraft): string | null {
+  if (draft.headline.trim().length < 1 || draft.headline.length > 200 || draft.headline.includes('\0')) return '结论不能为空且不能超过 200 字。'
+  if (draft.introduction.trim().length < 1 || draft.introduction.length > 4000 || draft.introduction.includes('\0')) return '说明不能为空且不能超过 4000 字。'
+  if (draft.modules.length > 20) return '概览模块不能超过 20 个。'
+  if (overviewMarkdown(draft).length > 1000000) return '概览总正文不能超过 1000000 字。'
+  const keys = new Set<string>()
+  for (const module of draft.modules) {
+    if (!module.key.trim() || module.key.length > 100 || /[\x00-\x1f\x7f]/.test(module.key) || keys.has(module.key)) return '模块标识无效或重复。'
+    keys.add(module.key)
+    if (!['text', 'bullets', 'comparison', 'formula', 'quote', 'timeline'].includes(module.kind)) return '概览模块类型不受支持。'
+    if (!module.title.trim() || module.title.length > 200 || /[\x00-\x1f\x7f]/.test(module.title)) return '每个模块都需要标题，且不能超过 200 字。'
+    if (module.contentMarkdown.length > 50000 || module.contentMarkdown.includes('\0')) return '单个模块正文不能超过 50000 字。'
+    if (module.kind === 'comparison' && module.contentMarkdown.trim()) {
+      const rows = module.contentMarkdown.split('\n').map((line) => line.trim())
+        .filter((line) => line.startsWith('|') && line.endsWith('|')).map(splitOverviewTableRow)
+      if (rows.length < 3 || rows.some((row) => row.length !== rows[0]?.length) ||
+          rows[0]!.length < 2 || rows[1]!.some((cell) => !/^:?-{3,}:?$/.test(cell)))
+        return `“${module.title}”需要有效的 Markdown 比较表。`
+    }
+  }
+  return null
+}
+
+function splitOverviewTableRow(row: string): string[] {
+  const cells: string[] = []
+  let cell = ''
+  let escaped = false
+  for (let index = 1; index < row.length - 1; index += 1) {
+    const character = row[index]!
+    if (character === '|' && !escaped) {
+      cells.push(cell.trim())
+      cell = ''
+      continue
+    }
+    cell += character
+    escaped = character === '\\' && !escaped
+    if (character !== '\\') escaped = false
+  }
+  cells.push(cell.trim())
+  return cells
+}
+
+function comparisonTableRows(markdown: string): { lineIndex: number; cells: string[] }[] | null {
+  const rows = markdown.split('\n').flatMap((line, lineIndex) => {
+    const trimmed = line.trim()
+    return trimmed.startsWith('|') && trimmed.endsWith('|')
+      ? [{ lineIndex, cells: splitOverviewTableRow(trimmed) }]
+      : []
+  })
+  if (rows.length < 3 || rows[0]!.cells.length < 2 ||
+      rows.some((row) => row.cells.length !== rows[0]!.cells.length) ||
+      rows[1]!.cells.some((cell) => !/^:?-{3,}:?$/.test(cell))) return null
+  return rows
+}
+
+function updateComparisonCell(markdown: string, lineIndex: number, cellIndex: number, value: string): string {
+  const lines = markdown.split('\n')
+  const cells = splitOverviewTableRow(lines[lineIndex]!.trim())
+  cells[cellIndex] = value.replace(/\\\|/g, '|').replace(/\|/g, '\\|')
+  lines[lineIndex] = `| ${cells.join(' | ')} |`
+  return lines.join('\n')
+}
+
+function OverviewModuleBodyEditor({ module, disabled, label, onChange, onCompositionStart, onCompositionEnd }: {
+  module: OverviewModule
+  disabled: boolean
+  label: string
+  onChange: (value: string) => void
+  onCompositionStart: () => void
+  onCompositionEnd: () => void
+}) {
+  const rows = module.kind === 'comparison' ? comparisonTableRows(module.contentMarkdown) : null
+  if (rows) return <div className="overflow-x-auto rounded-ctl border border-border"><table className="w-full border-collapse"><thead><tr>{rows[0]!.cells.map((cell, cellIndex) => <th key={cellIndex} className="min-w-32 border-b border-border bg-surface p-2 text-left text-xs font-medium text-text-2"><Input aria-label={`${module.title}表头第 ${cellIndex + 1} 列`} className="min-w-28 text-xs" value={cell.replace(/\\\|/g, '|')} disabled={disabled} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd} onChange={(event) => onChange(updateComparisonCell(module.contentMarkdown, rows[0]!.lineIndex, cellIndex, event.target.value))} /></th>)}</tr></thead><tbody>{rows.slice(2).map((row, rowIndex) => <tr key={row.lineIndex}>{row.cells.map((cell, cellIndex) => <td key={cellIndex} className="border-b border-border p-2 align-top"><Input aria-label={`${module.title}第 ${rowIndex + 1} 行第 ${cellIndex + 1} 列`} className="min-w-28 text-xs" value={cell.replace(/\\\|/g, '|')} disabled={disabled} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd} onChange={(event) => onChange(updateComparisonCell(module.contentMarkdown, row.lineIndex, cellIndex, event.target.value))} /></td>)}</tr>)}</tbody></table></div>
+  return <Textarea aria-label={label} className="min-h-28 font-mono text-xs" maxLength={50000} value={module.contentMarkdown} disabled={disabled} onCompositionStart={onCompositionStart} onCompositionEnd={onCompositionEnd} onChange={(event) => onChange(event.target.value)} />
+}
+
+function OverviewMarkdownBody({ module }: { module: OverviewModule }) {
+  const lines = module.contentMarkdown.split('\n')
+  if (module.kind === 'comparison') {
+    const rows = lines.map((line) => line.trim())
+      .filter((line) => line.startsWith('|') && line.endsWith('|'))
+      .map(splitOverviewTableRow)
+    if (rows.length >= 3) return <div className="overflow-x-auto"><table className="w-full border-collapse text-left text-xs"><thead><tr>{rows[0]!.map((cell, index) => <th key={index} className="border-b border-border px-2 py-2 font-semibold text-text-1">{cell}</th>)}</tr></thead><tbody>{rows.slice(2).map((row, rowIndex) => <tr key={rowIndex}>{row.map((cell, cellIndex) => <td key={cellIndex} className="border-b border-border px-2 py-2 align-top text-text-2">{cell}</td>)}</tr>)}</tbody></table></div>
+  }
+  if (module.kind === 'formula') return <pre className="overflow-x-auto whitespace-pre-wrap rounded-ctl bg-surface p-3 font-mono text-xs leading-5 text-text-2">{module.contentMarkdown}</pre>
+  if (module.kind === 'quote') return <blockquote className="border-l-2 border-primary/40 pl-3 text-sm leading-6 text-text-2">{module.contentMarkdown}</blockquote>
+
+  const blocks: ReactNode[] = []
+  let paragraphs: string[] = []
+  let list: string[] = []
+  const flushParagraph = () => {
+    if (!paragraphs.length) return
+    blocks.push(<p key={`p-${blocks.length}`} className="whitespace-pre-wrap text-sm leading-6 text-text-2">{paragraphs.join('\n')}</p>)
+    paragraphs = []
+  }
+  const flushList = () => {
+    if (!list.length) return
+    const items = list
+    blocks.push(module.kind === 'timeline'
+      ? <ol key={`ol-${blocks.length}`} className="ml-5 list-decimal space-y-1 text-sm leading-6 text-text-2">{items.map((item, index) => <li key={index}>{item}</li>)}</ol>
+      : <ul key={`ul-${blocks.length}`} className="ml-5 list-disc space-y-1 text-sm leading-6 text-text-2">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>)
+    list = []
+  }
+  for (const line of lines) {
+    if (line.startsWith('- ') || line.startsWith('* ')) {
+      flushParagraph()
+      list.push(line.slice(2))
+    } else if (!line.trim()) {
+      flushParagraph()
+      flushList()
+    } else {
+      flushList()
+      paragraphs.push(line)
+    }
+  }
+  flushParagraph()
+  flushList()
+  return <div className="space-y-2">{blocks}</div>
+}
+
+function normalizedOverviewRecord(
+  record: StoredNoteDerivedDraft,
+  scope: NoteDerivedDraftScope,
+  version: NoteDerivedVersion,
+): StoredNoteDerivedDraft {
+  const fallback = overviewFromVersion(version)
+  if (!record.draft.text && !record.pending)
+    return createStoredDraft(scope, serializeOverviewDraft(fallback), version.versionId)
+  const text = serializeOverviewDraft(parseStoredOverview(record.draft.text, fallback))
+  const savedText = serializeOverviewDraft(parseStoredOverview(record.draft.savedText, fallback))
+  return { ...record, draft: { ...record.draft, text, savedText }, dirty: text !== savedText }
+}
+
+function DerivedSearchTargetNotice({ artifactKind, version, target }: {
+  artifactKind: NoteDerivedArtifactKind
+  version: NoteDerivedVersion
+  target?: NoteSearchTarget | null
+}) {
+  const targetKind = target?.field === 'record' || target?.field === 'summary'
+    ? 'CompleteRecord'
+    : target?.field === 'analysis' || target?.field === 'overview'
+      ? 'IndependentAnalysis'
+      : null
+  const excerpt = target && targetKind === artifactKind
+    ? noteSearchExcerpt(version.contentMarkdown, target.query)
+    : null
+  const found = excerpt !== null
+  const noticeRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!found) return
+    const timer = window.setTimeout(() => noticeRef.current?.scrollIntoView({ block: 'center' }), 0)
+    return () => window.clearTimeout(timer)
+  }, [found, target?.query, version.versionId])
+  if (!target || targetKind !== artifactKind) return null
+  return <div ref={noticeRef} data-search-target-status={found ? 'found' : 'unavailable'}
+    data-search-target-field={target.field}
+    className="space-y-2 rounded-ctl border border-info-border bg-info-soft p-3 text-xs leading-5 text-text-2">
+    <p>全文搜索命中：{noteSearchFieldLabel(target.field)}。{found
+      ? '已在当前服务器版本中定位。'
+      : '当前服务器版本未找到原命中词，内容可能已经变化。'}</p>
+    {found && <p data-search-highlight="derived" className="rounded-ctl bg-bg p-2 whitespace-pre-wrap break-words">
+      {excerpt.map((segment, index) => segment.hit
+        ? <mark key={String(index)} data-search-highlight-term={segment.text}>{segment.text}</mark>
+        : <span key={String(index)}>{segment.text}</span>)}
+    </p>}
+  </div>
+}
+
+function OverviewArtifactEditor({ artifact, version, ownerId, serverBinding, showVersionDetails, onChanged, onVersionSaved, searchTarget }: {
+  artifact: NoteDerivedArtifact
+  version: NoteDerivedVersion
+  ownerId: string
+  serverBinding: string
+  showVersionDetails: boolean
+  onChanged: () => void
+  onVersionSaved: (versionId: string) => void
+  searchTarget?: NoteSearchTarget | null
+}) {
+  const scope = bindingScope(ownerId, serverBinding, artifact.artifactId, version.sourceVersionId,
+    artifact.kind, showVersionDetails ? undefined : version.versionId, artifact.noteId)
+  const loaded = useMemo(() => loadLocalRecord(scope), [scope.ownerId, scope.serverBinding,
+    scope.artifactId, scope.sourceVersionId, scope.kind, scope.artifactVersionId, scope.noteId])
+  const historyIntentScope: NoteDerivedDraftScope = {
+    ownerId, serverBinding, artifactId: artifact.artifactId,
+    sourceVersionId: version.sourceVersionId, kind: artifact.kind, noteId: artifact.noteId,
+  }
+  const loadedHistoryIntent = useMemo(() => loadOverviewHistoryIntent(historyIntentScope),
+    [ownerId, serverBinding, artifact.artifactId, version.sourceVersionId, artifact.kind, artifact.noteId])
+  const [stored, setStored] = useState(() => normalizedOverviewRecord(loaded.record, scope, version))
+  const [storageError, setStorageError] = useState(loaded.error ??
+    (loadedHistoryIntent.ok ? '' : loadedHistoryIntent.error.message))
+  const [pendingHistoryIntent, setPendingHistoryIntent] = useState<PendingOverviewHistoryIntent | null>(
+    loadedHistoryIntent.ok ? loadedHistoryIntent.value : null)
+  const [message, setMessage] = useState('')
+  const [editing, setEditing] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [blockedByConflict, setBlockedByConflict] = useState(false)
+  const [isComposing, setIsComposing] = useState(false)
+  const [addModule, setAddModule] = useState<{ kind: 'text' | 'bullets'; title: string; contentMarkdown: string } | null>(null)
+  const latest = useRef(stored)
+  const activeSessionId = useRef<string | null>(null)
+  const saveTimer = useRef<number | undefined>(undefined)
+  const saveQueue = useRef<Promise<void>>(Promise.resolve())
+  const queuedDrafts = useRef(new Set<string>())
+  const headRevision = useRef(artifact.revision)
+  const headVersionId = useRef(artifact.headVersionId)
+  const initiallyHead = useRef(version.versionId === artifact.headVersionId)
+  const blockedByConflictRef = useRef(false)
+  const [history, setHistory] = useState<{ revision: string; canUndo: boolean; canRedo: boolean } | null>(null)
+  const overview = parseStoredOverview(stored.draft.text, overviewFromVersion(version))
+  const pendingHistory = Boolean(pendingHistoryIntent)
+  const hasPendingChanges = stored.dirty || Boolean(stored.pending) || Boolean(pendingHistoryIntent) || busy || isComposing || addModule !== null
+  const canEdit = !blockedByConflict && !pendingHistoryIntent && (version.versionId === headVersionId.current ||
+    (initiallyHead.current && stored.dirty))
+  const canStructure = canEdit && !stored.pending && !pendingHistoryIntent && !busy
+  const canHistory = canStructure && !stored.dirty
+  const blocker = useBlocker(hasPendingChanges)
+
+  function commit(record: StoredNoteDerivedDraft) {
+    latest.current = record
+    setStored(record)
+  }
+
+  function beginComposition() {
+    if (saveTimer.current !== undefined) window.clearTimeout(saveTimer.current)
+    setIsComposing(true)
+  }
+
+  function endComposition() {
+    setIsComposing(false)
+  }
+
+  function applyOverview(next: OverviewDraft) {
+    const edited = editStoredDraft(latest.current, serializeOverviewDraft(next))
+    if (!edited.ok) { setStorageError(edited.error.message); return false }
+    const persisted = persistStoredDraft(edited.value)
+    commit(persisted.ok ? persisted.value : edited.value)
+    setStorageError(persisted.ok ? '' : persisted.error.message)
+    if (persisted.ok && !persisted.value.dirty) activeSessionId.current = null
+    return true
+  }
+
+  function enqueueSave(snapshot: OverviewDraft, editSessionId: string | null) {
+    const text = serializeOverviewDraft(snapshot)
+    if (queuedDrafts.current.has(text) || text === latest.current.draft.savedText) return
+    queuedDrafts.current.add(text)
+    const task = saveQueue.current.then(async () => {
+      if (latest.current.pending) return
+      await saveSnapshot(snapshot, editSessionId)
+    }).finally(() => {
+      queuedDrafts.current.delete(text)
+      if (activeSessionId.current === editSessionId &&
+          latest.current.draft.text === text && !latest.current.dirty && !latest.current.pending)
+        activeSessionId.current = null
+      if (!queuedDrafts.current.size && !latest.current.pending && !latest.current.dirty &&
+          headVersionId.current) {
+        onVersionSaved(headVersionId.current)
+        onChanged()
+      }
+    })
+    saveQueue.current = task.catch(() => undefined)
+  }
+
+  async function saveSnapshot(snapshot: OverviewDraft, editSessionId: string | null, retryBody?: OverviewManualRevision) {
+    if (!artifact.headVersionId || (!retryBody && blockedByConflictRef.current)) return
+    if (editSessionId && activeSessionId.current === editSessionId) activeSessionId.current = null
+    if (!retryBody) {
+      const validation = validateOverviewDraft(snapshot)
+      if (validation) { setMessage(validation); return }
+    }
+    const submittedText = serializeOverviewDraft(snapshot)
+    const current = latest.current
+    if (current.pending && !retryBody) return
+    const started = retryBody ? null : beginManualSave(current.draft)
+    const body: OverviewManualRevision = retryBody ?? {
+      revisionId: createAiRequestId(),
+      expectedHeadRevision: headRevision.current,
+      expectedHeadVersionId: headVersionId.current,
+      contentMarkdown: overviewMarkdown(snapshot),
+      overviewModules: snapshot.modules,
+      overviewHeadline: snapshot.headline,
+      overviewIntroduction: snapshot.introduction,
+      ...(editSessionId ? { editSessionId } : {}),
+    }
+    if (started) {
+      const reserved = reserveAndPersistIntent({ ...current, draft: started.state },
+        'manual-save', body.revisionId, {}, JSON.stringify(body), submittedText)
+      if (!reserved.ok) { setStorageError(reserved.error.message); return }
+      commit(reserved.value.record)
+    }
+    setBusy(true)
+    setMessage('')
+    try {
+      const mutation = await noteDerivedApi.saveManual(artifact.artifactId, body)
+      const headApplied = mutation.artifact.headVersionId === mutation.versionId
+      if (headApplied) {
+        headVersionId.current = mutation.versionId
+        headRevision.current = mutation.artifact.revision
+      } else {
+        headVersionId.current = mutation.artifact.headVersionId
+        headRevision.current = mutation.artifact.revision
+        if (mutation.hasConflict) {
+          blockedByConflictRef.current = true
+          setBlockedByConflict(true)
+        }
+      }
+      if (!headApplied && !mutation.hasConflict) {
+        const history = await noteDerivedApi.editHistory(artifact.noteId, body.revisionId)
+        if (history.confirmedOperationId !== body.revisionId) {
+          setMessage('人工版本已写入，但当前 head 尚未恢复；保存意图仍保留，可继续核对原操作。')
+          return
+        }
+        blockedByConflictRef.current = true
+        setBlockedByConflict(true)
+      }
+      const pendingId = retryBody?.revisionId ?? body.revisionId
+      const cleared = clearStoredIntent(latest.current, pendingId)
+      const base = cleared.ok ? cleared.value : latest.current
+      const confirmedText = retryBody ? (base.pending?.submittedText ?? submittedText) : submittedText
+      const nextDraft = headApplied
+        ? { ...base.draft, savedText: confirmedText, baseToken: mutation.versionId }
+        : base.draft
+      const next: StoredNoteDerivedDraft = { ...base, draft: nextDraft,
+        dirty: nextDraft.text !== nextDraft.savedText }
+      const persisted = persistStoredDraft(next, { allowBaseChange: true, allowPendingChange: true })
+      commit(persisted.ok ? persisted.value : next)
+      setStorageError(persisted.ok ? '' : persisted.error.message)
+      setMessage(headApplied
+        ? '概览修改已同步。'
+        : '版本基线已变化；本机修改仍保留，核对当前版本后可重新保存。')
+    } catch (error) {
+      setMessage(failureText(error, showVersionDetails, '保存状态未确认，请刷新核对') +
+        '。原操作标识与内容已保留，可重试核对。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!editing || !stored.dirty || stored.pending || !canEdit || blockedByConflict || isComposing) return
+    saveTimer.current = window.setTimeout(() => {
+      enqueueSave(parseStoredOverview(latest.current.draft.text, overviewFromVersion(version)),
+        activeSessionId.current)
+    }, 650)
+    return () => window.clearTimeout(saveTimer.current)
+  }, [blockedByConflict, editing, stored.dirty, stored.draft.text, stored.pending, canEdit, isComposing, version])
+
+  useEffect(() => {
+    if (blocker.state !== 'blocked') return
+    if (window.confirm('概览有未同步修改或保存尚未确认，确定离开当前页面吗？')) blocker.proceed()
+    else blocker.reset()
+  }, [blocker])
+
+  useEffect(() => {
+    if (!hasPendingChanges) return
+    const beforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => window.removeEventListener('beforeunload', beforeUnload)
+  }, [hasPendingChanges])
+
+  useEffect(() => {
+    let active = true
+    void noteDerivedApi.editHistory(artifact.noteId).then((result) => {
+      if (active) setHistory(result)
+    }).catch(() => { if (active) setHistory(null) })
+    return () => { active = false }
+  }, [artifact.noteId, artifact.revision])
+
+  function updateTextField(field: 'headline' | 'introduction', value: string) {
+    if (!activeSessionId.current) activeSessionId.current = createAiRequestId()
+    applyOverview({ ...parseStoredOverview(latest.current.draft.text, overviewFromVersion(version)), [field]: value })
+  }
+
+  function updateModule(index: number, patch: Partial<OverviewModule>) {
+    if (!activeSessionId.current) activeSessionId.current = createAiRequestId()
+    const current = parseStoredOverview(latest.current.draft.text, overviewFromVersion(version))
+    applyOverview({ ...current, modules: current.modules.map((module, position) =>
+      position === index ? { ...module, ...patch } : module) })
+  }
+
+  function changeStructure(update: (current: OverviewDraft) => OverviewDraft) {
+    if (saveTimer.current !== undefined) window.clearTimeout(saveTimer.current)
+    const current = parseStoredOverview(latest.current.draft.text, overviewFromVersion(version))
+    if (latest.current.dirty && activeSessionId.current)
+      enqueueSave(current, activeSessionId.current)
+    const structureSessionId = createAiRequestId()
+    activeSessionId.current = structureSessionId
+    const next = update(current)
+    if (applyOverview(next)) enqueueSave(next, structureSessionId)
+  }
+
+  function finishEditing() {
+    if (saveTimer.current !== undefined) window.clearTimeout(saveTimer.current)
+    if (latest.current.dirty && activeSessionId.current)
+      enqueueSave(parseStoredOverview(latest.current.draft.text, overviewFromVersion(version)),
+        activeSessionId.current)
+    activeSessionId.current = null
+    setEditing(false)
+  }
+
+  async function restoreHistory(redo: boolean) {
+    if (!canHistory) return
+    setBusy(true)
+    setMessage('')
+    try {
+      const current = await noteDerivedApi.editHistory(artifact.noteId)
+      const operation = { expectedHistoryRevision: current.revision, expectedUserId: ownerId,
+        operationId: createAiRequestId() }
+      const intent: OverviewHistoryIntent = { noteId: artifact.noteId, redo, operation }
+      const reserved = reserveOverviewHistoryIntent(historyIntentScope, operation.operationId,
+        JSON.stringify(intent))
+      if (!reserved.ok) {
+        setStorageError(reserved.error.message)
+        return
+      }
+      setPendingHistoryIntent(reserved.value)
+      setStorageError('')
+      await runHistoryIntent(intent)
+    } catch (error) {
+      setMessage(failureText(error, showVersionDetails, '撤销或重做未确认，请刷新历史后重试。'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function runHistoryIntent(intent: OverviewHistoryIntent) {
+    const operationId = intent.operation.operationId
+    const current = await noteDerivedApi.editHistory(intent.noteId, operationId)
+    setHistory(current)
+    if (current.confirmedOperationId === operationId) {
+      await finishHistoryIntent(intent, current)
+      return
+    }
+    if (current.revision !== intent.operation.expectedHistoryRevision) {
+      const refreshed = await noteDerivedApi.artifact(artifact.artifactId)
+      finishHistoryLocalState(operationId, refreshed)
+      setEditing(false)
+      setMessage('笔记历史已变化；原撤销或重做未执行，请按当前历史重新操作。')
+      return
+    }
+
+    const result = intent.redo
+      ? await noteDerivedApi.redoEditHistory(intent.noteId, intent.operation)
+      : await noteDerivedApi.undoEditHistory(intent.noteId, intent.operation)
+    if (result.confirmedOperationId !== operationId)
+      throw new Error('服务器尚未确认原撤销或重做操作')
+    await finishHistoryIntent(intent, result)
+  }
+
+  async function finishHistoryIntent(
+    intent: OverviewHistoryIntent,
+    result: NoteDerivedEditHistory,
+  ) {
+    if (result.confirmedOperationId !== intent.operation.operationId)
+      throw new Error('服务器尚未确认原撤销或重做操作')
+    const refreshed = await noteDerivedApi.artifact(artifact.artifactId)
+    setHistory(result)
+    finishHistoryLocalState(intent.operation.operationId, refreshed)
+    setEditing(false)
+  }
+
+  function finishHistoryLocalState(operationId: string, refreshed: NoteDerivedArtifact) {
+    const cleared = clearOverviewHistoryIntent(historyIntentScope, operationId)
+    if (cleared.ok) setPendingHistoryIntent(null)
+    else setStorageError(cleared.error.message)
+    headVersionId.current = refreshed.headVersionId
+    headRevision.current = refreshed.revision
+    activeSessionId.current = null
+    if (refreshed.headVersionId) onVersionSaved(refreshed.headVersionId)
+    onChanged()
+  }
+
+  async function replayPending() {
+    if (busy) return
+    const historyPending = pendingHistoryIntent
+    if (historyPending) {
+      let parsed: unknown
+      try { parsed = JSON.parse(historyPending.requestJson) }
+      catch { setStorageError('原撤销或重做意图无法解析；本机仍保留原操作标识。'); return }
+      if (!isOverviewHistoryIntent(parsed)) {
+        setStorageError('原撤销或重做意图无法解析；本机仍保留原操作标识。')
+        return
+      }
+      const intent = parsed
+      if (intent.noteId !== artifact.noteId || intent.operation.operationId !== historyPending.intentId ||
+          intent.operation.expectedUserId !== ownerId) {
+        setStorageError('原撤销或重做意图与当前笔记不匹配；本机仍保留原操作标识。')
+        return
+      }
+      setBusy(true)
+      setMessage('')
+      try { await runHistoryIntent(intent) }
+      catch (error) {
+        setMessage(failureText(error, showVersionDetails, '撤销或重做未确认，请继续核对原操作。'))
+      } finally { setBusy(false) }
+      return
+    }
+    const pending = latest.current.pending
+    const requestJson = pending?.requestJson
+    if (!pending || !requestJson) return
+    let body: OverviewManualRevision
+    try { body = JSON.parse(requestJson) as OverviewManualRevision }
+    catch { setStorageError('原概览保存意图无法解析，草稿仍留在本机。'); return }
+    if (body.overviewModules && !body.editSessionId?.trim()) {
+      body = { ...body, editSessionId: body.revisionId }
+    }
+    await saveSnapshot(parseStoredOverview(body.overviewModules
+      ? serializeOverviewDraft({ headline: body.overviewHeadline, introduction: body.overviewIntroduction, modules: body.overviewModules })
+      : body.contentMarkdown, overviewFromVersion(version)), body.editSessionId ?? null, body)
+    if (!latest.current.pending && headVersionId.current) {
+      if (!latest.current.dirty) {
+        onVersionSaved(headVersionId.current)
+        onChanged()
+      } else if (!blockedByConflictRef.current) {
+        enqueueSave(parseStoredOverview(latest.current.draft.text, overviewFromVersion(version)),
+          activeSessionId.current)
+      }
+    }
+  }
+
+  async function refreshConflictBase() {
+    setBusy(true)
+    try {
+      const refreshed = await noteDerivedApi.artifact(artifact.artifactId)
+      headVersionId.current = refreshed.headVersionId
+      headRevision.current = refreshed.revision
+      blockedByConflictRef.current = false
+      setBlockedByConflict(false)
+      setMessage('已刷新当前版本基线；本机概览草稿仍保留。')
+    } catch (error) {
+      setMessage(failureText(error, showVersionDetails, '当前版本读取失败，请稍后刷新。'))
+    } finally { setBusy(false) }
+  }
+
+  function submitNewModule() {
+    if (!addModule || overview.modules.length >= 20) return
+    changeStructure((current) => ({ ...current, modules: [...current.modules, {
+      key: createAiRequestId(), kind: addModule.kind, title: addModule.title.trim(),
+      contentMarkdown: addModule.contentMarkdown,
+    }] }))
+    setAddModule(null)
+  }
+
+  return <section className="space-y-4 rounded-ctl border border-border p-4">
+    <DerivedSearchTargetNotice artifactKind={artifact.kind} version={version} target={searchTarget} />
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div><h3 className="text-sm font-semibold text-text-1">概览速览</h3><p className="mt-1 text-xs text-text-3">结论、说明和模块按当前顺序呈现。</p></div>
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusBadge tone={busy ? 'info' : stored.dirty || stored.pending || pendingHistory ? 'warn' : 'neutral'} dot={false}>
+          {pendingHistory ? '历史操作待核对' : stored.pending ? '保存待核对' : busy ? '正在同步' : stored.dirty ? '有未同步修改' : '已同步'}
+        </StatusBadge>
+        {editing ? <Button size="sm" variant="secondary" disabled={busy || Boolean(stored.pending) || pendingHistory} onClick={finishEditing}>完成</Button>
+          : <Button size="sm" variant="secondary" disabled={!canEdit || blockedByConflict || Boolean(stored.pending) || pendingHistory} onClick={() => setEditing(true)}>编辑概览</Button>}
+      </div>
+    </div>
+    {editing ? <div className="flex flex-wrap items-center gap-2">
+      <Button size="sm" variant="ghost" disabled={!canHistory || !history?.canUndo} onClick={() => void restoreHistory(false)}><Undo2 className="size-3.5" aria-hidden />撤销</Button>
+      <Button size="sm" variant="ghost" disabled={!canHistory || !history?.canRedo} onClick={() => void restoreHistory(true)}><Redo2 className="size-3.5" aria-hidden />重做</Button>
+      {!canEdit && <span className="text-xs text-text-3">先采用当前版本后才能编辑。</span>}
+    </div> : null}
+    {editing ? <div className="space-y-4">
+      <div className="grid gap-3 rounded-ctl border border-border bg-surface p-3">
+        <div><Label htmlFor={`overview-headline-${artifact.artifactId}`}>结论</Label><Input id={`overview-headline-${artifact.artifactId}`} className="mt-1" maxLength={200} value={overview.headline} disabled={!canEdit} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => updateTextField('headline', event.target.value)} /></div>
+        <div><Label htmlFor={`overview-intro-${artifact.artifactId}`}>说明</Label><Textarea id={`overview-intro-${artifact.artifactId}`} className="mt-1 min-h-20" maxLength={4000} value={overview.introduction} disabled={!canEdit} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => updateTextField('introduction', event.target.value)} /></div>
+      </div>
+      <div className="space-y-3">{overview.modules.map((module, index) => <Card key={module.key} className="space-y-3 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-text-3">模块 {index + 1} · {overviewModuleNames[module.kind] ?? module.kind}</span>
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild><Button size="sm" variant="ghost" aria-label={`模块 ${module.title} 的操作`} disabled={!canStructure}><MoreHorizontal className="size-4" aria-hidden /></Button></DropdownMenu.Trigger>
+            <DropdownMenu.Portal><DropdownMenu.Content sideOffset={4} align="end" className="z-50 min-w-36 rounded-ctl border border-border bg-bg p-1 shadow-overlay">
+              <DropdownMenu.Item disabled={index === 0} onSelect={() => changeStructure((current) => { const modules = [...current.modules]; [modules[index - 1], modules[index]] = [modules[index]!, modules[index - 1]!]; return { ...current, modules } })} className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-2 text-sm text-text-1 outline-none data-[highlighted]:bg-surface data-[disabled]:opacity-50"><ArrowUp className="size-3.5" aria-hidden />上移</DropdownMenu.Item>
+              <DropdownMenu.Item disabled={index === overview.modules.length - 1} onSelect={() => changeStructure((current) => { const modules = [...current.modules]; [modules[index], modules[index + 1]] = [modules[index + 1]!, modules[index]!]; return { ...current, modules } })} className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-2 text-sm text-text-1 outline-none data-[highlighted]:bg-surface data-[disabled]:opacity-50"><ArrowDown className="size-3.5" aria-hidden />下移</DropdownMenu.Item>
+              <DropdownMenu.Item onSelect={() => changeStructure((current) => ({ ...current, modules: current.modules.filter((item) => item.key !== module.key) }))} className="flex cursor-default items-center gap-2 rounded-ctl px-2 py-2 text-sm text-crit outline-none data-[highlighted]:bg-surface"><Trash2 className="size-3.5" aria-hidden />删除模块</DropdownMenu.Item>
+            </DropdownMenu.Content></DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        </div>
+        <div><Label htmlFor={`overview-module-title-${module.key}`}>模块标题</Label><Input id={`overview-module-title-${module.key}`} className="mt-1" maxLength={200} value={module.title} disabled={!canEdit} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => updateModule(index, { title: event.target.value })} /></div>
+        <div><Label>模块正文</Label><div className="mt-1"><OverviewModuleBodyEditor module={module} disabled={!canEdit} label={`${module.title}模块正文`} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(contentMarkdown) => updateModule(index, { contentMarkdown })} /></div></div>
+      </Card>)}</div>
+      <div className="relative inline-block max-w-full">
+        <Button size="sm" variant="secondary" disabled={!canStructure || overview.modules.length >= 20} onClick={() => setAddModule({ kind: 'text', title: '', contentMarkdown: '' })}><Plus className="size-3.5" aria-hidden />新增模块</Button>
+        {addModule && <div role="dialog" aria-label="新增概览模块" className="absolute left-0 top-full z-40 mt-2 max-h-[min(70vh,32rem)] w-[min(520px,calc(100vw-3rem))] space-y-3 overflow-y-auto rounded-ctl border border-border bg-bg p-4 shadow-overlay">
+          <div><h4 className="text-sm font-semibold text-text-1">新增概览模块</h4><p className="mt-1 text-xs leading-5 text-text-3">选择文字卡片或要点列表，添加后可以继续调整顺序。</p></div>
+          <div><Label htmlFor={`overview-new-kind-${artifact.artifactId}`}>模块类型</Label><Select id={`overview-new-kind-${artifact.artifactId}`} ariaLabel="模块类型" className="mt-1 w-full" value={addModule.kind} options={[{ value: 'text', label: '文字卡片' }, { value: 'bullets', label: '要点列表' }]} onValueChange={(value) => setAddModule((current) => current ? { ...current, kind: value as 'text' | 'bullets' } : current)} /></div>
+          <div><Label htmlFor={`overview-new-title-${artifact.artifactId}`}>模块标题</Label><Input id={`overview-new-title-${artifact.artifactId}`} className="mt-1" maxLength={200} value={addModule.title} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => setAddModule((current) => current ? { ...current, title: event.target.value } : current)} /></div>
+          <div><Label htmlFor={`overview-new-content-${artifact.artifactId}`}>模块正文</Label><Textarea id={`overview-new-content-${artifact.artifactId}`} className="mt-1 min-h-28" maxLength={50000} value={addModule.contentMarkdown} onCompositionStart={beginComposition} onCompositionEnd={endComposition} onChange={(event) => setAddModule((current) => current ? { ...current, contentMarkdown: event.target.value } : current)} /></div>
+          <div className="flex justify-end gap-2"><Button variant="ghost" onClick={() => setAddModule(null)}>取消</Button><Button variant="primary" disabled={!addModule.title.trim() || overview.modules.length >= 20} onClick={submitNewModule}>添加模块</Button></div>
+        </div>}
+      </div>
+    </div> : <div className="space-y-4">
+      <header className="rounded-ctl border border-primary/20 bg-primary/5 p-4"><h4 className="text-lg font-semibold text-text-1">{overview.headline}</h4><p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-text-2">{overview.introduction}</p></header>
+      <div className="grid gap-3 md:grid-cols-2">{overview.modules.map((module) => <article key={module.key} className="min-w-0 rounded-ctl border border-border bg-bg p-4"><h4 className="mb-3 text-sm font-semibold text-text-1">{module.title}</h4><OverviewMarkdownBody module={module} /></article>)}</div>
+      {!overview.modules.length && <p className="rounded-ctl bg-surface p-4 text-sm text-text-3">还没有概览模块。</p>}
+    </div>}
+    {storageError && <p role="alert" className="rounded-ctl bg-warn-soft p-3 text-xs leading-5 text-warn">{storageError}</p>}
+    {message && <p role="status" className="rounded-ctl bg-surface p-3 text-xs leading-5 text-text-2">{message}</p>}
+    {(stored.pending || pendingHistoryIntent) && <div className="space-y-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><p>{pendingHistory ? '撤销或重做回执尚未核对；原操作标识已保留。' : '概览保存回执尚未确认；本机输入仍保留。'}</p><Button size="sm" disabled={busy || (pendingHistory ? !pendingHistoryIntent?.requestJson : !stored.pending?.requestJson)} onClick={() => void replayPending()}>{pendingHistory ? '核对原撤销或重做' : '核对原保存'}</Button></div>}
+    {blockedByConflict && !stored.pending && <div className="flex flex-wrap items-center gap-2 rounded-ctl border border-warn-border bg-warn-soft p-3 text-xs leading-5 text-text-2"><span>当前服务器版本已变化，草稿保持在本机。</span><Button size="sm" variant="secondary" disabled={busy} onClick={() => void refreshConflictBase()}>刷新当前版本</Button></div>}
+  </section>
+}
+
+function SummaryArtifactEditor({ artifact, version, ownerId, serverBinding, showVersionDetails, onChanged, onVersionSaved, searchTarget }: {
+  artifact: NoteDerivedArtifact
+  version: NoteDerivedVersion
+  ownerId: string
+  serverBinding: string
+  showVersionDetails: boolean
+  onChanged: () => void
+  onVersionSaved: (versionId: string) => void
+  searchTarget?: NoteSearchTarget | null
 }) {
   const scope = bindingScope(ownerId, serverBinding, artifact.artifactId, version.sourceVersionId, artifact.kind,
     showVersionDetails ? undefined : version.versionId, artifact.noteId)
@@ -871,6 +1786,8 @@ function ArtifactEditor({ artifact, version, ownerId, serverBinding, showVersion
       const mutation = await noteDerivedApi.saveManual(artifact.artifactId, body)
       const receipt = reconcileReceipt(latest.current, started.snapshot, mutation, body, body.revisionId)
       commit(receipt.record); setError(receipt.error); setMessage(receipt.message)
+      if (!receipt.record.dirty && mutation.artifact.headVersionId === mutation.versionId)
+        onVersionSaved(mutation.versionId)
       onChanged()
     } catch (failure) { setMessage(failureText(failure, showVersionDetails, '保存状态未确认，请刷新核对') + (showVersionDetails
       ? '。人工保存意图已保存，刷新后必须用同一标识重新提交核对。'
@@ -893,6 +1810,8 @@ function ArtifactEditor({ artifact, version, ownerId, serverBinding, showVersion
       const mutation = await noteDerivedApi.saveManual(artifact.artifactId, body)
       const receipt = reconcileReceipt(latest.current, snapshot, mutation, body, pending.intentId)
       commit(receipt.record); setError(receipt.error); setMessage(receipt.message)
+      if (!receipt.record.dirty && mutation.artifact.headVersionId === mutation.versionId)
+        onVersionSaved(mutation.versionId)
       onChanged()
     } catch (failure) { setMessage(failureText(failure, showVersionDetails, '核对未确认，请刷新核对') + (showVersionDetails ? '。仍保留原人工保存标识。' : '。保存状态仍保留，可再次核对。')) }
     finally { setBusy(false) }
@@ -936,6 +1855,7 @@ function ArtifactEditor({ artifact, version, ownerId, serverBinding, showVersion
   return <div className="space-y-3 rounded-ctl border border-border p-3">
     <div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="text-sm font-medium text-text-1">完整文本编辑</h3><p className="mt-1 text-xs text-text-3">当前查看：{authorNames[version.author]} · {time(version.createdAt)} · {version.isHead ? (showVersionDetails ? '当前选用版本' : '当前内容') : (showVersionDetails ? '候选版本' : '新整理结果')}</p></div><StatusBadge tone={stored.dirty ? 'warn' : 'neutral'} dot={false}>{stored.dirty ? '有未保存修改' : '已保存到本机'}</StatusBadge></div>
     {showVersionDetails && <details className="text-xs leading-5 text-text-3"><summary className="cursor-pointer">本机草稿核对信息</summary><div className="mt-2 space-y-1 rounded-ctl bg-surface p-3 font-mono"><p className="break-all">本机草稿基于：{stored.draft.baseToken || '未绑定版本'}</p><p className="break-all">结果 ID：{artifact.artifactId}</p><p className="break-all">材料来源版本：{version.sourceVersionId}</p></div></details>}
+    <DerivedSearchTargetNotice artifactKind={artifact.kind} version={version} target={searchTarget} />
     <details className="text-xs text-text-3"><summary className="cursor-pointer">{showVersionDetails ? '查看所选版本服务端原文' : '查看服务器原文'}</summary><pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-ctl bg-surface p-3 text-text-2">{version.contentMarkdown}</pre></details>
     <Textarea aria-label={`${kindNames[artifact.kind]}正文`} className="min-h-72 font-mono text-xs" value={stored.draft.text} onChange={(event) => edit(event.target.value)} />
     {error && <p role="alert" className="rounded-ctl bg-warn-soft p-3 text-xs leading-5 text-warn">{error}</p>}

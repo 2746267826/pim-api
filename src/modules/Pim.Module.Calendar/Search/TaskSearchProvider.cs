@@ -6,7 +6,8 @@ using Pim.Module.Calendar.Entities;
 
 namespace Pim.Module.Calendar.Search;
 
-public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService currentUser) : ISearchProvider
+public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService currentUser) :
+    ISearchProvider, ISearchIndexProvider
 {
     public string Domain => "task";
 
@@ -17,8 +18,9 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
 
         var tasks = await db.Set<TaskEntity>()
             .AsNoTracking()
-            .Where(task => task.UserId == userId)
-            .Include(task => task.ChecklistItems)
+            .Where(task => task.UserId == userId && task.DeletedAt == null)
+            .Include(task => task.ChecklistItems.Where(item =>
+                item.UserId == userId && item.DeletedAt == null))
             .Include(task => task.TaskBook)
             .ToListAsync(ct);
 
@@ -35,12 +37,15 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
                 .ThenBy(item => item.Id)
                 .ToArray();
             for (var index = 0; index < checklist.Length; index++)
-                fields.Add(new("checklist", "清单", checklist[index].Title, 40, index + 1));
-            if (!string.IsNullOrWhiteSpace(task.TaskBook?.Name))
-                fields.Add(new("taskBook", "任务本", task.TaskBook.Name, 45));
+                fields.Add(new("checklist", "清单", checklist[index].Title, 40, index + 1,
+                    checklist[index].Id.ToString("D")));
+            if (task.TaskBook is { DeletedAt: null } taskBook && taskBook.UserId == userId &&
+                !string.IsNullOrWhiteSpace(taskBook.Name))
+                fields.Add(new("taskBook", "任务本", taskBook.Name, 45));
             if (task.Due is { } due)
                 fields.Add(new("due", "截止时间", SearchScoring.DateText(due), 25));
-            var schedule = SearchScoring.DateText(task.DtStart, task.PlannedEnd);
+            var schedule = SearchScoring.ScheduleText(
+                task.DtStart, task.PlannedEnd, task.EstimatedDuration, task.MinimumSegment);
             if (!string.IsNullOrWhiteSpace(schedule))
                 fields.Add(new("schedule", "安排", schedule, 30));
 
@@ -65,5 +70,57 @@ public sealed class TaskSearchProvider(PimDbContext db, ICurrentUserService curr
         }
 
         return new SearchProviderResponse(Domain, matches.Count, matches);
+    }
+
+    public async Task<IReadOnlyList<SearchIndexDocument>> BuildIndexAsync(
+        Guid ownerId, CancellationToken ct)
+    {
+        var tasks = await db.Set<TaskEntity>()
+            .AsNoTracking()
+            .Where(task => task.UserId == ownerId && task.DeletedAt == null)
+            .Include(task => task.ChecklistItems.Where(item =>
+                item.UserId == ownerId && item.DeletedAt == null))
+            .Include(task => task.TaskBook)
+            .ToListAsync(ct);
+
+        return tasks.Select(task =>
+        {
+            var fields = new List<SearchField>
+            {
+                new("title", "标题", task.Title, 70),
+                new("description", "描述", task.Description ?? string.Empty, 35)
+            };
+            var checklist = task.ChecklistItems
+                .OrderBy(item => item.SortOrder)
+                .ThenBy(item => item.Id)
+                .ToArray();
+            for (var index = 0; index < checklist.Length; index++)
+                fields.Add(new SearchField("checklist", "清单", checklist[index].Title, 40,
+                    index + 1, checklist[index].Id.ToString("D")));
+            if (task.TaskBook is { DeletedAt: null } taskBook && taskBook.UserId == ownerId &&
+                !string.IsNullOrWhiteSpace(taskBook.Name))
+                fields.Add(new SearchField("taskBook", "任务本", taskBook.Name, 45));
+            if (task.Due is { } due)
+                fields.Add(new SearchField("due", "截止时间", SearchScoring.DateText(due), 25));
+            var schedule = SearchScoring.ScheduleText(
+                task.DtStart, task.PlannedEnd, task.EstimatedDuration, task.MinimumSegment);
+            if (!string.IsNullOrWhiteSpace(schedule))
+                fields.Add(new SearchField("schedule", "安排", schedule, 30));
+
+            var taskId = task.Id.ToString("D");
+            return new SearchIndexDocument(
+                taskId,
+                taskId,
+                Domain,
+                "calendar",
+                "task",
+                task.Title,
+                $"/tasks?task={taskId}",
+                fields.Select(field => new SearchIndexField(
+                    field.Name, field.Label, field.Text, field.BaseScore, field.Index,
+                    field.SourceId)).ToArray(),
+                task.UpdatedAt,
+                task.CreatedAt);
+        }).ToArray();
     }
 }

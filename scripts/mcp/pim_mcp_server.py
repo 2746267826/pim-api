@@ -158,6 +158,12 @@ _http_request_headers: contextvars.ContextVar[Optional[Dict[str, str]]] = contex
     "pim_mcp_http_headers", default=None
 )
 
+# Preserve raw MCP argument presence for update_event so explicit JSON null remains
+# distinguishable from an omitted optional field after FastMCP binds defaults.
+_current_tool_arguments: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "pim_mcp_tool_arguments", default=None
+)
+
 # R01: these names are recognized only to report the supported spelling. Keep the
 # mapping scoped to each tool because a historical name can be unrelated to another
 # tool's canonical argument.
@@ -217,7 +223,11 @@ class PimMcpServer(FastMCP):
             replacement = removed_parameters.get(parameter)
             if replacement and self._tool_manager.get_tool(name) is not None:
                 return _removed_parameter_result(name, parameter, replacement)
-        return await super().call_tool(name, arguments, *args, **kwargs)
+        token = _current_tool_arguments.set(arguments)
+        try:
+            return await super().call_tool(name, arguments, *args, **kwargs)
+        finally:
+            _current_tool_arguments.reset(token)
 
 
 if _MCP_SDK_V2:
@@ -313,10 +323,26 @@ def _summarize_params(args: Dict[str, Any]) -> Optional[str]:
     if not args:
         return None
     try:
-        text = json.dumps(args, ensure_ascii=False, default=str, sort_keys=True)
+        text = json.dumps(_sanitize_audit_value("", args), ensure_ascii=False, default=str, sort_keys=True)
     except Exception:
         return None
     return text if len(text) <= 500 else text[:500]
+
+
+def _sanitize_audit_value(key: str, value: Any) -> Any:
+    if key.lower().endswith("base64"):
+        length = len(value) if isinstance(value, str) else 0
+        return f"[redacted base64, {length} chars]"
+    if "url" in key.lower() or key.lower().endswith("link"):
+        return None if value is None else "[redacted URL]"
+    if isinstance(value, dict):
+        return {child_key: _sanitize_audit_value(str(child_key), child_value) for child_key, child_value in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_audit_value(key, child) for child in value]
+    if isinstance(value, str):
+        if "http://" in value.lower() or "https://" in value.lower():
+            return "[redacted URL]"
+    return value
 
 
 async def _resolve_http_identity(tool: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1530,7 +1556,10 @@ async def get_event_by_id(eventId: str) -> Any:
     if isinstance(res, dict) and res.get("code") in (404, 405):
         # fallback 1: global search
         try:
-            search_res = await _call_api("GET", "/api/v1/search", params={"q": eventId, "type": "event", "limit": 20})
+            search_res = await _call_api("GET", "/api/v1/search", params={
+                "q": eventId, "scope": "event", "match": "all",
+                "sort": "relevance", "page": 1, "pageSize": 20,
+            })
             if isinstance(search_res, dict) and "data" in search_res:
                 data = search_res["data"]
                 items = data.get("items") if isinstance(data, dict) and "items" in data else data.get("data", {}).get("items") if isinstance(data, dict) else []
@@ -1577,7 +1606,10 @@ async def get_task_by_id(taskId: str) -> Any:
     if isinstance(res, dict) and res.get("code") in (404, 405):
         # fallback via search and data-center
         try:
-            search_res = await _call_api("GET", "/api/v1/search", params={"q": taskId, "type": "task", "limit": 20})
+            search_res = await _call_api("GET", "/api/v1/search", params={
+                "q": taskId, "scope": "task", "match": "all",
+                "sort": "relevance", "page": 1, "pageSize": 20,
+            })
             dc = await _call_api("POST", "/api/v1/calendar/data-center/query", json_body={"search": taskId, "objectType": "task", "page": 1, "pageSize": 20})
             if isinstance(dc, dict) and "data" in dc:
                 dc_data = dc["data"]
@@ -1688,8 +1720,9 @@ async def search_calendar_events(
     end: Optional[str] = None,
     page: int = 1,
     pageSize: int = 20,
+    resultSetRevision: Optional[str] = None,
 ) -> Any:
-    """Search calendar events by keyword with optional time range. Returns Event[]. Uses /calendar/events?search and falls back to /search."""
+    """Search calendar events by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision."""
     err = _validate_pagination(page, pageSize)
     if err:
         return err
@@ -1701,8 +1734,9 @@ async def search_calendar_events(
     res = await _call_api("GET", "/api/v1/calendar/events", params=params)
     # fallback to global search if no results or endpoint misbehaves
     if isinstance(res, dict) and res.get("code") == 400 and "search" in str(res.get("error", "")).lower():
-        # try global search
-        g_params = _clean_params(q=q, type="event", limit=pageSize)
+        g_params = _clean_params(
+            q=q, scope="event", match="all", sort="relevance",
+            page=page, pageSize=pageSize, resultSetRevision=resultSetRevision)
         return await _call_api("GET", "/api/v1/search", params=g_params)
     return res
 
@@ -1714,8 +1748,9 @@ async def search_calendar_tasks(
     end: Optional[str] = None,
     page: int = 1,
     pageSize: int = 20,
+    resultSetRevision: Optional[str] = None,
 ) -> Any:
-    """Search calendar tasks by keyword with optional time range. Returns Task[]."""
+    """Search calendar tasks by keyword with optional time range. Returns calendar results or GlobalSearchResult on fallback. Fallback continuations use resultSetRevision."""
     err = _validate_pagination(page, pageSize)
     if err:
         return err
@@ -1726,7 +1761,9 @@ async def search_calendar_tasks(
     params = _clean_params(search=q, start=start, end=end, page=page, pageSize=pageSize)
     res = await _call_api("GET", "/api/v1/calendar/tasks", params=params)
     if isinstance(res, dict) and res.get("code") == 400 and "search" in str(res.get("error", "")).lower():
-        g_params = _clean_params(q=q, type="task", limit=pageSize)
+        g_params = _clean_params(
+            q=q, scope="task", match="all", sort="relevance",
+            page=page, pageSize=pageSize, resultSetRevision=resultSetRevision)
         return await _call_api("GET", "/api/v1/search", params=g_params)
     return res
 
@@ -2520,13 +2557,27 @@ async def get_today_section(
 @mcp.tool()
 async def search_pim(
     q: str,
-    type: Optional[str] = None,
-    limit: int = 20,
+    scope: str = "all",
+    match: str = "all",
+    sort: str = "relevance",
+    page: int = 1,
+    pageSize: int = 20,
+    noteFields: Optional[str] = None,
+    resultSetRevision: Optional[str] = None,
 ) -> Any:
-    """Global search across PIM events, tasks and native notes. Returns GlobalSearchResult with top-level items plus domain groups; legacy type/limit remain accepted. type comma-separated e.g. 'event,task,note'; files use the separate file search tool."""
-    if limit < 1 or limit > 100:
-        return {"error": "limit must be 1..100", "code": 400}
-    params = _clean_params(q=q, type=type, limit=limit)
+    """Search notes, tasks, and events with unified ordering and snapshot pagination. File search remains a separate tool."""
+    err = _validate_pagination(page, pageSize)
+    if err:
+        return err
+    if scope not in {"all", "note", "task", "event"}:
+        return {"error": "scope must be all, note, task, or event", "code": 400}
+    if match not in {"all", "any"}:
+        return {"error": "match must be all or any", "code": 400}
+    if sort not in {"relevance", "recent_edited", "recent_created"}:
+        return {"error": "sort must be relevance, recent_edited, or recent_created", "code": 400}
+    params = _clean_params(
+        q=q, scope=scope, match=match, sort=sort, page=page, pageSize=pageSize,
+        noteFields=noteFields, resultSetRevision=resultSetRevision)
     return await _call_api("GET", "/api/v1/search", params=params)
 
 
@@ -2708,6 +2759,8 @@ async def create_event(
     rRule: Optional[str] = None,
     uid: Optional[str] = None,
     isAllDay: bool = False,
+    allDayStartDate: Optional[str] = None,
+    allDayEndDateExclusive: Optional[str] = None,
     timeZoneId: Optional[str] = None,
     showAs: Optional[str] = None,
     importance: Optional[str] = None,
@@ -2721,6 +2774,7 @@ async def create_event(
     onlineMeetingProvider: Optional[str] = None,
     onlineMeetingUrl: Optional[str] = None,
     externalLink: Optional[str] = None,
+    clientOperationId: Optional[str] = None,
 ) -> Any:
     """Create a calendar event. Requires write permission create_event. Returns the created EventResponse."""
     for f in ("calendarId", "title", "dtStart", "dtEnd"):
@@ -2729,22 +2783,24 @@ async def create_event(
     body = _clean_params(
         calendarId=calendarId, title=title, dtStart=dtStart, dtEnd=dtEnd,
         description=description, location=location, rRule=rRule, uid=uid,
-        isAllDay=isAllDay, timeZoneId=timeZoneId, showAs=showAs,
+        isAllDay=isAllDay, allDayStartDate=allDayStartDate,
+        allDayEndDateExclusive=allDayEndDateExclusive, timeZoneId=timeZoneId, showAs=showAs,
         importance=importance, sensitivity=sensitivity, categories=categories,
         isReminderOn=isReminderOn, reminderMinutesBeforeStart=reminderMinutesBeforeStart,
         organizer=organizer, attendees=attendees, isOnlineMeeting=isOnlineMeeting,
         onlineMeetingProvider=onlineMeetingProvider, onlineMeetingUrl=onlineMeetingUrl,
         externalLink=externalLink)
-    return await _call_api("POST", "/api/v1/calendar/events", json_body=body)
+    params = _clean_params(clientOperationId=clientOperationId)
+    return await _call_api("POST", "/api/v1/calendar/events", params=params, json_body=body)
 
 
 @mcp.tool()
 async def update_event(
     eventId: str,
-    calendarId: str,
-    title: str,
-    dtStart: str,
-    dtEnd: str,
+    calendarId: Optional[str] = None,
+    title: Optional[str] = None,
+    dtStart: Optional[str] = None,
+    dtEnd: Optional[str] = None,
     scope: Optional[str] = None,
     recurrenceId: Optional[str] = None,
     originalEventId: Optional[str] = None,
@@ -2752,6 +2808,8 @@ async def update_event(
     location: Optional[str] = None,
     rRule: Optional[str] = None,
     isAllDay: Optional[bool] = None,
+    allDayStartDate: Optional[str] = None,
+    allDayEndDateExclusive: Optional[str] = None,
     timeZoneId: Optional[str] = None,
     showAs: Optional[str] = None,
     importance: Optional[str] = None,
@@ -2759,18 +2817,128 @@ async def update_event(
     categories: Optional[List[str]] = None,
     isReminderOn: Optional[bool] = None,
     reminderMinutesBeforeStart: Optional[int] = None,
+    clientOperationId: Optional[str] = None,
+    expectedEtag: Optional[str] = None,
+    expectedUpdatedAt: Optional[str] = None,
 ) -> Any:
-    """Update a calendar event. scope=This/Series with recurrenceId updates repeating events. Requires write permission update_event."""
+    """Update only supplied fields. Exception updatedAt and expectedUpdatedAt use the series version."""
     if not eventId:
         return {"error": "eventId is required", "code": 400}
-    params = _clean_params(scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId)
-    body = _clean_params(
-        calendarId=calendarId, title=title, dtStart=dtStart, dtEnd=dtEnd,
-        description=description, location=location, rRule=rRule, isAllDay=isAllDay,
-        timeZoneId=timeZoneId, showAs=showAs, importance=importance,
-        sensitivity=sensitivity, categories=categories, isReminderOn=isReminderOn,
-        reminderMinutesBeforeStart=reminderMinutesBeforeStart)
-    return await _call_api("PUT", f"/api/v1/calendar/events/{eventId}", params=params, json_body=body)
+    updateable_fields = {
+        "calendarId", "title", "dtStart", "dtEnd", "description", "location",
+        "rRule", "isAllDay", "allDayStartDate", "allDayEndDateExclusive", "timeZoneId",
+        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+        "reminderMinutesBeforeStart",
+    }
+    raw_arguments = _current_tool_arguments.get() or {}
+    if raw_arguments:
+        has_event_fields = any(name in raw_arguments for name in updateable_fields)
+        for name in ("dtStart", "dtEnd"):
+            if name in raw_arguments and raw_arguments[name] is None:
+                return {
+                    "error": f"{name} must be an ISO 8601 string with an explicit UTC offset",
+                    "code": 400,
+                }
+    else:
+        has_event_fields = any(value is not None for value in (
+            calendarId, title, dtStart, dtEnd, description, location, rRule, isAllDay,
+            allDayStartDate, allDayEndDateExclusive, timeZoneId, showAs, importance, sensitivity,
+            categories, isReminderOn, reminderMinutesBeforeStart,
+        ))
+    if not has_event_fields:
+        return {"error": "update_event requires at least one event field to update", "code": 400}
+    read_event_id = (originalEventId
+                     if scope and scope.casefold() == "series" and originalEventId
+                     else eventId)
+    existing = await _call_api("GET", f"/api/v1/calendar/events/{read_event_id}")
+    if (scope and scope.casefold() == "this" and originalEventId
+            and isinstance(existing, dict) and existing.get("code") == 404):
+        existing = await _call_api("GET", f"/api/v1/calendar/events/{originalEventId}")
+        master = existing.get("data") if isinstance(existing, dict) and existing.get("code") == 0 else None
+        if isinstance(master, dict) and recurrenceId:
+            try:
+                occurrence_start = _parse_iso8601(recurrenceId)
+            except ValueError:
+                occurrence_start = None
+            if occurrence_start is not None:
+                occurrence_end = occurrence_start + timedelta(microseconds=1)
+                query = _clean_params(
+                    start=occurrence_start.isoformat().replace("+00:00", "Z"),
+                    end=occurrence_end.isoformat().replace("+00:00", "Z"),
+                    calendarId=master.get("calendarId"),
+                    page=1,
+                    pageSize=100,
+                )
+                occurrence_response = await _call_api(
+                    "GET", "/api/v1/calendar/events", params=query)
+                page = occurrence_response.get("data") if isinstance(occurrence_response, dict) else None
+                items = page.get("items") if isinstance(page, dict) else None
+                if isinstance(items, list):
+                    occurrence = next((
+                        item for item in items
+                        if isinstance(item, dict) and str(item.get("id")) == eventId
+                    ), None)
+                    if occurrence is not None:
+                        existing = {"code": 0, "data": occurrence}
+    if not isinstance(existing, dict) or existing.get("code") != 0 or not isinstance(existing.get("data"), dict):
+        return existing
+
+    body_fields = (
+        "calendarId", "title", "description", "location", "dtStart", "dtEnd",
+        "rRule", "uid", "isAllDay", "timeZoneId", "descriptionFormat",
+        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+        "reminderMinutesBeforeStart", "organizer", "attendees", "isOnlineMeeting",
+        "onlineMeetingProvider", "onlineMeetingUrl", "externalLink",
+        "attachmentReferences", "isSeriesMaster", "isException", "seriesMasterId",
+        "recurrenceId", "isMuted", "allDayStartDate", "allDayEndDateExclusive",
+    )
+    provided = set(_current_tool_arguments.get() or ())
+    if not provided:
+        provided = {
+            name for name, value in (
+                ("calendarId", calendarId), ("title", title), ("dtStart", dtStart), ("dtEnd", dtEnd),
+                ("scope", scope), ("recurrenceId", recurrenceId), ("originalEventId", originalEventId),
+                ("description", description), ("location", location), ("rRule", rRule),
+                ("isAllDay", isAllDay), ("allDayStartDate", allDayStartDate),
+                ("allDayEndDateExclusive", allDayEndDateExclusive), ("timeZoneId", timeZoneId),
+                ("showAs", showAs), ("importance", importance), ("sensitivity", sensitivity),
+                ("categories", categories), ("isReminderOn", isReminderOn),
+                ("reminderMinutesBeforeStart", reminderMinutesBeforeStart),
+                ("clientOperationId", clientOperationId), ("expectedEtag", expectedEtag),
+                ("expectedUpdatedAt", expectedUpdatedAt),
+            ) if value is not None
+        }
+    current = existing["data"]
+    body = {field: current.get(field) for field in body_fields if field in current}
+    values = locals()
+    for field in body_fields:
+        if field in provided and field in values:
+            body[field] = values[field]
+    if (scope and scope.casefold() == "this" and current.get("isException") is True
+            and body.get("recurrenceId") is None and current.get("recurrenceId") is not None):
+        body["recurrenceId"] = current["recurrenceId"]
+    if "timeZoneId" not in provided:
+        body.pop("timeZoneId", None)
+    for required in ("calendarId", "title", "dtStart", "dtEnd"):
+        if required not in body or body[required] is None:
+            return {"error": f"current event is missing {required}", "code": 502}
+
+    write_recurrence_id = recurrenceId
+    if (write_recurrence_id is None and scope and scope.casefold() == "this"
+            and current.get("isException") is True):
+        write_recurrence_id = current.get("recurrenceId")
+
+    params = _clean_params(
+        scope=scope,
+        recurrenceId=write_recurrence_id,
+        originalEventId=originalEventId,
+        clientOperationId=clientOperationId,
+        expectedEtag=expectedEtag if expectedEtag is not None else current.get("outlookEtag"),
+        expectedUpdatedAt=(expectedUpdatedAt if expectedUpdatedAt is not None else current.get("updatedAt")))
+    write_event_id = (originalEventId
+                      if scope and scope.casefold() == "series" and originalEventId
+                      else eventId)
+    return await _call_api("PUT", f"/api/v1/calendar/events/{write_event_id}", params=params, json_body=body)
 
 
 @mcp.tool()
@@ -2779,11 +2947,15 @@ async def delete_event(
     scope: Optional[str] = None,
     recurrenceId: Optional[str] = None,
     originalEventId: Optional[str] = None,
+    clientOperationId: Optional[str] = None,
+    expectedEtag: Optional[str] = None,
 ) -> Any:
     """Delete a calendar event (moves to recycle bin). scope=This/Series for repeating events. Requires write permission delete_event."""
     if not eventId:
         return {"error": "eventId is required", "code": 400}
-    params = _clean_params(scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId)
+    params = _clean_params(
+        scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId,
+        clientOperationId=clientOperationId, expectedEtag=expectedEtag)
     return await _call_api("DELETE", f"/api/v1/calendar/events/{eventId}", params=params)
 
 

@@ -503,8 +503,6 @@ export interface components {
             checkedAt?: string | null;
             error?: string | null;
             latestVersion?: string | null;
-            shellAndroidVersion?: string | null;
-            shellWindowsVersion?: string | null;
             version: string;
             webBuiltAt?: string | null;
             webSha?: string | null;
@@ -731,7 +729,7 @@ export interface components {
          * Format: int32
          * @enum {integer}
          */
-        StatusComponentKind: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
+        StatusComponentKind: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
         StringApiResponse: SharedComponents["schemas"]["StringApiResponse"];
         SystemStatusDetailDto: {
             components: components["schemas"]["StatusComponentDto"][];

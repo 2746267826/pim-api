@@ -9,7 +9,8 @@ internal sealed record SearchField(
     string Label,
     string Text,
     double BaseScore,
-    int? Index = null);
+    int? Index = null,
+    string? SourceId = null);
 
 internal static partial class SearchScoring
 {
@@ -25,6 +26,7 @@ internal static partial class SearchScoring
         var matchedLabels = new List<string>();
         var locations = new List<SearchFieldLocation>();
         var seenLabels = new HashSet<string>(StringComparer.Ordinal);
+        var seenLocations = new HashSet<(string Field, int? Index, string? SourceId)>();
         double score = 0;
 
         foreach (var field in fields)
@@ -43,10 +45,10 @@ internal static partial class SearchScoring
             }
 
             if (seenLabels.Add(field.Label))
-            {
                 matchedLabels.Add(field.Label);
-                locations.Add(new SearchFieldLocation(field.Name, field.Label, field.Index));
-            }
+            if (seenLocations.Add((field.Name, field.Index, field.SourceId)))
+                locations.Add(new SearchFieldLocation(
+                    field.Name, field.Label, field.Index, field.SourceId));
         }
 
         var matches = query.Match == SearchMatchMode.All
@@ -94,6 +96,35 @@ internal static partial class SearchScoring
                 value.Value.ToString("yyyy年M月d日", CultureInfo.InvariantCulture)
             })
             .Distinct(StringComparer.Ordinal));
+
+    internal static string ScheduleText(
+        DateTimeOffset? start, DateTimeOffset? end, TimeSpan? estimatedDuration, TimeSpan? minimumSegment)
+        => string.Join(' ', new[]
+        {
+            DateText(start, end),
+            DurationText(estimatedDuration),
+            DurationText(minimumSegment)
+        }.Where(value => !string.IsNullOrWhiteSpace(value)));
+
+    private static string DurationText(TimeSpan? value)
+    {
+        if (value is not { } duration || duration < TimeSpan.Zero) return string.Empty;
+
+        var components = new List<string>
+        {
+            duration.ToString("c", CultureInfo.InvariantCulture),
+            System.Xml.XmlConvert.ToString(duration)
+        };
+        if (duration.TotalHours >= 1)
+            components.Add(duration.Minutes > 0
+                ? $"{(int)duration.TotalHours} 小时 {duration.Minutes} 分"
+                : $"{(int)duration.TotalHours} 小时");
+        else if (duration.TotalMinutes >= 1)
+            components.Add($"{(int)duration.TotalMinutes} 分钟");
+        else if (duration.TotalSeconds >= 1)
+            components.Add($"{(int)duration.TotalSeconds} 秒");
+        return string.Join(' ', components);
+    }
 
     private static double TitleScore(string title, string term)
     {

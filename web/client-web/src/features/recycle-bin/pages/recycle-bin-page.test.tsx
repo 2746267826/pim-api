@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
-import { ApiError } from '@/api/client'
+import { ApiError, bindBrowserRequestSession, type BrowserRequestSession } from '@/api/client'
+import { setApiBase } from '@/lib/apiBase'
 import { filesApi } from '@/features/files/api'
 import {
   getNativeNoteRestoreRetryState,
@@ -16,9 +17,11 @@ import {
 } from '../api'
 import { RecycleBinPage } from './recycle-bin-page'
 
-vi.mock('@/features/auth/auth-context', () => ({
-  useAuth: () => ({ user: { id: 'owner' }, hostChannel: 'host', browserSession: null }),
+const auth = vi.hoisted(() => ({
+  user: { id: 'owner', role: 'user' },
+  browserSession: null as BrowserRequestSession | null,
 }))
+vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => auth }))
 
 vi.mock('@/features/files/api', () => ({
   filesApi: { startSync: vi.fn(), syncStatus: vi.fn() },
@@ -60,6 +63,8 @@ let client: QueryClient
 
 beforeEach(() => {
   vi.resetAllMocks()
+  setApiBase('')
+  auth.browserSession = bindBrowserRequestSession()
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   let syncTick = 0
   vi.mocked(filesApi.syncStatus).mockImplementation(async () => ({
@@ -95,6 +100,8 @@ beforeEach(() => {
     .mockImplementation(() => 'next-request-' + ++nextId),
   })
 })
+
+afterEach(() => auth.browserSession?.invalidate())
 
 afterEach(() => {
   cleanup()

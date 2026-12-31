@@ -16,8 +16,38 @@ public static class NoteMaterialEndpoints
     public static IEndpointRouteBuilder MapNoteMaterialEndpoints(this IEndpointRouteBuilder endpoints)
     {
         var group = endpoints.MapGroup("/api/v1/native-notes").RequireAuthorization().WithTags("Native notes");
-        group.MapGet("/upload-limits", (NoteMaterialUploadStore store) => Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(store.Limits)))
+        group.MapGet("/upload-limits", async (NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteMaterialUploadLimitsDto>.Ok(await store.GetLimitsAsync(UserId(user), ct))))
             .Produces<ApiResponse<NoteMaterialUploadLimitsDto>>().Produces(401);
+        group.MapGet("/{noteId:guid}/recordings/{recordingId:guid}/markers", async (
+            Guid noteId, Guid recordingId, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkersDto>.Ok(
+                await store.GetRecordingMarkersAsync(UserId(user), noteId, recordingId, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkersDto>>().Produces(401)
+            .Produces<ApiResponse<string>>(404);
+        group.MapPost("/{noteId:guid}/recordings/{recordingId:guid}/markers", async (
+            Guid noteId, Guid recordingId, CreateNativeNoteRecordingMarkerRequest request,
+            NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkerDto>.Ok(
+                await store.CreateRecordingMarkerAsync(UserId(user), noteId, recordingId, request, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkerDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+        group.MapPut("/{noteId:guid}/recordings/{recordingId:guid}/markers/{markerId:guid}", async (
+            Guid noteId, Guid recordingId, Guid markerId, UpdateNativeNoteRecordingMarkerRequest request,
+            NoteMaterialUploadStore store, ICurrentUserService user, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NativeNoteRecordingMarkerDto>.Ok(
+                await store.UpdateRecordingMarkerAsync(UserId(user), noteId, recordingId, markerId, request, ct))))
+            .Produces<ApiResponse<NativeNoteRecordingMarkerDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(404);
+        group.MapDelete("/{noteId:guid}/recordings/{recordingId:guid}/markers/{markerId:guid}", async (
+            Guid noteId, Guid recordingId, Guid markerId, NoteMaterialUploadStore store,
+            ICurrentUserService user, CancellationToken ct) =>
+        {
+            await store.DeleteRecordingMarkerAsync(UserId(user), noteId, recordingId, markerId, ct);
+            return Results.Ok(ApiResponse<string>.Ok("录音标记已删除"));
+        })
+            .Produces<ApiResponse<string>>().Produces(401).Produces<ApiResponse<string>>(404);
         group.MapGet("", async (NoteMaterialUploadStore store, NoteProcessingService processing,
             ICurrentUserService user, HttpContext context, ILoggerFactory loggerFactory, CancellationToken ct,
             int offset = 0, int limit = 20, string? sort = null, string? cursor = null) =>
@@ -106,6 +136,21 @@ public static class NoteMaterialEndpoints
         }).WithMetadata(new RequestSizeLimitAttribute(64L * 1024 * 1024))
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(400).Produces(401)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(413);
+        group.MapGet("/{noteId:guid}/edit-history", async (Guid noteId, Guid? operationId, NoteAsrService asr,
+            CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.NoteEditHistoryAsync(noteId, ct, operationId))))
+            .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(401).Produces<ApiResponse<string>>(404)
+            .Produces<ApiResponse<string>>(409);
+        group.MapPost("/{noteId:guid}/edit-history/undo", async (Guid noteId,
+            NoteAsrTranscriptHistoryOperationRequest request, NoteAsrService asr, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.UndoNoteEditAsync(noteId, request, ct))))
+            .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(403).Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
+        group.MapPost("/{noteId:guid}/edit-history/redo", async (Guid noteId,
+            NoteAsrTranscriptHistoryOperationRequest request, NoteAsrService asr, CancellationToken ct) =>
+            Results.Ok(ApiResponse<NoteAsrTranscriptHistoryDto>.Ok(await asr.RedoNoteEditAsync(noteId, request, ct))))
+            .Produces<ApiResponse<NoteAsrTranscriptHistoryDto>>().Produces(400).Produces(401)
+            .Produces<ApiResponse<string>>(403).Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapPost("/versions/{sourceVersionId:guid}/clone", async (Guid sourceVersionId,
             CloneNoteMaterialVersionRequest request, NoteMaterialUploadStore store, ICurrentUserService user,
             CancellationToken ct) =>
@@ -149,6 +194,28 @@ public static class NoteMaterialEndpoints
         })
             .Produces<Stream>(200, "application/zip").Produces(401).Produces<ApiResponse<string>>(404)
             .Produces<ApiResponse<string>>(409);
+        group.MapGet("/versions/{versionId:guid}/complete-bundle", (Guid versionId, HttpContext context,
+            NoteMaterialUploadStore store, NoteAsrService asr, ICurrentUserService user) =>
+            Results.Stream(async output =>
+            {
+                var bodyControl = context.Features.Get<IHttpBodyControlFeature>()
+                    ?? throw new InvalidOperationException("ZIP export requires an HTTP body control feature");
+                var allowSynchronousIo = bodyControl.AllowSynchronousIO;
+                bodyControl.AllowSynchronousIO = true;
+                try
+                {
+                    var transcript = await asr.ExportTranscriptForVersionAsync(versionId,
+                        context.RequestAborted);
+                    await store.WriteCompleteBundleAsync(UserId(user), versionId, transcript,
+                        output, context.RequestAborted);
+                }
+                finally
+                {
+                    bodyControl.AllowSynchronousIO = allowSynchronousIo;
+                }
+            }, "application/zip", $"{versionId:D}.pimnote.complete.zip"))
+            .Produces<Stream>(200, "application/zip").Produces(401).Produces<ApiResponse<string>>(404)
+            .Produces<ApiResponse<string>>(409);
         group.MapGet("/{noteId:guid}/versions", async (Guid noteId, NoteMaterialUploadStore store,
             ICurrentUserService user, CancellationToken ct) =>
             Results.Ok(ApiResponse<IReadOnlyList<NoteMaterialUploadDto>>.Ok(await store.ListAsync(UserId(user), noteId, ct))))
@@ -164,11 +231,11 @@ public static class NoteMaterialEndpoints
             .Produces<ApiResponse<string>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409).Produces<ApiResponse<string>>(413);
         group.MapPost("/versions/{versionId:guid}/complete", async (Guid versionId,
-            NoteMaterialUploadStore store, NoteProcessingService processing,
+            NoteMaterialUploadStore store, NoteAsrService asr, NoteProcessingService processing,
             NotificationEventWriter notifications, ICurrentUserService user, CancellationToken ct) =>
         {
             var owner = UserId(user);
-            var completed = await store.CompleteAsync(owner, versionId, ct);
+            var completed = await asr.CompleteMaterialVersionAsync(versionId, ct);
             if (completed.Phase == "Conflict" && completed.HasConflict)
                 _ = await notifications.TryEnqueueAsync(owner,
                     NotificationEventDrafts.UploadAttention(completed.VersionId, completed.NoteId,
@@ -188,11 +255,13 @@ public static class NoteMaterialEndpoints
         }).Produces<ApiResponse<string>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapPost("/versions/{versionId:guid}/promote", async (Guid versionId,
-            PromoteNoteMaterialVersionRequest request, NoteMaterialUploadStore store,
-            NoteProcessingService processing, ICurrentUserService user, CancellationToken ct) =>
+            PromoteNoteMaterialVersionRequest request, NoteAsrService asr,
+            NoteMaterialUploadStore store, NoteProcessingService processing,
+            ICurrentUserService user, CancellationToken ct) =>
         {
             var owner = UserId(user);
-            var promoted = await store.PromoteAsync(owner, versionId, request.ExpectedCurrentVersionId, ct);
+            var promoted = await asr.PromoteMaterialVersionAsync(
+                versionId, request.ExpectedCurrentVersionId, request.OperationId, ct);
             if (promoted.Phase == "Uploaded" && promoted.IsCurrent &&
                 !await store.HasRecordingInProgressAsync(owner, versionId, ct))
                 _ = await processing.TryAutoStartAfterCompletionAsync(owner, versionId, ct);
@@ -201,12 +270,13 @@ public static class NoteMaterialEndpoints
             .Produces<ApiResponse<NoteMaterialUploadDto>>().Produces(401).Produces<ApiResponse<string>>(400)
             .Produces<ApiResponse<string>>(404).Produces<ApiResponse<string>>(409);
         group.MapPost("/versions/{versionId:guid}/resolve-conflict", async (Guid versionId,
-            ResolveNoteMaterialConflictRequest request, NoteMaterialUploadStore store,
-            NoteProcessingService processing, ICurrentUserService user, CancellationToken ct) =>
+            ResolveNoteMaterialConflictRequest request, NoteAsrService asr,
+            NoteMaterialUploadStore store, NoteProcessingService processing,
+            ICurrentUserService user, CancellationToken ct) =>
         {
             var owner = UserId(user);
-            var resolved = await store.ResolveConflictAsync(owner, versionId,
-                request.ExpectedCurrentVersionId, ct);
+            var resolved = await asr.ResolveMaterialConflictAsync(
+                versionId, request.ExpectedCurrentVersionId, request.OperationId, ct);
             if (resolved.Phase == "Uploaded" && !resolved.HasConflict &&
                 resolved.MergedVersionId is { } currentVersionId &&
                 !await store.HasRecordingInProgressAsync(owner, currentVersionId, ct))

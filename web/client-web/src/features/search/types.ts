@@ -51,31 +51,27 @@ export type GlobalSearchResult = Omit<
 > & {
   groups: SearchGroup[]
   items: SearchResult[]
-  /**
-   * Snapshot token for the result window (cross-domain or notes-only).
-   * The server returns it on successful first and follow-up pages when every
-   * selected domain succeeded; older deployments omit it and keep the
-   * page-number-only protocol. Cross-domain continuations echo it back;
-   * a mismatch surfaces as HTTP 409 / business code 4001 (notes-only: 40901).
-   */
+  /** Snapshot token required for every server continuation page. */
   resultSetRevision?: string | null
+  /** API snapshot revision retained when the client builds a local or composite page. */
+  serverResultSetRevision?: string | null
+  /** Last refreshed page needed to retain every previously loaded matching result. */
+  retainedThroughPage?: number | null
   /**
    * Client-only request generation for this page fetch. It changes whenever the
    * base query replaces the page from the server and is never sent to the API.
    */
   clientPageRequestId?: string
-  /**
-   * Client-only: this appended page is the first in the window to reveal a
-   * complete revision. Earlier cached pages were fetched without one, so the
-   * window must reopen from page 1 instead of stitching onto the stale prefix.
-   */
-  firstRevisionOnAppend?: boolean
-  /** Present when the page was produced from this device's offline note cache. */
+  /** Present when the page was produced from this device's scoped offline caches. */
   localCache?: {
     mode: 'offline'
     cachedNotes: number
+    cachedTasks: number
+    cachedEvents: number
     pendingNotes: number
     fields: string[]
+    availableDomains: SearchDomain[]
+    unavailableDomains: SearchDomain[]
     /** Correlation id recorded before this request fell back to the local cache. */
     diagnosticId?: string | null
   }
@@ -90,6 +86,12 @@ export interface GlobalSearchParams {
   pageSize?: number
   /** Echoed only on follow-up pages; the first page starts a fresh revision. */
   resultSetRevision?: string | null
+  /** Previous server snapshot used only while refreshing page one. */
+  previousResultSetRevision?: string
+  /** Number of results loaded from the previous snapshot before refresh. */
+  previousLoadedCount?: number
+  /** One-shot index refresh policy used after a domain reindex. */
+  refresh?: 'auto' | 'none'
   /**
    * Note content scope. Omitted means the full confirmed set; an explicit empty
    * array means "no note content" and must not fall back to all fields.

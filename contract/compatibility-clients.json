@@ -1,5 +1,45 @@
 {
   "schemaVersion": 1,
+  "approvedRequestParameterRemovals": [
+    {
+      "method": "GET",
+      "path": "/api/v1/search",
+      "parameters": [
+        {"in": "query", "name": "type"},
+        {"in": "query", "name": "limit"}
+      ],
+      "reason": "Q08 retires the old global-search parameters in the coordinated contract cutover without a compatibility window."
+    }
+  ],
+  "approvedResponseEnumAdditions": [
+    {
+      "method": "GET",
+      "path": "/api/v1/status",
+      "schemaRef": "#/components/schemas/StatusComponentKind",
+      "values": [8],
+      "reason": "Q08 adds the search-index component to the system status response in the coordinated contract cutover."
+    }
+  ],
+  "approvedResponseFieldRemovals": [
+    {
+      "method": "GET",
+      "path": "/api/client/shell/latest",
+      "fields": ["shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion"],
+      "reason": "L01/M06 directly retire the independent shell and its update metadata without a compatibility transition."
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/client/shell/latest",
+      "fields": ["shellAndroidUrl", "shellAndroidVersion", "shellWindowsUrl", "shellWindowsVersion"],
+      "reason": "L01/M06 directly retire the independent shell and its update metadata without a compatibility transition."
+    },
+    {
+      "method": "GET",
+      "path": "/api/version",
+      "fields": ["shellAndroidVersion", "shellWindowsVersion"],
+      "reason": "L01/M06 directly retire the independent shell and its update metadata without a compatibility transition."
+    }
+  ],
   "clients": [
     {
       "repo": "pim-android",

@@ -8,6 +8,7 @@ using Pim.Core.Ai;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Ai.Asr.Mimo;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Secrets;
@@ -19,6 +20,7 @@ public sealed class NoteDerivedService(
     NoteDerivedJob job,
     NoteMaterialUploadStore materials,
     NoteAsrTaskStore asrTasks,
+    NoteAsrService asr,
     NoteDerivedSnapshotBuilder snapshots,
     PimDbContext db,
     ICurrentUserService user,
@@ -51,6 +53,7 @@ public sealed class NoteDerivedService(
         var version = await materials.GetAsync(owner, request.VersionId, ct);
         if (version.Upload.Phase == "Uploading")
             throw Conflict("请先上传完整固定材料，再生成派生稿");
+        request = await ResolveOrganizationAsync(owner, request, version.Upload.NoteId, ct);
         var inputSha = NoteMaterialManifestValidator.Hash(version.InputJson);
         var manifestSha = NoteMaterialManifestValidator.Hash(version.ManifestJson);
         var fingerprint = Fingerprint(request, inputSha, manifestSha);
@@ -75,15 +78,55 @@ public sealed class NoteDerivedService(
         }
 
         var hasImages = version.Upload.Files.Any(x => x.Kind is "Photo" or "InkPreview");
-        await ValidateDestinationAsync(request.Consent, hasImages, ct);
-        var allowAudioContext = await AudioContextAllowedAsync(request.Consent, ct);
+        var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
+        var allowAudioContext = hasRecordings &&
+            await AudioContextAllowedAsync(request.Consent, ct);
+        await ValidateDestinationAsync(request.Consent, hasImages, allowAudioContext, ct);
         var built = await snapshots.BuildAsync(owner, version, inputSha, manifestSha,
-            request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext);
+            request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext,
+            request.Organization);
         var snapshot = built.Snapshot;
         var plan = new NoteDerivedPlanner(audioContext.Value).Build(snapshot);
         var state = await store.CreateTaskAsync(owner, request, plan, fingerprint, ct,
             built.AwaitingAsr);
         return await DescribeAsync(state, ct);
+    }
+
+    private async Task<StartNoteDerivedTaskRequest> ResolveOrganizationAsync(Guid owner,
+        StartNoteDerivedTaskRequest request, Guid noteId, CancellationToken ct)
+    {
+        if (request.Organization is not null)
+            return ValidateOrganization(request);
+
+        try
+        {
+            var existing = await store.ReadTaskAsync(owner, request.TaskId, ct);
+            if (existing.Request.Organization is not null)
+                return request with { Organization = existing.Request.Organization };
+            return request;
+        }
+        catch (DomainException error) when (error.ErrorCode == 40401)
+        {
+        }
+
+        var preferences = await materials.GetOrganizationPreferencesAsync(owner, noteId, ct);
+        return ValidateOrganization(request with
+        {
+            Organization = new(preferences.Mode, preferences.Instruction)
+        });
+    }
+
+    private static StartNoteDerivedTaskRequest ValidateOrganization(
+        StartNoteDerivedTaskRequest request)
+    {
+        var organization = request.Organization
+            ?? throw new InvalidOperationException("Organization should already be resolved");
+        if (!Enum.IsDefined(organization.Mode) || organization.Instruction is null ||
+            organization.Instruction.Length > 20000 ||
+            organization.Instruction.Any(value => char.IsControl(value) &&
+                value != (char)13 && value != (char)10 && value != (char)9))
+            throw Invalid("本篇整理方式或补充要求无效");
+        return request;
     }
 
     internal async Task<NoteDerivedGenerationConsent> ResolveDefaultConsentForProcessingAsync(
@@ -99,14 +142,18 @@ public sealed class NoteDerivedService(
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == selectedModelId, ct)
             ?? throw Conflict("笔记整理默认模型不存在，无法整理笔记");
-        if (!AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text) ||
-            hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision))
-            throw Conflict(hasImages
-                ? "笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型"
-                : "笔记整理默认模型未声明文本能力，请管理员调整用途默认模型");
+        var hasText = AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text);
+        var hasAudioUnderstanding =
+            AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding);
+        if (!hasText || !hasAudioUnderstanding)
+            throw Conflict("笔记整理默认模型必须同时声明文本和音频理解能力，请管理员替换或清除用途默认模型");
+        if (hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision))
+            throw Conflict("笔记整理默认模型未声明视觉能力，无法处理含图片材料；请管理员调整用途默认模型");
         var consent = new NoteDerivedGenerationConsent(profile.Id, profile.Revision,
             profile.BaseUrl, confirmed);
-        await ValidateDestinationAsync(consent, hasImages, ct, requireConfirmed: false);
+        var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
+        var allowAudioContext = hasRecordings && await AudioContextAllowedAsync(consent, ct);
+        await ValidateDestinationAsync(consent, hasImages, allowAudioContext, ct, requireConfirmed: false);
         return consent;
     }
 
@@ -240,7 +287,8 @@ public sealed class NoteDerivedService(
             throw Conflict("当前任务存在输入级阻断，不能按步骤重试");
         if (request.Consent != before.Request.Consent)
             throw Conflict("重试目标与固定任务不一致，请新建任务");
-        await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0, ct);
+        await ValidateDestinationAsync(request.Consent, before.Plan.Input.Images.Count > 0,
+            before.Plan.Input.Audio.Count > 0, ct);
 
         var updated = await store.UpdateCanonicalInitialTaskAsync(owner, taskId,
             before.Request.VersionId, state =>
@@ -344,17 +392,149 @@ public sealed class NoteDerivedService(
             await store.GetVersionAsync(owner, artifact, versionId, ct), _includeDiagnostics);
     }
 
+    public async Task<string> GetSourceReferenceCorpusAsync(Guid artifactId, Guid versionId,
+        CancellationToken ct)
+    {
+        var owner = await RequireActiveOwnerAsync(ct);
+        var artifact = await store.GetArtifactAsync(owner, artifactId, ct);
+        await using var lifecycle = await materials.LockReadableNoteAsync(owner, artifact.NoteId, ct);
+        return await store.GetSourceReferenceCorpusAsync(owner, artifactId, versionId, ct);
+    }
+
     public async Task<NoteDerivedMutationDto> SaveManualRevisionAsync(Guid artifactId,
         SaveNoteDerivedManualRevisionRequest request, CancellationToken ct)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         var artifact = await store.DescribeArtifactAsync(owner, artifactId, ct);
         await RequireActiveNoteAsync(owner, artifact.NoteId, "创建人工修订", ct);
+        if (artifact.Kind == NoteDerivedArtifactKind.IndependentAnalysis &&
+            request.ExpectedHeadVersionId is { } beforeVersionId)
+        {
+            return await SaveOverviewRevisionWithHistoryAsync(owner, artifact.NoteId, artifactId,
+                beforeVersionId, request, ct);
+        }
+
         var mutation = await store.AppendManualAsync(owner, artifactId, request, ct);
         return NoteResponsePrivacy.RedactMutation(mutation with
         {
             Artifact = await store.DescribeArtifactAsync(owner, mutation.Artifact.ArtifactId, ct)
         }, _includeDiagnostics);
+    }
+
+    private async Task<NoteDerivedMutationDto> SaveOverviewRevisionWithHistoryAsync(Guid owner,
+        Guid noteId, Guid artifactId, Guid beforeVersionId,
+        SaveNoteDerivedManualRevisionRequest request, CancellationToken ct)
+    {
+        return await asrTasks.WithLockAsync(owner, async lockedCt =>
+        {
+            var history = await asr.ReconcileTranscriptEditHistoryLockedAsync(owner, noteId,
+                lockedCt);
+            var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(new
+            {
+                artifactId, request = request with { EditSessionId = null }
+            }, Json));
+            if (history.OperationReceipts.TryGetValue(request.RevisionId, out var receipt))
+            {
+                if (!string.Equals(receipt, fingerprint, StringComparison.Ordinal))
+                    throw new DomainException(40901, "概览编辑操作标识已绑定另一项笔记修改");
+                var replay = await store.AppendManualAsync(owner, artifactId, request, lockedCt);
+                return NoteResponsePrivacy.RedactMutation(replay with
+                {
+                    Artifact = await store.DescribeArtifactAsync(owner, replay.Artifact.ArtifactId,
+                        lockedCt)
+                }, _includeDiagnostics);
+            }
+
+            var pending = history.Pending.SingleOrDefault(item =>
+                item.OperationId == request.RevisionId);
+            if (pending is not null &&
+                (!string.Equals(pending.Fingerprint, fingerprint, StringComparison.Ordinal) ||
+                 pending.Action != "derived-edit"))
+                throw new DomainException(40901, "概览编辑操作标识已绑定另一项笔记修改");
+
+            if (pending is null)
+            {
+                var entry = new NoteAsrTranscriptEditHistoryEntry
+                {
+                    Kind = "derived",
+                    DerivedArtifactId = artifactId,
+                    BeforeVersionId = beforeVersionId,
+                    AfterVersionId = request.RevisionId,
+                    ResultIdentity = $"derived:{artifactId:D}:{request.RevisionId:D}",
+                    EditSessionId = request.EditSessionId,
+                    LastOperationId = request.RevisionId
+                };
+                var previous = history.UndoStack.LastOrDefault();
+                var coalesceEntryId = request.EditSessionId is { } sessionId &&
+                    previous is not null && previous.Kind == "derived" &&
+                    previous.DerivedArtifactId == artifactId &&
+                    previous.EditSessionId == sessionId &&
+                    previous.AfterVersionId == beforeVersionId
+                        ? previous.Id : (Guid?)null;
+                pending = new NoteAsrTranscriptEditHistoryPending
+                {
+                    OperationId = request.RevisionId,
+                    Fingerprint = fingerprint,
+                    Action = "derived-edit",
+                    Entry = entry,
+                    EntryId = entry.Id,
+                    CoalesceEntryId = coalesceEntryId
+                };
+                history.Pending.Add(pending);
+                await asrTasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+            }
+
+            var mutation = await store.AppendManualAsync(owner, artifactId, request, lockedCt);
+            if (mutation.IsHead)
+            {
+                CompleteOverviewEditHistory(history, pending);
+            }
+            else if (mutation.HasConflict)
+            {
+                history.Pending.Remove(pending);
+            }
+            else
+            {
+                // The version is already persisted and idempotently matched, but a later
+                // head change means the original history completion may have been lost.
+                // Record the receipt without appending an old operation after newer history.
+                CompleteOverviewEditReceipt(history, pending);
+            }
+            await asrTasks.SaveTranscriptEditHistoryLockedAsync(history, lockedCt);
+            return NoteResponsePrivacy.RedactMutation(mutation with
+            {
+                Artifact = await store.DescribeArtifactAsync(owner, mutation.Artifact.ArtifactId,
+                    lockedCt)
+            }, _includeDiagnostics);
+        }, ct);
+    }
+
+    private static void CompleteOverviewEditHistory(
+        NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
+    {
+        CompleteOverviewEditReceipt(history, pending);
+        var entry = pending.Entry ?? throw new InvalidDataException(
+            "Overview edit history is missing its entry");
+        var coalesced = pending.CoalesceEntryId is { } entryId
+            ? history.UndoStack.SingleOrDefault(item => item.Id == entryId)
+            : null;
+        if (coalesced is null)
+            history.UndoStack.Add(entry);
+        else
+        {
+            coalesced.AfterVersionId = entry.AfterVersionId;
+            coalesced.ResultIdentity = entry.ResultIdentity;
+            coalesced.LastOperationId = entry.LastOperationId;
+            coalesced.UpdatedAt = DateTimeOffset.UtcNow;
+        }
+        history.RedoStack.Clear();
+    }
+
+    private static void CompleteOverviewEditReceipt(
+        NoteAsrTranscriptEditHistory history, NoteAsrTranscriptEditHistoryPending pending)
+    {
+        history.Pending.Remove(pending);
+        history.OperationReceipts[pending.OperationId] = pending.Fingerprint;
     }
 
     public async Task<NoteDerivedArtifactDto> SelectAsync(Guid artifactId,
@@ -480,6 +660,7 @@ public sealed class NoteDerivedService(
         else
         {
             var asr = await asrTasks.ReadAsync(owner, asrTaskId.Value, ct);
+            asr.Speakers = (await asrTasks.ReadSpeakersAsync(owner, asr.NoteId, ct)).ToList();
             asrRevision = asr.Revision;
             if (asr.Request.VersionId != version.Upload.VersionId ||
                 asr.InputSha256 != inputSha || asr.ManifestSha256 != manifestSha)
@@ -554,10 +735,15 @@ public sealed class NoteDerivedService(
                             step.Path, StepKey: $"asr:{step.Index:D5}"));
                         continue;
                     }
+                    NoteAsrTranscriptProjection.EnsureCurrentFromAcceptedResult(step, proof.ResultText,
+                        proof.CoverageJson, proof.Id, attempt.RequestId, proof.Id,
+                        receiptKind: proof.ReceiptKind, providerHandle: proof.ProviderHandle);
                     transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId, step.RecordingSegment,
                         step.ChunkIndex, step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples,
-                        proof.ResultText, null, proof.Id, proof.ReceiptKind, proof.ProviderHandle,
-                        step.RecordingOffset, step.TimelineOffset, NoteAsrPlan.ToSourceSpans(step)));
+                        step.DisplayedTranscript ?? proof.ResultText, null, proof.Id, proof.ReceiptKind,
+                        proof.ProviderHandle, step.RecordingOffset, step.TimelineOffset,
+                        NoteAsrPlan.ToSourceSpans(step), MachineText: proof.ResultText,
+                        Sentences: NoteAsrTranscriptProjection.ToDerived(step, asr.Speakers)));
                     continue;
                 }
                 if (attempt.Status != "Succeeded" || attempt.LogId is null)
@@ -585,9 +771,10 @@ public sealed class NoteDerivedService(
                     continue;
                 }
                 var audio = storedAudio[0];
-                var expectedName = $"segment-{step.Index + 1:D5}.wav";
-                if (audio.Name != expectedName || audio.Format != "wav" ||
-                    audio.SizeBytes != 44 + step.Samples * 2 ||
+                var expectedFormat = step.ProviderAudioFormat ?? NoteAsrPlan.ProviderAudioFormat;
+                var expectedName = NoteAsrProviderAudioReader.FileName(
+                    $"segment-{step.Index + 1:D5}", expectedFormat);
+                if (audio.Name != expectedName || audio.Format != expectedFormat ||
                     step.ProviderAudioSha256 is { } providerSha && providerSha != audio.Sha256)
                 {
                     issues.Add(new("asr_audio_mismatch", "ASR 请求音频名称、格式、样本大小或 SHA-256 不一致",
@@ -596,9 +783,9 @@ public sealed class NoteDerivedService(
                 }
                 try
                 {
-                    var expectedBytes = await materials.ReadAudioRangeAsync(owner, version.Upload.VersionId,
-                        NoteAsrPlan.SourcesOrLegacy(step), 0, step.Samples, ct,
-                        NoteAsrPlan.BudgetOrDefault(asr.SamplesPerCall));
+                    var expectedBytes = await NoteAsrProviderAudioReader.ReadPersistedAsync(owner,
+                        version.Upload.VersionId, step, materials,
+                        NoteAsrPlan.BudgetOrDefault(asr.SamplesPerCall), ct);
                     var expectedHash = Convert.ToHexString(SHA256.HashData(expectedBytes)).ToLowerInvariant();
                     if (expectedBytes.Length != audio.SizeBytes ||
                         !string.Equals(expectedHash, audio.Sha256, StringComparison.Ordinal))
@@ -616,11 +803,17 @@ public sealed class NoteDerivedService(
                         step.Path, StepKey: $"asr:{step.Index:D5}"));
                     continue;
                 }
+                NoteAsrTranscriptProjection.EnsureCurrentFromAcceptedResult(step, receipt.ResponseText,
+                    MimoTranscriptParser.CreateCoverageJson(receipt.ResponseText,
+                        step.Samples / (double)NoteAsrPlan.SampleRate), receipt.Id, attempt.RequestId,
+                    logId: receipt.Id);
                 transcripts.Add(new(transcripts.Count, step.Index, step.RecordingId, step.RecordingSegment,
                     step.ChunkIndex, step.FileIndex, step.Path, step.Sha256, step.SourceOffset, step.Samples,
-                    receipt.ResponseText, receipt.Id, RecordingOffsetSamples: step.RecordingOffset,
+                    step.DisplayedTranscript ?? receipt.ResponseText, receipt.Id,
+                    RecordingOffsetSamples: step.RecordingOffset,
                     TimelineOffsetSamples: step.TimelineOffset,
-                    SourceSpans: NoteAsrPlan.ToSourceSpans(step)));
+                    SourceSpans: NoteAsrPlan.ToSourceSpans(step), MachineText: receipt.ResponseText,
+                    Sentences: NoteAsrTranscriptProjection.ToDerived(step, asr.Speakers)));
             }
             if (asr.Steps.Count == 0)
                 issues.Add(new("asr_segment_missing", "ASR 任务没有可核对片段"));
@@ -632,6 +825,7 @@ public sealed class NoteDerivedService(
     }
 
     private async Task ValidateDestinationAsync(NoteDerivedGenerationConsent? consent, bool hasImages,
+        bool hasAudioContext,
         CancellationToken ct, bool requireConfirmed = true)
     {
         if (consent is null || (requireConfirmed && !consent.Confirmed))
@@ -640,6 +834,7 @@ public sealed class NoteDerivedService(
         if (profile is null || !profile.Enabled ||
             !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Text) ||
             hasImages && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.Vision) ||
+            hasAudioContext && !AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding) ||
             !await db.AiModelRuntime.AsNoTracking().AnyAsync(x => x.Enabled, ct))
             throw Conflict("派生模型未启用、能力不足，或 SDK 当前不可用");
         if (consent.ModelRevision != profile.Revision ||
@@ -649,14 +844,17 @@ public sealed class NoteDerivedService(
             throw Conflict("派生模型凭据当前不可用，请管理员重新保存");
     }
 
-    private async Task<bool> AudioContextAllowedAsync(NoteDerivedGenerationConsent consent,
+    private async Task<bool> AudioContextAllowedAsync(NoteDerivedGenerationConsent? consent,
         CancellationToken ct)
     {
         var configured = audioContext.Value;
-        if (configured.ModelIds.Length == 0 && configured.ModelNames.Length == 0) return false;
+        if (consent is null || configured.ModelIds.Length == 0 && configured.ModelNames.Length == 0) return false;
         var profile = await db.AiModelProfiles.AsNoTracking()
             .SingleOrDefaultAsync(x => x.Id == consent.ModelId, ct);
-        return profile is not null && configured.IsAllowed(profile.Id, profile.Model, profile.Name);
+        if (profile is null || !configured.IsAllowed(profile.Id, profile.Model, profile.Name)) return false;
+        if (!AiModelCapabilityFlags.Has(profile.Capabilities, AiModelCapability.AudioUnderstanding))
+            throw Conflict("笔记整理配置允许发送原始录音，但模型未声明音频理解能力；请更新模型能力后重试");
+        return true;
     }
 
     private NoteDerivedDestinationDto? TryDescribeDestination(Pim.Infrastructure.Data.Entities.AiModelProfileEntity profile)

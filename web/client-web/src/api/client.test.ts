@@ -470,6 +470,48 @@ describe('有界原始材料下载', () => {
     expect(unauthorized.cancel).toHaveBeenCalledOnce()
   })
 
+  it('401 刷新后以相同 POST 快照请求重放导出', async () => {
+    setTokens('old-access', 'refresh-token')
+    const exportCalls: RequestInit[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/auth/refresh')) {
+        return jsonResponse({
+          code: 0,
+          message: 'ok',
+          data: { accessToken: 'new-access', refreshToken: 'new-refresh' },
+          timestamp: 't',
+        })
+      }
+      exportCalls.push(init ?? {})
+      if (new Headers(init?.headers).get('Authorization') === 'Bearer new-access') {
+        return new Response(new Uint8Array([1, 2]), {
+          headers: {
+            'content-type': 'application/pdf',
+            'content-disposition': 'attachment; filename="note-export.pdf"',
+            'content-length': '2',
+          },
+        })
+      }
+      return new Response(null, { status: 401 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = JSON.stringify({ snapshotId: 'a'.repeat(64), sections: ['summary'], format: 'pdf' })
+
+    await expect(fetchBoundedDownload('/api/v1/native-notes/note-id/exports', undefined, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      allowedContentTypes: ['application/pdf'],
+      refreshOn401: true,
+    })).resolves.toMatchObject({ filename: 'note-export.pdf' })
+
+    expect(exportCalls).toHaveLength(2)
+    expect(exportCalls.map(call => call.method)).toEqual(['POST', 'POST'])
+    expect(exportCalls.map(call => call.body)).toEqual([body, body])
+    expect(exportCalls.map(call => new Headers(call.headers).get('Content-Type')))
+      .toEqual(['application/json', 'application/json'])
+  })
+
   it('非成功 HTTP 响应抛错前取消未消费的响应体', async () => {
     const failure = responseWithCancelSpy(503)
     vi.stubGlobal('fetch', vi.fn(async () => failure.response))
@@ -477,6 +519,18 @@ describe('有界原始材料下载', () => {
     await expect(fetchBoundedDownload('/bundle', undefined, options))
       .rejects.toThrow('HTTP 503')
     expect(failure.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('JSON 导出失败保留服务器提供的具体原因', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+      code: 42202,
+      message: '图片资源无效或已损坏，导出未完成',
+      data: null,
+      timestamp: 't',
+    }, 422)))
+
+    await expect(fetchBoundedDownload('/api/v1/native-notes/x/exports', undefined, options))
+      .rejects.toThrow('图片资源无效或已损坏，导出未完成')
   })
 
   it('拒绝错误 MIME、错误文件名和声明长度不匹配', async () => {
@@ -581,29 +635,6 @@ describe('401 单飞刷新', () => {
     expect(error.code).toBe(401)
     expect(error.message).toContain('登录已过期')
     expect(getString(STORAGE_KEYS.accessToken)).toBeNull()
-  })
-
-  it('host 通道事件流不读取浏览器令牌，刷新失败也不清理浏览器会话', async () => {
-    vi.stubGlobal('__PIM_HOST_CHANNEL__', { v: 1, product: 'pim-host-windows' })
-    setTokens('tok1', 'rt1')
-    const authorization: (string | null)[] = []
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes('/auth/refresh')) {
-        throw new Error('host channel must not call the browser refresh endpoint')
-      }
-      authorization.push(new Headers(init?.headers).get('Authorization'))
-      return new Response(null, { status: 401 })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-
-    const error = await fetchEventStream('/api/v1/notifications/stream').catch((e) => e)
-
-    expect(error).toBeInstanceOf(ApiError)
-    expect(error.status).toBe(401)
-    expect(error.message).toContain('宿主会话刷新失败')
-    expect(authorization).toEqual([null])
-    expect(getString(STORAGE_KEYS.accessToken)).toBe('tok1')
-    expect(getString(STORAGE_KEYS.refreshToken)).toBe('rt1')
   })
 
   it('并发 401 只触发一次 refresh，重放均成功', async () => {

@@ -12,6 +12,7 @@ using Pim.Api.DTOs;
 using Pim.Api.Services;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -750,8 +751,8 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var note = await SeedNoteAsync(_user, "保留原稿的笔记");
         var asrTaskId = SeedAsrTask(note);
         var derivedTaskId = SeedDerivedTask(note);
-        var asrLog = SeedAiLog("native-note-asr-task", asrTaskId);
-        var derivedLog = SeedAiLog("native-note-derived-task", derivedTaskId);
+        var asrLog = SeedAiLogWithContent("native-note-asr-task", asrTaskId);
+        var derivedLog = SeedAiLogWithContent("native-note-derived-task", derivedTaskId);
         _db.AddRange(
             new AiCallImageEntity { LogId = asrLog.Id, Name = "frame.png", ContentType = "image/png", SizeBytes = 4, Sha256 = "a" },
             new AiCallAudioEntity { LogId = derivedLog.Id, Name = "clip.wav", Format = "wav", SizeBytes = 4, Sha256 = "b" });
@@ -779,8 +780,8 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
             asrTaskId.ToString("D") + ".json")));
         Assert.False(File.Exists(Path.Combine(_root, "derived", _user.ToString("D"), "tasks",
             derivedTaskId.ToString("D") + ".json")));
-        Assert.Null(await _db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == asrLog.Id));
-        Assert.Null(await _db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == derivedLog.Id));
+        AssertPurgedLog(await _db.AiRequestLogs.SingleAsync(x => x.Id == asrLog.Id));
+        AssertPurgedLog(await _db.AiRequestLogs.SingleAsync(x => x.Id == derivedLog.Id));
         Assert.Empty(await _db.AiCallImages.ToListAsync());
         Assert.Empty(await _db.AiCallAudio.ToListAsync());
         var log = Assert.Single(await _db.AuditLogs
@@ -794,8 +795,8 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
     public async Task NotePurge_RetriesStoredImageAndAudioWithAllOwningLogsBeforeRemovingTheirHandles()
     {
         var note = await SeedNoteAsync(_user, "含图音频的笔记");
-        var asrLog = SeedAiLog("native-note-asr-task", SeedAsrTask(note));
-        var derivedLog = SeedAiLog("native-note-derived-task", SeedDerivedTask(note));
+        var asrLog = SeedAiLogWithContent("native-note-asr-task", SeedAsrTask(note));
+        var derivedLog = SeedAiLogWithContent("native-note-derived-task", SeedDerivedTask(note));
         await _db.SaveChangesAsync();
         var account = LocalFileProvider.IdFor(_user);
         var gate = _providerHarness.Get<FileProviderSyncGate>();
@@ -852,7 +853,9 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
             Task.FromResult(entries.ContainsKey(image.ObjectKey) || entries.ContainsKey(audio.ObjectKey)), false, default));
         Assert.Empty(await _db.AiCallImages.ToListAsync());
         Assert.Empty(await _db.AiCallAudio.ToListAsync());
-        Assert.Empty(await _db.AiRequestLogs.ToListAsync());
+        var purgedLogs = await _db.AiRequestLogs.AsNoTracking().ToListAsync();
+        Assert.Equal(2, purgedLogs.Count);
+        Assert.All(purgedLogs, AssertPurgedLog);
         var complete = await _db.RecycleBinPurgeIntents.AsNoTracking().SingleAsync();
         Assert.Equal(pending.Id, complete.Id);
         Assert.Equal(RecycleBinPurgePhases.Completed, complete.Phase);
@@ -1019,8 +1022,8 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var derivedId = SeedDerivedTask(removed);
         SeedDerivedTask(kept, asrId);
         SeedAsrTask(kept, derivedId);
-        var removedAsr = SeedAiLog("native-note-asr-task", asrId);
-        var removedDerived = SeedAiLog("native-note-derived-task", derivedId);
+        var removedAsr = SeedAiLogWithContent("native-note-asr-task", asrId);
+        var removedDerived = SeedAiLogWithContent("native-note-derived-task", derivedId);
         var keptAsr = SeedAiLog("native-note-asr-task", derivedId);
         var keptDerived = SeedAiLog("native-note-derived-task", asrId);
         _db.AddRange(
@@ -1045,10 +1048,12 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var result = await _notes.PurgeAsync(_user, removed.NoteId, deleted.DeletedAt);
 
         Assert.Equal(2, result.AiCalls);
-        var remaining = await _db.AiRequestLogs.Select(log => log.Id).ToListAsync();
-        Assert.Equal(2, remaining.Count);
-        Assert.Contains(keptAsr.Id, remaining);
-        Assert.Contains(keptDerived.Id, remaining);
+        var remaining = await _db.AiRequestLogs.AsNoTracking().ToListAsync();
+        Assert.Equal(4, remaining.Count);
+        AssertPurgedLog(remaining.Single(log => log.Id == removedAsr.Id));
+        AssertPurgedLog(remaining.Single(log => log.Id == removedDerived.Id));
+        Assert.False(AiRequestContentPurger.IsPurged(remaining.Single(log => log.Id == keptAsr.Id).MetadataJson));
+        Assert.False(AiRequestContentPurger.IsPurged(remaining.Single(log => log.Id == keptDerived.Id).MetadataJson));
         Assert.Equal(keptAsr.Id, (await _db.AiCallAudio.SingleAsync()).LogId);
         Assert.Equal(keptDerived.Id, (await _db.AiCallImages.SingleAsync()).LogId);
         Assert.Equal(kept.NoteId, (await _asr.ReadAsync(_user, derivedId, default)).NoteId);
@@ -1407,10 +1412,10 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         var note = await SeedNoteAsync(_user, "深度清理的笔记");
         var asrTaskId = SeedAsrTask(note);
         var derivedTaskId = SeedDerivedTask(note);
-        var asrLog = SeedAiLog("native-note-asr-task", asrTaskId);
-        _ = SeedAiLog("native-note-derived-task", derivedTaskId);
+        var asrLog = SeedAiLogWithContent("native-note-asr-task", asrTaskId);
+        var derivedLog = SeedAiLogWithContent("native-note-derived-task", derivedTaskId);
         var artifactVersionId = Guid.NewGuid();
-        var suggestionLog = SeedAiLog("note-derived-version", artifactVersionId);
+        var suggestionLog = SeedAiLogWithContent("note-derived-version", artifactVersionId);
         var attempt = new NoteAsrAttemptEntity
         {
             Id = Guid.NewGuid(),
@@ -1496,7 +1501,9 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         Assert.Empty(await _db.AiAsrJobs.ToListAsync());
         Assert.Empty(await _db.Set<NoteTaskSuggestionExtractionEntity>().ToListAsync());
         Assert.Empty(await _db.Set<NoteTaskSuggestionEntity>().ToListAsync());
-        Assert.Empty(await _db.AiRequestLogs.ToListAsync());
+        var purgedLogs = await _db.AiRequestLogs.AsNoTracking().ToListAsync();
+        Assert.Equal(3, purgedLogs.Count);
+        Assert.All(purgedLogs, AssertPurgedLog);
         Assert.False(File.Exists(Path.Combine(_root, "asr-tasks", _user.ToString("D"), asrTaskId + ".json")));
         Assert.False(File.Exists(Path.Combine(_root, "derived", _user.ToString("D"), "tasks", derivedTaskId + ".json")));
         await Assert.ThrowsAsync<DomainException>(() => _materials.GetAsync(_user, note.VersionId));
@@ -1659,6 +1666,50 @@ public sealed class RecycleBinPurgeServiceTests : IDisposable
         };
         _db.AiRequestLogs.Add(log);
         return log;
+    }
+
+    private AiRequestLogEntity SeedAiLogWithContent(string sourceType, Guid sourceId)
+    {
+        var log = SeedAiLog(sourceType, sourceId);
+        log.RequestMessagesJson = "[{\"role\":\"user\",\"content\":\"private prompt\"}]";
+        log.RequestPayloadJson = "{\"messages\":[{\"role\":\"user\",\"content\":\"private prompt\"}]}";
+        log.ResponseRawJson = "{\"choices\":[{\"message\":{\"content\":\"private reply\"}}]}";
+        log.ResponseText = "private reply";
+        log.ParsedOutputJson = "{\"text\":\"private reply\"}";
+        log.PromptTokens = 17;
+        log.CompletionTokens = 23;
+        log.TotalTokens = 40;
+        log.EstimatedCost = 0.0012m;
+        log.Currency = "USD";
+        log.InputChars = 13;
+        log.OutputChars = 12;
+        log.InputHash = "input-hash";
+        log.OutputHash = "output-hash";
+        log.ErrorMessage = "private error detail";
+        log.MetadataJson = "{\"providerAttempted\":true,\"outcomeKnown\":true,\"requestBodyCaptured\":true,\"responseBodyComplete\":true,\"privatePrompt\":\"private prompt\"}";
+        return log;
+    }
+
+    private static void AssertPurgedLog(AiRequestLogEntity log)
+    {
+        Assert.Equal("succeeded", log.Status);
+        Assert.Equal(17, log.PromptTokens);
+        Assert.Equal(23, log.CompletionTokens);
+        Assert.Equal(40, log.TotalTokens);
+        Assert.Equal(0.0012m, log.EstimatedCost);
+        Assert.Equal("USD", log.Currency);
+        Assert.Equal("[]", log.RequestMessagesJson);
+        Assert.Equal("{}", log.RequestPayloadJson);
+        Assert.Equal("{}", log.ResponseRawJson);
+        Assert.Null(log.ResponseText);
+        Assert.Null(log.ParsedOutputJson);
+        Assert.Null(log.ErrorMessage);
+        Assert.Equal(0, log.InputChars);
+        Assert.Equal(0, log.OutputChars);
+        Assert.Equal(string.Empty, log.OutputHash);
+        Assert.True(AiRequestContentPurger.IsPurged(log.MetadataJson));
+        Assert.DoesNotContain("private prompt", log.MetadataJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("private reply", log.MetadataJson, StringComparison.Ordinal);
     }
 
     private async Task<FileItemEntity> SeedLocalFileAsync(string name)

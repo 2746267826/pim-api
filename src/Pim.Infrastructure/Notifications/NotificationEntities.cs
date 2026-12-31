@@ -117,6 +117,7 @@ public sealed class NotificationEventDeviceStateEntity : IUserOwnedEntity
     [Column("user_id")] public Guid UserId { get; set; }
     [Column("device_id")][MaxLength(160)] public string DeviceId { get; set; } = string.Empty;
     [Column("delivered_at")] public DateTimeOffset? DeliveredAt { get; set; }
+    [Column("local_post_accepted_at")] public DateTimeOffset? LocalPostAcceptedAt { get; set; }
     [Column("clicked_at")] public DateTimeOffset? ClickedAt { get; set; }
     [Column("dismissed_at")] public DateTimeOffset? DismissedAt { get; set; }
     [Column("suppressed_at")] public DateTimeOffset? SuppressedAt { get; set; }
@@ -142,9 +143,11 @@ public sealed class NotificationDeliveryEntity : IUserOwnedEntity
     [Column("locked_by")][MaxLength(64)] public string? LockedBy { get; set; }
     [Column("last_error_code")][MaxLength(80)] public string? LastErrorCode { get; set; }
     [Column("last_error_message")][MaxLength(300)] public string? LastErrorMessage { get; set; }
+    [Column("provider_message_id")][MaxLength(512)] public string? ProviderMessageId { get; set; }
     [Column("created_at")] public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     [Column("delivered_at")] public DateTimeOffset? DeliveredAt { get; set; }
+    [Column("provider_accepted_at")] public DateTimeOffset? ProviderAcceptedAt { get; set; }
     [Column("dead_lettered_at")] public DateTimeOffset? DeadLetteredAt { get; set; }
 
     [ForeignKey(nameof(EventId))]

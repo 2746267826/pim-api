@@ -304,7 +304,13 @@ describe('native note upload engine', () => {
       uploadPart: vi.fn(async () => { throw new Error('legacy part upload must not be used') }),
       complete: vi.fn(async () => { throw new Error('legacy completion must not be used') }),
       beginMemberSync: vi.fn(async () => pending),
-      uploadMemberPart: vi.fn(async () => 'ok'),
+      uploadMemberPart: vi.fn(async (
+        _uploadVersionId: string,
+        _fileIndex: number,
+        _partIndex: number,
+        _body: Blob,
+        _sha256: string,
+      ) => 'ok'),
       completeMemberSync: vi.fn(async () => completed),
     } satisfies NoteMaterialUploadApi
 
@@ -324,6 +330,47 @@ describe('native note upload engine', () => {
     expect(api.begin).not.toHaveBeenCalled()
     expect(api.uploadPart).not.toHaveBeenCalled()
     expect(api.complete).not.toHaveBeenCalled()
+
+    for (const [uploadVersionId, fileIndex, partIndex, body, checksum] of api.uploadMemberPart.mock.calls) {
+      const file = bundle.files[fileIndex]!
+      const start = partIndex * partSize
+      const bytes = file.bytes.slice(start, Math.min(file.sizeBytes, start + partSize))
+
+      expect(uploadVersionId).toBe(versionId)
+      expect(pending.files[fileIndex]?.uploadedParts).not.toContain(partIndex)
+      expect(new Uint8Array(await body.arrayBuffer())).toEqual(bytes)
+      expect(checksum).toBe(await sha256Hex(bytes))
+    }
+  })
+
+  it('clears the waiting state when an offline queued upload is cancelled', async () => {
+    const bundle = await testBundle()
+    const controller = new AbortController()
+    const waitingStates: boolean[] = []
+    const api = {
+      begin: vi.fn(async () => remoteFrom(bundle, 8)),
+      uploadPart: vi.fn(async () => 'ok'),
+      complete: vi.fn(async () => completeReceipt(bundle, 8)),
+    } satisfies NoteMaterialUploadApi
+
+    vi.stubGlobal('navigator', { onLine: false })
+    vi.stubGlobal('window', new EventTarget())
+    try {
+      const upload = uploadMaterialBundle(bundle, api, {
+        storageConsent: true,
+        signal: controller.signal,
+        onWaitingForNetwork: (waiting) => waitingStates.push(waiting),
+      })
+
+      expect(waitingStates).toEqual([true])
+      controller.abort()
+
+      await expect(upload).rejects.toMatchObject({ name: 'AbortError' })
+      expect(waitingStates).toEqual([true, false])
+      expect(api.begin).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('fails closed before upload if Begin returns a different fixed file', async () => {

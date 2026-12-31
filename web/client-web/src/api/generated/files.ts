@@ -2735,7 +2735,6 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description 仅返回当前用户内置存储的 managed-blob-objects 快照，不包含旧 .part、未接收预留、目录/数据库元数据、服务器分享副本或物理卷可用量。 */
         get: {
             parameters: {
                 query?: never;
@@ -2849,6 +2848,70 @@ export interface paths {
                 };
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/files/providers/{id}/storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description 当前登录用户指定文件来源的已用量、来源额度、尚未接收预留、计量范围和最后成功刷新时间。 */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StorageSnapshotDtoApiResponse"];
+                    };
+                };
+                /** @description Unauthorized */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+                426: components["responses"]["PimHttpsRequired"];
+                /** @description Internal Server Error */
+                500: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["StringApiResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3765,6 +3828,48 @@ export interface components {
         StartProviderBindingRequest: {
             clientId?: string | null;
         };
+        StorageSnapshotDto: {
+            accountName: string;
+            /** Format: int64 */
+            allocatableBytes?: number | null;
+            breakdown?: components["schemas"]["StorageUsageBreakdown"];
+            /** Format: int64 */
+            driveBytes?: number | null;
+            measurementScope: string;
+            /** Format: int32 */
+            objectCount?: number | null;
+            /** Format: int32 */
+            objectQuota?: number | null;
+            /** Format: int64 */
+            overLimitBytes?: number | null;
+            provider: string;
+            /** Format: uuid */
+            providerId: string;
+            /** Format: int64 */
+            quotaBytes?: number | null;
+            quotaState?: string | null;
+            /** Format: date-time */
+            refreshedAt?: string | null;
+            /** Format: int64 */
+            remainingBytes?: number | null;
+            /** Format: int64 */
+            reservedBytes?: number | null;
+            state: string;
+            /** Format: int64 */
+            trashBytes?: number | null;
+            /** Format: int64 */
+            usedBytes?: number | null;
+            verificationIssue?: string | null;
+        };
+        StorageSnapshotDtoApiResponse: {
+            /** Format: int32 */
+            code: number;
+            data?: components["schemas"]["StorageSnapshotDto"];
+            message: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        StorageUsageBreakdown: SharedComponents["schemas"]["StorageUsageBreakdown"];
         StringApiResponse: SharedComponents["schemas"]["StringApiResponse"];
         UploadSessionDto: {
             /** Format: date-time */

@@ -235,7 +235,7 @@ public static class McpToolTable
             // ===================== Core/Infra reads (13) =====================
             S("get_today_sections", "GET", "/api/v1/today/sections", Q("date", "timezone")),
             S("get_today_section", "GET", "/api/v1/today/sections/{sectionId}", Q("date"), req: R("sectionId")),
-            S("search_pim", "GET", "/api/v1/search", Q("q", "type", "limit"), req: R("q")),
+            S("search_pim", "GET", "/api/v1/search", Q("q", "scope", "match", "sort", "page", "pageSize", "noteFields", "resultSetRevision"), req: R("q")),
             S("get_system_status", "GET", "/api/v1/status"),
             S("get_system_health", "GET", "/health", kind: McpToolKind.Health),
             S("get_status_summary", "GET", "/api/v1/status/summary"),
@@ -249,7 +249,7 @@ public static class McpToolTable
 
             // ===================== Calendar writes (30) =====================
             W("create_event", "POST", "/api/v1/calendar/events", query: Q("clientOperationId"), req: R("calendarId", "title", "dtStart", "dtEnd")),
-            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId", "calendarId", "title", "dtStart", "dtEnd")),
+            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag", "expectedUpdatedAt"), req: R("eventId")),
             W("delete_event", "DELETE", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId")),
             W("restore_event", "POST", "/api/v1/calendar/events/{eventId}/restore", req: R("eventId")),
             W("batch_delete_events", "POST", "/api/v1/calendar/events/batch-delete", req: R("ids")),

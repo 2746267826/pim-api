@@ -1654,7 +1654,9 @@ export interface paths {
         };
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    occurrence?: string;
+                };
                 header?: never;
                 path: {
                     id: string;
@@ -1708,6 +1710,7 @@ export interface paths {
                     originalEventId?: string;
                     clientOperationId?: string;
                     expectedEtag?: string;
+                    expectedUpdatedAt?: string;
                 };
                 header?: never;
                 path: {
@@ -6937,6 +6940,8 @@ export interface components {
             categories?: string[] | null;
             /** Format: uuid */
             clientOperationId?: string | null;
+            /** Format: date-time */
+            createdAt?: string | null;
             description?: string | null;
             descriptionFormat?: string | null;
             /** @description 按 displayTimeZoneId 展示的结束墙钟；全天事件为 null。 / End wall clock in displayTimeZoneId; null for all-day events. */
@@ -7011,6 +7016,8 @@ export interface components {
             title: string;
             uid: string;
             undoAvailable?: boolean;
+            /** Format: date-time */
+            updatedAt?: string | null;
             userMessage?: string | null;
         };
         EventResponseApiResponse: {
@@ -7616,6 +7623,8 @@ export interface components {
         TaskResponse: {
             /** Format: uuid */
             calendarId?: string | null;
+            /** Format: date-time */
+            createdAt?: string | null;
             description?: string | null;
             /** Format: date-time */
             dtStart?: string | null;
@@ -7641,6 +7650,8 @@ export interface components {
             taskBookId?: string | null;
             title: string;
             uid: string;
+            /** Format: date-time */
+            updatedAt?: string | null;
         };
         TaskResponseApiResponse: {
             /** Format: int32 */

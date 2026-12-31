@@ -37,6 +37,37 @@ export interface FileProvider {
 
 export type ManagedStorageCapacity = components['schemas']['ManagedStorageCapacityDto']
 
+export interface StorageSnapshot {
+  providerId: string
+  provider: string
+  accountName: string
+  measurementScope: string
+  usedBytes: number | null
+  quotaBytes: number | null
+  remainingBytes: number | null
+  reservedBytes: number | null
+  allocatableBytes: number | null
+  objectCount: number | null
+  objectQuota: number | null
+  refreshedAt: string | null
+  breakdown: {
+    fileBytes: number
+    noteBytes: number
+    recycledBytes: number
+    shareBytes: number
+    sharedBytes: number
+    transferBytes: number
+    legacyNoteBytes: number
+    otherBytes: number
+  } | null
+  state: string
+  verificationIssue: string | null
+  overLimitBytes: number | null
+  driveBytes: number | null
+  trashBytes: number | null
+  quotaState: string | null
+}
+
 export interface FileItem {
   id: string
   providerId: string

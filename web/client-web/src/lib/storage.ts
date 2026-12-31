@@ -48,8 +48,13 @@ export const STORAGE_KEYS = {
   fileBrowserMemory: 'pim.fileBrowser',
   /** 文件页当前选中的网盘账号 id（多账号并存时记住选择） */
   fileAccountId: 'pim.fileAccountId',
+  /** 文件来源容量快照；动态键按服务端、账号和来源隔离。 */
+  fileStorageSnapshotPrefix: 'pim.fileStorageSnapshot.v1.',
   transferHistory: 'pim.transferHistory',
   transferHistoryClearEpoch: 'pim.transferHistoryClearEpoch',
+  /** 本机 AI 派生草稿和跨版本概览历史回执，动态键按账号、服务器和笔记隔离。 */
+  noteDerivedDraftPrefix: 'pim.noteDerivedDraft.v1',
+  noteDerivedHistoryIntentPrefix: 'pim.noteDerivedHistoryIntent.v1',
   labelingCustomCategories: 'pim.labelingCategories',
   quickNoteDialogPosition: 'pim.quickNoteDialog',
   exhibition: 'pim.exhibition',
@@ -57,10 +62,14 @@ export const STORAGE_KEYS = {
   calendarSkin: 'pim.calendarSkin',
   /** 手写画笔上次选择的颜色与粗细（本机偏好） */
   inkBrushPreference: 'pim.inkBrushPreference',
+  /** 手写卡片是否允许手指落墨（本机偏好） */
+  inkFingerWritingPreference: 'pim.inkFingerWritingPreference',
   /** 原生笔记未提交草稿；动态键按 owner / server / note 隔离。 */
   nativeNoteDraftPrefix: 'pim.nativeNoteDraft.v1',
   /** 原生笔记已实际读取内容的离线检索缓存；动态键按 owner / server 隔离。 */
   nativeNoteSearchCachePrefix: 'pim.nativeNoteSearchCache.v1',
+  /** 已加载任务与日程的本机全局搜索缓存，动态键按 owner / server 隔离。 */
+  globalSearchCalendarCachePrefix: 'pim.globalSearchCalendarCache.v1',
   /** 客户端失败诊断；只记录方法、路径、状态和关联编号，不记录正文或令牌。 */
   diagnosticQueuePrefix: 'pim.diagnostics.queue.v1.',
   diagnosticDevicePrefix: 'pim.diagnostics.device.v1.',

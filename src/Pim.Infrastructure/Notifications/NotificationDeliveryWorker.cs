@@ -10,7 +10,7 @@ namespace Pim.Infrastructure.Notifications;
 
 public sealed class NotificationDeliveryWorker(
     PimDbContext db,
-    IWebPushTransport transport,
+    IEnumerable<INotificationPushTransport> transports,
     ISecretProtector protector,
     IOptions<NotificationDispatcherOptions> options,
     TimeProvider clock,
@@ -19,11 +19,36 @@ public sealed class NotificationDeliveryWorker(
     public sealed record DeliveryClaim(Guid Id, string Owner);
 
     private NotificationDispatcherOptions Options => options.Value;
+    private INotificationPushTransport? TransportFor(string channel) =>
+        transports.FirstOrDefault(transport => transport.Channel == channel);
 
     public async Task RunOnceAsync(CancellationToken ct)
     {
         await FanoutOnceAsync(ct);
         await DeliverOnceAsync(ct);
+    }
+
+    public async Task PurgeExpiredEventsAsync(CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        var cutoff = now.AddDays(-90);
+        while (true)
+        {
+            var expiredIds = await db.NotificationEvents
+                .IgnoreQueryFilters()
+                .Where(item => item.CreatedAt < cutoff || item.ExpiresAt <= now)
+                .OrderBy(item => item.CreatedAt)
+                .Select(item => item.Id)
+                .Take(500)
+                .ToArrayAsync(ct);
+            if (expiredIds.Length == 0) return;
+
+            await db.NotificationEvents
+                .IgnoreQueryFilters()
+                .Where(item => expiredIds.Contains(item.Id))
+                .ExecuteDeleteAsync(ct);
+            db.ChangeTracker.Clear();
+        }
     }
 
     public async Task FanoutOnceAsync(CancellationToken ct)
@@ -39,9 +64,35 @@ public sealed class NotificationDeliveryWorker(
                     .IgnoreQueryFilters()
                     .SingleOrDefaultAsync(e => e.Id == eventId, ct);
                 if (notification is null) continue;
+                if ((notification.ExpiresAt is { } expiry && expiry <= now) ||
+                    notification.CreatedAt < now.AddDays(-90))
+                {
+                    await db.NotificationEvents
+                        .Where(item => item.Id == eventId)
+                        .ExecuteUpdateAsync(setters => setters
+                            .SetProperty(item => item.FanoutStatus, "Completed")
+                            .SetProperty(item => item.FanoutCompletedAt, now)
+                            .SetProperty(item => item.LockedUntil, (DateTimeOffset?)null)
+                            .SetProperty(item => item.LastErrorCode, (string?)null)
+                            .SetProperty(item => item.LastErrorMessage, (string?)null), ct);
+                    continue;
+                }
+                if (notification.ResolvedAt is not null)
+                {
+                    await db.NotificationEvents
+                        .Where(item => item.Id == eventId)
+                        .ExecuteUpdateAsync(setters => setters
+                            .SetProperty(item => item.FanoutStatus, "Completed")
+                            .SetProperty(item => item.FanoutCompletedAt, now)
+                            .SetProperty(item => item.LockedUntil, (DateTimeOffset?)null)
+                            .SetProperty(item => item.LastErrorCode, (string?)null)
+                            .SetProperty(item => item.LastErrorMessage, (string?)null), ct);
+                    continue;
+                }
 
                 var subscriptions = new List<NotificationSubscriptionEntity>();
-                if (notification.PushEligible)
+                if (notification.PushEligible &&
+                    notification.EventType != NotificationEventTypes.TaskCompleted)
                 {
                     var snapshot = NotificationEventSnapshot.Read(
                         notification.EligibleSubscriptionIdsJson);
@@ -51,16 +102,24 @@ public sealed class NotificationDeliveryWorker(
                             .IgnoreQueryFilters()
                             .AsNoTracking()
                             .Where(s => s.UserId == notification.UserId &&
-                                        s.Channel == NotificationChannels.WebPush &&
                                         s.Status == "Active");
                         if (snapshot is not null)
                             query = query.Where(s => snapshot.Contains(s.Id));
                         subscriptions = await query.ToListAsync(ct);
                     }
                 }
+                var suppressedDeviceIds = (await db.NotificationEventDeviceStates
+                    .IgnoreQueryFilters()
+                    .AsNoTracking()
+                    .Where(state => state.EventId == eventId && state.SuppressedAt != null &&
+                                    state.SuppressionReason != "in_app_disabled")
+                    .Select(state => state.DeviceId)
+                    .ToListAsync(ct))
+                    .ToHashSet(StringComparer.Ordinal);
 
                 foreach (var subscription in subscriptions)
                 {
+                    if (suppressedDeviceIds.Contains(subscription.DeviceId)) continue;
                     var snapshot = await NotificationDevicePreferences.LoadAsync(
                         db, notification.UserId, subscription.DeviceId, ct);
                     if (!snapshot.AllowsSystemPush(notification.EventType))
@@ -210,6 +269,29 @@ public sealed class NotificationDeliveryWorker(
         {
             if (delivery.Status != NotificationDeliveryStatuses.Processing)
                 return;
+            if (delivery.Event.EventType == NotificationEventTypes.TaskCompleted)
+            {
+                await SetDeliveryStateAsync(
+                    delivery,
+                    NotificationDeliveryStatuses.Suppressed,
+                    "event_type_out_of_scope",
+                    "通知类型不在当前 Q06 系统推送范围",
+                    now,
+                    ct);
+                return;
+            }
+            if ((delivery.Event.ExpiresAt is { } expiry && expiry <= now) ||
+                delivery.Event.CreatedAt < now.AddDays(-90))
+            {
+                await SetDeliveryStateAsync(
+                    delivery,
+                    NotificationDeliveryStatuses.Suppressed,
+                    "event_expired",
+                    "通知超过 90 天留存期限，未发送",
+                    now,
+                    ct);
+                return;
+            }
 
             if (subscription is null ||
                 subscription.Status != "Active" ||
@@ -234,6 +316,17 @@ public sealed class NotificationDeliveryWorker(
                     delivery.Event.InvalidatedAt is not null
                         ? "通知已失效，未发送"
                         : "账号已读，未发送",
+                    now,
+                    ct);
+                return;
+            }
+            if (delivery.Event.ResolvedAt is not null)
+            {
+                await SetDeliveryStateAsync(
+                    delivery,
+                    NotificationDeliveryStatuses.Suppressed,
+                    "event_resolved",
+                    "问题已解决，未发送通知",
                     now,
                     ct);
                 return;
@@ -263,13 +356,14 @@ public sealed class NotificationDeliveryWorker(
                 return;
             }
 
-            if (!transport.IsConfigured)
+            var transport = TransportFor(subscription.Channel);
+            if (transport is null || !transport.IsConfigured)
             {
                 await SetDeliveryStateAsync(
                     delivery,
                     NotificationDeliveryStatuses.Skipped,
                     "provider_not_configured",
-                    "服务端未配置 Web Push，站内通知已保留",
+                    "服务端未配置该推送通道，站内通知已保留",
                     now,
                     ct);
                 return;
@@ -293,8 +387,12 @@ public sealed class NotificationDeliveryWorker(
             {
                 secret = new PushSubscriptionSecret(
                     protector.Unprotect(subscription.EndpointCiphertext),
-                    WebPushCrypto.Base64UrlDecode(protector.Unprotect(subscription.P256DhCiphertext)),
-                    WebPushCrypto.Base64UrlDecode(protector.Unprotect(subscription.AuthCiphertext)));
+                    subscription.Channel == NotificationChannels.WebPush
+                        ? WebPushCrypto.Base64UrlDecode(protector.Unprotect(subscription.P256DhCiphertext))
+                        : [],
+                    subscription.Channel == NotificationChannels.WebPush
+                        ? WebPushCrypto.Base64UrlDecode(protector.Unprotect(subscription.AuthCiphertext))
+                        : []);
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
@@ -302,13 +400,13 @@ public sealed class NotificationDeliveryWorker(
                 subscription.RevokedAt = now;
                 subscription.UpdatedAt = now;
                 subscription.LastErrorCode = "subscription_unreadable";
-                subscription.LastErrorMessage = "推送订阅密钥无法解密，请重新启用浏览器推送";
+                subscription.LastErrorMessage = "推送订阅凭据无法解密，请重新启用该设备通知";
                 await db.SaveChangesAsync(ct);
                 await SetDeliveryStateAsync(
                     delivery,
                     NotificationDeliveryStatuses.DeadLetter,
                     "subscription_unreadable",
-                    "推送订阅密钥无法解密，请重新启用浏览器推送",
+                    "推送订阅凭据无法解密，请重新启用该设备通知",
                     now,
                     ct,
                     deadLetter: true);
@@ -326,15 +424,20 @@ public sealed class NotificationDeliveryWorker(
                 // stop; WaitAsync also bounds a provider that ignores its token, so a hung
                 // transport cannot hold revocation locks indefinitely.
                 sendBudget.CancelAfter(sendTimeout);
+                var pushContent = NotificationPushContent.For(delivery.Event);
                 sendTask = transport.SendAsync(
                     secret,
                     new PushNotificationMessage(
-                        delivery.Event.Title,
-                        delivery.Event.Body,
+                        pushContent.Title,
+                        pushContent.Body,
                         delivery.Event.DetailUrl,
                         delivery.Event.Id,
                         delivery.Event.EventType,
-                        delivery.DeviceId),
+                        delivery.DeviceId,
+                        delivery.Event.SourceNoteId,
+                        delivery.Event.SourceRunId,
+                        delivery.Event.EventType == NotificationEventTypes.NoteDerivedCompleted &&
+                        delivery.ProviderAcceptedAt is not null),
                     sendBudget.Token);
                 result = await sendTask.WaitAsync(sendTimeout, ct);
             }
@@ -365,21 +468,16 @@ public sealed class NotificationDeliveryWorker(
 
             switch (result.Outcome)
             {
-                case PushSendOutcome.Delivered:
-                    delivery.Status = NotificationDeliveryStatuses.Delivered;
-                    delivery.DeliveredAt = now;
+                case PushSendOutcome.ProviderAccepted:
+                    delivery.Status = NotificationDeliveryStatuses.ProviderAccepted;
+                    delivery.ProviderAcceptedAt = now;
+                    delivery.ProviderMessageId = result.ProviderMessageId;
                     delivery.LastErrorCode = null;
                     delivery.LastErrorMessage = null;
                     delivery.LockedUntil = null;
                     delivery.LockedBy = null;
                     delivery.UpdatedAt = now;
                     await db.SaveChangesAsync(ct);
-                    await UpsertDeviceStateAsync(
-                        delivery.EventId,
-                        delivery.UserId,
-                        delivery.DeviceId,
-                        deliveredAt: now,
-                        ct);
                     break;
                 case PushSendOutcome.SubscriptionGone:
                 {
@@ -495,32 +593,6 @@ public sealed class NotificationDeliveryWorker(
                 .SetProperty(d => d.UpdatedAt, now), ct);
     }
 
-    private async Task UpsertDeviceStateAsync(
-        Guid eventId,
-        Guid userId,
-        string deviceId,
-        DateTimeOffset? deliveredAt,
-        CancellationToken ct)
-    {
-        var state = await db.NotificationEventDeviceStates
-            .SingleOrDefaultAsync(x => x.EventId == eventId && x.DeviceId == deviceId, ct);
-        var now = clock.GetUtcNow();
-        if (state is null)
-        {
-            state = new NotificationEventDeviceStateEntity
-            {
-                EventId = eventId,
-                UserId = userId,
-                DeviceId = deviceId,
-                CreatedAt = now
-            };
-            db.NotificationEventDeviceStates.Add(state);
-        }
-        if (deliveredAt is not null) state.DeliveredAt = deliveredAt;
-        state.UpdatedAt = now;
-        await db.SaveChangesAsync(ct);
-    }
-
     private async Task InsertDeliveryAsync(
         NotificationEventEntity notification,
         NotificationSubscriptionEntity subscription,
@@ -536,13 +608,13 @@ public sealed class NotificationDeliveryWorker(
                   AND e.user_id = {notification.UserId}
                   AND e.read_at IS NULL
                   AND e.invalidated_at IS NULL
+                  AND e.resolved_at IS NULL
                 FOR UPDATE
             ), active_subscription AS MATERIALIZED (
                 SELECT e.id AS event_id, s.id AS subscription_id, s.device_id
                 FROM unread_event e
                 JOIN notification_subscriptions s ON s.user_id = e.user_id
                 WHERE s.id = {subscription.Id}
-                  AND s.channel = {NotificationChannels.WebPush}
                   AND s.status = 'Active'
                 FOR SHARE OF s
             )
@@ -551,7 +623,7 @@ public sealed class NotificationDeliveryWorker(
                  attempt_count, next_attempt_at, created_at, updated_at)
             SELECT
                 {id}, a.event_id, a.subscription_id, {notification.UserId},
-                {NotificationChannels.WebPush}, a.device_id,
+                {subscription.Channel}, a.device_id,
                 {NotificationDeliveryStatuses.Pending}, 0, {nextAttemptAt}, {nextAttemptAt}, {nextAttemptAt}
             FROM active_subscription a
             ON CONFLICT (event_id, subscription_id) DO NOTHING
@@ -575,6 +647,7 @@ public sealed class NotificationDeliveryWorker(
                 SELECT id FROM notification_events
                 WHERE (fanout_status IN ('Pending', 'Retrying')
                        OR (fanout_status = 'Processing' AND locked_until < @now))
+                  AND resolved_at IS NULL
                   AND next_fanout_at <= @now
                 ORDER BY next_fanout_at
                 LIMIT @limit
@@ -599,7 +672,8 @@ public sealed class NotificationDeliveryWorker(
         // DateTimeOffset comparisons; keep the time window and ordering in memory.
         var candidates = await db.NotificationEvents
             .IgnoreQueryFilters()
-            .Where(e => e.FanoutStatus == "Pending" || e.FanoutStatus == "Retrying")
+            .Where(e => e.ResolvedAt == null &&
+                        (e.FanoutStatus == "Pending" || e.FanoutStatus == "Retrying"))
             .ToListAsync(ct);
         var items = candidates
             .Where(e => e.NextFanoutAt <= now)
@@ -727,7 +801,7 @@ public sealed class NotificationDeliveryWorker(
     private static string SafeMessage(PushSendOutcome outcome) =>
         outcome switch
         {
-            PushSendOutcome.SubscriptionGone => "推送订阅已失效，请重新启用浏览器推送",
+            PushSendOutcome.SubscriptionGone => "推送订阅已失效，请在通知设置中重新启用该设备通知",
             PushSendOutcome.PermanentFailure => "推送服务拒绝了该条通知",
             _ => "推送服务暂时不可用，稍后自动重试"
         };
