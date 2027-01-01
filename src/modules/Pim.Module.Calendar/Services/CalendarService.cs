@@ -780,6 +780,10 @@ public class CalendarService
 
         var requestedRecurrenceId = request.RecurrenceId;
         EventEntity? patchSeriesMaster = null;
+        var masterAddressedScopeThis = isScopeThis
+            && entity.Id == id
+            && (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule));
+        ExpandedEvent? scopeThisOccurrence = null;
         if (patch is not null)
         {
             var mergeSnapshot = OutlookEventDraftFactory.FromEntity(entity);
@@ -793,16 +797,18 @@ public class CalendarService
                     ?? throw new DomainException(02001, "系列主事件不存在");
                 mergeSnapshot = OutlookEventDraftFactory.FromEntity(patchSeriesMaster);
             }
-            if (syntheticScopeThis)
+            if (syntheticScopeThis || masterAddressedScopeThis)
             {
-                var occurrence = ResolveSeriesOccurrence(entity, request.RecurrenceId)
+                scopeThisOccurrence = ResolveSeriesOccurrence(entity, request.RecurrenceId)
                     ?? throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
+                if (syntheticScopeThis && scopeThisOccurrence.OccurrenceId != id)
+                    throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
                 mergeSnapshot = mergeSnapshot with
                 {
-                    DtStart = occurrence.OccurrenceStart,
-                    DtEnd = occurrence.OccurrenceEnd,
-                    AllDayStartDate = occurrence.AllDayStartDate,
-                    AllDayEndDateExclusive = occurrence.AllDayEndDateExclusive
+                    DtStart = scopeThisOccurrence.OccurrenceStart,
+                    DtEnd = scopeThisOccurrence.OccurrenceEnd,
+                    AllDayStartDate = scopeThisOccurrence.AllDayStartDate,
+                    AllDayEndDateExclusive = scopeThisOccurrence.AllDayEndDateExclusive
                 };
             }
 
@@ -850,14 +856,11 @@ public class CalendarService
             if (entity.Id != master.Id && (!entity.IsException || entity.SeriesMasterId != master.Id))
                 throw new DomainException(02009, "发生项与指定系列主事件不匹配");
         }
-        var masterAddressedScopeThis = isScopeThis
-            && entity.Id == id
-            && (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule));
         if (syntheticScopeThis || masterAddressedScopeThis)
         {
             if (!entity.IsSeriesMaster && string.IsNullOrWhiteSpace(entity.RRule))
                 throw new DomainException(02009, "单次修改目标不是有效的重复系列主事件");
-            var occurrence = ResolveSeriesOccurrence(entity, request.RecurrenceId);
+            var occurrence = scopeThisOccurrence ?? ResolveSeriesOccurrence(entity, request.RecurrenceId);
             if (occurrence is null || (syntheticScopeThis && occurrence.OccurrenceId != id))
                 throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
         }
@@ -1354,7 +1357,7 @@ public class CalendarService
         catch (DbUpdateConcurrencyException)
         {
             return await LocalPatchConflictAsync(
-                id, scope, recurrenceId ?? patch.GetRecurrenceId(), originalEventId,
+                id, effectiveScope, recurrenceId ?? patch.GetRecurrenceId(), originalEventId,
                 clientOperationId, operation, ct);
         }
         catch (DbUpdateException)

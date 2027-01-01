@@ -752,6 +752,7 @@ public class CalendarModule : IModule
                 return Results.BadRequest(ApiResponse<string>.Error(02009, "clientOperationId is required."));
 
             string? normalizedRecurrenceId = null;
+            var effectiveScope = scope;
             try
             {
                 var patch = PatchEventRequest.Parse(body);
@@ -761,6 +762,11 @@ public class CalendarModule : IModule
                     && !string.Equals(normalizedRecurrenceId, bodyRecurrenceId, StringComparison.Ordinal))
                     throw new DomainException(02009, "RecurrenceId 与查询参数不一致。");
                 normalizedRecurrenceId ??= bodyRecurrenceId;
+                if (string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase)
+                    || (string.IsNullOrWhiteSpace(scope)
+                        && normalizedRecurrenceId is not null
+                        && originalEventId is not null))
+                    effectiveScope = "this";
                 var requestHash = OutlookCalendarWritebackGateway.ComputePatchRequestHash(
                     currentUser.UserId!.Value,
                     id,
@@ -802,7 +808,7 @@ public class CalendarModule : IModule
                 {
                     latestEvent = await svc.GetEventAsync(
                         latestEventId,
-                        string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
+                        string.Equals(effectiveScope, "this", StringComparison.OrdinalIgnoreCase)
                             ? normalizedRecurrenceId
                             : null,
                         ct);

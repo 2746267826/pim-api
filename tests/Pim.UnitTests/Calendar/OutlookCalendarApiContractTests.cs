@@ -465,6 +465,59 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task EventPatch_MasterAddressedThisTitleOnlyKeepsOccurrenceBounds()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var seriesStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        var occurrenceStart = seriesStart.AddDays(7);
+        var recurrenceId = occurrenceStart.ToString("O");
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = masterId,
+            CalendarId = calendarId,
+            Uid = "master-addressed-series",
+            Title = "Weekly",
+            DtStart = seriesStart,
+            DtEnd = seriesStart.AddHours(1),
+            RRule = "FREQ=WEEKLY;COUNT=4",
+            IsSeriesMaster = true
+        });
+        await _db.SaveChangesAsync();
+
+        var response = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{masterId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Occurrence title\"}", System.Text.Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var responseJson = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var data = responseJson.RootElement.GetProperty("data");
+        Assert.Equal("Occurrence title", data.GetProperty("title").GetString());
+        Assert.Equal(occurrenceStart, DateTimeOffset.Parse(data.GetProperty("dtStart").GetString()!));
+        Assert.Equal(occurrenceStart.AddHours(1), DateTimeOffset.Parse(data.GetProperty("dtEnd").GetString()!));
+
+        _db.ChangeTracker.Clear();
+        var master = await _db.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
+        var exception = await _db.Set<EventEntity>().SingleAsync(item => item.IsException);
+        Assert.Equal("Weekly", master.Title);
+        Assert.Equal(seriesStart, master.DtStart);
+        Assert.Equal(seriesStart.AddHours(1), master.DtEnd);
+        Assert.Equal(occurrenceStart, exception.DtStart);
+        Assert.Equal(occurrenceStart.AddHours(1), exception.DtEnd);
+        Assert.Equal("Occurrence title", exception.Title);
+        Assert.Equal(masterId, exception.SeriesMasterId);
+        Assert.Equal(recurrenceId, exception.RecurrenceId);
+    }
+
+    [Fact]
     public async Task EventPatch_ExplicitNullClearsFieldsWithOutlookDefaults()
     {
         SetTestMcpClaims("update_event", ClientIdStr);
@@ -574,6 +627,75 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         Assert.True(receipt.GetProperty("noChangesApplied").GetBoolean());
         Assert.Equal("Current title", receipt.GetProperty("latestEvent").GetProperty("title").GetString());
         Assert.Equal("Current title", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).Title);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("instance")]
+    public async Task EventPatch_StaleExpectedUpdatedAtOnOccurrenceReturnsOccurrenceSnapshot(string? scope)
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        var seriesStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        var occurrenceStart = seriesStart.AddDays(7);
+        var recurrenceId = occurrenceStart.ToString("O");
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Id = masterId,
+                CalendarId = calendarId,
+                Uid = "stale-occurrence-series",
+                Title = "Series title",
+                DtStart = seriesStart,
+                DtEnd = seriesStart.AddHours(1),
+                RRule = "FREQ=WEEKLY;COUNT=4",
+                IsSeriesMaster = true
+            },
+            new EventEntity
+            {
+                Id = exceptionId,
+                CalendarId = calendarId,
+                Uid = "stale-occurrence-series",
+                Title = "Moved occurrence",
+                DtStart = occurrenceStart.AddHours(2),
+                DtEnd = occurrenceStart.AddHours(3),
+                IsException = true,
+                SeriesMasterId = masterId,
+                RecurrenceId = recurrenceId
+            });
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+        var currentVersion = await _db.Set<EventEntity>()
+            .Where(item => item.Id == masterId)
+            .Select(item => item.UpdatedAt)
+            .SingleAsync();
+        var scopeQuery = scope is null ? string.Empty : $"scope={scope}&";
+        var response = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?{scopeQuery}originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}&expectedUpdatedAt={Uri.EscapeDataString(currentVersion.AddSeconds(-1).ToString("O"))}",
+            new StringContent("{\"title\":\"Must not apply\"}", System.Text.Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        using var responseJson = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var receipt = responseJson.RootElement.GetProperty("data");
+        var latestEvent = receipt.GetProperty("latestEvent");
+        Assert.Equal("Moved occurrence", latestEvent.GetProperty("title").GetString());
+        Assert.Equal(occurrenceStart.AddHours(2), DateTimeOffset.Parse(latestEvent.GetProperty("dtStart").GetString()!));
+        Assert.Equal(occurrenceStart.AddHours(3), DateTimeOffset.Parse(latestEvent.GetProperty("dtEnd").GetString()!));
+        Assert.Equal(masterId, latestEvent.GetProperty("seriesMasterId").GetGuid());
+        Assert.Equal(recurrenceId, latestEvent.GetProperty("recurrenceId").GetString());
+
+        _db.ChangeTracker.Clear();
+        Assert.Equal("Moved occurrence",
+            (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Title);
     }
 
     [Fact]
