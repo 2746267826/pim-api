@@ -892,6 +892,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var services = scope.ServiceProvider;
         var firstReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recycledAtSecondDispatch = 0;
         _visionHook = () =>
         {
             firstReceived.TrySetResult(true);
@@ -901,7 +902,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var job = CreateJob(services,
             preProviderSendProbe: (key, ct) => key == secondKey
                 ? firstReceived.Task.WaitAsync(ct) : Task.CompletedTask,
-            beforeProviderDispatchProbe: (key, ct) => key == secondKey
+            beforeProviderDispatchProbe: (key, ct) => key == secondKey &&
+                Interlocked.Exchange(ref recycledAtSecondDispatch, 1) == 0
                 ? materials.SoftDeleteAsync(_owner, material.NoteId, ct) : Task.CompletedTask);
         var running = job.RunAsync(_owner, task.TaskId, default);
         try
