@@ -882,9 +882,7 @@ public class CalendarService
             && !OutlookCalendarWritebackGateway.HasGraphPatchFields(patch)
             && request.CalendarId == entity.CalendarId
             && (entity.OutlookCalendarBindingId is not null || sourceCalendarHasBinding);
-        if (boundCalendarPimPatchCanBeSavedLocally
-            && patch?.ProvidedFields.Count == 1
-            && patch.ProvidedFields.Contains("calendarId"))
+        if (boundCalendarPimPatchCanBeSavedLocally)
         {
             return await SaveEventAsync(entity, ct, patchOperation);
         }

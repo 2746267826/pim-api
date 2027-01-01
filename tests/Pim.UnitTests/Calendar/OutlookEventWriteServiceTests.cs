@@ -4239,7 +4239,7 @@ public sealed class OutlookEventWriteServiceTests
             default);
         var failedUndo = await service.UndoAsync(UserId, OpId, default);
         Assert.Equal("unknown", failedUndo.Status);
-        Assert.Equal("OPERATION_OUTCOME_UNKNOWN", failedUndo.ErrorCode);
+        Assert.Equal("PROVIDER_UNAVAILABLE", failedUndo.ErrorCode);
         Assert.False(failedUndo.NoChangesApplied);
 
         var original = await db.Set<OutlookWritebackOperationEntity>()
