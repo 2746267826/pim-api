@@ -6,6 +6,7 @@ export type ClientDiagnosticKind =
   | 'timeout'
   | 'parse'
   | 'http'
+  | 'storage'
   | 'unknown'
 
 export interface ClientDiagnosticAttempt {
