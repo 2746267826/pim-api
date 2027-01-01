@@ -128,18 +128,18 @@ internal static class NoteDerivedImageAdapter
                 ? sourceBytes
                 : RenderView(oriented, inkJson, ink, 0, 0, sourceWidth, sourceHeight,
                     outputWidth, outputHeight, outputContentType);
-            views.Add(CreateView("whole", "whole", 0, 0, sourceWidth, sourceHeight,
+            views.Add(new(CreateView("whole", "whole", 0, 0, sourceWidth, sourceHeight,
                 outputWidth, outputHeight, outputContentType, viewBytes, capabilities,
-                sourceSha256, inkRevisionSha256));
+                sourceSha256, inkRevisionSha256), viewBytes));
         }
         else
         {
             var overviewSize = FitWithinPixels(sourceWidth, sourceHeight, maxPixels);
             var overviewBytes = RenderView(oriented, inkJson, ink, 0, 0, sourceWidth,
                 sourceHeight, overviewSize.Width, overviewSize.Height, outputContentType);
-            views.Add(CreateView("overview", "overview", 0, 0, sourceWidth,
+            views.Add(new(CreateView("overview", "overview", 0, 0, sourceWidth,
                 sourceHeight, overviewSize.Width, overviewSize.Height, outputContentType,
-                overviewBytes, capabilities, sourceSha256, inkRevisionSha256));
+                overviewBytes, capabilities, sourceSha256, inkRevisionSha256), overviewBytes));
 
             var tileSize = TileSize(sourceWidth, sourceHeight, maxPixels);
             var overlapX = Math.Max(1, tileSize.Width / TileOverlapDenominator);
@@ -154,9 +154,9 @@ internal static class NoteDerivedImageAdapter
                 var height = Math.Min(tileSize.Height, sourceHeight - y);
                 var tileBytes = RenderView(oriented, inkJson, ink, x, y, width,
                     height, width, height, outputContentType);
-                views.Add(CreateView($"tile-{++tileIndex:D4}", "tile", x, y, width,
+                views.Add(new(CreateView($"tile-{++tileIndex:D4}", "tile", x, y, width,
                     height, width, height, outputContentType, tileBytes, capabilities,
-                    sourceSha256, inkRevisionSha256));
+                    sourceSha256, inkRevisionSha256), tileBytes));
             }
         }
 

@@ -178,7 +178,7 @@ internal static class NoteDerivedReceipts
             var estimatorIds = step.Images.Select(image => image.View?.ImageTokenEstimatorId)
                 .Where(value => !string.IsNullOrWhiteSpace(value))
                 .Distinct(StringComparer.Ordinal).ToArray();
-            var estimatedImageTokens = step.Images.All(image =>
+            long? estimatedImageTokens = step.Images.All(image =>
                 image.View?.EstimatedImageTokens is not null)
                 ? step.Images.Sum(image => image.View!.EstimatedImageTokens)
                 : null;
@@ -213,7 +213,7 @@ internal static class NoteDerivedReceipts
                     : issue.SourcePath == image.Path)
                 .Concat(imageSteps.SelectMany(step => verifications[step.Key].Issues))
                 .ToArray();
-            var blockId = image.BlockId is { } blockText &&
+            Guid? blockId = image.BlockId is { } blockText &&
                 Guid.TryParseExact(blockText, "D", out var parsedBlockId) ? parsedBlockId : null;
             sources.Add(new(
                 ImageSourceId(image),
