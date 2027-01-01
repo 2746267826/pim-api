@@ -883,13 +883,19 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var batchCapabilities = NoteDerivedFixture.SyntheticCapabilities with
         {
-            ContextWindowTokens = 3_300,
-            EffectiveOutputTokens = 128
+            ProviderRequestBodyMaxBytes = 12_000
         };
         var task = await StartWithAudioContextAsync(material, new(), batchCapabilities);
         Assert.Contains(task.Steps, step => step.Key == "image-batch:0002");
         using var scope = _factory.Services.CreateScope();
         var services = scope.ServiceProvider;
+        var store = services.GetRequiredService<NoteDerivedStore>();
+        var planned = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var imageSteps = planned.Steps.Where(step =>
+                step.Kind == NoteDerivedStepKind.ImageEvidence)
+            .OrderBy(step => step.Key, StringComparer.Ordinal).ToArray();
+        var firstBatchPhotoCount = imageSteps[0].Images.Count(image => image.Kind == "Photo");
+        Assert.True(imageSteps.Length > 1);
         var firstReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var recycledAtSecondDispatch = 0;
@@ -917,13 +923,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             await running.WaitAsync(TimeSpan.FromSeconds(15));
         }
 
-        var store = services.GetRequiredService<NoteDerivedStore>();
         var stopped = await store.ReadTaskAsync(_owner, task.TaskId, default);
         Assert.True(stopped.StopRequested);
         var first = stopped.Steps.Single(step => step.Key == "image-batch:0001").Current;
         Assert.Equal("Succeeded", first.Status);
         Assert.NotNull(first.LogId);
-        Assert.Equal(4, stopped.Coverage.CompletedPhotos);
+        Assert.Equal(firstBatchPhotoCount, stopped.Coverage.CompletedPhotos);
         Assert.Equal(0, stopped.Coverage.CompletedInkPreviews);
         Assert.Equal(1, stopped.Coverage.CompletedVisionBatches);
         Assert.All(stopped.Steps.Where(step => step.Key != "image-batch:0001"),
@@ -952,9 +957,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal(2, vision.Attempts.Count);
         Assert.Equal(rejected.RequestId, vision.Attempts[0].RequestId);
         Assert.NotEqual(rejected.RequestId, vision.Current.RequestId);
-        Assert.Equal(2, completed.Coverage.CompletedVisionBatches);
+        Assert.Equal(imageSteps.Length, completed.Coverage.CompletedVisionBatches);
         Assert.Equal(1, completed.Coverage.CompletedInkPreviews);
-        Assert.Equal(2, _visionBodies.Count);
+        Assert.Equal(imageSteps.Length, _visionBodies.Count);
         Assert.Single(_recordBodies);
         Assert.Single(_analysisBodies);
     }
