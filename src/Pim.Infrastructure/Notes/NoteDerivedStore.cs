@@ -940,7 +940,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     internal static NoteDerivedStepDisplayKind DisplayKind(NoteDerivedStepKind kind) => kind switch
     {
         NoteDerivedStepKind.ImageEvidence => NoteDerivedStepDisplayKind.ImageEvidence,
-        NoteDerivedStepKind.TextEvidence => NoteDerivedStepDisplayKind.TextEvidence,
+        // The public display enum is pinned by older native clients. Text batches are
+        // identified by their stable step key and rendered explicitly by newer clients.
+        NoteDerivedStepKind.TextEvidence => NoteDerivedStepDisplayKind.ImageEvidence,
         NoteDerivedStepKind.AnalysisSynthesis => NoteDerivedStepDisplayKind.AnalysisSynthesis,
         _ => NoteDerivedStepDisplayKind.RecordSynthesis
     };

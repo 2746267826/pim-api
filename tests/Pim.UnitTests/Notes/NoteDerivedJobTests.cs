@@ -288,8 +288,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute, request));
         var plannedStep = Assert.Single(task.Steps);
         Assert.Equal("record-synthesis", plannedStep.Key);
-        Assert.Equal(2, plannedStep.Images.Count);
-        Assert.Single(plannedStep.Audio!);
+        var plannedReceipt = await Data<NoteDerivedTaskReceiptDto>(await _client.GetAsync(
+            $"{DerivedRoute}/{task.TaskId}/receipt"));
+        Assert.Equal(2, plannedReceipt.Sources.Where(source => source.Kind is
+            NoteDerivedSourceKind.Photo or NoteDerivedSourceKind.InkPreview)
+            .Sum(source => source.ImageViews?.Count ?? 0));
+        Assert.Single(plannedReceipt.Sources.Where(source =>
+            source.Kind == NoteDerivedSourceKind.AudioSegment));
 
         await Run(task.TaskId);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
@@ -391,8 +396,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             NoteDerivedFixture.SyntheticCapabilities);
         var recordStep = Assert.Single(task.Steps);
         Assert.Equal("record-synthesis", recordStep.Key);
-        Assert.Equal(2, recordStep.Images.Count);
-        Assert.NotEmpty(recordStep.Audio!);
+        var plannedReceipt = await Data<NoteDerivedTaskReceiptDto>(await _client.GetAsync(
+            $"{DerivedRoute}/{task.TaskId}/receipt"));
+        Assert.Equal(2, plannedReceipt.Sources.Where(source => source.Kind is
+            NoteDerivedSourceKind.Photo or NoteDerivedSourceKind.InkPreview)
+            .Sum(source => source.ImageViews?.Count ?? 0));
+        Assert.Contains(plannedReceipt.Sources, source =>
+            source.Kind == NoteDerivedSourceKind.AudioSegment);
 
         await Run(task.TaskId, audioContext);
 

@@ -31,7 +31,6 @@ public enum NoteDerivedStepKind
 public enum NoteDerivedStepDisplayKind
 {
     ImageEvidence,
-    TextEvidence,
     RecordSynthesis,
     AnalysisSynthesis
 }

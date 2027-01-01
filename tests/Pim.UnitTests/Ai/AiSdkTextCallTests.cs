@@ -471,9 +471,9 @@ public sealed class AiSdkTextCallTests : IDisposable
         var bodyBytes = metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64();
         Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
         Assert.True(bodyBytes <= capabilities.ApplicationRequestBodyCeilingBytes);
-        Assert.Equal(bodyBytes, Encoding.UTF8.GetByteCount(_wire.Bodies.Single()));
+        Assert.Equal(bodyBytes, Encoding.UTF8.GetByteCount(_wire.Requests.Single()));
         Assert.Equal(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            _wire.Bodies.Single()))).ToLowerInvariant(),
+            _wire.Requests.Single()))).ToLowerInvariant(),
             metadata.RootElement.GetProperty("providerRequestBodySha256").GetString());
         Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
     }

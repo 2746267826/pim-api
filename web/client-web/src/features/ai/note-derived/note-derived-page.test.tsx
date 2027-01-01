@@ -524,6 +524,10 @@ it('shows and submits the explicit retry scope including cancelled downstream st
   }
   const items = [
     {
+      key: 'text-batch:0001', kind: 'ImageEvidence', status: 'Succeeded',
+      dependsOn: [], attempts: [],
+    },
+    {
       key: 'image-batch:0001', kind: 'ImageEvidence', status: 'Succeeded',
       dependsOn: [], attempts: [],
     },
@@ -551,6 +555,7 @@ it('shows and submits the explicit retry scope including cancelled downstream st
   await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
   await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+  expect(screen.getByText('正文分批证据')).toBeTruthy()
   await userEvent.click(await screen.findByRole('checkbox', { name: /录音批次整理/ }))
 
   expect(await screen.findByText(/本次将重发 3 个步骤/)).toBeTruthy()

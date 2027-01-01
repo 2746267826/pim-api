@@ -75,7 +75,6 @@ const phaseNames: Record<string, string> = {
 const stepNames: Record<string, string> = {
   ImageEvidence: '图片证据',
   AudioBatchEvidence: '录音批次整理',
-  TextEvidence: '正文分批证据',
   RecordSynthesis: '总结生成',
   AnalysisSynthesis: '概览生成',
 }
@@ -96,6 +95,7 @@ const phaseLabel = (value: string, showVersionDetails: boolean) =>
   phaseNames[value] ?? (showVersionDetails ? value : '处理状态待核对')
 const stepLabel = (value: string, showVersionDetails: boolean, key?: string) =>
   key?.startsWith('audio-batch:') ? '录音批次整理' :
+    key?.startsWith('text-batch:') ? '正文分批证据' :
     stepNames[value] ?? (showVersionDetails ? value : '处理步骤')
 const time = (value: string) => formatTime(value)
 
