@@ -65,7 +65,13 @@ const cacheClearFailureTypes = {
   },
 } as const
 
-function cacheClearFailureType(failure: unknown) {
+type CacheClearFailureType = {
+  readonly errorType: LocalCleanupErrorType
+  readonly code: string
+  readonly message: LocalCleanupErrorContext
+}
+
+function cacheClearFailureType(failure: unknown): CacheClearFailureType {
   const name = failure && typeof failure === 'object' && 'name' in failure &&
     typeof failure.name === 'string'
     ? failure.name
