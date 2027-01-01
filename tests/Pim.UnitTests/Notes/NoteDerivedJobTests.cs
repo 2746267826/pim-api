@@ -883,7 +883,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var batchCapabilities = NoteDerivedFixture.SyntheticCapabilities with
         {
-            ContextWindowTokens = 2_700,
+            ContextWindowTokens = 3_300,
             EffectiveOutputTokens = 128
         };
         var task = await StartWithAudioContextAsync(material, new(), batchCapabilities);
