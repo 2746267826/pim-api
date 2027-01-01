@@ -1139,9 +1139,11 @@ public sealed class OutlookEventWriteService
         if (startReplay is not null)
             return startReplay;
 
-        var conflictEvent = target.IsSyntheticOccurrence
-            ? new EventEntity { Id = request.EventId ?? localEvent.Id }
-            : localEvent;
+        var conflictEvent = request.Scope == "series" && target.Master is not null
+            ? target.Master
+            : target.IsSyntheticOccurrence
+                ? new EventEntity { Id = request.EventId ?? localEvent.Id }
+                : localEvent;
 
         JsonElement graphResult;
         var remoteWriteAttempted = false;
@@ -2572,6 +2574,13 @@ public sealed class OutlookEventWriteService
         try
         {
             var transient = new EventEntity { Id = localEvent.Id };
+            if (string.Equals(operation, "update", StringComparison.Ordinal)
+                && string.Equals(operationRecord.Scope, "series", StringComparison.OrdinalIgnoreCase))
+            {
+                transient.UpdatedAt = localEvent.UpdatedAt;
+                transient.AttachmentReferencesJson = localEvent.AttachmentReferencesJson;
+                transient.IsMuted = localEvent.IsMuted;
+            }
             OutlookEventMapper.ApplyGraphEvent(
                 transient, latest.Value, binding.Id, binding.PimCalendarId,
                 binding.ConnectionId, Guid.NewGuid());

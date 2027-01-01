@@ -2522,6 +2522,9 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal(result.LatestEtag, latestEvent.OutlookEtag);
         Assert.Equal(3, handler.Requests.Count);
         Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+        Assert.Contains("/events/graph-series-1", handler.Requests[0].RequestUri!.AbsolutePath);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Contains("/events/graph-series-1", handler.Requests[1].RequestUri!.AbsolutePath);
 
         db.ChangeTracker.Clear();
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();

@@ -1396,6 +1396,18 @@ public class CalendarService
             && originalId != Guid.Empty && originalId != eventId
                 ? originalId
                 : eventId;
+        if (string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase))
+        {
+            var storedMasterId = await _db.Set<EventEntity>()
+                .AsNoTracking()
+                .Where(item => item.Id == eventId
+                    && item.Calendar.UserId == UserId
+                    && item.IsException)
+                .Select(item => item.SeriesMasterId)
+                .FirstOrDefaultAsync(ct);
+            if (storedMasterId is { } masterId && masterId != Guid.Empty)
+                occurrenceId = masterId;
+        }
         EventResponse? latestEvent = null;
         try
         {
