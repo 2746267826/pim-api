@@ -164,7 +164,7 @@ describe('存储与缓存页面', () => {
       method: 'LOCAL',
       path: '/client/storage-cache/clear/quota-exceeded',
       resolved: false,
-      attempts: [{ outcome: 'failed', kind: 'unknown' }],
+      attempts: [{ outcome: 'failed', kind: 'storage' }],
     })
     const diagnosticLog = localStorage.getItem(clientDiagnosticStorageKey()) ?? ''
     expect(diagnosticLog).not.toContain('secret-access-token')
