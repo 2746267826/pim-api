@@ -168,6 +168,11 @@ public sealed class OutlookCalendarWritebackGateway
             && !string.Equals(bodyRecurrenceId, queryRecurrenceId, StringComparison.Ordinal))
             throw new DomainException(02009, "RecurrenceId 与查询参数不一致。");
         var effectiveRecurrenceId = queryRecurrenceId ?? bodyRecurrenceId;
+        var effectiveScope = string.IsNullOrWhiteSpace(scope)
+            && effectiveRecurrenceId is not null
+            && originalEventId is not null
+            ? "this"
+            : scope;
         var requestHash = ComputePatchRequestHash(
             userId, eventId, scope, originalEventId,
             effectiveRecurrenceId, expectedEtag, expectedUpdatedAt, patch);
@@ -180,7 +185,7 @@ public sealed class OutlookCalendarWritebackGateway
             return prior;
 
         var entity = await ResolveEventAsync(
-            userId, eventId, scope, originalEventId, effectiveRecurrenceId, ct);
+            userId, eventId, effectiveScope, originalEventId, effectiveRecurrenceId, ct);
         if (entity is null)
             return null;
 
@@ -215,7 +220,7 @@ public sealed class OutlookCalendarWritebackGateway
                 binding.Id,
                 eventId,
                 null,
-                NormalizeScope(scope, entity),
+                NormalizeScope(effectiveScope, entity),
                 clientOperationId,
                 ExpectedEtag: expectedEtag,
                 OriginalEventId: originalEventId,

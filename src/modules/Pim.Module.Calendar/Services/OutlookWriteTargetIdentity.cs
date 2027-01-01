@@ -43,7 +43,9 @@ internal static class OutlookWriteTargetIdentity
         if (originalEvent is null)
             throw new DomainException(02009, "事件不存在。");
 
-        var normalizedScope = scope?.Trim().ToLowerInvariant();
+        var normalizedScope = string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(recurrenceId)
+            ? "this"
+            : scope?.Trim().ToLowerInvariant();
         if (normalizedScope is not ("this" or "instance" or "series"))
         {
             throw new DomainException(
@@ -89,9 +91,12 @@ internal static class OutlookWriteTargetIdentity
         string? scope,
         string? recurrenceId)
     {
-        if (!string.Equals(scope?.Trim(), "this", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(scope?.Trim(), "instance", StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(scope?.Trim(), "series", StringComparison.OrdinalIgnoreCase))
+        var effectiveScope = string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(recurrenceId)
+            ? "this"
+            : scope?.Trim();
+        if (!string.Equals(effectiveScope, "this", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(effectiveScope, "instance", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(effectiveScope, "series", StringComparison.OrdinalIgnoreCase))
             return false;
         if (!urlEvent.IsException || urlEvent.SeriesMasterId != originalEvent.Id
             || !IsSeriesMasterLike(originalEvent)

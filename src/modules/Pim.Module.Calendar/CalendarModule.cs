@@ -787,7 +787,7 @@ public class CalendarModule : IModule
                 var localResult = await svc.PatchEventWithOperationAsync(
                     id,
                     patch,
-                    scope,
+                    effectiveScope,
                     normalizedRecurrenceId,
                     originalEventId,
                     expectedUpdatedAt,

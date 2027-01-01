@@ -303,6 +303,7 @@ public sealed class OutlookEventWriteServiceTests
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, SeriesMasterCreatedJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesMasterCreatedJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
 
@@ -324,8 +325,9 @@ public sealed class OutlookEventWriteServiceTests
 
         Assert.Equal("deleted", undo.Status);
         Assert.False(undo.UndoAvailable);
-        Assert.Equal(2, handler.Requests.Count);
-        var delete = handler.Requests[1];
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var delete = handler.Requests[2];
         Assert.Equal(HttpMethod.Delete, delete.Method);
         Assert.Contains("/events/graph-series-new", delete.RequestUri!.AbsoluteUri);
         Assert.DoesNotContain("/instances", delete.RequestUri.AbsoluteUri);
@@ -1525,7 +1527,8 @@ public sealed class OutlookEventWriteServiceTests
         await using var db = CreateDb();
         var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
-        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson("Graph title"));
         var service = CreateService(db, handler);
         using var patchJson = JsonDocument.Parse("""
             {
@@ -1546,8 +1549,9 @@ public sealed class OutlookEventWriteServiceTests
 
         Assert.Equal("updated", result.Status);
         Assert.Equal("Graph title", result.Event?.Title);
-        Assert.Single(handler.Requests);
-        using var graphPayload = JsonDocument.Parse(await handler.Requests[0].Content!.ReadAsStringAsync());
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        using var graphPayload = JsonDocument.Parse(await handler.Requests[1].Content!.ReadAsStringAsync());
         Assert.Equal(new[] { "subject" }, graphPayload.RootElement.EnumerateObject()
             .Select(property => property.Name).ToArray());
 
@@ -1817,6 +1821,7 @@ public sealed class OutlookEventWriteServiceTests
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         var service = CreateService(db, handler);
 
         var request = new OutlookWriteRequest(
@@ -1832,13 +1837,14 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("updated", result.Status);
-        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
-        var patch = handler.Requests[1];
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var patch = handler.Requests[2];
         Assert.Equal(HttpMethod.Patch, patch.Method);
         Assert.Contains("graph-occ-real-1", patch.RequestUri!.AbsoluteUri);
         Assert.DoesNotContain("/graph-series-1", patch.RequestUri!.AbsolutePath);
-        Assert.Equal("W/\"occ-etag\"", patch.Headers.IfMatch.ToString());
+        Assert.Equal("W/\"occ-updated-etag\"", patch.Headers.IfMatch.ToString());
 
         db.ChangeTracker.Clear();
         var master = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == masterId);
@@ -2048,6 +2054,7 @@ public sealed class OutlookEventWriteServiceTests
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         var service = CreateService(db, handler);
 
         var request = new OutlookWriteRequest(
@@ -2066,9 +2073,10 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("updated", result.Status);
-        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
-        Assert.Contains("graph-occ-real-1", handler.Requests[1].RequestUri!.AbsoluteUri);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Contains("graph-occ-real-1", handler.Requests[2].RequestUri!.AbsoluteUri);
     }
 
     [Fact]
@@ -2107,6 +2115,7 @@ public sealed class OutlookEventWriteServiceTests
         var syntheticOccurrenceId = SyntheticOccurrenceId(masterId, recurrenceId);
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var timeProvider = new StubTimeProvider
         {
@@ -2128,11 +2137,13 @@ public sealed class OutlookEventWriteServiceTests
 
         Assert.Equal("deleted", result.Status);
         Assert.False(result.UndoAvailable);
-        Assert.Equal(2, handler.Requests.Count);
-        var delete = handler.Requests[1];
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var delete = handler.Requests[2];
         Assert.Equal(HttpMethod.Delete, delete.Method);
         Assert.Contains("graph-occ-real-1", delete.RequestUri!.AbsoluteUri);
         Assert.DoesNotContain("/graph-series-1", delete.RequestUri!.AbsolutePath);
+        Assert.Equal("W/\"occ-updated-etag\"", delete.Headers.IfMatch.ToString());
 
         db.ChangeTracker.Clear();
         var master = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == masterId);
@@ -3926,6 +3937,7 @@ public sealed class OutlookEventWriteServiceTests
             .Options;
         await using var db = new ThrowAfterCompletedWritebackSaveDbContext(options);
         var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
         var request = new OutlookWriteRequest(
@@ -3934,7 +3946,9 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("deleted", result.Status);
-        Assert.Equal(1, handler.Requests.Count);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
         Assert.Equal("completed", operation.State);
         Assert.Equal(result.OutlookSyncBatchId, operation.OutlookSyncBatchId);
@@ -4053,6 +4067,7 @@ public sealed class OutlookEventWriteServiceTests
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
         var created = await service.ExecuteAsync(
@@ -4065,8 +4080,9 @@ public sealed class OutlookEventWriteServiceTests
 
         Assert.Equal("deleted", undo.Status);
         Assert.False(undo.UndoAvailable);
-        Assert.Equal(2, handler.Requests.Count);
-        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[2].Method);
         var stored = await db.Set<EventEntity>().IgnoreQueryFilters()
             .SingleAsync(e => e.OutlookEventId == "graph-event-1");
         Assert.NotNull(stored.DeletedAt);
@@ -4075,7 +4091,7 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("used", original.UndoState);
 
         await Assert.ThrowsAsync<DomainException>(() => service.UndoAsync(UserId, OpId, default));
-        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(3, handler.Requests.Count);
     }
 
     [Fact]
@@ -4208,7 +4224,9 @@ public sealed class OutlookEventWriteServiceTests
         };
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.InternalServerError);
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler, timeProvider: clock);
 
@@ -4241,7 +4259,10 @@ public sealed class OutlookEventWriteServiceTests
         var recovered = await service.UndoAsync(UserId, OpId, default);
 
         Assert.Equal("deleted", recovered.Status);
-        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(5, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[2].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[3].Method);
         Assert.Equal(HttpMethod.Delete, handler.Requests[^1].Method);
 
         db.ChangeTracker.Clear();
@@ -6366,11 +6387,11 @@ public sealed class OutlookEventWriteServiceTests
         DtEnd: new DateTimeOffset(2026, 7, 8, 10, 0, 0, TimeSpan.Zero),
         RRule: null);
 
-    private static string UpdatedEventJson() => """
+    private static string UpdatedEventJson(string subject = "Updated Subject") => $$"""
     {
         "@odata.etag": "updated-etag",
         "id": "graph-event-1",
-        "subject": "Updated Subject",
+        "subject": "{{subject}}",
         "body": {"contentType": "text", "content": "Updated desc"},
         "start": {"dateTime": "2026-07-08T14:00:00.0000000Z", "timeZone": "UTC"},
         "end": {"dateTime": "2026-07-08T15:00:00.0000000Z", "timeZone": "UTC"},
