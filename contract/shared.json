@@ -131,6 +131,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "audioInputTransport": {
+            "nullable": true,
+            "type": "string"
+          },
           "audioMediaTypes": {
             "items": {
               "type": "string"

@@ -7338,6 +7338,7 @@
       "NoteDerivedSourceKind": {
         "enum": [
           "TextBlock",
+          "DocumentMarkdown",
           "TranscriptSegment",
           "Photo",
           "InkPreview",
@@ -7441,6 +7442,7 @@
       "NoteDerivedStepDisplayKind": {
         "enum": [
           "ImageEvidence",
+          "TextEvidence",
           "RecordSynthesis",
           "AnalysisSynthesis"
         ],

@@ -13214,7 +13214,7 @@ export interface components {
             verified: boolean;
         };
         /** @enum {string} */
-        NoteDerivedSourceKind: "TextBlock" | "TranscriptSegment" | "Photo" | "InkPreview" | "AudioSegment";
+        NoteDerivedSourceKind: "TextBlock" | "DocumentMarkdown" | "TranscriptSegment" | "Photo" | "InkPreview" | "AudioSegment";
         NoteDerivedSourceReceiptDto: {
             afterText?: string | null;
             asrReceiptKind?: string | null;
@@ -13240,7 +13240,7 @@ export interface components {
             textSha256?: string | null;
         };
         /** @enum {string} */
-        NoteDerivedStepDisplayKind: "ImageEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
+        NoteDerivedStepDisplayKind: "ImageEvidence" | "TextEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
         NoteDerivedStepDto: {
             attempts: components["schemas"]["NoteDerivedAttemptDto"][];
             dependsOn: string[];

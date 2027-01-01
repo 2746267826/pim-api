@@ -653,7 +653,7 @@ public sealed class NoteDerivedPlanTests
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code is "record_input_too_large" or "text_source_manifest_invalid");
         Assert.Equal(new[] { NoteDerivedStepKind.TextEvidence, NoteDerivedStepKind.TextEvidence,
-                NoteDerivedStepKind.RecordSynthesis, NoteDerivedStepKind.AnalysisSynthesis],
+                NoteDerivedStepKind.RecordSynthesis, NoteDerivedStepKind.AnalysisSynthesis },
             plan.Steps.Select(step => step.Kind));
     }
 

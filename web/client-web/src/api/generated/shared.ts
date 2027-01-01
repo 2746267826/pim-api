@@ -21,6 +21,7 @@ export interface components {
         AiModelInputCapabilityDto: {
             /** Format: int64 */
             applicationRequestBodyCeilingBytes: number;
+            audioInputTransport?: string | null;
             audioMediaTypes: string[];
             audioTokenEstimatorId?: string | null;
             /** Format: int64 */
