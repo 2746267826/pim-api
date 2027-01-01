@@ -881,7 +881,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false, photoCount: 4);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
-        var task = await StartWithAudioContextAsync(material, new());
+        var batchCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ContextWindowTokens = 5_700,
+            EffectiveOutputTokens = 3_000
+        };
+        var task = await StartWithAudioContextAsync(material, new(), batchCapabilities);
+        Assert.Contains(task.Steps, step => step.Key == "image-batch:0002");
         using var scope = _factory.Services.CreateScope();
         var services = scope.ServiceProvider;
         var firstReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1946,9 +1952,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     private async Task<NoteDerivedTaskDto> StartWithAudioContextAsync(
-        NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext)
+        NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext,
+        AiModelInputCapabilityDto? capabilityOverride = null)
     {
         using var scope = _factory.Services.CreateScope();
+        IAiModelInputCapabilityResolver capabilityResolver = capabilityOverride is null
+            ? scope.ServiceProvider.GetRequiredService<IAiModelInputCapabilityResolver>()
+            : new FixedInputCapabilityResolver(capabilityOverride);
         var service = new NoteDerivedService(
             scope.ServiceProvider.GetRequiredService<NoteDerivedStore>(),
             scope.ServiceProvider.GetRequiredService<NoteDerivedJob>(),
@@ -1961,11 +1971,17 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
             Options.Create(audioContext),
-            scope.ServiceProvider.GetRequiredService<IAiModelInputCapabilityResolver>(),
+            capabilityResolver,
             scope.ServiceProvider.GetRequiredService<ILogger<NoteDerivedService>>());
         return await service.StartForOwnerAsync(_owner,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),
             waitForAsr: false, allowIncompleteAsr: false, default);
+    }
+
+    private sealed class FixedInputCapabilityResolver(AiModelInputCapabilityDto capabilities)
+        : IAiModelInputCapabilityResolver
+    {
+        public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) => capabilities;
     }
 
     private async Task Run(Guid taskId, NoteDerivedAudioContextOptions? audioContext = null,
