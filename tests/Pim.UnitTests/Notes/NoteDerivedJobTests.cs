@@ -883,8 +883,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var batchCapabilities = NoteDerivedFixture.SyntheticCapabilities with
         {
-            ContextWindowTokens = 5_700,
-            EffectiveOutputTokens = 3_000
+            ContextWindowTokens = 2_700,
+            EffectiveOutputTokens = 128
         };
         var task = await StartWithAudioContextAsync(material, new(), batchCapabilities);
         Assert.Contains(task.Steps, step => step.Key == "image-batch:0002");
