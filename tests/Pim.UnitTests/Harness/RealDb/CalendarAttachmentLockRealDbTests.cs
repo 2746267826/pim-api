@@ -347,10 +347,14 @@ public sealed class CalendarAttachmentLockRealDbTests
             var events = await db.Set<EventEntity>().AsNoTracking().Where(e => e.CalendarId == binding.PimCalendarId).ToListAsync();
             if (target is null) Assert.Empty(events);
             else Assert.Equal("[]", Assert.Single(events).AttachmentReferencesJson);
+            if (operation == "update")
+                handler.Enqueue(HttpStatusCode.ServiceUnavailable);
             Assert.Equal("unknown", (await service.ExecuteAsync(owner, request, default)).Status);
-            Assert.Equal(operation == "update" ? 2 : 1, handler.Requests.Count);
-            Assert.Equal(operation == "update" ? HttpMethod.Patch : HttpMethod.Post,
-                handler.Requests[^1].Method);
+            Assert.Equal(operation == "update" ? 3 : 1, handler.Requests.Count);
+            Assert.Equal(operation == "update"
+                ? new[] { HttpMethod.Get, HttpMethod.Patch, HttpMethod.Get }
+                : new[] { HttpMethod.Post },
+                handler.Requests.Select(item => item.Method));
         }
     }
 
