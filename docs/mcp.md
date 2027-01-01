@@ -53,8 +53,9 @@ AI Agent --(MCP stdio 或 HTTP + Bearer)--> Pim.Api 进程内 MCP Server (.NET 8
 > v4（2026-09-01）：MCP Server 已**集成进 Pim.Api 进程内**（`/mcp` Streamable HTTP 端点 +
 > stdio），Python 独立进程（`scripts/mcp/pim_mcp_server.py`）退役（源码保留，仅作行为基准）。
 > 单容器单服务：不再有独立的 Python 进程 / systemd 单元 / 8080 端口。
-- **stdio（v2 兼容）**：`dotnet Pim.Api.dll --mcp-stdio`，透传 `Authorization: Bearer <PIM JWT>`
+- **stdio（v2 兼容）**：普通工具透传 `Authorization: Bearer <PIM JWT>`
   （env `PIM_ACCESS_TOKEN`/`PIM_TOKEN`… 或 token 文件 `PIM_TOKEN_FILE`/`.token`），审计记真实 `userId`。
+  `update_event` 走 scoped PATCH，需配置 WebUI MCP 管理生成的 `PIM_MCP_TOKEN`，服务端按 `update_event` 权限换取短时 scoped JWT。
 - **HTTP（Phase 3）**：每请求带 `Authorization: Bearer <pim_mcp_* Token>`，MCP 端点进程内调
   `McpClientService.VerifyAsync`（等价原 `/api/v1/mcp/verify`：Token 校验 + 工具级权限 + 记录活跃/审计），
   复用短时 scoped JWT + `McpScopedTokenMiddleware` 端点越权封死。无 Token → 401；错/吊销 Token → 401；
@@ -77,6 +78,7 @@ AI Agent --(MCP stdio 或 HTTP + Bearer)--> Pim.Api 进程内 MCP Server (.NET 8
 | `NativeNotes:McpIdempotency:MaxCompletedResponsesPerOwner` | `50000` | 每个 owner 保留完整响应体的最大身份数；超出后按时间/容量折叠为指纹与首次写入时间 |
 | `NativeNotes:McpIdempotency:ResponseRetentionDays` | `365` | 完整响应体保留天数；到期后折叠，身份与去重哈希继续保留 |
 | 环境变量 `PIM_ACCESS_TOKEN`/`PIM_TOKEN`/`MCP_BEARER_TOKEN` | - | stdio 模式 Bearer（选一）|
+| 环境变量 `PIM_MCP_TOKEN` | - | stdio `update_event` 专用 MCP 客户端凭据，按 `update_event` 权限换取 scoped JWT |
 | 环境变量 `PIM_TOKEN_FILE`/`PIM_TOKEN_PATH` | `<app>/.token` | stdio 刷新：token 文件（plain JWT 或 JSON `{accessToken, refreshToken}`），按 mtime 热重载 |
 | 环境变量 `PIM_REFRESH_TOKEN` | - | stdio 刷新：401 时自动 `POST /api/v1/auth/refresh` |
 
@@ -102,7 +104,8 @@ PIM_ACCESS_TOKEN=<jwt> dotnet src/Pim.Api.dll --mcp-stdio
       "env": {
         "ConnectionStrings__DefaultConnection": "Host=127.0.0.1;Database=pim;Username=pim;Password=...",
         "Jwt__PrivateKeyPath": "/data/keys/jwt_private.pem",
-        "PIM_ACCESS_TOKEN": "<jwt>"
+        "PIM_ACCESS_TOKEN": "<jwt>",
+        "PIM_MCP_TOKEN": "<pim_mcp_credential_for_update_event>"
       }
     }
   }
@@ -155,7 +158,7 @@ PIM_ACCESS_TOKEN=<jwt> dotnet src/Pim.Api.dll --mcp-stdio
 
 ## 3. 认证 / Authentication
 
-> 两种模式：**stdio**（v2，透传用户 JWT，`PIM_ACCESS_TOKEN`/token 文件）与 **HTTP**（v3，客户端级 `pim_mcp_*` Token，经 `/api/v1/mcp/verify` 鉴权 + 权限校验）。HTTP 模式 Token 在 WebUI 设置 → MCP 管理生成，不暴露账号密码。
+> 两种模式：**stdio** 普通工具透传用户 JWT（`PIM_ACCESS_TOKEN`/token 文件），`update_event` 使用 `PIM_MCP_TOKEN` 经权限校验换取 scoped JWT；**HTTP** 使用客户端级 `pim_mcp_*` Token，经 `/api/v1/mcp/verify` 鉴权 + 权限校验。MCP Token 在 WebUI 设置 → MCP 管理生成，不暴露账号密码。
 
 ### 登录拿 token / Login
 ```http
@@ -167,7 +170,7 @@ Content-Type: application/json
 返回 ` {code:0, data:{accessToken, refreshToken}}`。`accessToken` 即 JWT。仅 stdio 模式需要；HTTP 模式改用 MCP Token。
 
 ### MCP 透传原理 / Pass-through
-- **stdio**：MCP 从环境变量 `PIM_ACCESS_TOKEN`（或 token 文件）取 JWT，透传到 `Pim.Api`，审计记真实 `userId`。
+- **stdio**：普通工具从环境变量 `PIM_ACCESS_TOKEN`（或 token 文件）取 JWT。`update_event` 从 `PIM_MCP_TOKEN` 验证 `update_event` 权限并透传短时 scoped JWT。
 - **HTTP（v3）**：每请求带 `Authorization: Bearer <pim_mcp_*>`，MCP server 调 `POST /api/v1/mcp/verify` 校验 Token + 工具权限 + 记录活跃/审计，返回短时用户 JWT 后透传 REST。
 - 未带 Bearer：工具返回 `{"error":"missing bearer token...", "code":401}`，Pim.Api 侧审计不到（401 前）。
 - stdio 长驻进程：支持运行时刷新（issue #174）— `PIM_TOKEN_FILE`（或脚本旁 `.token`）按 `mtime` 重读，JWT `exp` 提前 60s 判定过期；若配置 `PIM_REFRESH_TOKEN`，401 时自动 `POST /api/v1/auth/refresh` 并回写文件/env 后重试一次。
@@ -3145,14 +3148,14 @@ async def get_version(-) -> Any: ...
 | 工具 | 方法 + 路径 | 主要参数 |
 |---|---|---|
 | `create_event` | `POST /api/v1/calendar/events` | calendarId,title,dtStart,dtEnd + 可选 description/location/rRule/attendees...；query `clientOperationId`（UUID，幂等重试用） |
-| `update_event` | `PUT /api/v1/calendar/events/{id}` | 同 create + query scope/recurrenceId/originalEventId/clientOperationId/expectedEtag |
+| `update_event` | `PATCH /api/v1/calendar/events/{id}` | 仅发送调用方明确提供的稀疏字段；query scope/recurrenceId/originalEventId/clientOperationId/expectedEtag/expectedUpdatedAt。兼容旧 REST PUT |
 | `delete_event` | `DELETE /api/v1/calendar/events/{id}` | query scope/recurrenceId/originalEventId/clientOperationId/expectedEtag |
 | `restore_event` | `POST /api/v1/calendar/events/{id}/restore` | restoreAsCopy? |
 | `batch_delete_events` | `POST /api/v1/calendar/events/batch-delete` | ids[] |
 
 写入 `create_event`/`update_event` 时，`dtStart`/`dtEnd` 必填且必须携带显式 UTC 偏移或 `Z`，例如 `2026-09-01T09:00:00Z` 或 `2026-09-01T17:00:00+08:00`。日期形式、无偏移值和机器本地时间都会被拒绝，工具不会替调用方猜测时区。`timeZoneId` 只接受有效 IANA ID（`UTC`、`GMT`、`Etc/UTC` 或带 `/` 的 IANA ID）；Windows ID 会被拒绝。`create_event` 省略或传 `null` 都表示来源未知；`update_event` 省略表示保留既有来源时区，显式 `null` 才清空为 `unknown`（两者都不表示 UTC）。全天事件的 `allDayStartDate`/`allDayEndDateExclusive` 是唯一日期来源，定时事件必须省略两者。
 
-> Outlook 绑定日历：上述 create/update/delete 会自动走受控写回（服务端判断，不新增工具）。写回结果带 `outlookEtag`、`clientOperationId`、`requiresConfirmation`、`undoAvailable` 与 `userMessage`；MCP 响应会移除 Outlook/Graph event ID、calendar binding ID 和 change key，保留 ETag 与可操作回执。`details.data` 保留相同的业务回执结构，敏感 provider 标识同样会被移除。同一 `clientOperationId` 重放幂等，内容不一致返回 409；ETag 冲突返回 409 + `latestEvent`/`latestEtag`/`noChangesApplied`，不会静默覆盖。DELETE 成功也返回 `OutlookWriteResult`（含 `undoAvailable`、`clientOperationId`、`userMessage`、`noChangesApplied` 和按 scope 生成的提示），不再只返回字符串。MCP `tools/call` 会同时把这些可操作字段平铺到结果顶层。重复事件 `scope=this` 会先解析并写入具体的 Graph occurrence/exception，找不到时拒绝请求，绝不回退到系列主事件；`originalEventId` 只允许用于展开 occurrence，服务端会校验它与 URL eventId、系列主事件和 recurrenceId 的对应关系，不一致返回 400，绝不写到另一条日程。单次删除不提供自动撤销；携带 RRule 的创建按 Graph 实际类型落为 seriesMaster，撤销时删除整个系列。撤销普通创建/更新/删除使用 `POST /api/v1/calendar/outlook/events/{clientOperationId}/undo`（API JWT）。`batch_delete_events` 仍只支持本地日程。
+> Outlook 绑定日历：上述 create/update/delete 会自动走受控写回（服务端判断，不新增工具）。写回结果带 `outlookEtag`、`clientOperationId`、`requiresConfirmation`、`undoAvailable` 与 `userMessage`；MCP 响应会移除 Outlook/Graph event ID、calendar binding ID 和 change key，保留 ETag 与可操作回执。`details.data` 保留相同的业务回执结构，敏感 provider 标识同样会被移除。同一 `clientOperationId` 重放幂等，内容不一致返回 409；调用方省略 operation ID 时，MCP 使用 JSON-RPC request ID 派生 stable ID，同 request ID 的协议重投重用该账本项，不同 request ID 保持为新操作；应用层另起一次工具调用重试时须传回原 ID。ETag 冲突返回 409 + `latestEvent`/`latestEtag`/`noChangesApplied`，不会静默覆盖。DELETE 成功也返回 `OutlookWriteResult`（含 `undoAvailable`、`clientOperationId`、`userMessage`、`noChangesApplied` 和按 scope 生成的提示），不再只返回字符串。MCP `tools/call` 会同时把这些可操作字段平铺到结果顶层，并提供 `outlookSyncBatchId`。重复事件 `scope=this` 会先解析并写入具体的 Graph occurrence/exception，找不到时拒绝请求，绝不回退到系列主事件；`originalEventId` 只允许用于展开 occurrence，服务端会校验它与 URL eventId、系列主事件和 recurrenceId 的对应关系，不一致返回 400，绝不写到另一条日程。单次删除不提供自动撤销；携带 RRule 的创建按 Graph 实际类型落为 seriesMaster，撤销时删除整个系列。撤销普通创建/更新/删除使用 `POST /api/v1/calendar/outlook/events/{clientOperationId}/undo`（API JWT）。`batch_delete_events` 仍只支持本地日程。
 
 > 失败按 Graph 状态分类，不再把所有错误都伪装成 provider unavailable：400/403/404 返回 400/403/404 的脱敏结构化回执（`GRAPH_BAD_REQUEST` / `GRAPH_FORBIDDEN` / `GRAPH_EVENT_NOT_FOUND`，`noChangesApplied=true`，不提供同 ID 重试指引）；409/412 返回 409 + 最新远端快照；429/5xx/网络/超时返回结构化 502（`noChangesApplied=false`，保留 `clientOperationId` 并提示同 ID 重试）。超时与调用方取消分开处理：超时返回 `PROVIDER_TIMEOUT`（`unknown`，可同 ID 重试或先核对），调用方取消只落账本后中止请求。若进程在 create/update 的 Graph 成功与本地提交之间中断，返回 `OPERATION_OUTCOME_UNKNOWN`（`unknown`，`noChangesApplied=false`，提示先到 Outlook 核对，不会盲目重放），不会落到丢失重试 ID 的通用 500。单次重复日程的 synthetic occurrence 预检若收到 malformed/partial 2xx（非法 JSON、缺字段、非法日期等），返回结构化 502 `GRAPH_INVALID_RESPONSE`（`noChangesApplied=true`），创建 failed batch 与 operation，且不写系列主事件。DELETE 不同：Graph DELETE 成功后，任何本地读库、occurrence 查找、构造、映射或保存失败都会收敛为 `LOCAL_STATE_PENDING`（`failed`，`noChangesApplied=false`）；同一 `clientOperationId` 重试只补做本地状态收敛，直接复用持久化的远端删除目标，不会再次调用 Graph DELETE。
 

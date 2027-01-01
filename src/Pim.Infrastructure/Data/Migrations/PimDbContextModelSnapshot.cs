@@ -5186,6 +5186,23 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("uuid")
                         .HasColumnName("client_operation_id");
 
+                    b.Property<int>("ConcurrencyVersion")
+                        .IsConcurrencyToken()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("concurrency_version");
+
+                    b.Property<bool>("SuccessAuditPending")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false)
+                        .HasColumnName("success_audit_pending");
+
+                    b.Property<DateTimeOffset?>("SuccessAuditClaimedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("success_audit_claimed_at");
+
                     b.Property<DateTimeOffset?>("CompletedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("completed_at");
@@ -5226,6 +5243,14 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasColumnType("jsonb")
                         .HasColumnName("previous_draft_json");
 
+                    b.Property<string>("RequestJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("request_json");
+
+                    b.Property<string>("SparseTargetJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("sparse_target_json");
+
                     b.Property<Guid?>("RequestEventId")
                         .HasColumnType("uuid")
                         .HasColumnName("request_event_id");
@@ -5234,6 +5259,15 @@ namespace Pim.Infrastructure.Data.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)")
                         .HasColumnName("request_hash");
+
+                    b.Property<string>("RemoteEventId")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)")
+                        .HasColumnName("remote_event_id");
+
+                    b.Property<Guid?>("OutlookSyncBatchId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("outlook_sync_batch_id");
 
                     b.Property<Guid?>("ResultEventId")
                         .HasColumnType("uuid")

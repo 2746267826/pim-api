@@ -327,6 +327,92 @@ public static class OutlookEventMapper
         return payload;
     }
 
+    public static Dictionary<string, object?> BuildPatchPayload(
+        CreateEventRequest draft,
+        IReadOnlySet<string> providedFields)
+    {
+        var fullPayload = BuildWritePayload(draft, null);
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+
+        void Include(string graphField)
+        {
+            if (fullPayload.TryGetValue(graphField, out var value))
+                payload[graphField] = value;
+        }
+
+        if (providedFields.Contains("title")) Include("subject");
+        if (providedFields.Contains("description") || providedFields.Contains("descriptionFormat"))
+            Include("body");
+        if (providedFields.Contains("location")) Include("location");
+
+        var includeBothBounds = providedFields.Contains("timeZoneId")
+            || providedFields.Contains("isAllDay");
+        if (providedFields.Contains("dtStart")
+            || providedFields.Contains("allDayStartDate")
+            || includeBothBounds)
+            Include("start");
+        if (providedFields.Contains("dtEnd")
+            || providedFields.Contains("allDayEndDateExclusive")
+            || includeBothBounds)
+            Include("end");
+        if (providedFields.Contains("isAllDay")) Include("isAllDay");
+
+        if (providedFields.Contains("importance"))
+            payload["importance"] = draft.Importance ?? "normal";
+        if (providedFields.Contains("sensitivity"))
+            payload["sensitivity"] = draft.Sensitivity ?? "normal";
+        if (providedFields.Contains("showAs"))
+            payload["showAs"] = draft.ShowAs ?? "free";
+        if (providedFields.Contains("categories"))
+            payload["categories"] = draft.Categories ?? Array.Empty<string>();
+        if (providedFields.Contains("attendees"))
+        {
+            if (draft.Attendees is null)
+                payload["attendees"] = Array.Empty<object>();
+            else
+                Include("attendees");
+        }
+
+        if (providedFields.Contains("isReminderOn"))
+        {
+            payload["isReminderOn"] = draft.IsReminderOn ?? false;
+            if (draft.IsReminderOn == true)
+                payload["reminderMinutesBeforeStart"] = draft.ReminderMinutesBeforeStart ?? 0;
+        }
+        else if (providedFields.Contains("reminderMinutesBeforeStart"))
+        {
+            payload["reminderMinutesBeforeStart"] = draft.ReminderMinutesBeforeStart ?? 0;
+        }
+
+        if (providedFields.Contains("isOnlineMeeting"))
+        {
+            payload["isOnlineMeeting"] = draft.IsOnlineMeeting ?? false;
+            if (draft.IsOnlineMeeting == true
+                && string.Equals(draft.OnlineMeetingProvider, "teams", StringComparison.OrdinalIgnoreCase))
+                Include("onlineMeetingProvider");
+        }
+        else if (providedFields.Contains("onlineMeetingProvider"))
+        {
+            if (draft.OnlineMeetingProvider is null)
+                payload["onlineMeetingProvider"] = null;
+            else if (string.Equals(draft.OnlineMeetingProvider, "teams", StringComparison.OrdinalIgnoreCase))
+                payload["onlineMeetingProvider"] = "teamsForBusiness";
+        }
+
+        if (providedFields.Contains("rRule"))
+        {
+            if (fullPayload.TryGetValue("recurrence", out var recurrence))
+                payload["recurrence"] = recurrence;
+            else
+                payload["recurrence"] = null;
+        }
+
+        if (payload.Count == 0)
+            throw new DomainException(02009, "PATCH body must include a field that Outlook can update.");
+
+        return payload;
+    }
+
     private static readonly DateTimeStyles ParseStyles = DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal;
 
     private static DateTimeOffset ParseGraphDateTime(string raw)

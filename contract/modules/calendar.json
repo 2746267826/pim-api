@@ -3368,6 +3368,11 @@
             "nullable": true,
             "type": "string"
           },
+          "expectedUpdatedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "operation": {
             "type": "string"
           },
@@ -3381,6 +3386,10 @@
             "type": "string"
           },
           "scope": {
+            "type": "string"
+          },
+          "sparseBodyJson": {
+            "nullable": true,
             "type": "string"
           }
         },
@@ -3420,6 +3429,11 @@
           },
           "noChangesApplied": {
             "type": "boolean"
+          },
+          "outlookSyncBatchId": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
           },
           "replayed": {
             "type": "boolean"
@@ -6636,6 +6650,318 @@
               }
             },
             "description": "Internal Server Error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Pim.Api"
+        ]
+      },
+      "patch": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "recurrenceId",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "originalEventId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "clientOperationId",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedEtag",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expectedUpdatedAt",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "稀疏事件 PATCH。未提交字段保持原值，至少需要一个事件字段。 / Sparse event PATCH. Omitted fields are preserved. At least one event field is required.",
+                "properties": {
+                  "allDayEndDateExclusive": {
+                    "format": "date",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "allDayStartDate": {
+                    "format": "date",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "attachmentReferences": {
+                    "items": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/EventAttachmentReferenceDto"
+                        }
+                      ]
+                    },
+                    "nullable": true,
+                    "type": "array"
+                  },
+                  "attendees": {
+                    "items": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/EventAttendeeDto"
+                        }
+                      ]
+                    },
+                    "nullable": true,
+                    "type": "array"
+                  },
+                  "calendarId": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "categories": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "nullable": true,
+                    "type": "array"
+                  },
+                  "description": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "descriptionFormat": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "dtEnd": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "dtStart": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "externalLink": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "importance": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "isAllDay": {
+                    "type": "boolean"
+                  },
+                  "isMuted": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "isOnlineMeeting": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "isReminderOn": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "location": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "onlineMeetingProvider": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "onlineMeetingUrl": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "organizer": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/EventPersonDto"
+                      }
+                    ],
+                    "nullable": true
+                  },
+                  "rRule": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "recurrenceId": {
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "reminderMinutesBeforeStart": {
+                    "format": "int32",
+                    "nullable": true,
+                    "type": "integer"
+                  },
+                  "sensitivity": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "showAs": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "timeZoneId": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "uid": {
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventResponseApiResponse"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "426": {
+            "$ref": "../shared.json#/components/responses/PimHttpsRequired"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../shared.json#/components/schemas/StringApiResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Bad Gateway"
+          },
+          "504": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OutlookWriteResultApiResponse"
+                }
+              }
+            },
+            "description": "Gateway Timeout"
           }
         },
         "security": [
