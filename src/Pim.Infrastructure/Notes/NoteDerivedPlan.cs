@@ -27,7 +27,25 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         }
 
         var steps = new List<NoteDerivedPlanStep>();
+        var issueCountBeforeMediaPlanning = issues.Count;
         var batches = BuildImageBatches(input, issues);
+        ValidateTranscripts(input.Transcripts, issues);
+        ValidateAudio(input.Audio, issues);
+        var imageInputs = batches.SelectMany(batch => batch).ToArray();
+        if (issues.Count == issueCountBeforeMediaPlanning &&
+            (imageInputs.Length > 0 || input.Audio.Count > 0) &&
+            FitsCompleteRecordCall(input, imageInputs))
+        {
+            var prompt = NoteDerivedPrompts.Record(input, [], directMultimodal: true);
+            steps.Add(new(NoteDerivedPrompts.RecordKey, NoteDerivedStepKind.RecordSynthesis,
+                [], imageInputs, prompt.Length, input.Audio));
+            var directCoverage = new NoteDerivedCoverageDto(
+                input.TextBlocks.Count, input.Transcripts.Count, input.Transcripts.Count,
+                input.Images.Count(x => x.Kind == "Photo"), 0,
+                input.Images.Count(x => x.Kind == "InkPreview"), 0,
+                imageInputs.Length > 0 ? 1 : 0, 0, false, NoteDerivedCoverage.DistinctIssues(issues));
+            return new(NoteDerivedLimits.PlanVersion, input, steps, directCoverage);
+        }
         foreach (var (index, images) in batches.Select((value, index) => (index, value)))
         {
             var key = NoteDerivedPrompts.ImageBatchKey(index);
@@ -35,8 +53,6 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             steps.Add(new(key, NoteDerivedStepKind.ImageEvidence, [], images, prompt.Length));
         }
 
-        ValidateTranscripts(input.Transcripts, issues);
-        ValidateAudio(input.Audio, issues);
         var imageKeys = steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
             .Select(x => x.Key).ToArray();
         var audioBatchMode = input.Audio.Count > 0 && !FitsSingleAudioCall(input);
@@ -103,6 +119,81 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         return new(NoteDerivedLimits.PlanVersion, input, steps, coverage);
     }
 
+    private bool FitsCompleteRecordCall(NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedImageInput> images)
+    {
+        var capabilities = input.InputCapabilities;
+        if (capabilities is null || capabilities.ApplicationRequestBodyCeilingBytes <= 0 ||
+            capabilities.ContextWindowTokens is not > 0 ||
+            capabilities.EffectiveOutputTokens is not > 0 &&
+                capabilities.ProviderMaxOutputTokens is not > 0)
+            return false;
+
+        var prompt = NoteDerivedPrompts.Record(input, [], directMultimodal: true);
+        if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            !AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
+                prompt, out var textTokens))
+            return false;
+
+        try
+        {
+            long imageTokens = 0;
+            long bodyBytes = 4096L + Encoding.UTF8.GetByteCount(
+                JsonSerializer.Serialize(prompt));
+            foreach (var image in images)
+            {
+                var view = image.View;
+                if (view is null || view.SizeBytes < 1 ||
+                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) >
+                        capabilities.MaxBase64ImagePayloadBytes ||
+                    !capabilities.ImageMediaTypes.Contains(view.ContentType, StringComparer.Ordinal))
+                    return false;
+                imageTokens = checked(imageTokens + view.EstimatedImageTokens);
+                bodyBytes = checked(bodyBytes +
+                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) +
+                    Encoding.UTF8.GetByteCount($"data:{view.ContentType};base64,") + 1024L);
+            }
+
+            var audioTokens = 0L;
+            long audioBytes = 0;
+            if (input.Audio.Count > 0)
+            {
+                if (capabilities.AudioInputTransport != "base64" ||
+                    !capabilities.AudioMediaTypes.Contains("audio/wav", StringComparer.Ordinal) ||
+                    capabilities.MaxBase64AudioPayloadBytes is not > 0 ||
+                    input.Audio.Count > NoteDerivedAudioContext.MaxSlices ||
+                    input.Audio.Any(item => item.SizeBytes < 1 ||
+                        AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) >
+                            capabilities.MaxBase64AudioPayloadBytes.Value) ||
+                    !AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
+                        AudioTokenInputs(input.Audio), out audioTokens))
+                    return false;
+
+                foreach (var item in input.Audio)
+                {
+                    audioBytes = checked(audioBytes + item.SizeBytes);
+                    bodyBytes = checked(bodyBytes +
+                        AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) + 1024L);
+                }
+                if (audioBytes > Math.Min(NoteDerivedAudioContext.MaxBytes, MaxBatchBytes))
+                    return false;
+            }
+
+            var outputTokens = capabilities.EffectiveOutputTokens ??
+                capabilities.ProviderMaxOutputTokens!.Value;
+            var contextTokens = checked(textTokens + imageTokens + audioTokens + outputTokens);
+            var bodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+            return bodyBytes <= bodyCeiling &&
+                contextTokens <= capabilities.ContextWindowTokens.Value;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
     private static bool HasComposedInputBudget(NoteDerivedInputSnapshot input,
         List<NoteDerivedIssueDto> issues)
     {
@@ -156,14 +247,18 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             var audioEstimatorAvailable = AiModelAudioTokenEstimator.TryEstimate(
                 capabilities.AudioTokenEstimatorId,
                 AudioTokenInputs(input.Audio), out _);
-            var audioPayloadFits = capabilities.AudioMediaTypes.Contains("audio/wav",
+            var audioPayloadFits = capabilities.AudioInputTransport == "base64" &&
+                capabilities.AudioMediaTypes.Contains("audio/wav",
                     StringComparer.Ordinal) && capabilities.MaxBase64AudioPayloadBytes is > 0 &&
                 input.Audio.All(item => item.SizeBytes > 0 &&
                     AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) <=
                         capabilities.MaxBase64AudioPayloadBytes.Value);
             if (!audioEstimatorAvailable || !audioPayloadFits)
-                issues.Add(new("model_audio_budget_unknown",
-                    "所选模型没有可执行的音频 token estimator，或 WAV/Base64 预算无法核对；本次不发送音频并保留旧整理结果"));
+                issues.Add(new(capabilities.AudioInputTransport == "remote-url-only"
+                        ? "model_audio_url_only" : "model_audio_budget_unknown",
+                    capabilities.AudioInputTransport == "remote-url-only"
+                        ? "所选模型只接受远程音频 URL；当前受控 SDK 路径只能发送本地 WAV/Base64，未实现安全短期 URL，因此原始录音未发送并保留旧整理结果"
+                        : "所选模型没有可执行的音频 token estimator，或本地 WAV/Base64 预算无法核对；本次不发送音频并保留旧整理结果"));
         }
         return issues.Count == initialIssueCount;
     }
@@ -888,19 +983,22 @@ internal static class NoteDerivedPrompts
     }
 
     internal static string Record(NoteDerivedInputSnapshot input, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false)
+        bool audioBatched = false, bool directMultimodal = false)
     {
         var text = new StringBuilder();
         text.AppendLine(input.StructuredOutput ? StructuredRecordSystem : RecordSystem);
         AppendOrganizationGuidance(text, input);
         text.AppendLine();
-        AppendSourceMaterial(text, input, evidence, !audioBatched, !audioBatched, audioBatched);
+        AppendSourceMaterial(text, input, evidence, !audioBatched, !audioBatched, audioBatched,
+            directMultimodal);
         text.AppendLine();
         if (input.StructuredOutput)
         {
             text.AppendLine("输出 JSON 对象，字段严格为 title、tags、summaryMarkdown、recommendations。title 是 1-500 字的简洁标题建议；tags 是最多 20 个短标签组成的数组；summaryMarkdown 是完整可读的 Markdown 总结；recommendations 是最多 10 条的数组。");
             text.AppendLine("每条 recommendation 严格包含 kind、title、description、priority、due、start、end、timeZoneId、sourceReference、actionReference。kind 只能为 Task 或 Event；priority 只能为 1、5、9；日期使用 ISO-8601 字符串或 null。Task 仅使用 due，start/end/timeZoneId 为 null。Event 使用 start/end，缺失的时间留 null，due 为 null。");
             text.AppendLine("每条 recommendation 必须显式包含全部十个字段，description、due、start、end、timeZoneId、sourceReference、actionReference 可用 null 表示缺少或无法可靠核对的信息。非空 sourceReference 必须是本次输入的原始 NoteMarkdown、原始文本块或成功 ASR 转写中逐字出现的连续摘录，长度最多 2000 字；不要从总结或分析文字生成来源引用。actionReference 必须是 sourceReference 中逐字连续出现且唯一指向本条具体行动的最短子短句。同一来源短句下多个同类行动必须使用不同且唯一的 actionReference；无法唯一指认或 sourceReference 为空时填 null。应用会在固定原始语料中核验来源与行动引用并决定是否计算稳定身份。不要输出 stableItemKey，也不要推测日期或时区。");
+            if (directMultimodal)
+                text.AppendLine("同一输入还必须生成 overview 对象，字段严格为 headline、introduction、modules、recommendations。headline 为 1-200 字，introduction 为 1-4000 字，modules 为 1-20 条，每条严格包含 kind、title、contentMarkdown；kind 只能为 text、bullets、comparison、formula、quote、timeline。overview.recommendations 必须与根 recommendations 完全一致，并按上述十字段规则输出。根 JSON 字段严格为 title、tags、summaryMarkdown、recommendations、overview。");
         }
         else
         {
@@ -1071,7 +1169,7 @@ internal static class NoteDerivedPrompts
 
     private static void AppendSourceMaterial(StringBuilder text, NoteDerivedInputSnapshot input,
         IReadOnlyList<NoteDerivedEvidence> evidence, bool includeTranscripts,
-        bool includeAudioContext, bool audioBatched)
+        bool includeAudioContext, bool audioBatched, bool directMultimodal = false)
     {
         text.AppendLine($"# 固定材料：{input.NoteTitle}");
         text.AppendLine($"笔记：{input.NoteId:D}");
@@ -1123,7 +1221,19 @@ internal static class NoteDerivedPrompts
         else
         {
             foreach (var image in input.Images.OrderBy(x => x.Ordinal))
-                text.AppendLine($"- {ImageName(image)} | source={image.Path} | kind={image.Kind} | sha256={image.Sha256}");
+            {
+                text.AppendLine($"- occurrence={image.Ordinal} | blockId={image.BlockId} | " +
+                    $"source={image.Path} | kind={image.Kind} | sha256={image.Sha256}");
+                if (!string.IsNullOrWhiteSpace(image.BeforeText))
+                    text.AppendLine($"  正文前文：{image.BeforeText}");
+                if (!string.IsNullOrWhiteSpace(image.AfterText))
+                    text.AppendLine($"  正文后文：{image.AfterText}");
+                if (directMultimodal)
+                    foreach (var view in image.Views)
+                        text.AppendLine($"  view={view.ViewId} | kind={view.Kind} | " +
+                            $"region={view.RegionX},{view.RegionY},{view.RegionWidth},{view.RegionHeight} | " +
+                            $"size={view.SizeBytes} | contentType={view.ContentType} | sha256={view.Sha256}");
+            }
         }
         text.AppendLine();
         var imageEvidence = evidence.Where(x => x.Images.Count > 0)
@@ -1132,7 +1242,9 @@ internal static class NoteDerivedPrompts
             .OrderBy(x => x.StepKey, StringComparer.Ordinal).ToArray();
         if (imageEvidence.Length == 0)
         {
-            text.AppendLine("（视觉证据尚未生成。）");
+            text.AppendLine(directMultimodal
+                ? "（全部图片、总览和细节视图已作为同一调用的多模态输入。）"
+                : "（视觉证据尚未生成。）");
         }
         foreach (var item in imageEvidence)
         {

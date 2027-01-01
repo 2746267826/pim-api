@@ -99,7 +99,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
-        ValidateAudioContext(owner, audio);
+        ValidateAudioContext(owner, audio, inputCapabilities);
         return await CallCoreAsync(owner, request, null, audio, destination, scope, null, ct,
             beforeProviderDispatch, inputCapabilities);
     }
@@ -123,6 +123,31 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             new(request.ClientRequestId, request.ExpectedUserId, request.Prompt, request.SystemPrompt, request.ModelId),
             images, null, request.Consent, scope, null, ct,
             beforeProviderDispatch, inputCapabilities, inputFingerprintOverride);
+    }
+
+    internal async Task<AiTextCallResultDto> CallVisionWithAudioForOwnerAsync(Guid owner,
+        AiVisionCallRequest request, IReadOnlyList<AiAudioContextInput> audio,
+        string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
+        Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
+            beforeProviderDispatch = null,
+        AiModelInputCapabilityDto? inputCapabilities = null,
+        string? inputFingerprintOverride = null)
+    {
+        var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
+        await RequireActiveOwnerAsync(owner, ct);
+        if (request.ExpectedUserId != owner)
+            throw new DomainException(40301, "会话已改变，材料未发送；请重新核对账号");
+        if (request.Consent?.Confirmed != true)
+            throw new DomainException(40001, "请先核对本次材料、模型与目标地址，并明确同意发送");
+        ValidateAudioContext(owner, audio, inputCapabilities);
+        var images = inputCapabilities is null
+            ? AiVisionMaterialService.Decode(request)
+            : AiVisionMaterialService.Decode(request, inputCapabilities);
+        return await CallCoreAsync(owner,
+            new(request.ClientRequestId, request.ExpectedUserId, request.Prompt,
+                request.SystemPrompt, request.ModelId),
+            images, audio, request.Consent, scope, null, ct, beforeProviderDispatch,
+            inputCapabilities, inputFingerprintOverride);
     }
 
     private async Task<AiTextCallResultDto> CallCoreAsync(Guid userId, AiTextCallRequest request,
@@ -184,6 +209,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
              string.IsNullOrWhiteSpace(visionInputCapabilities.TextTokenEstimatorId) ||
              profile.MaxOutputTokens > visionInputCapabilities.ProviderMaxOutputTokens))
             configurationError = "所选模型的 PIM 请求资源、上下文、输出参数或校准 tokenizer 预算未知；旧整理结果保持可读";
+        else if (audioMode && visionInputCapabilities is not null &&
+            visionInputCapabilities.AudioInputTransport != "base64")
+            configurationError = "所选模型未证明支持本地音频 Base64 上传；原始录音未发送";
         else if (visionInputCapabilities is not null && profile is not null &&
             !FitsDocumentedContextBudget(request, images, audio, profile,
                 visionInputCapabilities, out var contextBudgetIssue))
@@ -248,36 +276,36 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         {
             row.MetadataJson = SetVisionMaterialBindingMetadata(row.MetadataJson,
                 AiVisionMaterialService.MaterialBindingHash(row.InputHash, imageRows));
-            var content = new List<object> { new { type = "text", text = request.Prompt } };
-            content.AddRange(imageRows.Select(x => (object)new { type = "image_url", image_url = new { url = $"pim-ai-image:{x.Id:D}" } }));
-            var snapshot = new List<object>();
-            if (!string.IsNullOrEmpty(request.SystemPrompt)) snapshot.Add(new { role = "system", content = request.SystemPrompt });
-            snapshot.Add(new { role = "user", content });
-            row.RequestMessagesJson = SafeJson(JsonSerializer.Serialize(snapshot, Json), key, out var redacted);
-            row.ContentRedacted = row.ContentRedacted == true || redacted;
             db.AiCallImages.AddRange(imageRows);
         }
-        if (audioMode)
+        if (vision || audioMode)
         {
             var auditKey = key;
-            if (auditKey is null && profile is not null)
+            if (auditKey is null && profile is not null && audioMode)
             {
                 try { auditKey = secrets.Unprotect(profile.ApiKeySecret); }
                 catch (Exception error) when (error is CryptographicException or FormatException) { }
             }
             var content = new List<object> { new { type = "text", text = request.Prompt } };
-            content.AddRange(audio!.Select((_, index) => (object)new
-            {
-                type = "input_audio",
-                input_audio = new { data = $"pim-ai-audio:{index + 1:D5}", format = "wav" }
-            }));
+            if (vision)
+                content.AddRange(imageRows.Select(x => (object)new
+                {
+                    type = "image_url",
+                    image_url = new { url = $"pim-ai-image:{x.Id:D}" }
+                }));
+            if (audioMode)
+                content.AddRange(audio!.Select((_, index) => (object)new
+                {
+                    type = "input_audio",
+                    input_audio = new { data = $"pim-ai-audio:{index + 1:D5}", format = "wav" }
+                }));
             var snapshot = new List<object>();
             if (!string.IsNullOrEmpty(request.SystemPrompt))
                 snapshot.Add(new { role = "system", content = request.SystemPrompt });
             snapshot.Add(new { role = "user", content });
             row.RequestMessagesJson = SafeJson(JsonSerializer.Serialize(snapshot, Json), auditKey,
-                out var audioRedacted);
-            row.ContentRedacted = row.ContentRedacted == true || audioRedacted;
+                out var mediaRedacted);
+            row.ContentRedacted = row.ContentRedacted == true || mediaRedacted;
         }
         db.AiRequestLogs.Add(row);
         try { await db.SaveChangesAsync(ct); }
@@ -1552,7 +1580,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 item.SourcePath
             };
 
-    private static void ValidateAudioContext(Guid owner, IReadOnlyList<AiAudioContextInput> audio)
+    private static void ValidateAudioContext(Guid owner, IReadOnlyList<AiAudioContextInput> audio,
+        AiModelInputCapabilityDto? inputCapabilities = null)
     {
         if (audio.Count == 0 || audio.Count > 5_000)
             throw new DomainException(40001, "原始录音上下文片段数量无效");
@@ -1560,6 +1589,10 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             audio.Any(x => x.OwnerId != owner || x.NoteId != audio[0].NoteId ||
                 x.SourceVersionId != audio[0].SourceVersionId))
             throw new DomainException(40001, "原始录音上下文没有绑定同一账号、笔记和固定材料版本；未发送模型");
+        var totalByteCeiling = inputCapabilities is { Status: "documented" }
+            ? Math.Min(inputCapabilities.ApplicationRequestBodyCeilingBytes,
+                AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes)
+            : MaxAudioContextBytes;
         long total = 0;
         foreach (var item in audio)
         {
@@ -1580,8 +1613,11 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             if (item.SourceSpans is { } sourceSpans && !ValidSourceSpans(item, sourceSpans))
                 throw new DomainException(40001, "原始录音上下文的跨文件样本来源无效；未发送模型");
             total = checked(total + item.SizeBytes);
-            if (total > MaxAudioContextBytes)
-                throw new DomainException(41301, "原始录音上下文超过单次调用字节上限；未发送模型");
+            if (total > totalByteCeiling)
+                throw new DomainException(41301,
+                    inputCapabilities is { Status: "documented" }
+                        ? "原始录音上下文超过所选 profile 的 PIM 请求资源 ceiling；未发送模型"
+                        : "原始录音上下文超过单次调用字节上限；未发送模型");
         }
     }
 

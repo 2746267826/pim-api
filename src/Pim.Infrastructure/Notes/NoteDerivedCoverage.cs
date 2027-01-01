@@ -9,7 +9,8 @@ internal sealed record NoteDerivedActualImage(
     string ContentType,
     long SizeBytes,
     string Sha256,
-    bool Stored);
+    bool Stored,
+    Guid ImageId = default);
 
 internal static class NoteDerivedCoverage
 {
@@ -19,18 +20,23 @@ internal static class NoteDerivedCoverage
         IReadOnlyDictionary<string, NoteDerivedStepState> stepStates,
         IReadOnlyList<NoteDerivedActualImage> actualImages,
         IReadOnlySet<Guid> completedTranscriptLogIds,
-        IReadOnlyList<NoteDerivedIssueDto> issues)
+        IReadOnlyList<NoteDerivedIssueDto> issues,
+        string? successfulStepKey = null, Guid? successfulLogId = null)
     {
         var batchKeys = plannedSteps.Values
-            .Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
+            .Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence ||
+                x.Kind == NoteDerivedStepKind.RecordSynthesis && x.Images.Count > 0)
             .Select(x => x.Key)
             .ToArray();
         var completedViewIds = new HashSet<(int Ordinal, string ViewId)>();
         var completedBatchKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var key in batchKeys)
         {
-            if (!stepStates.TryGetValue(key, out var step) || step.Current.Status != "Succeeded" ||
-                step.Current.LogId is not { } logId) continue;
+            if (!stepStates.TryGetValue(key, out var step) ||
+                step.Current.Status != "Succeeded" && key != successfulStepKey) continue;
+            var logId = step.Current.LogId ??
+                (key == successfulStepKey ? successfulLogId : null);
+            if (logId is null) continue;
             var planned = plannedSteps[key];
             var rows = actualImages.Where(image => image.LogId == logId)
                 .OrderBy(image => image.Index).ToArray();

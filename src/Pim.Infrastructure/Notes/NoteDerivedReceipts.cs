@@ -76,8 +76,11 @@ internal static class NoteDerivedReceipts
         var record = state.Steps.SingleOrDefault(x => x.Kind == NoteDerivedStepKind.RecordSynthesis);
         if (record is not null)
         {
-            var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched);
-            verifications[record.Key] = VerifyTextStep(state, record, context, allIssues, prompt, null);
+            var directMultimodal = record.Images.Count > 0 || record.Audio.Count > 0;
+            var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
+                directMultimodal);
+            verifications[record.Key] = VerifyTextStep(state, record, context, allIssues, prompt, null,
+                actualImages);
         }
 
         var analysis = state.Steps.SingleOrDefault(x => x.Kind == NoteDerivedStepKind.AnalysisSynthesis);
@@ -94,7 +97,7 @@ internal static class NoteDerivedReceipts
                     recordVersion.ContentMarkdown, evidence, audioBatched,
                     NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
             verifications[analysis.Key] = VerifyTextStep(state, analysis, context, allIssues, prompt,
-                recordVersion?.VersionId);
+                recordVersion?.VersionId, actualImages);
         }
 
         var transcriptVerifications = new Dictionary<int, StepVerification>();
@@ -163,7 +166,8 @@ internal static class NoteDerivedReceipts
         }
 
         var batches = new List<NoteDerivedBatchReceiptDto>();
-        foreach (var step in state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
+        foreach (var step in state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence ||
+                     x.Kind == NoteDerivedStepKind.RecordSynthesis && x.Images.Count > 0)
                      .OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             var verification = verifications[step.Key];
@@ -203,7 +207,8 @@ internal static class NoteDerivedReceipts
         foreach (var image in state.Plan.Input.Images.OrderBy(x => x.Ordinal))
         {
             var imageSteps = state.Steps.Where(step =>
-                    step.Kind == NoteDerivedStepKind.ImageEvidence &&
+                    (step.Kind == NoteDerivedStepKind.ImageEvidence ||
+                        step.Kind == NoteDerivedStepKind.RecordSynthesis && step.Images.Count > 0) &&
                     step.Images.Any(view => view.Ordinal == image.Ordinal))
                 .ToArray();
             var imageBindings = imageSteps.Select(step => verifications[step.Key].Binding)
@@ -255,28 +260,39 @@ internal static class NoteDerivedReceipts
                 0,
                 binding,
                 Distinct(verification.Issues)));
+        }
 
-            foreach (var audio in step.Audio.OrderBy(x => x.Ordinal))
-            {
-                var audioIssues = IssuesForSource(allIssues, null, audio.Path, "audio_")
-                    .Concat(verification.Issues)
-                    .ToList();
-                var audioBindings = Bindings(binding);
-                sources.Add(new(
-                    AudioSourceId(audio),
-                    NoteDerivedSourceKind.AudioSegment,
-                    audio.Ordinal,
-                    null,
-                    audio.Path,
-                    audio.SourceSha256,
-                    null,
-                    audio.SizeBytes,
-                    null,
-                    null,
-                    SourceStatus(audioIssues, audioBindings),
-                    audioBindings,
-                    Distinct(audioIssues)));
-            }
+        foreach (var audio in state.Plan.Input.Audio.OrderBy(x => x.Ordinal))
+        {
+            var audioSteps = state.Steps.Where(step =>
+                    step.Kind is NoteDerivedStepKind.AudioBatchEvidence or
+                        NoteDerivedStepKind.RecordSynthesis or
+                        NoteDerivedStepKind.AnalysisSynthesis &&
+                    step.Audio.Any(item => item.Ordinal == audio.Ordinal))
+                .ToArray();
+            var audioIssues = IssuesForSource(allIssues, null, audio.Path, "audio_")
+                .Concat(audioSteps.SelectMany(step =>
+                    verifications.GetValueOrDefault(step.Key)?.Issues ?? []))
+                .ToArray();
+            var audioBindings = audioSteps.Select(step =>
+                    verifications.GetValueOrDefault(step.Key)?.Binding)
+                .Where(binding => binding is not null)
+                .Cast<NoteDerivedReceiptBindingDto>()
+                .ToArray();
+            sources.Add(new(
+                AudioSourceId(audio),
+                NoteDerivedSourceKind.AudioSegment,
+                audio.Ordinal,
+                null,
+                audio.Path,
+                audio.SourceSha256,
+                null,
+                audio.SizeBytes,
+                null,
+                null,
+                SourceStatus(audioIssues, audioBindings),
+                audioBindings,
+                Distinct(audioIssues)));
         }
 
         var steps = state.Steps.OrderBy(x => x.Kind).ThenBy(x => x.Key, StringComparer.Ordinal)
@@ -590,6 +606,63 @@ internal static class NoteDerivedReceipts
         return issues;
     }
 
+    internal static IReadOnlyList<NoteDerivedIssueDto> ValidateSynthesisImageReceipt(
+        NoteDerivedTaskState state, NoteDerivedStepState step, AiRequestLogEntity log,
+        IReadOnlyList<NoteDerivedActualImage> actualImages, Guid? pendingLogId = null)
+    {
+        var issues = new List<NoteDerivedIssueDto>();
+        if (step.Kind != NoteDerivedStepKind.RecordSynthesis || step.Images.Count == 0)
+        {
+            AddIssue(issues, "synthesis_image_plan_invalid",
+                "单次多模态图片回执没有对应的固定合成计划", step.Key);
+            return issues;
+        }
+
+        CheckCommonLog(issues, log, state, step.Current.RequestId,
+            NoteDerivedPrompts.RecordPurpose, "synthesis", step.Key);
+        if ((step.Current.LogId ?? pendingLogId) != log.Id)
+            AddIssue(issues, "synthesis_image_log_mismatch",
+                "单次多模态图片日志与当前合成尝试不一致", step.Key);
+        if (!BatchMatchesExactly(step, log.Id, actualImages))
+            AddIssue(issues, "synthesis_image_manifest_mismatch",
+                "单次多模态调用的实际 AiCallImages 与固定图片视图顺序、摘要、类型或字节数不一致",
+                step.Key);
+        if (!CompleteVisionWireMetadata(log.MetadataJson))
+            AddIssue(issues, "synthesis_image_wire_incomplete",
+                "单次多模态回执缺少真实 SDK body 长度、SHA-256 或图片 manifest 绑定证据",
+                step.Key);
+
+        var rows = actualImages.Where(image => image.LogId == log.Id)
+            .OrderBy(image => image.Index)
+            .Select(image => new AiCallImageEntity
+            {
+                Id = image.ImageId,
+                LogId = image.LogId,
+                Index = image.Index,
+                Name = image.Name,
+                ContentType = image.ContentType,
+                SizeBytes = image.SizeBytes,
+                Sha256 = image.Sha256,
+                ObjectKey = image.Stored ? "stored" : null,
+                ProviderKey = image.Stored ? "stored" : null
+            }).ToArray();
+        if (rows.Any(image => image.Id == Guid.Empty) ||
+            !ImageRequestSnapshotMatchesExactly(log.RequestMessagesJson, rows))
+            AddIssue(issues, "synthesis_image_snapshot_mismatch",
+                "单次多模态审计快照中的 image_url 引用与实际持久化图片顺序或标识不一致",
+                step.Key);
+        if (rows.Length == step.Images.Count && rows.All(image => image.Id != Guid.Empty))
+        {
+            var expectedManifest = AiVisionMaterialService.MaterialBindingHash(log.InputHash, rows);
+            if (!MetadataSha256Equals(log.MetadataJson, "visionMaterialManifestHash", expectedManifest) ||
+                !MetadataSha256Equals(log.MetadataJson, "providerRequestImageManifestSha256",
+                    expectedManifest))
+                AddIssue(issues, "synthesis_image_manifest_binding_mismatch",
+                    "实际 SDK body 摘要没有绑定这次合成请求的 AiCallImages manifest", step.Key);
+        }
+        return issues;
+    }
+
     internal static string SynthesisInputFingerprint(NoteDerivedTaskState state,
         NoteDerivedStepState step, string prompt)
     {
@@ -601,7 +674,7 @@ internal static class NoteDerivedReceipts
         IReadOnlyList<NoteDerivedAudioInput> audio = step.Audio.Count > 0
             ? step.Audio
             : audioBatched ? Array.Empty<NoteDerivedAudioInput>() : state.Plan.Input.Audio;
-        return TextFingerprint(state, purpose, prompt, audio);
+        return TextFingerprint(state, purpose, prompt, audio, step.Images);
     }
 
     private static void CheckAudioBatchWire(ICollection<NoteDerivedIssueDto> issues,
@@ -821,6 +894,60 @@ internal static class NoteDerivedReceipts
         }
     }
 
+    private static bool ImageRequestSnapshotMatchesExactly(string requestMessagesJson,
+        IReadOnlyList<AiCallImageEntity> expected)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(requestMessagesJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Array) return false;
+            var index = 0;
+            foreach (var message in document.RootElement.EnumerateArray())
+            {
+                if (message.ValueKind != JsonValueKind.Object) return false;
+                if (!message.TryGetProperty("content", out var content)) continue;
+                if (content.ValueKind == JsonValueKind.String) continue;
+                if (content.ValueKind != JsonValueKind.Array) return false;
+                foreach (var part in content.EnumerateArray())
+                {
+                    if (part.ValueKind != JsonValueKind.Object) return false;
+                    var isImagePart = part.TryGetProperty("type", out var type) &&
+                        type.ValueKind == JsonValueKind.String &&
+                        string.Equals(type.GetString(), "image_url", StringComparison.Ordinal);
+                    var hasImage = part.TryGetProperty("image_url", out var image);
+                    if (!isImagePart && !hasImage) continue;
+                    if (!isImagePart || !hasImage || index >= expected.Count ||
+                        image.ValueKind != JsonValueKind.Object ||
+                        !image.TryGetProperty("url", out var url) ||
+                        url.ValueKind != JsonValueKind.String ||
+                        url.GetString() != $"pim-ai-image:{expected[index].Id:D}")
+                        return false;
+                    index++;
+                }
+            }
+            return index == expected.Count;
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private static bool MetadataSha256Equals(string metadataJson, string name, string expected)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(metadataJson);
+            return document.RootElement.TryGetProperty(name, out var value) &&
+                value.ValueKind == JsonValueKind.String &&
+                string.Equals(value.GetString(), expected, StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     internal static bool RequestSnapshotHasNoAudioParts(string requestMessagesJson)
     {
         try
@@ -856,7 +983,8 @@ internal static class NoteDerivedReceipts
         NoteDerivedReceiptContext context,
         ICollection<NoteDerivedIssueDto> allIssues,
         string? expectedPrompt,
-        Guid? expectedRecordVersionId)
+        Guid? expectedRecordVersionId,
+        IReadOnlyList<NoteDerivedActualImage> actualImages)
     {
         var local = new List<NoteDerivedIssueDto>();
         if (step.Current.Status != "Succeeded")
@@ -887,6 +1015,8 @@ internal static class NoteDerivedReceipts
 
         CheckCommonLog(local, log, state, step.Current.RequestId, purpose, "synthesis", step.Key);
         AddIssues(local, ValidateSynthesisAudioWire(state, step, log));
+        if (step.Kind == NoteDerivedStepKind.RecordSynthesis && step.Images.Count > 0)
+            AddIssues(local, ValidateSynthesisImageReceipt(state, step, log, actualImages));
         if (step.Current.LogId != log.Id)
             AddIssue(local, "synthesis_log_id_mismatch",
                 "合成步骤保存的调用记录标识与实际回执不一致", stepKey: step.Key);
@@ -975,13 +1105,23 @@ internal static class NoteDerivedReceipts
         {
             if (step.Kind == NoteDerivedStepKind.RecordSynthesis)
             {
-                var record = NoteDerivedStructuredOutput.ParseRecord(response);
-                return string.Equals(version.ContentMarkdown, record.SummaryMarkdown,
+                var directMultimodal = step.Images.Count > 0 || step.Audio.Count > 0;
+                var singleCall = directMultimodal
+                    ? NoteDerivedStructuredOutput.ParseSingleCall(response) : null;
+                var record = singleCall?.Record ?? NoteDerivedStructuredOutput.ParseRecord(response);
+                var recordMatches = string.Equals(version.ContentMarkdown, record.SummaryMarkdown,
                            StringComparison.Ordinal) &&
                        string.Equals(version.TitleSuggestion, record.Title, StringComparison.Ordinal) &&
                        (version.Tags ?? []).SequenceEqual(record.Tags) &&
                        version.Recommendations is { } recommendations &&
                        recommendations.SequenceEqual(record.Recommendations);
+                if (!directMultimodal || !recordMatches) return recordMatches;
+
+                var overview = singleCall!.Overview;
+                return version.OverviewHeadline == overview.Headline &&
+                       version.OverviewIntroduction == overview.Introduction &&
+                       (version.OverviewModules ?? []).SequenceEqual(overview.Modules) &&
+                       (version.Recommendations ?? []).SequenceEqual(overview.Recommendations ?? []);
             }
 
             if (step.Kind == NoteDerivedStepKind.AnalysisSynthesis)
@@ -1309,10 +1449,32 @@ internal static class NoteDerivedReceipts
     }
 
     private static string TextFingerprint(NoteDerivedTaskState state, string purpose, string prompt,
-        IReadOnlyList<NoteDerivedAudioInput>? audio = null)
+        IReadOnlyList<NoteDerivedAudioInput>? audio = null,
+        IReadOnlyList<NoteDerivedImageInput>? images = null)
     {
         var consent = new AiVisionDestinationConsent(state.Request.Consent.ModelId,
             state.Request.Consent.ModelRevision, state.Request.Consent.Endpoint, true);
+        if (images is { Count: > 0 })
+            return Hash(JsonSerializer.Serialize(new
+            {
+                kind = "multimodal",
+                sourceObjectType = NoteDerivedPrompts.SourceObjectType,
+                sourceObjectId = state.Request.TaskId.ToString("D"),
+                purpose,
+                ModelId = (Guid?)state.Request.Consent.ModelId,
+                SystemPrompt = (string?)null,
+                Prompt = prompt,
+                consent,
+                audio = audio?.OrderBy(x => x.Ordinal).Select(x => AudioFingerprintItem(state, x)),
+                images = images.OrderBy(x => x.Ordinal).Select(x => new
+                {
+                    Name = NoteDerivedPrompts.ImageName(x),
+                    x.Ordinal,
+                    x.BlockId,
+                    source = new { x.Path, x.ContentType, x.Sha256, size = x.SizeBytes },
+                    view = x.View
+                })
+            }, Json));
         if (audio is { Count: > 0 })
             return Hash(JsonSerializer.Serialize(new
             {

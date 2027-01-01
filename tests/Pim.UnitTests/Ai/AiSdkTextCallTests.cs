@@ -424,7 +424,7 @@ public sealed class AiSdkTextCallTests : IDisposable
             model.MaxOutputTokens, "max_completion_tokens",
             AiModelTextTokenEstimator.SyntheticUtf8ByteCountVersion, [],
             AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
-            EffectiveOutputTokens: model.MaxOutputTokens);
+            EffectiveOutputTokens: model.MaxOutputTokens, AudioInputTransport: "base64");
 
         var result = await Caller.CallWithAudioForOwnerAsync(_owner.UserId!.Value,
             request, [audio], consent, "native-note-derived-task", "synthetic-task",
@@ -433,6 +433,46 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Equal(AiRequestStatus.Blocked, result.Status);
         Assert.Equal(0, _wire.Calls);
         Assert.Contains("录音估值", result.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProfileBudgetAllowsAudioBodyAboveLegacyEightAndTwelveMiBCeilings()
+    {
+        var model = await Model();
+        await Enable(model);
+        await EnsureOwnerAsync();
+        var bytes = Wave(4_500_000);
+        var audio = new AiAudioContextInput("recording-fixture.wav", "audio/wav",
+            Digest([1, 2, 3]), Digest(bytes), bytes.Length, _owner.UserId!.Value,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, 1, 0, 0, 4_500_000,
+            "recordings/fixture.wav", bytes);
+        var request = new AiTextCallRequest(Guid.NewGuid(), _owner.UserId!.Value,
+            "Read the complete recording", ModelId: model.Id);
+        var consent = new AiVisionDestinationConsent(model.Id, model.Revision,
+            model.BaseUrl, true);
+        var capabilities = new AiModelInputCapabilityDto("documented", [], null,
+            ["audio/wav"], 50_000_000, null, 64L * 1024 * 1024,
+            1_000_000, 128_000, "max_completion_tokens",
+            AiModelTextTokenEstimator.SyntheticUtf8ByteCountVersion, [],
+            AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
+            EffectiveOutputTokens: model.MaxOutputTokens, AudioInputTransport: "base64");
+
+        var result = await Caller.CallWithAudioForOwnerAsync(_owner.UserId!.Value, request,
+            [audio], consent, "native-note-derived-task", "synthetic-task",
+            "note.derived.record-synthesis", default, inputCapabilities: capabilities);
+
+        Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+        Assert.Equal(1, _wire.Calls);
+        var row = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
+        using var metadata = JsonDocument.Parse(row.MetadataJson);
+        var bodyBytes = metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64();
+        Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        Assert.True(bodyBytes <= capabilities.ApplicationRequestBodyCeilingBytes);
+        Assert.Equal(bodyBytes, Encoding.UTF8.GetByteCount(_wire.Bodies.Single()));
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            _wire.Bodies.Single()))).ToLowerInvariant(),
+            metadata.RootElement.GetProperty("providerRequestBodySha256").GetString());
+        Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
     }
 
     [Fact]

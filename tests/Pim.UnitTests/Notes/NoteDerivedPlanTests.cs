@@ -24,6 +24,10 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal<long?>(128_000L, capabilities.ProviderMaxOutputTokens);
         Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
         Assert.Null(capabilities.TextTokenEstimatorId);
+        Assert.Equal("remote-url-only", capabilities.AudioInputTransport);
+        Assert.Null(capabilities.MaxBase64AudioPayloadBytes);
+        Assert.Empty(capabilities.AudioMediaTypes);
+        Assert.Equal<long?>(50_000_000L, capabilities.MaxBase64ImagePayloadBytes);
         Assert.False(string.IsNullOrWhiteSpace(capabilities.AudioTokenEstimatorId));
         Assert.Equal(AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
             capabilities.ImageTokenEstimatorId);
@@ -696,6 +700,57 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains("服务端固定原始录音上下文", record, StringComparison.Ordinal);
         Assert.Contains(audio.SourceSha256, record, StringComparison.Ordinal);
         Assert.DoesNotContain(sourcePath, record, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CompleteTextImagesAndRawAudioUseOneMultimodalRecordCallWhenCombinedBudgetFits()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: true, audioSamples: 160);
+        var photo = NoteDerivedFixture.Image(0, material.PhotoIndex, "Photo",
+            NoteDerivedFixture.Digest(NoteDerivedFixture.PhotoBytes),
+            NoteDerivedFixture.PhotoBytes.LongLength, "assets/fixture-photo.png");
+        var ink = NoteDerivedFixture.Image(1, material.InkIndex, "InkPreview",
+            NoteDerivedFixture.Digest(NoteDerivedFixture.InkBytes),
+            NoteDerivedFixture.InkBytes.LongLength, "assets/fixture-ink.png");
+        var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1, 5,
+            $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
+            NoteDerivedFixture.Digest([4, 5, 6]), 0, 160, 364, "recording-source.wav");
+        var snapshot = NoteDerivedFixture.Snapshot(material, [photo, ink]) with
+        {
+            Audio = [audio]
+        };
+
+        var plan = new NoteDerivedPlanner().Build(snapshot);
+
+        Assert.Empty(plan.InitialCoverage.Issues);
+        var record = Assert.Single(plan.Steps);
+        Assert.Equal(NoteDerivedStepKind.RecordSynthesis, record.Kind);
+        Assert.Equal(2, record.Images.Count);
+        Assert.Single(record.Audio!);
+        Assert.True(record.InputCharacters > material.Markdown.Length);
+    }
+
+    [Fact]
+    public void MimoProfileReportsUnknownHostedTextBudgetAndUnsupportedLocalAudioInsteadOfPlanning()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1, 5,
+            $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
+            NoteDerivedFixture.Digest([4, 5, 6]), 0, 160, 364, "recording-source.wav");
+        var snapshot = NoteDerivedFixture.Snapshot(material) with
+        {
+            Audio = [audio],
+            InputCapabilities = AiModelInputCapabilityCatalog.Describe(
+                AiModelInputCapabilityCatalog.MimoEndpoint, "mimo-v2.6-pro")
+        };
+
+        var plan = new NoteDerivedPlanner().Build(snapshot);
+
+        Assert.Empty(plan.Steps);
+        Assert.Contains(plan.InitialCoverage.Issues, issue =>
+            issue.Code == "model_text_token_estimator_unknown");
+        Assert.Contains(plan.InitialCoverage.Issues, issue =>
+            issue.Code == "model_audio_url_only");
     }
 
     [Fact]

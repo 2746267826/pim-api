@@ -76,6 +76,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var root = document.RootElement;
             var messages = root.GetProperty("messages");
             var content = messages[messages.GetArrayLength() - 1].GetProperty("content");
+            var prompt = PromptText(content);
+            if (prompt.Contains("overview 对象", StringComparison.Ordinal))
+            {
+                lock (_recordBodies) _recordBodies.Add(root.GetRawText());
+                _recordRecordingPrompt = prompt;
+                return Completion(call, StructuredSingleCallCompletion());
+            }
             if (content.ValueKind == JsonValueKind.Array &&
                 content.EnumerateArray().Any(part => part.TryGetProperty("image_url", out _)))
             {
@@ -84,7 +91,6 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 return Completion(call, "视觉证据：照片与手写预览均已逐图读取。");
             }
 
-            var prompt = PromptText(content);
             if (prompt.Contains("长录音分批整理器", StringComparison.Ordinal))
             {
                 var batch = AudioBatchNumber(prompt);
@@ -257,7 +263,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RealLoopbackReceivesExactPhotoAndDerivedInkViewAndPublishesTwoIndependentCandidates()
+    public async Task CompleteTextPhotoInkAndAudioReachOneSdkCallAndPublishBoundRecordAndOverview()
     {
         var material = NoteDerivedFixture.CreateMaterial();
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
@@ -273,9 +279,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var request = new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
             asr.TaskId, _consent);
         var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute, request));
-        Assert.Equal(3, task.Steps.Count);
-        Assert.Equal(new[] { "image-batch:0001", "record-synthesis", "analysis-synthesis" },
-            task.Steps.Select(x => x.Key));
+        var plannedStep = Assert.Single(task.Steps);
+        Assert.Equal("record-synthesis", plannedStep.Key);
+        Assert.Equal(2, plannedStep.Images.Count);
+        Assert.Single(plannedStep.Audio!);
 
         await Run(task.TaskId);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
@@ -289,11 +296,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal(1, task.Coverage.CompletedInkPreviews);
         Assert.Equal(1, task.Coverage.VisionBatches);
         Assert.Equal(1, task.Coverage.CompletedVisionBatches);
-        Assert.Equal(3, task.Steps.Count(x => x.Status == "Succeeded"));
+        Assert.Single(task.Steps.Where(x => x.Status == "Succeeded"));
 
-        var vision = Assert.Single(_visionBodies);
-        using var visionDocument = JsonDocument.Parse(vision);
-        var imageUrls = ImageUrls(visionDocument.RootElement).ToArray();
+        Assert.Empty(_visionBodies);
+        var multimodalBody = Assert.Single(_recordBodies);
+        using var requestDocument = JsonDocument.Parse(multimodalBody);
+        var imageUrls = ImageUrls(requestDocument.RootElement).ToArray();
         Assert.Equal(2, imageUrls.Length);
         var sentPhoto = Convert.FromBase64String(DataUrlPayload(imageUrls[0]));
         var sentInk = Convert.FromBase64String(DataUrlPayload(imageUrls[1]));
@@ -302,17 +310,16 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal(640, BinaryPrimitives.ReadInt32BigEndian(sentInk.AsSpan(16, 4)));
         Assert.Equal(360, BinaryPrimitives.ReadInt32BigEndian(sentInk.AsSpan(20, 4)));
         Assert.False(sentPhoto.SequenceEqual(sentInk));
+        var sourceAudio = material.Content.Single(bytes => bytes.Length > 44 &&
+            bytes.AsSpan(0, 4).SequenceEqual("RIFF"u8));
+        Assert.Equal(sourceAudio, Assert.Single(AudioPayloads(multimodalBody)));
 
         Assert.NotNull(_recordRecordingPrompt);
         Assert.Contains(material.Markdown, _recordRecordingPrompt, StringComparison.Ordinal);
         Assert.Contains("Successful ASR transcript for derived fixture", _recordRecordingPrompt,
             StringComparison.Ordinal);
-        Assert.Contains("视觉证据：照片与手写预览均已逐图读取。", _recordRecordingPrompt,
-            StringComparison.Ordinal);
-        Assert.NotNull(_recordAnalysisPrompt);
-        Assert.Contains("## 完整记录", _recordAnalysisPrompt, StringComparison.Ordinal);
-        Assert.Contains("全部 Markdown、ASR 与图片证据均已纳入。", _recordAnalysisPrompt,
-            StringComparison.Ordinal);
+        Assert.Contains("overview 对象", _recordRecordingPrompt, StringComparison.Ordinal);
+        Assert.Null(_recordAnalysisPrompt);
 
         using (var scope = _factory.Services.CreateScope())
         {
@@ -336,19 +343,24 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 Assert.Single(analysis.Recommendations!).Title);
 
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-            Assert.Equal(2, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
-                (x.Purpose == NoteDerivedPrompts.RecordPurpose ||
-                 x.Purpose == NoteDerivedPrompts.AnalysisPurpose)));
             Assert.Equal(1, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
-                x.Purpose == NoteDerivedPrompts.VisionPurpose &&
-                x.SourceObjectId == task.TaskId.ToString("D")));
-            var visionLog = await db.AiRequestLogs.SingleAsync(x => x.UserId == _owner &&
-                x.Purpose == NoteDerivedPrompts.VisionPurpose);
-            var images = await db.AiCallImages.Where(x => x.LogId == visionLog.Id)
+                x.Purpose == NoteDerivedPrompts.RecordPurpose));
+            Assert.Equal(0, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
+                (x.Purpose == NoteDerivedPrompts.AnalysisPurpose ||
+                 x.Purpose == NoteDerivedPrompts.VisionPurpose)));
+            var multimodalLog = await db.AiRequestLogs.SingleAsync(x => x.UserId == _owner &&
+                x.Purpose == NoteDerivedPrompts.RecordPurpose &&
+                x.SourceObjectId == task.TaskId.ToString("D"));
+            Assert.Equal("succeeded", multimodalLog.Status);
+            var images = await db.AiCallImages.Where(x => x.LogId == multimodalLog.Id)
                 .OrderBy(x => x.Index).ToListAsync();
             Assert.Equal(2, images.Count);
             Assert.All(images, image => Assert.NotNull(image.ObjectKey));
             Assert.All(images, image => Assert.NotNull(image.ProviderKey));
+            Assert.Contains("providerRequestBodySha256", multimodalLog.MetadataJson,
+                StringComparison.Ordinal);
+            Assert.Contains("providerRequestBodyBytes", multimodalLog.MetadataJson,
+                StringComparison.Ordinal);
         }
 
         var calls = _calls;
@@ -2332,6 +2344,48 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             }
         }
     });
+
+    private string StructuredSingleCallCompletion()
+    {
+        var recommendations = new[]
+        {
+            new
+            {
+                kind = "Task",
+                title = "Review the source",
+                description = (string?)null,
+                priority = 5,
+                due = (string?)null,
+                start = (string?)null,
+                end = (string?)null,
+                timeZoneId = (string?)null,
+                sourceReference = "Every source line must remain visible.",
+                actionReference = "Every source line must remain visible."
+            }
+        };
+        return JsonSerializer.Serialize(new
+        {
+            title = "派生测试标题",
+            tags = Array.Empty<string>(),
+            summaryMarkdown = RecordCompletion(),
+            recommendations,
+            overview = new
+            {
+                headline = "多模态概览",
+                introduction = "概览覆盖同一份固定输入。",
+                modules = new[]
+                {
+                    new
+                    {
+                        kind = "text",
+                        title = "输入范围",
+                        contentMarkdown = "照片、手写图与录音均已读取。"
+                    }
+                },
+                recommendations
+            }
+        });
+    }
 
     private static int AudioBatchNumber(string prompt)
     {

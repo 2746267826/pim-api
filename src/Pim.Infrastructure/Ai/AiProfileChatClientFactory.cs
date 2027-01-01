@@ -208,7 +208,6 @@ public sealed class AiTextWireCapture : IDisposable
             .Where(part => part["type"]?.GetValue<string>() == "input_audio").ToArray();
         var imageParts = messageParts
             .Where(part => part["type"]?.GetValue<string>() == "image_url").ToArray();
-
         if (_audio is not null)
         {
             if (audioParts.Length != _audio.Count) RejectAudio();

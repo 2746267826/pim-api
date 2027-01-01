@@ -15,7 +15,6 @@ public static class AiModelInputCapabilityCatalog
     public const string MimoAudioTokenEstimatorId =
         "mimo-audio-duration-six-point-two-five-tokens-per-second-v1";
     public const long MimoBase64ImagePayloadMaxBytes = 50_000_000;
-    public const long MimoBase64AudioPayloadMaxBytes = 50_000_000;
     public const long MimoContextWindowTokens = 1_000_000;
     public const long MimoMaxOutputTokens = 128_000;
     public const int MimoImagePatchSizePixels = 16;
@@ -73,8 +72,8 @@ public static class AiModelInputCapabilityCatalog
             "documented",
             ["image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp"],
             MimoBase64ImagePayloadMaxBytes,
-            ["audio/mpeg", "audio/wav", "audio/flac", "audio/mp4", "audio/ogg"],
-            MimoBase64AudioPayloadMaxBytes,
+            [],
+            null,
             ProviderRequestBodyMaxBytes: null,
             ApplicationRequestBodyCeilingBytes: AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes,
             ContextWindowTokens: MimoContextWindowTokens,
@@ -88,7 +87,8 @@ public static class AiModelInputCapabilityCatalog
             ImageSpatialMergeSize: MimoImageSpatialMergeSize,
             ImageTokenEstimatorId: MimoImageTokenEstimatorId,
             AudioTokenEstimatorId: MimoAudioTokenEstimatorId,
-            EffectiveOutputTokens: MimoMaxOutputTokens);
+            EffectiveOutputTokens: MimoMaxOutputTokens,
+            AudioInputTransport: "remote-url-only");
     }
 
     private static AiModelInputCapabilityDto Unknown(string reason) => new(

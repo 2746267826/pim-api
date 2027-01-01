@@ -51,7 +51,8 @@ public sealed record AiModelInputCapabilityDto(
     int? ImageSpatialMergeSize = null,
     string? ImageTokenEstimatorId = null,
     string? AudioTokenEstimatorId = null,
-    long? EffectiveOutputTokens = null);
+    long? EffectiveOutputTokens = null,
+    string? AudioInputTransport = null);
 
 public sealed record AiModelDto(Guid Id, Guid Revision, string Name, string BaseUrl, string Model,
     bool Enabled, IReadOnlyList<AiModelCapability> Capabilities, bool HasApiKey, int TimeoutSeconds,

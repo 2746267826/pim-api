@@ -227,7 +227,8 @@ internal static class NoteDerivedFixture
         "max_completion_tokens", "synthetic-test-utf8-byte-count-v1", [],
         MaxImagePixels: 8_388_608,
         ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
-        AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion);
+        AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
+        AudioInputTransport: "base64");
 
     internal static NoteDerivedImageInput Image(int ordinal, int fileIndex, string kind, string sha256,
         long sizeBytes, string? path = null)

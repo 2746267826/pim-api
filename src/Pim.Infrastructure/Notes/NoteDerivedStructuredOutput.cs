@@ -19,6 +19,10 @@ internal sealed record NoteDerivedStructuredOverview(
     IReadOnlyList<NoteDerivedOverviewModuleDto> Modules,
     IReadOnlyList<NoteDerivedTaskSuggestionDraft>? Recommendations);
 
+internal sealed record NoteDerivedSingleCallOutput(
+    NoteDerivedStructuredRecord Record,
+    NoteDerivedStructuredOverview Overview);
+
 internal static class NoteDerivedStructuredOutput
 {
     private const int MaxTags = 20;
@@ -36,8 +40,33 @@ internal static class NoteDerivedStructuredOutput
     public static NoteDerivedStructuredRecord ParseRecord(string response)
     {
         using var document = ParseDocument(response, "总结");
-        var root = RequireObject(document.RootElement, "总结输出");
-        RequireProperties(root, "总结输出", "title", "tags", "summaryMarkdown", "recommendations");
+        return ParseRecordRoot(RequireObject(document.RootElement, "总结输出"));
+    }
+
+    public static NoteDerivedSingleCallOutput ParseSingleCall(string response)
+    {
+        using var document = ParseDocument(response, "整篇多模态整理");
+        var root = RequireObject(document.RootElement, "整篇多模态整理输出");
+        RequireProperties(root, "整篇多模态整理输出", "title", "tags", "summaryMarkdown",
+            "recommendations", "overview");
+        var record = ParseRecordRoot(root, allowOverview: true);
+        if (!root.TryGetProperty("overview", out var overviewElement))
+            throw new InvalidDataException("整篇多模态整理输出缺少 overview 对象");
+        var overview = ParseOverview(overviewElement.GetRawText(), requireRecommendations: true);
+        if (!record.Recommendations.SequenceEqual(overview.Recommendations ?? []))
+            throw new InvalidDataException("整篇多模态整理的 overview recommendations 必须与根 recommendations 一致");
+        return new(record, overview);
+    }
+
+    private static NoteDerivedStructuredRecord ParseRecordRoot(JsonElement root,
+        bool allowOverview = false)
+    {
+        if (allowOverview)
+            RequireProperties(root, "总结输出", "title", "tags", "summaryMarkdown",
+                "recommendations", "overview");
+        else
+            RequireProperties(root, "总结输出", "title", "tags", "summaryMarkdown",
+                "recommendations");
         var title = RequiredString(root, "title", "标题建议").Trim();
         if (title.Length is < 1 or > 500 || title.Any(char.IsControl))
             throw new InvalidDataException("标题建议必须在 1-500 字之间且不能包含控制字符");

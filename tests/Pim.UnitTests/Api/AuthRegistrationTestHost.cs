@@ -325,5 +325,6 @@ internal sealed class SyntheticAiModelInputCapabilityResolver : IAiModelInputCap
         [],
         MaxImagePixels: 8_388_608,
         ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
-        AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion);
+        AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
+        AudioInputTransport: "base64");
 }
