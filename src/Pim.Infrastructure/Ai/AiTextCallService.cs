@@ -14,6 +14,7 @@ using Pim.Core.Exceptions;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
 using Pim.Infrastructure.Storage;
 using static Pim.Infrastructure.Ai.AiCallAudit;
@@ -472,8 +473,11 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         if (audio is { Count: > 0 })
         {
             var maxAudioBase64PayloadBytes = capabilities.MaxBase64AudioPayloadBytes;
+            var audioInputs = audio.Select(item => new AiAudioTokenEstimateInput(
+                item.Bytes.LongLength, item.Samples, NoteAudioFormats.RecordingSampleRateHz))
+                .ToArray();
             if (!AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
-                    audio.Select(item => item.Bytes.LongLength).ToArray(), out audioTokens))
+                    audioInputs, out audioTokens))
             {
                 issue = "所选模型没有可执行的音频 token estimator；提交前上下文预算无法核对";
                 return false;

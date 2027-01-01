@@ -12,6 +12,8 @@ public static class AiModelInputCapabilityCatalog
     public const string MimoEndpoint = "https://api.xiaomimimo.com/v1/";
     public const string MimoDocumentationRevision = "65bd4d102d7d22c1f89bba6b1f4f01a76c957025";
     public const string MimoImageTokenEstimatorId = "mimo-img-v1";
+    public const string MimoAudioTokenEstimatorId =
+        "mimo-audio-duration-six-point-two-five-tokens-per-second-v1";
     public const long MimoBase64ImagePayloadMaxBytes = 50_000_000;
     public const long MimoBase64AudioPayloadMaxBytes = 50_000_000;
     public const long MimoContextWindowTokens = 1_000_000;
@@ -85,7 +87,7 @@ public static class AiModelInputCapabilityCatalog
             ImagePatchSizePixels: MimoImagePatchSizePixels,
             ImageSpatialMergeSize: MimoImageSpatialMergeSize,
             ImageTokenEstimatorId: MimoImageTokenEstimatorId,
-            AudioTokenEstimatorId: null,
+            AudioTokenEstimatorId: MimoAudioTokenEstimatorId,
             EffectiveOutputTokens: MimoMaxOutputTokens);
     }
 

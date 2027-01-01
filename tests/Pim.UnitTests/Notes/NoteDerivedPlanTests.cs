@@ -461,6 +461,18 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void MimoAudioEstimatorRoundsDocumentedDurationEstimateUpForBudgeting()
+    {
+        var estimated = AiModelAudioTokenEstimator.TryEstimate(
+            AiModelInputCapabilityCatalog.MimoAudioTokenEstimatorId,
+            [new AiAudioTokenEstimateInput(32_044, 2 * NoteAsrPlan.SampleRate,
+                NoteAudioFormats.RecordingSampleRateHz)], out var tokens);
+
+        Assert.True(estimated);
+        Assert.Equal(13L, tokens);
+    }
+
+    [Fact]
     public void AudioCallWithoutExecutableTokenEstimatorIsNotPlanned()
     {
         var material = NoteDerivedFixture.CreateMaterial();
@@ -500,13 +512,19 @@ public sealed class NoteDerivedPlanTests
         Assert.True(AiModelTextTokenEstimator.TryEstimate(
             NoteDerivedFixture.SyntheticCapabilities.TextTokenEstimatorId, batchPrompt,
             out var textTokens));
+        var audioInputs = new[]
+        {
+            new AiAudioTokenEstimateInput(audioBytes, audioSamples,
+                NoteAudioFormats.RecordingSampleRateHz)
+        };
         Assert.True(AiModelAudioTokenEstimator.TryEstimate(
-            NoteDerivedFixture.SyntheticCapabilities.AudioTokenEstimatorId, [audioBytes],
+            AiModelInputCapabilityCatalog.MimoAudioTokenEstimatorId, audioInputs,
             out var audioTokens));
         var outputTokens = NoteDerivedFixture.SyntheticCapabilities.EffectiveOutputTokens ??
             NoteDerivedFixture.SyntheticCapabilities.ProviderMaxOutputTokens!.Value;
         var capabilities = NoteDerivedFixture.SyntheticCapabilities with
         {
+            AudioTokenEstimatorId = AiModelInputCapabilityCatalog.MimoAudioTokenEstimatorId,
             ContextWindowTokens = textTokens + outputTokens + audioTokens - 1
         };
 

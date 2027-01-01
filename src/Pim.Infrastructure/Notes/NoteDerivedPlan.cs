@@ -160,7 +160,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         {
             var audioEstimatorAvailable = AiModelAudioTokenEstimator.TryEstimate(
                 capabilities.AudioTokenEstimatorId,
-                input.Audio.Select(item => item.SizeBytes).ToArray(), out _);
+                AudioTokenInputs(input.Audio), out _);
             var audioPayloadFits = capabilities.AudioMediaTypes.Contains("audio/wav",
                     StringComparer.Ordinal) && capabilities.MaxBase64AudioPayloadBytes is > 0 &&
                 input.Audio.All(item => item.SizeBytes > 0 &&
@@ -328,7 +328,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             !AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
                 prompt, out var textTokens) ||
             !AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
-                audio.Select(item => item.SizeBytes).ToArray(), out var audioTokens))
+                AudioTokenInputs(audio), out var audioTokens))
             return false;
 
         try
@@ -372,6 +372,12 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             transcriptSource.SourceOffsetSamples < audioSource.SourceOffsetSamples + audioSource.Samples &&
             audioSource.SourceOffsetSamples < transcriptSource.SourceOffsetSamples + transcriptSource.Samples));
     }
+
+    private static AiAudioTokenEstimateInput[] AudioTokenInputs(
+        IReadOnlyList<NoteDerivedAudioInput> audio) => audio
+        .Select(item => new AiAudioTokenEstimateInput(item.SizeBytes, item.Samples,
+            NoteAudioFormats.RecordingSampleRateHz))
+        .ToArray();
 
     private static IReadOnlyList<NoteAsrSourceSpanDto> SourceSpans(NoteDerivedTranscriptInput transcript) =>
         transcript.SourceSpans is { Count: > 0 } spans ? spans :
