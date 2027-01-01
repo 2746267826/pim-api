@@ -12,7 +12,11 @@ import {
   validateApiBaseInput,
 } from '@/lib/apiBase'
 import { notifySuccess } from '@/lib/notify'
-import { clearTemporaryWebCache } from '@/features/settings/storage-cache/cache-cleanup'
+import { captureClientDiagnosticScope } from '@/lib/client-diagnostics'
+import {
+  clearTemporaryWebCache,
+  recordTemporaryCacheClearFailure,
+} from '@/features/settings/storage-cache/cache-cleanup'
 
 type TestResult =
   | { ok: true; version: string; capabilities: string[] }
@@ -122,7 +126,10 @@ export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
       return
     }
     clearTokens()
-    await clearTemporaryWebCache(queryClient).catch(() => undefined)
+    const diagnosticScope = captureClientDiagnosticScope()
+    await clearTemporaryWebCache(queryClient).catch((failure: unknown) => {
+      recordTemporaryCacheClearFailure(failure, { scope: diagnosticScope })
+    })
     queryClient.clear()
     notifySuccess('服务器地址已保存')
     if (redirect) navigate(redirect, { replace: true })

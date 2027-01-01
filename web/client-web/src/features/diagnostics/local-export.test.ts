@@ -63,6 +63,34 @@ describe('local diagnostic ZIP', () => {
     expect(localStorage.getItem(localCleanupDiagnosticsStorageKey())).toBeNull()
   })
 
+  it('rebuilds stored cleanup events from the allowlisted shape and drops damaged values', () => {
+    const occurredAtUtc = new Date().toISOString()
+    setString(localCleanupDiagnosticsStorageKey(), JSON.stringify([
+      {
+        occurredAtUtc,
+        errorType: 'QuotaExceededError',
+        context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+        privateBody: 'PRIVATE-NOTE',
+      },
+      {
+        occurredAtUtc: 'not-a-date',
+        errorType: 'QuotaExceededError',
+        context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+      },
+      {
+        occurredAtUtc,
+        errorType: 'UntrustedError',
+        context: 'token=private',
+      },
+    ]))
+
+    expect(listLocalCleanupDiagnostics()).toEqual([{
+      occurredAtUtc,
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+    }])
+  })
+
   it('exports local IDs separately from actual or absent server correlation IDs', async () => {
     const localId = recordClientDiagnosticFailure({
       method: 'GET',

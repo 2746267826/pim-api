@@ -10,7 +10,10 @@ import {
   type LocalCleanupErrorContext,
   type LocalCleanupErrorType,
 } from '@/features/diagnostics/local-errors'
-import { recordClientDiagnosticFailure } from '@/lib/client-diagnostics'
+import {
+  captureClientDiagnosticScope,
+  recordClientDiagnosticFailure,
+} from '@/lib/client-diagnostics'
 import {
   clearObjectUrlCache,
   objectUrlCacheCounts,
@@ -89,6 +92,7 @@ function cacheClearFailureType(failure: unknown): CacheClearFailureType {
 type CacheClearDiagnosticInput = Parameters<typeof recordClientDiagnosticFailure>[0] & {
   errorType: LocalCleanupErrorType
   context: LocalCleanupErrorContext
+  scope: string
 }
 export type CacheClearDiagnosticWriter = (input: CacheClearDiagnosticInput) => void
 
@@ -98,26 +102,34 @@ function writeCacheClearDiagnostic(input: CacheClearDiagnosticInput): void {
       method: input.method,
       path: input.path,
       kind: input.kind,
-    })
+    }, input.scope)
   } catch {
     // Keep local error details available even if the request-style record fails.
   }
-  recordLocalCleanupError(input.errorType, input.context)
+  recordLocalCleanupError(input.errorType, input.context, input.scope)
+}
+
+export interface CacheClearDiagnosticOptions {
+  readonly scope?: string
+  readonly writeDiagnostic?: CacheClearDiagnosticWriter
 }
 
 /** Persist an allowlisted local failure category without error text, content, credentials or URLs. */
 export function recordTemporaryCacheClearFailure(
   failure: unknown,
-  writeDiagnostic: CacheClearDiagnosticWriter = writeCacheClearDiagnostic,
+  options: CacheClearDiagnosticOptions = {},
 ): void {
   const failureType = cacheClearFailureType(failure)
   try {
+    const scope = options.scope ?? captureClientDiagnosticScope()
+    const writeDiagnostic = options.writeDiagnostic ?? writeCacheClearDiagnostic
     writeDiagnostic({
       method: 'LOCAL',
       path: `/client/storage-cache/clear/${failureType.code}`,
       kind: 'storage',
       errorType: failureType.errorType,
       context: failureType.message,
+      scope,
     })
   } catch {
     // A diagnostics failure must not hide the cleanup error from the user.

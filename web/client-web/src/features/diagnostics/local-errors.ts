@@ -1,4 +1,4 @@
-import { clientDiagnosticScope } from '@/lib/client-diagnostics'
+import { captureClientDiagnosticScope, clientDiagnosticScope } from '@/lib/client-diagnostics'
 import { STORAGE_KEYS } from '@/lib/storage'
 import { redactDiagnosticText } from './redaction'
 
@@ -34,11 +34,25 @@ export function listLocalCleanupDiagnostics(scope = clientDiagnosticScope()): Lo
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(localCleanupDiagnosticsStorageKey(scope)) ?? '[]')
     if (!Array.isArray(parsed)) return []
-    return parsed.filter((record): record is LocalCleanupErrorRecord =>
-      Boolean(record) && typeof record === 'object'
-      && typeof record.occurredAtUtc === 'string'
-      && LOCAL_CLEANUP_ERROR_TYPES.includes(record.errorType)
-      && LOCAL_CLEANUP_ERROR_CONTEXTS.includes(record.context))
+    return parsed.flatMap((value): LocalCleanupErrorRecord[] => {
+      if (!value || typeof value !== 'object') return []
+      const record = value as Record<string, unknown>
+      const timestamp = typeof record.occurredAtUtc === 'string'
+        ? Date.parse(record.occurredAtUtc)
+        : Number.NaN
+      const errorType = record.errorType
+      const context = record.context
+      if (!Number.isFinite(timestamp)
+        || typeof errorType !== 'string'
+        || !(LOCAL_CLEANUP_ERROR_TYPES as readonly string[]).includes(errorType)
+        || typeof context !== 'string'
+        || !(LOCAL_CLEANUP_ERROR_CONTEXTS as readonly string[]).includes(context)) return []
+      return [{
+        occurredAtUtc: new Date(timestamp).toISOString(),
+        errorType: errorType as LocalCleanupErrorType,
+        context: context as LocalCleanupErrorContext,
+      }]
+    })
   } catch {
     return []
   }
@@ -48,11 +62,12 @@ export function listLocalCleanupDiagnostics(scope = clientDiagnosticScope()): Lo
 export function recordLocalCleanupError(
   errorType: LocalCleanupErrorType,
   context: LocalCleanupErrorContext,
+  scope = captureClientDiagnosticScope(),
 ): void {
   try {
     if (!LOCAL_CLEANUP_ERROR_TYPES.includes(errorType) || !LOCAL_CLEANUP_ERROR_CONTEXTS.includes(context)) return
-    const key = localCleanupDiagnosticsStorageKey()
-    const existing = listLocalCleanupDiagnostics()
+    const key = localCleanupDiagnosticsStorageKey(scope)
+    const existing = listLocalCleanupDiagnostics(scope)
     existing.push({
       occurredAtUtc: new Date().toISOString(),
       errorType: redactDiagnosticText(errorType, 128, true) as LocalCleanupErrorType,

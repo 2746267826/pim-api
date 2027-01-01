@@ -70,8 +70,9 @@ describe('Web 临时缓存清理', () => {
     const failure = Object.assign(new Error(
       'https://pim-a.example?access_token=secret-token note=PRIVATE-NOTE',
     ), { name: 'QuotaExceededError' })
+    const scope = 'test-client-scope'
 
-    modules.recordTemporaryCacheClearFailure(failure, writeDiagnostic)
+    modules.recordTemporaryCacheClearFailure(failure, { scope, writeDiagnostic })
 
     expect(writeDiagnostic).toHaveBeenCalledTimes(1)
     expect(writeDiagnostic).toHaveBeenCalledWith({
@@ -80,6 +81,7 @@ describe('Web 临时缓存清理', () => {
       kind: 'storage',
       errorType: 'QuotaExceededError',
       context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+      scope,
     })
     const diagnostic = JSON.stringify(writeDiagnostic.mock.calls)
     expect(diagnostic).not.toContain('secret-token')
@@ -108,6 +110,28 @@ describe('Web 临时缓存清理', () => {
     expect(diagnosticLog).not.toContain('private-note.txt')
     expect(diagnosticLog).not.toContain('https://pim-a.example')
     expect(diagnosticLog).not.toContain('PRIVATE-NOTE')
+  })
+
+  it('清理开始时捕获的诊断 scope 在账号或服务器变更后仍被使用', async () => {
+    const modules = await loadModules()
+    localStorage.setItem('pim.apiBase', 'https://pim-a.example')
+    localStorage.setItem('pim.accessToken', 'old-scope-token')
+    const capturedScope = modules.diagnostics.captureClientDiagnosticScope()
+    localStorage.setItem('pim.apiBase', 'https://pim-b.example')
+    localStorage.removeItem('pim.accessToken')
+    const failure = Object.assign(new Error('private URL and note details'), { name: 'AbortError' })
+
+    modules.recordTemporaryCacheClearFailure(failure, { scope: capturedScope })
+
+    expect(modules.localErrors.listLocalCleanupDiagnostics(capturedScope)).toMatchObject([{
+      errorType: 'AbortError',
+      context: '浏览器中止了缓存清理（AbortError）',
+    }])
+    expect(modules.localErrors.listLocalCleanupDiagnostics()).toEqual([])
+    expect(modules.diagnostics.listClientDiagnostics(capturedScope)).toMatchObject([{
+      path: '/client/storage-cache/clear/aborted',
+    }])
+    expect(modules.diagnostics.listClientDiagnostics()).toEqual([])
   })
 
   it('原型链上的异常名称按未知错误分类并且不写入异常原文', async () => {
