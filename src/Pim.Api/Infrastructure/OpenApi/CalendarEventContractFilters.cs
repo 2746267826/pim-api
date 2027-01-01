@@ -12,11 +12,17 @@ public sealed class CalendarEventQueryOperationFilter : IOperationFilter
 {
     public void Apply(OpenApiOperation operation, OperationFilterContext context)
     {
+        var path = context.ApiDescription.RelativePath?.TrimEnd('/');
+        if (string.Equals(context.ApiDescription.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)
+            && (string.Equals(path, "api/v1/calendar/events/{id}", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(path, "api/v1/calendar/events/{id:guid}", StringComparison.OrdinalIgnoreCase)))
+        {
+            DescribePatchBody(operation);
+            return;
+        }
+
         if (!string.Equals(context.ApiDescription.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(
-                context.ApiDescription.RelativePath?.TrimEnd('/'),
-                "api/v1/calendar/events",
-                StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(path, "api/v1/calendar/events", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
@@ -40,6 +46,71 @@ public sealed class CalendarEventQueryOperationFilter : IOperationFilter
         SetQuery(operation, "page", "页码，从 1 开始；默认 1。 / Page number starting at 1; defaults to 1.");
         SetQuery(operation, "pageSize", "每页条数，1-100；默认 20。 / Page size 1-100; defaults to 20.");
     }
+
+    private static void DescribePatchBody(OpenApiOperation operation)
+    {
+        if (operation.RequestBody?.Content.TryGetValue("application/json", out var body) != true)
+            return;
+
+        var person = new OpenApiSchema
+        {
+            Reference = new OpenApiReference { Type = ReferenceType.Schema, Id = nameof(EventPersonDto) }
+        };
+        var attendee = new OpenApiSchema
+        {
+            Reference = new OpenApiReference { Type = ReferenceType.Schema, Id = nameof(EventAttendeeDto) }
+        };
+        var attachment = new OpenApiSchema
+        {
+            Reference = new OpenApiReference { Type = ReferenceType.Schema, Id = nameof(EventAttachmentReferenceDto) }
+        };
+
+        body.Schema = new OpenApiSchema
+        {
+            Type = "object",
+            Description = "稀疏事件 PATCH。未提交字段保持原值，至少需要一个事件字段。 / Sparse event PATCH. Omitted fields are preserved. At least one event field is required.",
+            Properties = new Dictionary<string, OpenApiSchema>(StringComparer.Ordinal)
+            {
+                ["calendarId"] = Field("string", "uuid"),
+                ["title"] = Field("string"),
+                ["description"] = Field("string", nullable: true),
+                ["location"] = Field("string", nullable: true),
+                ["dtStart"] = Field("string", "date-time"),
+                ["dtEnd"] = Field("string", "date-time"),
+                ["rRule"] = Field("string", nullable: true),
+                ["uid"] = Field("string", nullable: true),
+                ["isAllDay"] = Field("boolean"),
+                ["timeZoneId"] = Field("string", nullable: true),
+                ["descriptionFormat"] = Field("string", nullable: true),
+                ["showAs"] = Field("string", nullable: true),
+                ["importance"] = Field("string", nullable: true),
+                ["sensitivity"] = Field("string", nullable: true),
+                ["categories"] = ArrayField(Field("string"), nullable: true),
+                ["isReminderOn"] = Field("boolean", nullable: true),
+                ["reminderMinutesBeforeStart"] = Field("integer", "int32", nullable: true),
+                ["organizer"] = ReferenceField(person, nullable: true),
+                ["attendees"] = ArrayField(ReferenceField(attendee), nullable: true),
+                ["isOnlineMeeting"] = Field("boolean", nullable: true),
+                ["onlineMeetingProvider"] = Field("string", nullable: true),
+                ["onlineMeetingUrl"] = Field("string", nullable: true),
+                ["externalLink"] = Field("string", nullable: true),
+                ["attachmentReferences"] = ArrayField(ReferenceField(attachment), nullable: true),
+                ["isMuted"] = Field("boolean", nullable: true),
+                ["allDayStartDate"] = Field("string", "date", nullable: true),
+                ["allDayEndDateExclusive"] = Field("string", "date", nullable: true),
+                ["recurrenceId"] = Field("string", "date-time", nullable: true)
+            }
+        };
+    }
+
+    private static OpenApiSchema Field(string type, string? format = null, bool nullable = false)
+        => new() { Type = type, Format = format, Nullable = nullable };
+
+    private static OpenApiSchema ArrayField(OpenApiSchema item, bool nullable = false)
+        => new() { Type = "array", Items = item, Nullable = nullable };
+
+    private static OpenApiSchema ReferenceField(OpenApiSchema reference, bool nullable = false)
+        => new() { AllOf = [reference], Nullable = nullable };
 
     private static void SetQuery(
         OpenApiOperation operation,

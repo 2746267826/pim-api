@@ -50,7 +50,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from mcp.types import CallToolResult
@@ -70,9 +70,11 @@ except ImportError:  # mcp>=2 不再安装 httpx；httpx2 为兼容后继（drop
 # 若未来 v2 提供 fastmcp 兼容 shim，此顺序仍能正确判定 v2（v1 不存在 mcpserver 模块）。
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore  # mcp 2.x
+    from mcp.server.mcpserver import Context  # type: ignore  # mcp 2.x
     _MCP_SDK_V2 = True
 except ImportError:
     from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp import Context  # type: ignore  # mcp 1.x
     _MCP_SDK_V2 = False
 
 def _validate_pim_api_url(raw: str) -> str:
@@ -164,6 +166,13 @@ _current_tool_arguments: contextvars.ContextVar[Optional[Dict[str, Any]]] = cont
     "pim_mcp_tool_arguments", default=None
 )
 
+# The JSON-RPC request ID is the stable fallback intent key when a write caller
+# omits clientOperationId. Re-delivery of the same request reuses its ledger ID,
+# while a new request ID keeps an otherwise identical write intentional and new.
+_current_tool_request_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "pim_mcp_tool_request_id", default=None
+)
+
 # R01: these names are recognized only to report the supported spelling. Keep the
 # mapping scoped to each tool because a historical name can be unrelated to another
 # tool's canonical argument.
@@ -223,11 +232,27 @@ class PimMcpServer(FastMCP):
             replacement = removed_parameters.get(parameter)
             if replacement and self._tool_manager.get_tool(name) is not None:
                 return _removed_parameter_result(name, parameter, replacement)
-        token = _current_tool_arguments.set(arguments)
+        context = kwargs.get("context")
+        if context is None and args:
+            context = args[0]
+        request_id = getattr(context, "request_id", None)
+        if request_id is None:
+            request_context = getattr(context, "request_context", None)
+            request_id = getattr(request_context, "request_id", None)
+        if request_id is None and not _MCP_SDK_V2:
+            try:
+                request_context = mcp.get_context().request_context
+                request_id = getattr(request_context, "request_id", None)
+            except Exception:
+                request_id = None
+        argument_token = _current_tool_arguments.set(arguments)
+        request_token = _current_tool_request_id.set(
+            None if request_id is None else str(request_id))
         try:
             return await super().call_tool(name, arguments, *args, **kwargs)
         finally:
-            _current_tool_arguments.reset(token)
+            _current_tool_request_id.reset(request_token)
+            _current_tool_arguments.reset(argument_token)
 
 
 if _MCP_SDK_V2:
@@ -303,19 +328,19 @@ async def _call_verify(raw_token: str, tool: Optional[str], params_summary: Opti
             try:
                 data = resp.json()
             except Exception:
-                data = {"raw": resp.text[:400], "status": resp.status_code}
+                data = {"status": resp.status_code}
             if resp.status_code >= 400:
                 if isinstance(data, dict) and "error" in data:
                     return {"error": str(data.get("error")), "code": resp.status_code}
                 if isinstance(data, dict) and "message" in data:
                     return {"error": str(data.get("message")), "code": resp.status_code}
-                return {"error": f"HTTP {resp.status_code}: {resp.text[:400]}", "code": resp.status_code}
+                return {"error": f"MCP credential verification failed with HTTP {resp.status_code}", "code": resp.status_code}
             inner = data.get("data") if isinstance(data, dict) else None
             if isinstance(inner, dict):
                 return inner
             return {"error": "unexpected verify response", "code": 500}
-    except Exception as e:
-        return {"error": f"verify request failed: {e}", "code": 500}
+    except Exception:
+        return {"error": "MCP credential verification request failed", "code": 500}
 
 
 def _summarize_params(args: Dict[str, Any]) -> Optional[str]:
@@ -330,6 +355,14 @@ def _summarize_params(args: Dict[str, Any]) -> Optional[str]:
 
 
 def _sanitize_audit_value(key: str, value: Any) -> Any:
+    if key.lower() in {
+        "authorization", "accesstoken", "refreshtoken", "password",
+        "clientoperationid", "expectedetag", "outlooketag",
+        "outlookeventid", "outlookcalendarbindingid",
+        "outlookchangekey", "graphEventId".lower(), "graphcalendarid",
+        "changekey", "@odata.etag",
+    }:
+        return "[redacted]"
     if key.lower().endswith("base64"):
         length = len(value) if isinstance(value, str) else 0
         return f"[redacted base64, {length} chars]"
@@ -970,6 +1003,21 @@ def _check_truncation(data: Any, params: Optional[Dict[str, Any]] = None) -> Any
     return data
 
 
+def _attach_outlook_sync_batch_id(data: Any, batch_id: Optional[str]) -> Any:
+    if not batch_id:
+        return data
+    if isinstance(data, dict):
+        result = dict(data)
+        if isinstance(result.get("data"), dict):
+            response_data = dict(result["data"])
+            response_data.setdefault("outlookSyncBatchId", batch_id)
+            result["data"] = response_data
+        else:
+            result.setdefault("outlookSyncBatchId", batch_id)
+        return result
+    return {"data": data, "outlookSyncBatchId": batch_id}
+
+
 async def _call_api(
     method: str,
     path: str,
@@ -1011,6 +1059,8 @@ async def _call_api(
                 resp = await client.post(url, params=clean_params, json=json_body, headers=headers)
             elif method.upper() == "PUT":
                 resp = await client.put(url, params=clean_params, json=json_body, headers=headers)
+            elif method.upper() == "PATCH":
+                resp = await client.patch(url, params=clean_params, json=json_body, headers=headers)
             elif method.upper() == "DELETE":
                 resp = await client.delete(url, params=clean_params, headers=headers)
             else:
@@ -1024,6 +1074,8 @@ async def _call_api(
                 if "text/calendar" in content_type or "text/plain" in content_type or resp.headers.get("content-type", "").startswith("text/"):
                     return {"data": resp.text, "code": 0, "contentType": content_type}
                 data = {"raw": resp.text[:2000], "status": resp.status_code}
+            data = _attach_outlook_sync_batch_id(
+                data, resp.headers.get("X-Pim-Outlook-Sync-Batch-Id"))
             if resp.status_code >= 400:
                 # 401 retry with refresh token (for stdio long-lived process)
                 if resp.status_code == 401 and _retry_on_401:
@@ -1079,6 +1131,42 @@ async def _call_api(
         return {"error": f"request timeout: {e}", "code": 504}
     except Exception as e:
         return {"error": f"request failed: {e}", "details": str(e), "code": 500}
+
+
+async def _call_update_event_api(
+    event_id: str, params: Dict[str, Any], body: Dict[str, Any]) -> Any:
+    """Call the PATCH route with an update_event-scoped JWT on both MCP transports."""
+    if _current_identity.get() is not None or _http_mode():
+        return await _call_api(
+            "PATCH", f"/api/v1/calendar/events/{event_id}",
+            params=params, json_body=body)
+
+    raw_token = os.getenv("PIM_MCP_TOKEN", "").strip()
+    if raw_token.lower().startswith("bearer "):
+        raw_token = raw_token[7:].strip()
+    if not raw_token:
+        return {
+            "error": "update_event in stdio requires PIM_MCP_TOKEN so the API can issue an update_event-scoped token",
+            "code": 401,
+        }
+
+    identity = await _call_verify(raw_token, "update_event", _summarize_params(params))
+    if not isinstance(identity, dict) or identity.get("error"):
+        return {
+            "error": str(identity.get("error", "MCP update_event authorization failed"))
+            if isinstance(identity, dict) else "MCP update_event authorization failed",
+            "code": identity.get("code", 401) if isinstance(identity, dict) else 401,
+        }
+    if not isinstance(identity.get("accessToken"), str) or not identity["accessToken"]:
+        return {"error": "MCP update_event authorization returned no scoped token", "code": 502}
+
+    identity_token = _current_identity.set(identity)
+    try:
+        return await _call_api(
+            "PATCH", f"/api/v1/calendar/events/{event_id}",
+            params=params, json_body=body)
+    finally:
+        _current_identity.reset(identity_token)
 
 
 async def _call_api_multipart(
@@ -1155,6 +1243,109 @@ async def _call_api_multipart(
 
 def _clean_params(**kwargs: Any) -> Dict[str, Any]:
     return {k: v for k, v in kwargs.items() if v is not None}
+
+
+def _write_client_operation_id(
+    value: Optional[str], tool_name: str, context: Optional[Context] = None
+) -> Tuple[str, Optional[str]]:
+    request_id = getattr(context, "request_id", None)
+    if request_id is None and context is not None:
+        request_context = getattr(context, "request_context", None)
+        request_id = getattr(request_context, "request_id", None)
+    if request_id is None:
+        request_id = _current_tool_request_id.get()
+    operation_id = value or _generated_write_operation_id(tool_name, request_id)
+    try:
+        if UUID(operation_id).int == 0:
+            return str(uuid4()), "clientOperationId must not be the all-zero UUID"
+    except (AttributeError, TypeError, ValueError):
+        # Preserve existing caller values so the API can return its standard
+        # validation response for malformed non-UUID strings.
+        pass
+    return operation_id, None
+
+def _generated_write_operation_id(tool_name: str, request_id: Optional[str] = None) -> str:
+    if request_id is None:
+        request_id = _current_tool_request_id.get()
+    if request_id is None:
+        return str(uuid4())
+    return str(uuid5(
+        UUID("44ef79a5-3ba4-4fea-a56d-f5b67ac03013"),
+        f"pim-mcp-write:{tool_name}:{request_id}"))
+
+
+def _calendar_write_receipt(result: Any, operation_id: str) -> Any:
+    if not isinstance(result, dict):
+        return {"clientOperationId": operation_id, "data": result}
+
+    receipt = dict(result)
+    details = receipt.get("details")
+    if isinstance(details, dict):
+        details_data = details.get("data")
+        if isinstance(details_data, dict):
+            for field in (
+                "status", "latestEvent", "latestEtag", "noChangesApplied",
+                "errorCode", "errorMessage", "outlookSyncBatchId",
+                "clientOperationId", "requiresConfirmation", "undoAvailable",
+                "userMessage", "replayed",
+            ):
+                if field in details_data:
+                    receipt[field] = details_data[field]
+        if isinstance(receipt.get("code"), int) and receipt["code"] >= 400:
+            receipt["error"] = f"Calendar write failed with HTTP {receipt['code']}."
+        receipt.pop("details", None)
+        receipt.pop("raw", None)
+    elif ("details" in receipt and not isinstance(details, dict)
+          and isinstance(receipt.get("code"), int) and receipt["code"] >= 400):
+        # Non-object error bodies cannot carry a trusted operation receipt.
+        # Discard both raw payload and any text copied into the error field.
+        receipt["error"] = (
+            "Calendar write outcome is unknown."
+            if 500 <= receipt["code"] <= 599
+            else f"Calendar write failed with HTTP {receipt['code']}."
+        )
+        receipt.pop("details", None)
+        receipt.pop("raw", None)
+
+    code = receipt.get("code")
+    has_operation_data = isinstance(receipt.get("data"), dict)
+    if (not has_operation_data and receipt.get("status") is None
+            and isinstance(code, int) and 500 <= code <= 599):
+        receipt.setdefault("status", "unknown")
+        receipt.setdefault("errorCode", "OPERATION_OUTCOME_UNKNOWN")
+        receipt.setdefault("noChangesApplied", False)
+        receipt.setdefault(
+            "userMessage",
+            "日历写入结果未知，请先核对日历，并使用相同 clientOperationId 重试。",
+        )
+        receipt["error"] = "Calendar write outcome is unknown."
+        receipt.pop("details", None)
+        receipt.pop("raw", None)
+
+    receipt.setdefault("clientOperationId", operation_id)
+    if isinstance(receipt.get("data"), dict):
+        data = dict(receipt["data"])
+        data.setdefault("clientOperationId", operation_id)
+        receipt["data"] = data
+
+    sensitive_fields = {
+        "outlookEventId", "outlookCalendarBindingId", "outlookChangeKey",
+        "onlineMeetingUrl", "externalLink",
+        "graphEventId", "graphCalendarId", "changeKey", "@odata.etag",
+    }
+
+    def remove_sensitive_fields(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: remove_sensitive_fields(child)
+                for key, child in value.items()
+                if key not in sensitive_fields
+            }
+        if isinstance(value, list):
+            return [remove_sensitive_fields(child) for child in value]
+        return value
+
+    return remove_sensitive_fields(receipt)
 
 
 # ===================== Calendar 31 =====================
@@ -2775,11 +2966,16 @@ async def create_event(
     onlineMeetingUrl: Optional[str] = None,
     externalLink: Optional[str] = None,
     clientOperationId: Optional[str] = None,
+    ctx: Context = None,  # type: ignore[assignment]
 ) -> Any:
-    """Create a calendar event. Requires write permission create_event. Returns the created EventResponse."""
+    """Create a calendar event. Requires write permission create_event. MCP generates and returns clientOperationId when omitted, including unknown/error receipts. Outlook writeback results expose outlookSyncBatchId."""
+    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "create_event", ctx)
+    receipt = {"clientOperationId": operation_id}
+    if operation_id_error:
+        return {**receipt, "error": operation_id_error, "code": 400}
     for f in ("calendarId", "title", "dtStart", "dtEnd"):
         if not locals().get(f):
-            return {"error": f"{f} is required", "code": 400}
+            return {**receipt, "error": f"{f} is required", "code": 400}
     body = _clean_params(
         calendarId=calendarId, title=title, dtStart=dtStart, dtEnd=dtEnd,
         description=description, location=location, rRule=rRule, uid=uid,
@@ -2790,8 +2986,9 @@ async def create_event(
         organizer=organizer, attendees=attendees, isOnlineMeeting=isOnlineMeeting,
         onlineMeetingProvider=onlineMeetingProvider, onlineMeetingUrl=onlineMeetingUrl,
         externalLink=externalLink)
-    params = _clean_params(clientOperationId=clientOperationId)
-    return await _call_api("POST", "/api/v1/calendar/events", params=params, json_body=body)
+    params = _clean_params(clientOperationId=operation_id)
+    result = await _call_api("POST", "/api/v1/calendar/events", params=params, json_body=body)
+    return _calendar_write_receipt(result, operation_id)
 
 
 @mcp.tool()
@@ -2820,125 +3017,68 @@ async def update_event(
     clientOperationId: Optional[str] = None,
     expectedEtag: Optional[str] = None,
     expectedUpdatedAt: Optional[str] = None,
+    ctx: Context = None,  # type: ignore[assignment]
 ) -> Any:
-    """Update only supplied fields. Exception updatedAt and expectedUpdatedAt use the series version."""
+    """PATCH only supplied fields; the server owns snapshot merge and ETag reads.
+
+    When omitted, clientOperationId is deterministic for this tool and JSON-RPC
+    request ID. Re-delivering that same JSON-RPC request reuses its ledger entry.
+    A new JSON-RPC request is a separate intentional operation. Pass the returned
+    clientOperationId for application-level retries. Success and error receipts
+    include the operation ID, and Outlook writeback receipts include the batch ID.
+    """
+    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "update_event", ctx)
+    receipt = {"clientOperationId": operation_id}
+    if operation_id_error:
+        return {**receipt, "error": operation_id_error, "code": 400}
     if not eventId:
-        return {"error": "eventId is required", "code": 400}
+        return {**receipt, "error": "eventId is required", "code": 400}
+
     updateable_fields = {
         "calendarId", "title", "dtStart", "dtEnd", "description", "location",
         "rRule", "isAllDay", "allDayStartDate", "allDayEndDateExclusive", "timeZoneId",
         "showAs", "importance", "sensitivity", "categories", "isReminderOn",
         "reminderMinutesBeforeStart",
     }
-    raw_arguments = _current_tool_arguments.get() or {}
-    if raw_arguments:
-        has_event_fields = any(name in raw_arguments for name in updateable_fields)
-        for name in ("dtStart", "dtEnd"):
-            if name in raw_arguments and raw_arguments[name] is None:
-                return {
-                    "error": f"{name} must be an ISO 8601 string with an explicit UTC offset",
-                    "code": 400,
-                }
+    raw_arguments = _current_tool_arguments.get()
+    if raw_arguments is not None:
+        body = {name: raw_arguments[name] for name in updateable_fields if name in raw_arguments}
     else:
-        has_event_fields = any(value is not None for value in (
-            calendarId, title, dtStart, dtEnd, description, location, rRule, isAllDay,
-            allDayStartDate, allDayEndDateExclusive, timeZoneId, showAs, importance, sensitivity,
-            categories, isReminderOn, reminderMinutesBeforeStart,
-        ))
-    if not has_event_fields:
-        return {"error": "update_event requires at least one event field to update", "code": 400}
-    read_event_id = (originalEventId
-                     if scope and scope.casefold() == "series" and originalEventId
-                     else eventId)
-    existing = await _call_api("GET", f"/api/v1/calendar/events/{read_event_id}")
-    if (scope and scope.casefold() == "this" and originalEventId
-            and isinstance(existing, dict) and existing.get("code") == 404):
-        existing = await _call_api("GET", f"/api/v1/calendar/events/{originalEventId}")
-        master = existing.get("data") if isinstance(existing, dict) and existing.get("code") == 0 else None
-        if isinstance(master, dict) and recurrenceId:
-            try:
-                occurrence_start = _parse_iso8601(recurrenceId)
-            except ValueError:
-                occurrence_start = None
-            if occurrence_start is not None:
-                occurrence_end = occurrence_start + timedelta(microseconds=1)
-                query = _clean_params(
-                    start=occurrence_start.isoformat().replace("+00:00", "Z"),
-                    end=occurrence_end.isoformat().replace("+00:00", "Z"),
-                    calendarId=master.get("calendarId"),
-                    page=1,
-                    pageSize=100,
-                )
-                occurrence_response = await _call_api(
-                    "GET", "/api/v1/calendar/events", params=query)
-                page = occurrence_response.get("data") if isinstance(occurrence_response, dict) else None
-                items = page.get("items") if isinstance(page, dict) else None
-                if isinstance(items, list):
-                    occurrence = next((
-                        item for item in items
-                        if isinstance(item, dict) and str(item.get("id")) == eventId
-                    ), None)
-                    if occurrence is not None:
-                        existing = {"code": 0, "data": occurrence}
-    if not isinstance(existing, dict) or existing.get("code") != 0 or not isinstance(existing.get("data"), dict):
-        return existing
-
-    body_fields = (
-        "calendarId", "title", "description", "location", "dtStart", "dtEnd",
-        "rRule", "uid", "isAllDay", "timeZoneId", "descriptionFormat",
-        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
-        "reminderMinutesBeforeStart", "organizer", "attendees", "isOnlineMeeting",
-        "onlineMeetingProvider", "onlineMeetingUrl", "externalLink",
-        "attachmentReferences", "isSeriesMaster", "isException", "seriesMasterId",
-        "recurrenceId", "isMuted", "allDayStartDate", "allDayEndDateExclusive",
-    )
-    provided = set(_current_tool_arguments.get() or ())
-    if not provided:
-        provided = {
-            name for name, value in (
-                ("calendarId", calendarId), ("title", title), ("dtStart", dtStart), ("dtEnd", dtEnd),
-                ("scope", scope), ("recurrenceId", recurrenceId), ("originalEventId", originalEventId),
-                ("description", description), ("location", location), ("rRule", rRule),
-                ("isAllDay", isAllDay), ("allDayStartDate", allDayStartDate),
-                ("allDayEndDateExclusive", allDayEndDateExclusive), ("timeZoneId", timeZoneId),
-                ("showAs", showAs), ("importance", importance), ("sensitivity", sensitivity),
-                ("categories", categories), ("isReminderOn", isReminderOn),
-                ("reminderMinutesBeforeStart", reminderMinutesBeforeStart),
-                ("clientOperationId", clientOperationId), ("expectedEtag", expectedEtag),
-                ("expectedUpdatedAt", expectedUpdatedAt),
-            ) if value is not None
+        values = {
+            "calendarId": calendarId, "title": title, "dtStart": dtStart, "dtEnd": dtEnd,
+            "description": description, "location": location, "rRule": rRule,
+            "isAllDay": isAllDay, "allDayStartDate": allDayStartDate,
+            "allDayEndDateExclusive": allDayEndDateExclusive, "timeZoneId": timeZoneId,
+            "showAs": showAs, "importance": importance, "sensitivity": sensitivity,
+            "categories": categories, "isReminderOn": isReminderOn,
+            "reminderMinutesBeforeStart": reminderMinutesBeforeStart,
         }
-    current = existing["data"]
-    body = {field: current.get(field) for field in body_fields if field in current}
-    values = locals()
-    for field in body_fields:
-        if field in provided and field in values:
-            body[field] = values[field]
-    if (scope and scope.casefold() == "this" and current.get("isException") is True
-            and body.get("recurrenceId") is None and current.get("recurrenceId") is not None):
-        body["recurrenceId"] = current["recurrenceId"]
-    if "timeZoneId" not in provided:
-        body.pop("timeZoneId", None)
-    for required in ("calendarId", "title", "dtStart", "dtEnd"):
-        if required not in body or body[required] is None:
-            return {"error": f"current event is missing {required}", "code": 502}
+        body = {name: value for name, value in values.items() if value is not None}
 
-    write_recurrence_id = recurrenceId
-    if (write_recurrence_id is None and scope and scope.casefold() == "this"
-            and current.get("isException") is True):
-        write_recurrence_id = current.get("recurrenceId")
+    if not body:
+        return {
+            **receipt,
+            "error": "update_event requires at least one event field to update",
+            "code": 400,
+        }
+    for name in ("dtStart", "dtEnd"):
+        if name in body and body[name] is None:
+            return {
+                **receipt,
+                "error": f"{name} must be an ISO 8601 string with an explicit UTC offset",
+                "code": 400,
+            }
 
     params = _clean_params(
         scope=scope,
-        recurrenceId=write_recurrence_id,
+        recurrenceId=recurrenceId,
         originalEventId=originalEventId,
-        clientOperationId=clientOperationId,
-        expectedEtag=expectedEtag if expectedEtag is not None else current.get("outlookEtag"),
-        expectedUpdatedAt=(expectedUpdatedAt if expectedUpdatedAt is not None else current.get("updatedAt")))
-    write_event_id = (originalEventId
-                      if scope and scope.casefold() == "series" and originalEventId
-                      else eventId)
-    return await _call_api("PUT", f"/api/v1/calendar/events/{write_event_id}", params=params, json_body=body)
+        clientOperationId=operation_id,
+        expectedEtag=expectedEtag,
+        expectedUpdatedAt=expectedUpdatedAt,
+    )
+    result = await _call_update_event_api(eventId, params, body)
+    return _calendar_write_receipt(result, operation_id)
 
 
 @mcp.tool()
@@ -2949,14 +3089,20 @@ async def delete_event(
     originalEventId: Optional[str] = None,
     clientOperationId: Optional[str] = None,
     expectedEtag: Optional[str] = None,
+    ctx: Context = None,  # type: ignore[assignment]
 ) -> Any:
-    """Delete a calendar event (moves to recycle bin). scope=This/Series for repeating events. Requires write permission delete_event."""
+    """Delete a calendar event (moves to recycle bin). scope=This/Series for repeating events. Requires write permission delete_event. MCP generates and returns clientOperationId when omitted, including unknown/error receipts. Outlook writeback results expose outlookSyncBatchId."""
+    operation_id, operation_id_error = _write_client_operation_id(clientOperationId, "delete_event", ctx)
+    receipt = {"clientOperationId": operation_id}
+    if operation_id_error:
+        return {**receipt, "error": operation_id_error, "code": 400}
     if not eventId:
-        return {"error": "eventId is required", "code": 400}
+        return {**receipt, "error": "eventId is required", "code": 400}
     params = _clean_params(
         scope=scope, recurrenceId=recurrenceId, originalEventId=originalEventId,
-        clientOperationId=clientOperationId, expectedEtag=expectedEtag)
-    return await _call_api("DELETE", f"/api/v1/calendar/events/{eventId}", params=params)
+        clientOperationId=operation_id, expectedEtag=expectedEtag)
+    result = await _call_api("DELETE", f"/api/v1/calendar/events/{eventId}", params=params)
+    return _calendar_write_receipt(result, operation_id)
 
 
 @mcp.tool()

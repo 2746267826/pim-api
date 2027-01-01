@@ -343,7 +343,8 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
         Assert.Equal(0, local.GetProperty("code").GetInt32());
         var refused = await setup.Call("create_event", new { calendarId = outlookId, title = "Must not be written", dtStart = "2026-10-20T01:00:00Z", dtEnd = "2026-10-20T02:00:00Z" }, error: true);
         Assert.Equal(400, refused.GetProperty("code").GetInt32());
-        Assert.Contains("not connected", refused.GetProperty("details").GetProperty("message").GetString());
+        Assert.Equal("Calendar write failed with HTTP 400.",
+            refused.GetProperty("error").GetString());
         using var list = Rpc("tools/list", new { });
         var wire = ReadRpc(await setup.Mcp.SendAsync(list));
         var advertised = wire.GetProperty("result").GetProperty("tools").EnumerateArray().Single(t => t.GetProperty("name").GetString() == "create_event");
@@ -609,11 +610,19 @@ public sealed class McpBugJourneyTests(ITestOutputHelper output)
         output.WriteLine("REST and MCP rejected offset-less/Windows-zone writes before persistence, kept two fold instants distinct, returned IANA/local/unknown/all-day semantics, normalized MCP writes to UTC, and isolated another account.");
     }
 
+    private static int _rpcRequestId;
+
     private static HttpRequestMessage Rpc(string method, object args)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, "/mcp")
         {
-            Content = new StringContent(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 1, method, @params = args }), Encoding.UTF8, "application/json")
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = System.Threading.Interlocked.Increment(ref _rpcRequestId),
+                method,
+                @params = args
+            }), Encoding.UTF8, "application/json")
         };
         request.Headers.Accept.ParseAdd("application/json, text/event-stream");
         return request;

@@ -78,6 +78,6 @@ public static class McpServerFactory
             services.GetRequiredService<McpInProcessClient>(),
             services.GetRequiredService<McpStdioTokenSource>(),
             services.GetService<IHttpContextAccessor>()?.HttpContext);
-        return executor.ExecuteAsync(request.Params, ct);
+        return executor.ExecuteAsync(request.Params, ct, request.JsonRpcRequest.Id.ToString());
     }
 }

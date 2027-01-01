@@ -1078,6 +1078,22 @@ public sealed class OpenApiContractShapeTests
         Assert.Contains("省略或显式 null", createTimeZone.Description, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void CalendarEventPatch_UsesSparseObjectBodyWithOptionalFields()
+    {
+        var operation = Document.Paths["/api/v1/calendar/events/{id}"].Operations[OperationType.Patch];
+        Assert.NotNull(operation.RequestBody);
+        Assert.True(operation.RequestBody!.Content.TryGetValue("application/json", out var content));
+
+        var schema = content!.Schema;
+        Assert.Equal("object", schema.Type);
+        Assert.Empty(RequiredOf(schema));
+        foreach (var name in new[] { "title", "isMuted", "organizer", "onlineMeetingUrl", "externalLink" })
+            Assert.Contains(name, schema.Properties.Keys);
+        Assert.True(schema.Properties["isMuted"].Nullable);
+        Assert.Contains("未提交字段保持原值", schema.Description, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("/api/v1/calendar/events", OperationType.Post)]
     [InlineData("/api/v1/calendar/events/{id}", OperationType.Put)]

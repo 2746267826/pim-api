@@ -13,13 +13,15 @@ public static class McpToolResponseProjection
 
     // MCP write receipts may contain the local event id and ETag needed for
     // idempotent retries and optimistic concurrency. Graph object ids, binding
-    // ids and change keys are provider internals and must not cross the MCP
+    // ids, change keys, meeting URLs and external links must not cross the MCP
     // boundary, including inside latestEvent or details.data.
     private static readonly HashSet<string> SensitiveOutlookPropertyNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "outlookEventId",
         "outlookCalendarBindingId",
         "outlookChangeKey",
+        "onlineMeetingUrl",
+        "externalLink",
         "graphEventId",
         "graphCalendarId",
         "changeKey",

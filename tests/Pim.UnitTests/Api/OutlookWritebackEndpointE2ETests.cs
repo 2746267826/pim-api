@@ -225,6 +225,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Single(graph.Requests);
         Assert.Equal(1, await temp.Db.Set<EventEntity>().CountAsync(e => e.OutlookEventId == "graph-event-1"));
 
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.Enqueue(HttpStatusCode.OK, UpdatedEventJson);
         var updateBody = $$"""
         {
@@ -256,6 +257,7 @@ public sealed class OutlookWritebackEndpointE2ETests
             (await temp.Db.Set<EventEntity>().AsNoTracking().SingleAsync(e => e.Id == eventId)).Title);
 
         var deleteOperationId = Guid.NewGuid();
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.Enqueue(HttpStatusCode.NoContent);
         var delete = await client.DeleteAsync(
             $"/api/v1/calendar/events/{eventId}?clientOperationId={deleteOperationId:D}");
@@ -277,7 +279,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal("deleted", deleteReplayReceipt.GetProperty("status").GetString());
         Assert.True(deleteReplayReceipt.GetProperty("replayed").GetBoolean());
         Assert.True(deleteReplayReceipt.GetProperty("undoAvailable").GetBoolean());
-        Assert.Equal(5, graph.CoreRequests.Count);
+        Assert.Equal(7, graph.CoreRequests.Count);
 
         graph.Enqueue(HttpStatusCode.Created, RestoredEventJson);
         var undo = await client.PostAsync(
@@ -293,13 +295,15 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal(HttpStatusCode.BadRequest, secondUndo.StatusCode);
 
         var coreRequests = graph.CoreRequests;
-        Assert.Equal(6, coreRequests.Count);
+        Assert.Equal(8, coreRequests.Count);
         Assert.Equal("POST", coreRequests[0].Method);
-        Assert.Equal("PATCH", coreRequests[1].Method);
+        Assert.Equal("GET", coreRequests[1].Method);
         Assert.Equal("PATCH", coreRequests[2].Method);
-        Assert.Equal("GET", coreRequests[3].Method);
-        Assert.Equal("DELETE", coreRequests[4].Method);
-        Assert.Equal("POST", coreRequests[5].Method);
+        Assert.Equal("PATCH", coreRequests[3].Method);
+        Assert.Equal("GET", coreRequests[4].Method);
+        Assert.Equal("GET", coreRequests[5].Method);
+        Assert.Equal("DELETE", coreRequests[6].Method);
+        Assert.Equal("POST", coreRequests[7].Method);
 
         _output.WriteLine(
             "Real PostgreSQL migrations/unique indexes + HTTP create/replay/update/conflict/delete/undo passed with a fake Graph.");
@@ -368,6 +372,7 @@ public sealed class OutlookWritebackEndpointE2ETests
 
         graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
         graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         var updateBody = $$"""
         {
           "calendarId": "{{seed.CalendarId}}",
@@ -389,6 +394,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.NotEqual(masterId, updated.GetProperty("id").GetGuid());
 
         var deleteOperationId = Guid.NewGuid();
+        graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         graph.Enqueue(HttpStatusCode.NoContent);
         var delete = await client.DeleteAsync(
             $"/api/v1/calendar/events/{syntheticOccurrenceId:D}" +
@@ -410,16 +416,21 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal(recurrenceId, exception.RecurrenceId);
 
         var core = graph.CoreRequests;
-        Assert.Equal(3, core.Count);
+        Assert.Equal(5, core.Count);
         Assert.Equal("GET", core[0].Method);
         Assert.Contains("/graph-series-1/instances", core[0].Uri);
-        Assert.Equal("PATCH", core[1].Method);
+        Assert.Equal("GET", core[1].Method);
         Assert.Contains("graph-occ-real-1", core[1].Uri);
-        Assert.DoesNotContain("/graph-series-1", new Uri(core[1].Uri).AbsolutePath);
-        Assert.Equal("W/\"occ-etag\"", core[1].IfMatch);
-        Assert.Equal("DELETE", core[2].Method);
+        Assert.Equal("PATCH", core[2].Method);
         Assert.Contains("graph-occ-real-1", core[2].Uri);
         Assert.DoesNotContain("/graph-series-1", new Uri(core[2].Uri).AbsolutePath);
+        Assert.Equal("W/\"occ-updated-etag\"", core[2].IfMatch);
+        Assert.Equal("GET", core[3].Method);
+        Assert.Contains("graph-occ-real-1", core[3].Uri);
+        Assert.Equal("DELETE", core[4].Method);
+        Assert.Contains("graph-occ-real-1", core[4].Uri);
+        Assert.DoesNotContain("/graph-series-1", new Uri(core[4].Uri).AbsolutePath);
+        Assert.Equal("W/\"occ-updated-etag\"", core[4].IfMatch);
     }
 
     [SkippableFact]
@@ -436,6 +447,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         var operationId = Guid.NewGuid();
 
         graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         graph.Enqueue(HttpStatusCode.NoContent);
         var paddedRecurrenceId = $"  {recurrenceId}  ";
         var delete = await client.DeleteAsync(
@@ -1240,6 +1252,7 @@ public sealed class OutlookWritebackEndpointE2ETests
             FOR EACH ROW EXECUTE FUNCTION r03_fail_event_update();
             """);
 
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.Enqueue(HttpStatusCode.NoContent);
         var failed = await client.DeleteAsync(url);
         Assert.Equal(HttpStatusCode.BadGateway, failed.StatusCode);
@@ -1260,8 +1273,9 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Contains("local-state-pending", failedBatch.ErrorsJson);
         Assert.Null((await temp.Db.Set<EventEntity>().IgnoreQueryFilters()
             .SingleAsync(e => e.Id == eventId)).DeletedAt);
-        Assert.Single(graph.Requests);
-        Assert.Equal("DELETE", graph.Requests[0].Method);
+        Assert.Equal(2, graph.Requests.Count);
+        Assert.Equal(new[] { "GET", "DELETE" },
+            graph.Requests.Select(request => request.Method).ToArray());
 
         await temp.ExecuteAsync("DROP TRIGGER r03_fail_event_update ON events");
         await temp.ExecuteAsync("DROP FUNCTION r03_fail_event_update()");
@@ -1273,8 +1287,9 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal(operationId,
             retriedReceipt.GetProperty("clientOperationId").GetGuid());
 
-        Assert.Single(graph.Requests);
-        Assert.Equal("DELETE", graph.Requests[0].Method);
+        Assert.Equal(2, graph.Requests.Count);
+        Assert.Equal(new[] { "GET", "DELETE" },
+            graph.Requests.Select(request => request.Method).ToArray());
 
         temp.Db.ChangeTracker.Clear();
         var completedOperation = await temp.Db.Set<OutlookWritebackOperationEntity>()
@@ -1322,6 +1337,7 @@ public sealed class OutlookWritebackEndpointE2ETests
             """);
 
         graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         graph.Enqueue(HttpStatusCode.NoContent);
         var failed = await client.DeleteAsync(url);
         Assert.Equal(HttpStatusCode.BadGateway, failed.StatusCode);
@@ -1335,8 +1351,8 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal("failed", failedOperation.State);
         Assert.Equal("LOCAL_STATE_PENDING", failedOperation.ErrorCode);
         Assert.Contains("graphTargetId", failedOperation.ResultJson);
-        Assert.Equal(2, graph.Requests.Count);
-        Assert.Equal(new[] { "GET", "DELETE" },
+        Assert.Equal(3, graph.Requests.Count);
+        Assert.Equal(new[] { "GET", "GET", "DELETE" },
             graph.Requests.Select(request => request.Method).ToList());
 
         var masterBeforeRetry = await temp.Db.Set<EventEntity>().IgnoreQueryFilters()
@@ -1355,8 +1371,8 @@ public sealed class OutlookWritebackEndpointE2ETests
         var retriedReceipt = await ReadDataAsync(retried);
         Assert.Equal("deleted", retriedReceipt.GetProperty("status").GetString());
 
-        Assert.Equal(2, graph.Requests.Count);
-        Assert.Equal(new[] { "GET", "DELETE" },
+        Assert.Equal(3, graph.Requests.Count);
+        Assert.Equal(new[] { "GET", "GET", "DELETE" },
             graph.Requests.Select(request => request.Method).ToList());
 
         temp.Db.ChangeTracker.Clear();
@@ -1402,7 +1418,7 @@ public sealed class OutlookWritebackEndpointE2ETests
               $"?scope=instance&originalEventId={masterId:D}" +
               $"&recurrenceId={Uri.EscapeDataString(recurrenceId)}" +
               $"&clientOperationId={operationId:D}";
-        var expectedGraphCalls = scope == "instance" ? 2 : 1;
+        var expectedGraphCalls = scope == "instance" ? 3 : 2;
 
         if (scope == "instance")
             graph.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
@@ -1414,6 +1430,7 @@ public sealed class OutlookWritebackEndpointE2ETests
                     "ALTER TABLE events RENAME TO events_r03_read_failure");
             }
         };
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.Enqueue(HttpStatusCode.NoContent);
 
         var failed = await client.DeleteAsync(url);
@@ -1513,6 +1530,7 @@ public sealed class OutlookWritebackEndpointE2ETests
             FOR EACH ROW EXECUTE FUNCTION r03_fail_pending_event_update();
             """);
 
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.Enqueue(HttpStatusCode.NoContent);
         var failed = await client.DeleteAsync(url);
         Assert.Equal(HttpStatusCode.BadGateway, failed.StatusCode);
@@ -1525,8 +1543,9 @@ public sealed class OutlookWritebackEndpointE2ETests
             .SingleAsync(o => o.ClientOperationId == operationId);
         Assert.Equal("failed", pendingOperation.State);
         Assert.Equal("LOCAL_STATE_PENDING", pendingOperation.ErrorCode);
-        Assert.Single(graph.Requests);
-        Assert.Equal("DELETE", graph.Requests[0].Method);
+        Assert.Equal(2, graph.Requests.Count);
+        Assert.Equal(new[] { "GET", "DELETE" },
+            graph.Requests.Select(request => request.Method).ToArray());
 
         await temp.ExecuteAsync("DROP TRIGGER r03_fail_pending_event_update ON events");
         await temp.ExecuteAsync("DROP FUNCTION r03_fail_pending_event_update()");
@@ -1540,8 +1559,9 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal(operationId,
             retriedReceipt.GetProperty("clientOperationId").GetGuid());
 
-        Assert.Single(graph.Requests);
-        Assert.Equal("DELETE", graph.Requests[0].Method);
+        Assert.Equal(2, graph.Requests.Count);
+        Assert.Equal(new[] { "GET", "DELETE" },
+            graph.Requests.Select(request => request.Method).ToArray());
 
         temp.Db.ChangeTracker.Clear();
         var completedOperation = await temp.Db.Set<OutlookWritebackOperationEntity>()
@@ -1577,6 +1597,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         }
         """;
 
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.Enqueue(HttpStatusCode.OK, UpdatedEventJson);
         var update = await client.PutAsync(
             $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}",
@@ -1618,7 +1639,8 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal(operationId,
             conflictData.GetProperty("clientOperationId").GetGuid());
 
-        Assert.Single(graph.Requests);
+        Assert.Equal(new[] { "GET", "PATCH" },
+            graph.Requests.Select(request => request.Method).ToArray());
 
         _output.WriteLine(
             "Soft-deleted and hard-deleted event update replays matched the original full payload; a changed payload returned IDEMPOTENCY_CONFLICT without returning the old success or calling Graph.");
@@ -1787,6 +1809,7 @@ public sealed class OutlookWritebackEndpointE2ETests
 
         var writeTimeoutEventId = await SeedSimpleEventAsync(
             temp, seed, "Write timeout", "graph-write-timeout");
+        graph.Enqueue(HttpStatusCode.OK, GraphEventJson);
         graph.EnqueueException(new OperationCanceledException("fake post-write timeout"));
         var writeTimeoutOperationId = Guid.NewGuid();
         var writeTimeout = await client.PutAsync(
@@ -2744,7 +2767,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.Equal("create", operation.Get<string>("Operation"));
         Assert.Equal(bindingId, operation.Get<Guid>("CalendarBindingId"));
         Assert.Equal("instance", operation.Get<string>("Scope"));
-        Assert.Equal("failed", operation.Get<string>("State"));
+        Assert.Equal("unknown", operation.Get<string>("State"));
         Assert.Equal("PROVIDER_UNAVAILABLE",
             operation.Get<string?>("ErrorCode"));
         Assert.False(string.IsNullOrWhiteSpace(
@@ -2765,7 +2788,7 @@ public sealed class OutlookWritebackEndpointE2ETests
         Assert.False(string.IsNullOrWhiteSpace(resultJson));
         using var result = JsonDocument.Parse(resultJson!);
         var root = result.RootElement;
-        Assert.Equal("error", root.GetProperty("status").GetString());
+        Assert.Equal("unknown", root.GetProperty("status").GetString());
         Assert.Equal("PROVIDER_UNAVAILABLE",
             root.GetProperty("errorCode").GetString());
         Assert.False(root.GetProperty("noChangesApplied").GetBoolean());

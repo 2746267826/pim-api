@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Common;
@@ -12,6 +13,9 @@ namespace Pim.Module.Calendar.Services;
 
 public class CalendarService
 {
+    private static readonly JsonSerializerOptions WriteResultJsonOptions =
+        new(JsonSerializerDefaults.Web);
+
     /// <summary>工单 03 D1.1：任务状态集合外的值一律明确拒绝（400 + ApiResponse 包络）。</summary>
     internal const int InvalidTaskStatusErrorCode = 02057;
     internal const int InvalidTaskUpdateErrorCode = 02061;
@@ -737,9 +741,12 @@ public class CalendarService
         string? scope,
         Guid? originalEventId,
         DateTimeOffset? expectedUpdatedAt,
-        CancellationToken ct)
+        CancellationToken ct,
+        PatchEventRequest? patch = null,
+        OutlookWritebackOperationEntity? patchOperation = null)
     {
-        request = EventFieldValidator.ValidateAndNormalize(request);
+        if (patch is null)
+            request = EventFieldValidator.ValidateAndNormalize(request);
 
         var isScopeThis = string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase);
         var isScopeSeries = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase);
@@ -771,13 +778,56 @@ public class CalendarService
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
 
-        EventEntity? exceptionMaster = null;
+        var requestedRecurrenceId = request.RecurrenceId;
+        EventEntity? patchSeriesMaster = null;
+        var masterAddressedScopeThis = isScopeThis
+            && entity.Id == id
+            && (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule));
+        ExpandedEvent? scopeThisOccurrence = null;
+        if (patch is not null)
+        {
+            var mergeSnapshot = OutlookEventDraftFactory.FromEntity(entity);
+            if (isScopeSeries && entity.IsException)
+            {
+                if (!entity.SeriesMasterId.HasValue)
+                    throw new DomainException(02009, "例外缺少系列主事件");
+                patchSeriesMaster = await _db.Set<EventEntity>()
+                    .FirstOrDefaultAsync(master => master.Id == entity.SeriesMasterId.Value
+                        && master.Calendar.UserId == UserId, ct)
+                    ?? throw new DomainException(02001, "系列主事件不存在");
+                mergeSnapshot = OutlookEventDraftFactory.FromEntity(patchSeriesMaster);
+            }
+            if (syntheticScopeThis || masterAddressedScopeThis)
+            {
+                scopeThisOccurrence = ResolveSeriesOccurrence(entity, request.RecurrenceId)
+                    ?? throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
+                if (syntheticScopeThis && scopeThisOccurrence.OccurrenceId != id)
+                    throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
+                mergeSnapshot = mergeSnapshot with
+                {
+                    DtStart = scopeThisOccurrence.OccurrenceStart,
+                    DtEnd = scopeThisOccurrence.OccurrenceEnd,
+                    AllDayStartDate = scopeThisOccurrence.AllDayStartDate,
+                    AllDayEndDateExclusive = scopeThisOccurrence.AllDayEndDateExclusive
+                };
+            }
+
+            var mergedDraft = patch.Merge(mergeSnapshot);
+            request = ToUpdateEventRequest(mergedDraft, patch.ProvidedFields.Contains("timeZoneId"));
+            request = request with
+            {
+                RecurrenceId = patch.GetRecurrenceId() ?? requestedRecurrenceId ?? request.RecurrenceId
+            };
+            request = EventFieldValidator.ValidateAndNormalize(request);
+        }
+
+        EventEntity? exceptionMaster = patchSeriesMaster;
         if (entity.IsException)
         {
             if (!entity.SeriesMasterId.HasValue)
                 throw new DomainException(02009, "例外缺少系列主事件");
 
-            exceptionMaster = await _db.Set<EventEntity>()
+            exceptionMaster ??= await _db.Set<EventEntity>()
                 .FirstOrDefaultAsync(master => master.Id == entity.SeriesMasterId.Value
                     && master.Calendar.UserId == UserId, ct);
             if (exceptionMaster is null)
@@ -806,14 +856,11 @@ public class CalendarService
             if (entity.Id != master.Id && (!entity.IsException || entity.SeriesMasterId != master.Id))
                 throw new DomainException(02009, "发生项与指定系列主事件不匹配");
         }
-        var masterAddressedScopeThis = isScopeThis
-            && entity.Id == id
-            && (entity.IsSeriesMaster || !string.IsNullOrWhiteSpace(entity.RRule));
         if (syntheticScopeThis || masterAddressedScopeThis)
         {
             if (!entity.IsSeriesMaster && string.IsNullOrWhiteSpace(entity.RRule))
                 throw new DomainException(02009, "单次修改目标不是有效的重复系列主事件");
-            var occurrence = ResolveSeriesOccurrence(entity, request.RecurrenceId);
+            var occurrence = scopeThisOccurrence ?? ResolveSeriesOccurrence(entity, request.RecurrenceId);
             if (occurrence is null || (syntheticScopeThis && occurrence.OccurrenceId != id))
                 throw new DomainException(02009, "单次修改目标不属于指定系列或重复时间无效");
         }
@@ -829,12 +876,16 @@ public class CalendarService
             ? ResolveSeriesOccurrence(entity, request.RecurrenceId)
             : null;
 
-        if (entity.OutlookCalendarBindingId != null)
-            throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
-
         var sourceCalendarHasBinding = await _db.Set<OutlookCalendarBindingEntity>()
             .AnyAsync(b => b.PimCalendarId == entity.CalendarId, ct);
-        if (sourceCalendarHasBinding)
+        var boundCalendarPimPatchCanBeSavedLocally = patch is not null
+            && !OutlookCalendarWritebackGateway.HasGraphPatchFields(patch)
+            && request.CalendarId == entity.CalendarId
+            && (entity.OutlookCalendarBindingId is not null || sourceCalendarHasBinding);
+        if (entity.OutlookCalendarBindingId != null && !boundCalendarPimPatchCanBeSavedLocally)
+            throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
+
+        if (sourceCalendarHasBinding && !boundCalendarPimPatchCanBeSavedLocally)
             throw new DomainException(02009, "Microsoft 日历的日程必须通过确认写回流程修改。");
 
         if (request.CalendarId != entity.CalendarId)
@@ -848,7 +899,8 @@ public class CalendarService
                 throw new DomainException(02009, "目标日历为 Microsoft 日历，移动操作必须通过确认写回流程。");
         }
 
-        var requestedIsAllDay = request.IsAllDay ?? entity.IsAllDay;
+        var timeSnapshotEntity = patchSeriesMaster ?? entity;
+        var requestedIsAllDay = request.IsAllDay ?? timeSnapshotEntity.IsAllDay;
         if (!requestedIsAllDay
             && (request.AllDayStartDate is not null || request.AllDayEndDateExclusive is not null))
             throw new DomainException(02009, "非全天事件不能提供 allDayStartDate/allDayEndDateExclusive。");
@@ -858,8 +910,8 @@ public class CalendarService
         var normalizedTimeZone = timeZoneProvided
             ? NormalizeEventTimeZone(requestedTimeZoneId, requestedTimeZoneId)
             : NormalizeEventTimeZone(
-                entity.TimeZoneId,
-                entity.SourceTimeZoneId ?? entity.OriginalStartTimeZone);
+                timeSnapshotEntity.TimeZoneId,
+                timeSnapshotEntity.SourceTimeZoneId ?? timeSnapshotEntity.OriginalStartTimeZone);
         var (normalizedStart, normalizedEnd, allDayStart, allDayEnd) = NormalizeEventTimes(
             requestedIsAllDay,
             request.DtStart,
@@ -867,7 +919,7 @@ public class CalendarService
             request.AllDayStartDate,
             request.AllDayEndDateExclusive,
             normalizedTimeZone.Id ?? normalizedTimeZone.SourceId,
-            entity);
+            timeSnapshotEntity);
 
         var isHtml = string.Equals(request.DescriptionFormat, "html", StringComparison.OrdinalIgnoreCase);
         if (isHtml)
@@ -920,7 +972,7 @@ public class CalendarService
                 if (string.Equals(prevStatus, "CANCELLED", StringComparison.OrdinalIgnoreCase))
                     entity.Status = prevStatus;
                 await TouchSeriesMasterAsync(entity, ct);
-                return await SaveEventAsync(entity, ct);
+                return await SaveEventAsync(entity, ct, patchOperation);
             }
 
             // Target is master (or regular) -> create or update exception for given RecurrenceId
@@ -986,14 +1038,13 @@ public class CalendarService
                 // occurrence edits cannot both create/update state from one snapshot.
                 entity.UpdatedAt = NextEventUpdatedAt(entity);
                 _db.Set<EventEntity>().Add(exceptionEntity);
-                return await SaveEventAsync(exceptionEntity, ct);
+                return await SaveEventAsync(exceptionEntity, ct, patchOperation);
             }
         }
 
         // scope=series from exception: resolve master and update master, not exception.
-        // The exception row may be a moved occurrence, so its dates/instants are not the
-        // series facts. Only apply deltas between the request and the exception to the
-        // master's own dates/instants; otherwise a metadata edit would move the series.
+        // Full updates use the exception occurrence to derive date deltas. Sparse PATCHes
+        // use the master snapshot so omitted time fields leave the series unchanged.
         if (isScopeSeries && entity.IsException)
         {
             if (!entity.SeriesMasterId.HasValue)
@@ -1002,7 +1053,8 @@ public class CalendarService
                 .FirstOrDefaultAsync(e => e.Id == entity.SeriesMasterId.Value && e.Calendar.UserId == UserId, ct)
                 ?? throw new DomainException(02001, "系列主事件不存在");
 
-            if (masterEntity.OutlookCalendarBindingId != null)
+            if (masterEntity.OutlookCalendarBindingId != null
+                && !boundCalendarPimPatchCanBeSavedLocally)
                 throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
 
             masterEntity.Title = request.Title;
@@ -1010,45 +1062,45 @@ public class CalendarService
             masterEntity.Location = request.Location;
 
             var sourceTimeZoneChanged = timeZoneProvided
-                && !SameResolvedTimeZone(requestedTimeZoneId, entity);
+                && !SameResolvedTimeZone(requestedTimeZoneId, timeSnapshotEntity);
             var seriesTimeZone = sourceTimeZoneChanged
                 ? NormalizeEventTimeZone(requestedTimeZoneId, requestedTimeZoneId)
                 : NormalizeEventTimeZone(
                     masterEntity.TimeZoneId,
                     masterEntity.SourceTimeZoneId ?? masterEntity.OriginalStartTimeZone);
 
-            var timeFactsChanged = requestedIsAllDay != entity.IsAllDay || sourceTimeZoneChanged;
-            if (!timeFactsChanged && requestedIsAllDay && entity.IsAllDay)
+            var timeFactsChanged = requestedIsAllDay != timeSnapshotEntity.IsAllDay || sourceTimeZoneChanged;
+            if (!timeFactsChanged && requestedIsAllDay && timeSnapshotEntity.IsAllDay)
             {
-                var requestedAllDayStart = allDayStart ?? entity.AllDayStartDate;
-                var requestedAllDayEnd = allDayEnd ?? entity.AllDayEndDateExclusive;
-                timeFactsChanged = requestedAllDayStart != entity.AllDayStartDate
-                    || requestedAllDayEnd != entity.AllDayEndDateExclusive;
+                var requestedAllDayStart = allDayStart ?? timeSnapshotEntity.AllDayStartDate;
+                var requestedAllDayEnd = allDayEnd ?? timeSnapshotEntity.AllDayEndDateExclusive;
+                timeFactsChanged = requestedAllDayStart != timeSnapshotEntity.AllDayStartDate
+                    || requestedAllDayEnd != timeSnapshotEntity.AllDayEndDateExclusive;
             }
-            else if (!timeFactsChanged && !requestedIsAllDay && !entity.IsAllDay)
+            else if (!timeFactsChanged && !requestedIsAllDay && !timeSnapshotEntity.IsAllDay)
             {
-                timeFactsChanged = !SameInstant(normalizedStart, entity.DtStart)
-                    || !SameInstant(normalizedEnd, entity.DtEnd);
+                timeFactsChanged = !SameInstant(normalizedStart, timeSnapshotEntity.DtStart)
+                    || !SameInstant(normalizedEnd, timeSnapshotEntity.DtEnd);
             }
 
             if (timeFactsChanged)
             {
-                if (requestedIsAllDay && entity.IsAllDay)
+                if (requestedIsAllDay && timeSnapshotEntity.IsAllDay)
                 {
-                    var requestedAllDayStart = allDayStart ?? entity.AllDayStartDate;
-                    var requestedAllDayEnd = allDayEnd ?? entity.AllDayEndDateExclusive;
+                    var requestedAllDayStart = allDayStart ?? timeSnapshotEntity.AllDayStartDate;
+                    var requestedAllDayEnd = allDayEnd ?? timeSnapshotEntity.AllDayEndDateExclusive;
                     if (!requestedAllDayStart.HasValue || !requestedAllDayEnd.HasValue)
                         throw new DomainException(02009, "全天事件必须同时提供 allDayStartDate 与 allDayEndDateExclusive。");
 
                     DateOnly masterAllDayStart;
                     DateOnly masterAllDayEnd;
-                    if (entity.AllDayStartDate.HasValue
-                        && entity.AllDayEndDateExclusive.HasValue
+                    if (timeSnapshotEntity.AllDayStartDate.HasValue
+                        && timeSnapshotEntity.AllDayEndDateExclusive.HasValue
                         && masterEntity.AllDayStartDate.HasValue
                         && masterEntity.AllDayEndDateExclusive.HasValue)
                     {
                         var startDelta = requestedAllDayStart.Value.DayNumber
-                            - entity.AllDayStartDate.Value.DayNumber;
+                            - timeSnapshotEntity.AllDayStartDate.Value.DayNumber;
                         masterAllDayStart = masterEntity.AllDayStartDate.Value.AddDays(startDelta);
                     }
                     else
@@ -1077,9 +1129,9 @@ public class CalendarService
                         zone.GetUtcOffset(masterAllDayEnd.ToDateTime(TimeOnly.MinValue)));
                     ApplyAllDayFields(masterEntity, true, masterAllDayStart, masterAllDayEnd);
                 }
-                else if (!requestedIsAllDay && !entity.IsAllDay)
+                else if (!requestedIsAllDay && !timeSnapshotEntity.IsAllDay)
                 {
-                    var startDelta = normalizedStart - entity.DtStart;
+                    var startDelta = normalizedStart - timeSnapshotEntity.DtStart;
                     var masterStart = masterEntity.DtStart + startDelta;
                     var requestedDuration = normalizedEnd - normalizedStart;
                     var masterEnd = masterStart + requestedDuration;
@@ -1123,7 +1175,7 @@ public class CalendarService
                 masterEntity.SeriesMasterId = null;
             }
 
-            return await SaveEventAsync(masterEntity, ct);
+            return await SaveEventAsync(masterEntity, ct, patchOperation);
         }
 
         // Default: series/master update path
@@ -1211,8 +1263,253 @@ public class CalendarService
             entity.RecurrenceId = request.RecurrenceId;
 
         await TouchSeriesMasterAsync(entity, ct);
-        return await SaveEventAsync(entity, ct);
+        return await SaveEventAsync(entity, ct, patchOperation);
     }
+
+    public Task<EventResponse> PatchEventAsync(
+        Guid id,
+        PatchEventRequest patch,
+        string? scope,
+        string? recurrenceId,
+        Guid? originalEventId,
+        DateTimeOffset? expectedUpdatedAt,
+        CancellationToken ct)
+    {
+        var placeholder = new UpdateEventRequest(
+            Guid.Empty, string.Empty, null, null, DateTimeOffset.MinValue, DateTimeOffset.MinValue, null,
+            RecurrenceId: recurrenceId);
+        var effectiveScope = scope;
+        if (string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase)
+            || (string.IsNullOrWhiteSpace(scope) && recurrenceId is not null && originalEventId is not null))
+            effectiveScope = "this";
+        return UpdateEventAsync(
+            id, placeholder, effectiveScope, originalEventId, expectedUpdatedAt, ct, patch);
+    }
+
+    public async Task<OutlookWriteResult> PatchEventWithOperationAsync(
+        Guid id,
+        PatchEventRequest patch,
+        string? scope,
+        string? recurrenceId,
+        Guid? originalEventId,
+        DateTimeOffset? expectedUpdatedAt,
+        Guid clientOperationId,
+        string requestHash,
+        CancellationToken ct)
+    {
+        if (clientOperationId == Guid.Empty)
+            throw new DomainException(02009, "Client operation ID is required.");
+        if (requestHash.Length != 64 || requestHash.Any(character =>
+                character is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new DomainException(02009, "Invalid calendar write request identity.");
+
+        var now = _timeProvider.GetUtcNow();
+        var operation = new OutlookWritebackOperationEntity
+        {
+            Id = Guid.NewGuid(),
+            UserId = UserId,
+            ClientOperationId = clientOperationId,
+            Operation = "update",
+            CalendarBindingId = Guid.Empty,
+            RequestEventId = id,
+            EventId = id,
+            Scope = "patch",
+            PayloadHash = requestHash,
+            RequestHash = requestHash,
+            RequestJson = patch.CanonicalJson,
+            State = "completed",
+            AttemptCount = 1,
+            UndoState = "unavailable",
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+
+        var placeholder = new UpdateEventRequest(
+            Guid.Empty, string.Empty, null, null,
+            DateTimeOffset.MinValue, DateTimeOffset.MinValue, null,
+            RecurrenceId: recurrenceId);
+        var effectiveScope = scope;
+        if (string.Equals(scope, "instance", StringComparison.OrdinalIgnoreCase)
+            || (string.IsNullOrWhiteSpace(scope)
+                && recurrenceId is not null && originalEventId is not null))
+            effectiveScope = "this";
+
+        try
+        {
+            var updated = await UpdateEventAsync(
+                id,
+                placeholder,
+                effectiveScope,
+                originalEventId,
+                expectedUpdatedAt,
+                ct,
+                patch,
+                operation);
+            return new OutlookWriteResult(
+                "updated", updated, ClientOperationId: clientOperationId);
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            return await LocalPatchConflictAsync(
+                id, effectiveScope, recurrenceId ?? patch.GetRecurrenceId(), originalEventId,
+                clientOperationId, operation, ct);
+        }
+        catch (DbUpdateException)
+        {
+            _db.ChangeTracker.Clear();
+            var persisted = await _db.Set<OutlookWritebackOperationEntity>()
+                .FirstOrDefaultAsync(
+                    item => item.UserId == UserId
+                        && item.ClientOperationId == clientOperationId,
+                    CancellationToken.None);
+            if (persisted is null)
+                throw;
+
+            if (!string.Equals(persisted.Operation, "update", StringComparison.Ordinal)
+                || persisted.RequestEventId != id
+                || !string.Equals(persisted.RequestHash, requestHash, StringComparison.Ordinal))
+                return LocalPatchIdempotencyConflict(clientOperationId);
+
+            return ReplayLocalPatchReceipt(persisted, clientOperationId);
+        }
+    }
+
+    private static OutlookWriteResult LocalPatchIdempotencyConflict(Guid clientOperationId)
+        => new(
+            "conflict",
+            ErrorCode: "IDEMPOTENCY_CONFLICT",
+            ErrorMessage: "该 clientOperationId 已用于不同的日程修改请求。请使用新的 clientOperationId。",
+            ClientOperationId: clientOperationId,
+            NoChangesApplied: true);
+
+    private async Task<OutlookWriteResult> LocalPatchConflictAsync(
+        Guid eventId,
+        string? scope,
+        string? recurrenceId,
+        Guid? originalEventId,
+        Guid clientOperationId,
+        OutlookWritebackOperationEntity operation,
+        CancellationToken ct)
+    {
+        _db.ChangeTracker.Clear();
+        var occurrenceId = originalEventId is { } originalId
+            && originalId != Guid.Empty && originalId != eventId
+                ? originalId
+                : eventId;
+        if (string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase))
+        {
+            var storedMasterId = await _db.Set<EventEntity>()
+                .AsNoTracking()
+                .Where(item => item.Id == eventId
+                    && item.Calendar.UserId == UserId
+                    && item.IsException)
+                .Select(item => item.SeriesMasterId)
+                .FirstOrDefaultAsync(ct);
+            if (storedMasterId is { } masterId && masterId != Guid.Empty)
+                occurrenceId = masterId;
+        }
+        EventResponse? latestEvent = null;
+        try
+        {
+            latestEvent = await GetEventAsync(
+                occurrenceId,
+                string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
+                    ? recurrenceId
+                    : null,
+                ct);
+        }
+        catch (DomainException)
+        {
+            // The addressed row may have been removed while the caller was editing.
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var result = new OutlookWriteResult(
+            "conflict",
+            LatestEvent: latestEvent,
+            LatestEtag: latestEvent?.OutlookEtag,
+            ErrorCode: "CONFLICT",
+            ErrorMessage: "The event changed after it was read. Refresh and retry the update.",
+            ClientOperationId: clientOperationId,
+            UserMessage: "日程已在读取后发生变化，请刷新后重试。",
+            NoChangesApplied: true);
+        operation.State = "conflict";
+        operation.ResultEventId = latestEvent?.Id;
+        operation.ResultStatus = result.Status;
+        operation.ResultJson = JsonSerializer.Serialize(result, WriteResultJsonOptions);
+        operation.CompletedAt = now;
+        operation.UpdatedAt = now;
+        if (_db.Entry(operation).State == EntityState.Detached)
+            _db.Set<OutlookWritebackOperationEntity>().Add(operation);
+        await _db.SaveChangesAsync(CancellationToken.None);
+        return result;
+    }
+
+    private static OutlookWriteResult ReplayLocalPatchReceipt(
+        OutlookWritebackOperationEntity operation,
+        Guid clientOperationId)
+    {
+        var stored = string.IsNullOrWhiteSpace(operation.ResultJson)
+            ? null
+            : JsonSerializer.Deserialize<OutlookWriteResult>(
+                operation.ResultJson, WriteResultJsonOptions);
+        if (stored is null)
+            return new OutlookWriteResult(
+                operation.ResultStatus ?? "error",
+                ErrorCode: "OPERATION_OUTCOME_UNKNOWN",
+                ErrorMessage: "日程修改回执暂不可用，请使用相同 clientOperationId 重试。",
+                ClientOperationId: clientOperationId);
+
+        return stored with
+        {
+            Event = stored.Event is null
+                ? null
+                : stored.Event with
+                {
+                    ClientOperationId = clientOperationId,
+                    Replayed = true
+                },
+            ClientOperationId = clientOperationId,
+            Replayed = true
+        };
+    }
+
+    private static UpdateEventRequest ToUpdateEventRequest(
+        CreateEventRequest draft,
+        bool timeZoneIdProvided)
+        => new UpdateEventRequest(
+            CalendarId: draft.CalendarId,
+            Title: draft.Title,
+            Description: draft.Description,
+            Location: draft.Location,
+            DtStart: draft.DtStart,
+            DtEnd: draft.DtEnd,
+            RRule: draft.RRule,
+            Uid: draft.Uid,
+            IsAllDay: draft.IsAllDay,
+            TimeZoneId: draft.TimeZoneId,
+            DescriptionFormat: draft.DescriptionFormat,
+            ShowAs: draft.ShowAs,
+            Importance: draft.Importance,
+            Sensitivity: draft.Sensitivity,
+            Categories: draft.Categories,
+            IsReminderOn: draft.IsReminderOn,
+            ReminderMinutesBeforeStart: draft.ReminderMinutesBeforeStart,
+            Organizer: draft.Organizer,
+            Attendees: draft.Attendees,
+            IsOnlineMeeting: draft.IsOnlineMeeting,
+            OnlineMeetingProvider: draft.OnlineMeetingProvider,
+            OnlineMeetingUrl: draft.OnlineMeetingUrl,
+            ExternalLink: draft.ExternalLink,
+            AttachmentReferences: draft.AttachmentReferences,
+            IsSeriesMaster: draft.IsSeriesMaster,
+            IsException: draft.IsException,
+            SeriesMasterId: draft.SeriesMasterId,
+            RecurrenceId: draft.RecurrenceId,
+            IsMuted: draft.IsMuted,
+            AllDayStartDate: draft.AllDayStartDate,
+            AllDayEndDateExclusive: draft.AllDayEndDateExclusive)
+        with { TimeZoneIdProvided = timeZoneIdProvided };
 
     private ExpandedEvent? ResolveSeriesOccurrence(EventEntity master, string? recurrenceId)
     {
@@ -2243,8 +2540,36 @@ public class CalendarService
             throw new DomainException(02009, "Outlook 附件引用只能由服务器同步写入。");
     }
 
-    private async Task<EventResponse> SaveEventAsync(EventEntity target, CancellationToken ct)
+    private async Task<EventResponse> SaveEventAsync(
+        EventEntity target,
+        CancellationToken ct,
+        OutlookWritebackOperationEntity? patchOperation = null)
     {
+        var response = EventResponseMapper.Map(target);
+        if (target.IsException && target.SeriesMasterId is { } responseMasterId)
+        {
+            var seriesMaster = _db.ChangeTracker.Entries<EventEntity>()
+                .Select(entry => entry.Entity)
+                .FirstOrDefault(master => master.Id == responseMasterId);
+            if (seriesMaster is not null)
+                response = response with { UpdatedAt = seriesMaster.UpdatedAt };
+        }
+
+        if (patchOperation is not null)
+        {
+            response = response with { ClientOperationId = patchOperation.ClientOperationId };
+            patchOperation.ResultEventId = target.Id;
+            patchOperation.ResultStatus = "updated";
+            patchOperation.ResultJson = JsonSerializer.Serialize(
+                new OutlookWriteResult(
+                    "updated", response, ClientOperationId: patchOperation.ClientOperationId),
+                WriteResultJsonOptions);
+            patchOperation.CompletedAt = _timeProvider.GetUtcNow();
+            patchOperation.UpdatedAt = patchOperation.CompletedAt.Value;
+            if (_db.Entry(patchOperation).State == EntityState.Detached)
+                _db.Set<OutlookWritebackOperationEntity>().Add(patchOperation);
+        }
+
         try
         {
             await _attachments.SaveEventChangesAsync(UserId, ct);
@@ -2264,16 +2589,10 @@ public class CalendarService
                     updatedAt.IsModified = false;
                 }
             }
+            if (patchOperation is not null
+                && _db.Entry(patchOperation).State == EntityState.Added)
+                _db.Entry(patchOperation).State = EntityState.Detached;
             throw;
-        }
-        var response = EventResponseMapper.Map(target);
-        if (target.IsException && target.SeriesMasterId is { } responseMasterId)
-        {
-            var seriesMaster = _db.ChangeTracker.Entries<EventEntity>()
-                .Select(entry => entry.Entity)
-                .FirstOrDefault(master => master.Id == responseMasterId);
-            if (seriesMaster is not null)
-                response = response with { UpdatedAt = seriesMaster.UpdatedAt };
         }
         return response;
     }

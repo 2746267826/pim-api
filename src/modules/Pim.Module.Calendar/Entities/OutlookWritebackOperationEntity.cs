@@ -7,8 +7,8 @@ namespace Pim.Module.Calendar.Entities;
 
 /// <summary>
 /// Durable idempotency ledger for Outlook calendar writes. Tokens and raw Graph
-/// responses are deliberately absent: only the normalized operation receipt and a
-/// reversible event draft are retained.
+/// responses are deliberately absent: the normalized request is retained for safe
+/// reconciliation, alongside the operation receipt and any reversible event draft.
 /// </summary>
 [Table("outlook_writeback_operations")]
 public sealed class OutlookWritebackOperationEntity : IUserOwnedEntity
@@ -24,7 +24,14 @@ public sealed class OutlookWritebackOperationEntity : IUserOwnedEntity
     [Column("scope"), MaxLength(16)] public string Scope { get; set; } = "instance";
     [Column("payload_hash"), MaxLength(64)] public string PayloadHash { get; set; } = string.Empty;
     [Column("request_hash"), MaxLength(64)] public string? RequestHash { get; set; }
+    [Column("request_json", TypeName = "jsonb")] public string? RequestJson { get; set; }
+    [Column("sparse_target_json", TypeName = "jsonb")] public string? SparseTargetJson { get; set; }
+    [Column("remote_event_id"), MaxLength(512)] public string? RemoteEventId { get; set; }
+    [Column("outlook_sync_batch_id")] public Guid? OutlookSyncBatchId { get; set; }
     [Column("state"), MaxLength(24)] public string State { get; set; } = "processing";
+    [Column("concurrency_version")] public int ConcurrencyVersion { get; set; }
+    [Column("success_audit_pending")] public bool SuccessAuditPending { get; set; }
+    [Column("success_audit_claimed_at")] public DateTimeOffset? SuccessAuditClaimedAt { get; set; }
     [Column("attempt_count")] public int AttemptCount { get; set; } = 1;
     [Column("result_event_id")] public Guid? ResultEventId { get; set; }
     [Column("result_status"), MaxLength(24)] public string? ResultStatus { get; set; }

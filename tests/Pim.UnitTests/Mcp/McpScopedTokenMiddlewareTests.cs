@@ -70,6 +70,15 @@ public sealed class McpScopedTokenMiddlewareTests
     }
 
     [Fact]
+    public async Task UpdateEventScopedToken_AllowsSparsePatchAndLegacyPutOnlyForCalendarEvent()
+    {
+        Assert.Equal(200, await RunAsync("update_event", "PATCH", "/api/v1/calendar/events/x"));
+        Assert.Equal(200, await RunAsync("update_event", "PUT", "/api/v1/calendar/events/x"));
+        Assert.Equal(403, await RunAsync("update_event", "PATCH", "/api/v1/calendar/events/x/restore"));
+        Assert.Equal(403, await RunAsync("create_event", "PATCH", "/api/v1/calendar/events/x"));
+    }
+
+    [Fact]
     public async Task UnknownTool_IsDeniedExplicitly()
     {
         // Forged/unknown tool names must not fall back to the read policy.

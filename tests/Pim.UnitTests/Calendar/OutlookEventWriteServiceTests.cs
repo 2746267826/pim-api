@@ -1,8 +1,12 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Core.Exceptions;
@@ -20,6 +24,14 @@ namespace Pim.UnitTests.Calendar;
 
 public sealed class OutlookEventWriteServiceTests
 {
+    // Unique database names isolate test state while a shared internal provider avoids
+    // creating a new EF provider for each context.
+    private static readonly InMemoryDatabaseRoot SharedDatabaseRoot = new();
+    private static readonly ServiceProvider SharedEfServiceProvider = new ServiceCollection()
+        .AddEntityFrameworkInMemoryDatabase()
+        // PimDbContext normally replaces this service in EF's internal provider.
+        .AddSingleton<IModelCacheKeyFactory, PimDbContextModelCacheKeyFactory>()
+        .BuildServiceProvider();
     private static readonly Guid UserId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static readonly Guid OtherUserId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     private static readonly Guid OpId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
@@ -291,6 +303,7 @@ public sealed class OutlookEventWriteServiceTests
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, SeriesMasterCreatedJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesMasterCreatedJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
 
@@ -310,10 +323,11 @@ public sealed class OutlookEventWriteServiceTests
 
         var undo = await service.UndoAsync(UserId, OpId, default);
 
-        Assert.Equal("deleted", undo.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, undo, "deleted");
         Assert.False(undo.UndoAvailable);
-        Assert.Equal(2, handler.Requests.Count);
-        var delete = handler.Requests[1];
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var delete = handler.Requests[2];
         Assert.Equal(HttpMethod.Delete, delete.Method);
         Assert.Contains("/events/graph-series-new", delete.RequestUri!.AbsoluteUri);
         Assert.DoesNotContain("/instances", delete.RequestUri.AbsoluteUri);
@@ -584,7 +598,7 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Create_GraphFailure_NoLocalEventAndFailedHistoryPersisted()
+    public async Task Create_GraphFailure_UnknownReceiptCorrelatesBatch()
     {
         await using var db = CreateDb();
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
@@ -596,7 +610,7 @@ public sealed class OutlookEventWriteServiceTests
             "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
 
         var result = await service.ExecuteAsync(UserId, request, default);
-        Assert.Equal("error", result.Status);
+        Assert.Equal("unknown", result.Status);
         Assert.Equal("PROVIDER_UNAVAILABLE", result.ErrorCode);
         Assert.Equal(OpId, result.ClientOperationId);
         Assert.False(result.NoChangesApplied);
@@ -609,6 +623,10 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("failed", batch.Status);
         Assert.Equal(1, batch.FailureCount);
         Assert.Equal(0, batch.ConfirmationCount);
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("unknown", operation.State);
+        Assert.Equal(batch.Id, operation.OutlookSyncBatchId);
     }
 
     [Theory]
@@ -617,8 +635,8 @@ public sealed class OutlookEventWriteServiceTests
     [InlineData(404, "not-found", "GRAPH_EVENT_NOT_FOUND", true, false)]
     [InlineData(409, "conflict", "CONFLICT", true, false)]
     [InlineData(429, "error", "PROVIDER_RATE_LIMITED", false, true)]
-    [InlineData(500, "error", "PROVIDER_UNAVAILABLE", false, true)]
-    [InlineData(503, "error", "PROVIDER_UNAVAILABLE", false, true)]
+    [InlineData(500, "unknown", "PROVIDER_UNAVAILABLE", false, true)]
+    [InlineData(503, "unknown", "PROVIDER_UNAVAILABLE", false, true)]
     public async Task Create_GraphFailure_ClassifiesDeterministicAndRetryableStatuses(
         int statusCode, string expectedStatus, string expectedCode,
         bool noChangesApplied, bool retryHint)
@@ -639,14 +657,38 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal(OpId, result.ClientOperationId);
         Assert.Equal(noChangesApplied, result.NoChangesApplied);
         Assert.False(await db.Set<EventEntity>().AnyAsync());
-        if (retryHint)
-            Assert.Contains("clientOperationId", result.UserMessage);
+        if (expectedStatus == "unknown")
+            Assert.Contains("同一 clientOperationId", result.UserMessage);
+        else if (retryHint)
+            Assert.Contains("新的 clientOperationId", result.UserMessage);
         else
             Assert.DoesNotContain("同一 clientOperationId", result.UserMessage);
 
         var batch = Assert.Single(await db.Set<OutlookSyncBatchEntity>().ToListAsync());
         Assert.Equal("failed", batch.Status);
         Assert.Contains(expectedCode, batch.ErrorsJson);
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Create_FailedResultReplay_DoesNotIssueGraphWriteAgainForSameId()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.BadRequest);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
+
+        var failed = await service.ExecuteAsync(UserId, request, default);
+        var replay = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("invalid-request", failed.Status);
+        Assert.Equal("invalid-request", replay.Status);
+        Assert.True(replay.Replayed);
+        Assert.Equal(failed.OutlookSyncBatchId, replay.OutlookSyncBatchId);
+        Assert.Single(handler.Requests);
     }
 
     [Fact]
@@ -671,7 +713,7 @@ public sealed class OutlookEventWriteServiceTests
 
         db.ChangeTracker.Clear();
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
-        Assert.Equal("failed", operation.State);
+        Assert.Equal("unknown", operation.State);
         Assert.Equal("CANCELLED", operation.ErrorCode);
         Assert.False(await db.Set<EventEntity>().AnyAsync());
         var batch = await db.Set<OutlookSyncBatchEntity>().SingleAsync();
@@ -740,7 +782,26 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Update_GraphFailure_LocalUnchangedAndFailedHistory()
+    public async Task Update_BlankExplicitEtagIsRejectedWithoutGraphRead()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, MakeDraft(calendarId), "instance", OpId,
+            ExpectedEtag: " ");
+
+        var exception = await Assert.ThrowsAsync<DomainException>(
+            () => service.ExecuteAsync(UserId, request, default));
+
+        Assert.Equal(02009, exception.ErrorCode);
+        Assert.Empty(handler.Requests);
+        Assert.Empty(await db.Set<OutlookWritebackOperationEntity>().ToListAsync());
+    }
+
+    [Fact]
+    public async Task Update_GraphFailure_LocalUnchangedAndUnknownReceiptCorrelatesBatch()
     {
         await using var db = CreateDb();
         var (connId, bindingId, calId, eventId) = await SetupUpdateAsync(db, UserId);
@@ -755,7 +816,7 @@ public sealed class OutlookEventWriteServiceTests
             ExpectedEtag: "W/\"etag\"");
 
         var result = await service.ExecuteAsync(UserId, request, default);
-        Assert.Equal("error", result.Status);
+        Assert.Equal("unknown", result.Status);
         Assert.Equal("PROVIDER_UNAVAILABLE", result.ErrorCode);
         Assert.False(result.NoChangesApplied);
 
@@ -768,6 +829,9 @@ public sealed class OutlookEventWriteServiceTests
         var batch = Assert.Single(batches);
         Assert.Equal("failed", batch.Status);
         Assert.Equal(1, batch.FailureCount);
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal(batch.Id, operation.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -931,6 +995,8 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("failed", batch.Status);
         Assert.Equal(1, batch.FailureCount);
         Assert.NotNull(batch.FinishedAt);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal(batch.Id, operation.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -942,7 +1008,8 @@ public sealed class OutlookEventWriteServiceTests
         handler.Enqueue(HttpStatusCode.PreconditionFailed);
         handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.InternalServerError, """{"error":{"code":"ServerError"}}""");
-        var service = CreateService(db, handler);
+        var logger = new CapturingLogger<OutlookEventWriteService>();
+        var service = CreateService(db, handler, logger: logger);
 
         var request = new OutlookWriteRequest(
             "update", bindingId, eventId, MakeDraft(calendarId), "instance", OpId,
@@ -954,6 +1021,14 @@ public sealed class OutlookEventWriteServiceTests
         Assert.NotNull(result.LatestEvent);
         Assert.Equal("Latest Subject", result.LatestEvent!.Title);
         Assert.Empty(result.LatestEvent.AttachmentReferences ?? []);
+
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        var loggedText = string.Join("\n", logger.Entries.Select(entry => entry.Message));
+        Assert.Contains(operation.Id.ToString("D"), loggedText);
+        Assert.DoesNotContain("graph-event-1", loggedText);
+        Assert.DoesNotContain("latest-etag", loggedText);
+        Assert.DoesNotContain("change-latest", loggedText);
+        Assert.All(logger.Entries, entry => Assert.Null(entry.Exception));
     }
 
     [Fact]
@@ -1383,11 +1458,12 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Update_MissingExpectedEtag_UsesLocalEtagAndSucceeds()
+    public async Task Update_MissingExpectedEtag_ReadsLatestGraphEtagBeforePatch()
     {
         await using var db = CreateDb();
         var (_, bindingId, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
         var service = CreateService(db, handler);
 
@@ -1397,9 +1473,161 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("updated", result.Status);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[1].Method);
+        Assert.Equal("latest-etag", handler.Requests[1].Headers.IfMatch.ToString());
+    }
+
+    [Fact]
+    public async Task Update_SparsePatchSendsOnlyCallerMappedGraphFields()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("""{"title":"Sparse title"}""");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var expectedUpdatedAt = await db.Set<EventEntity>()
+            .Where(entity => entity.Id == eventId)
+            .Select(entity => entity.UpdatedAt)
+            .SingleAsync();
+        var expectedEtag = "W/\"explicit-etag\"";
+        var requestHash = OutlookEventWriteService.ComputeSparseRequestHash(
+            UserId,
+            eventId,
+            "instance",
+            null,
+            null,
+            expectedEtag,
+            expectedUpdatedAt,
+            patch.CanonicalJson);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, null, "instance", OpId,
+            ExpectedEtag: expectedEtag,
+            ExpectedUpdatedAt: expectedUpdatedAt,
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default, requestHash);
+
+        Assert.Equal("updated", result.Status);
         var graphRequest = Assert.Single(handler.Requests);
         Assert.Equal(HttpMethod.Patch, graphRequest.Method);
-        Assert.Equal("W/\"original-etag\"", graphRequest.Headers.IfMatch.ToString());
+        Assert.Equal(expectedEtag, graphRequest.Headers.IfMatch.ToString());
+        using var payload = JsonDocument.Parse(await graphRequest.Content!.ReadAsStringAsync());
+        Assert.Equal(new[] { "subject" }, payload.RootElement.EnumerateObject()
+            .Select(property => property.Name).ToArray());
+        Assert.Equal("Sparse title", payload.RootElement.GetProperty("subject").GetString());
+    }
+
+    [Fact]
+    public async Task Update_SparsePatchPersistsPimOnlyFieldsAfterGraphResponseMapping()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson("Graph title"));
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("""
+            {
+                "title":"Graph title",
+                "uid":"pim-event-uid",
+                "organizer":{"name":"PIM organizer","email":"organizer@example.test"},
+                "onlineMeetingUrl":"https://meet.example.test/pim-room",
+                "externalLink":"https://files.example.test/pim-item",
+                "isMuted":true
+            }
+            """);
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, null, "instance", OpId,
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
+        Assert.Equal("Graph title", result.Event?.Title);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        using var graphPayload = JsonDocument.Parse(await handler.Requests[1].Content!.ReadAsStringAsync());
+        Assert.Equal(new[] { "subject" }, graphPayload.RootElement.EnumerateObject()
+            .Select(property => property.Name).ToArray());
+
+        db.ChangeTracker.Clear();
+        var stored = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == eventId);
+        Assert.Equal("pim-event-uid", stored.Uid);
+        Assert.Equal(new EventPersonDto("PIM organizer", "organizer@example.test"),
+            EventFieldCodec.DeserializePerson(stored.OrganizerJson, stored.Organizer));
+        Assert.Equal("https://meet.example.test/pim-room", stored.OnlineMeetingUrl);
+        Assert.Equal("https://files.example.test/pim-item", stored.ExternalLink);
+        Assert.True(stored.IsMuted);
+    }
+
+    [Fact]
+    public async Task Update_SparseExplicitNullAttendeesSendsEmptyGraphList()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("""{"attendees":null}""");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, null, "instance", OpId,
+            ExpectedEtag: "W/\"explicit-etag\"",
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("updated", result.Status);
+        using var payload = JsonDocument.Parse(
+            await Assert.Single(handler.Requests).Content!.ReadAsStringAsync());
+        Assert.Equal(JsonValueKind.Array, payload.RootElement.GetProperty("attendees").ValueKind);
+        Assert.Empty(payload.RootElement.GetProperty("attendees").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task Update_SparseExplicitNullUsesSameClearDefaultsAsLocalPatch()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var localEvent = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == eventId);
+        localEvent.TimeZoneId = "America/New_York";
+        localEvent.SourceTimeZoneId = "Eastern Standard Time";
+        await db.SaveChangesAsync();
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse(
+            "{\"timeZoneId\":null,\"showAs\":null,\"importance\":null,\"sensitivity\":null,\"categories\":null,\"attendees\":null,\"isReminderOn\":null,\"isOnlineMeeting\":null}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+
+        var result = await service.ExecuteAsync(
+            UserId,
+            new OutlookWriteRequest(
+                "update", bindingId, eventId, null, "instance", OpId,
+                ExpectedEtag: "W/\"explicit-etag\"",
+                SparseBodyJson: patch.CanonicalJson),
+            default);
+
+        Assert.Equal("updated", result.Status);
+        using var payload = JsonDocument.Parse(
+            await Assert.Single(handler.Requests).Content!.ReadAsStringAsync());
+        Assert.Equal("UTC", payload.RootElement.GetProperty("start").GetProperty("timeZone").GetString());
+        Assert.Equal("free", payload.RootElement.GetProperty("showAs").GetString());
+        Assert.Equal("normal", payload.RootElement.GetProperty("importance").GetString());
+        Assert.Equal("normal", payload.RootElement.GetProperty("sensitivity").GetString());
+        Assert.Empty(payload.RootElement.GetProperty("categories").EnumerateArray());
+        Assert.Empty(payload.RootElement.GetProperty("attendees").EnumerateArray());
+        Assert.False(payload.RootElement.GetProperty("isReminderOn").GetBoolean());
+        Assert.False(payload.RootElement.GetProperty("isOnlineMeeting").GetBoolean());
+        Assert.Null(localEvent.TimeZoneId);
+        Assert.Null(localEvent.SourceTimeZoneId);
+        Assert.Null(localEvent.OriginalStartTimeZone);
+        Assert.Null(localEvent.OriginalEndTimeZone);
     }
 
     [Fact]
@@ -1593,6 +1821,7 @@ public sealed class OutlookEventWriteServiceTests
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         var service = CreateService(db, handler);
 
         var request = new OutlookWriteRequest(
@@ -1607,14 +1836,15 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("updated", result.Status);
-        Assert.Equal(2, handler.Requests.Count);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
+        Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
-        var patch = handler.Requests[1];
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var patch = handler.Requests[2];
         Assert.Equal(HttpMethod.Patch, patch.Method);
         Assert.Contains("graph-occ-real-1", patch.RequestUri!.AbsoluteUri);
         Assert.DoesNotContain("/graph-series-1", patch.RequestUri!.AbsolutePath);
-        Assert.Equal("W/\"occ-etag\"", patch.Headers.IfMatch.ToString());
+        Assert.Equal("W/\"occ-updated-etag\"", patch.Headers.IfMatch.ToString());
 
         db.ChangeTracker.Clear();
         var master = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == masterId);
@@ -1627,11 +1857,58 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal(recurrenceId, exception.RecurrenceId);
         Assert.Equal("Changed occurrence", exception.Title);
         Assert.Null(exception.DeletedAt);
+        Assert.True(master.UpdatedAt > DateTimeOffset.MinValue);
 
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
         Assert.Equal("completed", operation.State);
         Assert.Equal(exception.Id, operation.ResultEventId);
         Assert.Equal("available", operation.UndoState);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("instance")]
+    public async Task Patch_StaleMasterAddressedOccurrenceReturnsOccurrenceSnapshot(string? scope)
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        var master = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        master.UpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
+        await db.SaveChangesAsync();
+        var expectedUpdatedAt = master.UpdatedAt.AddTicks(-1);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        var service = CreateService(db, handler);
+        var gateway = new OutlookCalendarWritebackGateway(db, service);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Changed occurrence\"}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+
+        var result = await gateway.PatchAsync(
+            UserId,
+            masterId,
+            patch,
+            scope,
+            recurrenceId,
+            masterId,
+            OpId,
+            Guid.NewGuid(),
+            expectedEtag: null,
+            expectedUpdatedAt: expectedUpdatedAt,
+            ct: default);
+
+        Assert.NotNull(result);
+        Assert.Equal("conflict", result.Status);
+        Assert.Equal(SyntheticOccurrenceId(masterId, recurrenceId), result.LatestEvent?.Id);
+        Assert.Equal(masterId, result.LatestEvent?.SeriesMasterId);
+        Assert.True(result.LatestEvent?.IsException == true);
+        Assert.Equal(recurrenceId, result.LatestEvent?.RecurrenceId);
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 9, 9, 0, 0, TimeSpan.Zero),
+            result.LatestEvent?.DtStart);
+        Assert.Equal(1, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
     }
 
     [Fact]
@@ -1645,15 +1922,18 @@ public sealed class OutlookEventWriteServiceTests
         handler.Enqueue(HttpStatusCode.OK, """{"value":[]}""");
         var service = CreateService(db, handler);
 
+        using var patchJson = JsonDocument.Parse("""{"title":"Must not update master"}""");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
         var request = new OutlookWriteRequest(
             "update",
             bindingId,
             SyntheticOccurrenceId(masterId, recurrenceId),
-            MakeDraft(calendarId),
+            null,
             "instance",
             OpId,
             OriginalEventId: masterId,
-            RecurrenceId: recurrenceId);
+            RecurrenceId: recurrenceId,
+            SparseBodyJson: patch.CanonicalJson);
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
@@ -1679,6 +1959,35 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Empty(await db.Set<EventEntity>().IgnoreQueryFilters()
             .Where(e => e.SeriesMasterId == masterId && e.IsException)
             .ToListAsync());
+    }
+
+    [Fact]
+    public async Task Update_SyntheticOccurrence_DoesNotMatchGraphOccurrenceOneSecondAway()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, _) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        const string requestedRecurrenceId = "2026-07-09T09:00:01Z";
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "update",
+            bindingId,
+            SyntheticOccurrenceId(masterId, requestedRecurrenceId),
+            MakeDraft(calendarId),
+            "instance",
+            OpId,
+            OriginalEventId: masterId,
+            RecurrenceId: requestedRecurrenceId);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("not-found", result.Status);
+        Assert.Equal(1, handler.Requests.Count);
+        Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.DoesNotContain(handler.Requests, graphRequest => graphRequest.Method == HttpMethod.Patch);
     }
 
     [Theory]
@@ -1791,6 +2100,7 @@ public sealed class OutlookEventWriteServiceTests
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         var service = CreateService(db, handler);
 
         var request = new OutlookWriteRequest(
@@ -1808,10 +2118,11 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("updated", result.Status);
-        Assert.Equal(2, handler.Requests.Count);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
+        Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
-        Assert.Contains("graph-occ-real-1", handler.Requests[1].RequestUri!.AbsoluteUri);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Contains("graph-occ-real-1", handler.Requests[2].RequestUri!.AbsoluteUri);
     }
 
     [Fact]
@@ -1850,6 +2161,7 @@ public sealed class OutlookEventWriteServiceTests
         var syntheticOccurrenceId = SyntheticOccurrenceId(masterId, recurrenceId);
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var timeProvider = new StubTimeProvider
         {
@@ -1869,13 +2181,15 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("deleted", result.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "deleted");
         Assert.False(result.UndoAvailable);
-        Assert.Equal(2, handler.Requests.Count);
-        var delete = handler.Requests[1];
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var delete = handler.Requests[2];
         Assert.Equal(HttpMethod.Delete, delete.Method);
         Assert.Contains("graph-occ-real-1", delete.RequestUri!.AbsoluteUri);
         Assert.DoesNotContain("/graph-series-1", delete.RequestUri!.AbsolutePath);
+        Assert.Equal("W/\"occ-updated-etag\"", delete.Headers.IfMatch.ToString());
 
         db.ChangeTracker.Clear();
         var master = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == masterId);
@@ -1906,6 +2220,9 @@ public sealed class OutlookEventWriteServiceTests
         var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
             db, connectionId, bindingId, calendarId);
+        var master = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        var expectedMasterUpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
+        master.UpdatedAt = expectedMasterUpdatedAt;
         var exceptionId = Guid.NewGuid();
         db.Set<EventEntity>().Add(new EventEntity
         {
@@ -1925,31 +2242,60 @@ public sealed class OutlookEventWriteServiceTests
             OutlookConnectionId = connectionId,
             OutlookEventType = "exception",
             OutlookSeriesMasterId = "graph-series-1",
-            OutlookEtag = "W/\"occ-etag\""
+            OutlookEtag = "W/\"occ-etag\"",
+            UpdatedAt = expectedMasterUpdatedAt.AddMinutes(1)
         });
         await db.SaveChangesAsync();
 
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
         var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("""{"title":"Updated occurrence"}""");
+        var sparsePatch = PatchEventRequest.Parse(patchJson.RootElement);
 
         var request = new OutlookWriteRequest(
             "update",
             bindingId,
             SyntheticOccurrenceId(masterId, recurrenceId),
-            MakeDraft(calendarId),
+            null,
             "instance",
             OpId,
             OriginalEventId: masterId,
-            RecurrenceId: recurrenceId);
+            RecurrenceId: recurrenceId,
+            ExpectedUpdatedAt: expectedMasterUpdatedAt,
+            SparseBodyJson: sparsePatch.CanonicalJson);
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("updated", result.Status);
-        var patch = Assert.Single(handler.Requests);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Contains("graph-occ-real-1", handler.Requests[0].RequestUri!.AbsoluteUri);
+        var patch = handler.Requests[1];
         Assert.Contains("graph-occ-real-1", patch.RequestUri!.AbsoluteUri);
-        Assert.Equal("W/\"occ-etag\"", patch.Headers.IfMatch.ToString());
+        Assert.Equal("W/\"occ-updated-etag\"", patch.Headers.IfMatch.ToString());
         Assert.Equal(exceptionId, result.Event!.Id);
+        Assert.True(master.UpdatedAt > expectedMasterUpdatedAt);
+
+        var staleRetry = request with { ClientOperationId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee") };
+        var staleConflict = await service.ExecuteAsync(UserId, staleRetry, default);
+        Assert.Equal("conflict", staleConflict.Status);
+        Assert.Equal("CONFLICT", staleConflict.ErrorCode);
+        Assert.True(staleConflict.NoChangesApplied);
+        Assert.Equal(exceptionId, staleConflict.LatestEvent?.Id);
+        Assert.Equal("Changed occurrence", staleConflict.LatestEvent?.Title);
+        Assert.NotNull(staleConflict.OutlookSyncBatchId);
+        Assert.Equal(2, handler.Requests.Count);
+        var batches = await db.Set<OutlookSyncBatchEntity>().ToListAsync();
+        Assert.Equal(2, batches.Count);
+        var conflictBatch = batches.Single(batch => batch.Id == staleConflict.OutlookSyncBatchId);
+        Assert.Equal("failed", conflictBatch.Status);
+        Assert.Equal(1, conflictBatch.ConflictCount);
+        var conflictOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.ClientOperationId == staleRetry.ClientOperationId);
+        Assert.Equal("conflict", conflictOperation.State);
+        Assert.Equal(conflictBatch.Id, conflictOperation.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -1991,7 +2337,213 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Update_SeriesOccurrence_IfMatchUsesLocalMasterEtagWhenNoExplicitEtag()
+    public async Task Update_SeriesSparseTitleOnStoredException_PreservesOmittedMasterPimFields()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        var master = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        var masterFileId = Guid.NewGuid();
+        var exceptionFileId = Guid.NewGuid();
+        var fileProvider = new FileProviderEntity
+        {
+            Id = Guid.NewGuid(),
+            UserId = UserId,
+            Provider = "onedrive",
+            AccountId = "series-patch-test-account",
+            Status = "connected"
+        };
+        db.Set<FileProviderEntity>().Add(fileProvider);
+        db.Set<FileItemEntity>().AddRange(
+            new FileItemEntity
+            {
+                Id = masterFileId,
+                ProviderId = fileProvider.Id,
+                Provider = fileProvider,
+                Name = "Master.pdf",
+                ExternalFileId = "master-file",
+                ItemType = "file"
+            },
+            new FileItemEntity
+            {
+                Id = exceptionFileId,
+                ProviderId = fileProvider.Id,
+                Provider = fileProvider,
+                Name = "Occurrence.pdf",
+                ExternalFileId = "occurrence-file",
+                ItemType = "file"
+            });
+        var masterAttachment = new EventAttachmentReferenceDto(
+            "pimFile", masterFileId.ToString("D"), "Master.pdf");
+        var exceptionAttachment = new EventAttachmentReferenceDto(
+            "pimFile", exceptionFileId.ToString("D"), "Occurrence.pdf");
+        master.IsMuted = false;
+        master.AttachmentReferencesJson = EventFieldCodec.SerializeAttachments([masterAttachment]);
+
+        var exceptionId = Guid.NewGuid();
+        db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = exceptionId,
+            CalendarId = calendarId,
+            Uid = "ical-series",
+            Title = "Stored occurrence exception",
+            DtStart = new DateTimeOffset(2026, 7, 9, 11, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 9, 12, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            Status = "CONFIRMED",
+            IsMuted = true,
+            AttachmentReferencesJson = EventFieldCodec.SerializeAttachments([exceptionAttachment]),
+            IsException = true,
+            SeriesMasterId = masterId,
+            RecurrenceId = recurrenceId,
+            OutlookEventId = "graph-occ-real-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "exception",
+            OutlookSeriesMasterId = "graph-series-1",
+            OutlookEtag = "W/\"occ-etag\""
+        });
+        await db.SaveChangesAsync();
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, MasterUpdateResponseJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Updated series title\"}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, exceptionId, null, "series", OpId,
+            ExpectedEtag: "W/\"master-etag\"",
+            RecurrenceId: recurrenceId,
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
+        Assert.Equal(masterId, result.Event!.Id);
+        var graphPatch = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Patch, graphPatch.Method);
+        Assert.Contains("graph-series-1", graphPatch.RequestUri!.AbsoluteUri);
+        using var graphPayload = JsonDocument.Parse(await graphPatch.Content!.ReadAsStringAsync());
+        Assert.Equal(new[] { "subject" }, graphPayload.RootElement.EnumerateObject()
+            .Select(property => property.Name).ToArray());
+        Assert.Equal("Updated series title", graphPayload.RootElement.GetProperty("subject").GetString());
+
+        db.ChangeTracker.Clear();
+        var storedMaster = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        Assert.False(storedMaster.IsMuted);
+        Assert.Equal(masterFileId.ToString("D"), Assert.Single(
+            EventFieldCodec.DeserializeAttachments(storedMaster.AttachmentReferencesJson)).Id);
+        var storedException = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == exceptionId);
+        Assert.True(storedException.IsMuted);
+        Assert.Equal(exceptionFileId.ToString("D"), Assert.Single(
+            EventFieldCodec.DeserializeAttachments(storedException.AttachmentReferencesJson)).Id);
+    }
+
+    [Fact]
+    public async Task Update_Series412OnStoredExceptionReturnsMasterSnapshot()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        var masterUpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
+        var exceptionUpdatedAt = masterUpdatedAt.AddHours(2);
+        var recurrenceId = new DateTimeOffset(2026, 7, 9, 9, 0, 0, TimeSpan.Zero).ToString("O");
+        var masterAttachment = new EventAttachmentReferenceDto("pimFile", "master-local-file", "Master.pdf");
+        db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Id = masterId,
+                CalendarId = calendarId,
+                Uid = "ical-series",
+                Title = "Stored master snapshot",
+                DtStart = new DateTimeOffset(2026, 7, 8, 9, 0, 0, TimeSpan.Zero),
+                DtEnd = new DateTimeOffset(2026, 7, 8, 10, 0, 0, TimeSpan.Zero),
+                Source = "outlook",
+                Status = "CONFIRMED",
+                IsSeriesMaster = true,
+                RRule = "FREQ=DAILY;COUNT=5",
+                IsMuted = true,
+                AttachmentReferencesJson = EventFieldCodec.SerializeAttachments([masterAttachment]),
+                UpdatedAt = masterUpdatedAt,
+                OutlookEventId = "graph-series-1",
+                OutlookCalendarBindingId = bindingId,
+                OutlookConnectionId = connectionId,
+                OutlookEventType = "seriesMaster",
+                OutlookEtag = "W/\"master-etag\""
+            },
+            new EventEntity
+            {
+                Id = exceptionId,
+                CalendarId = calendarId,
+                Uid = "ical-series",
+                Title = "Stored exception snapshot",
+                DtStart = new DateTimeOffset(2026, 7, 9, 11, 0, 0, TimeSpan.Zero),
+                DtEnd = new DateTimeOffset(2026, 7, 9, 12, 0, 0, TimeSpan.Zero),
+                Source = "outlook",
+                Status = "CONFIRMED",
+                IsException = true,
+                SeriesMasterId = masterId,
+                RecurrenceId = recurrenceId,
+                IsMuted = false,
+                UpdatedAt = exceptionUpdatedAt,
+                OutlookEventId = "graph-occ-real-1",
+                OutlookSeriesMasterId = "graph-series-1",
+                OutlookCalendarBindingId = bindingId,
+                OutlookConnectionId = connectionId,
+                OutlookEventType = "exception",
+                OutlookEtag = "W/\"exception-etag\""
+            });
+        await db.SaveChangesAsync();
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.PreconditionFailed);
+        handler.Enqueue(HttpStatusCode.OK, MasterUpdateResponseJson("graph-series-1", "latest-master-etag"));
+        handler.Enqueue(HttpStatusCode.OK, "{\"value\":[]}");
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Requested series title\"}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, exceptionId, null, "series", OpId,
+            ExpectedEtag: "W/\"stale-master-etag\"",
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("conflict", result.Status);
+        Assert.True(result.NoChangesApplied);
+        var latestEvent = Assert.IsType<EventResponse>(result.LatestEvent);
+        Assert.Equal(masterId, latestEvent.Id);
+        Assert.Equal("Updated Master", latestEvent.Title);
+        Assert.Equal(masterUpdatedAt, latestEvent.UpdatedAt);
+        Assert.True(latestEvent.IsSeriesMaster);
+        Assert.False(latestEvent.IsException);
+        Assert.True(latestEvent.IsMuted);
+        Assert.Equal(masterAttachment.Id, Assert.Single(latestEvent.AttachmentReferences ?? []).Id);
+        Assert.Equal("latest-master-etag", result.LatestEtag);
+        Assert.Equal(result.LatestEtag, latestEvent.OutlookEtag);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+        Assert.Contains("/events/graph-series-1", handler.Requests[0].RequestUri!.AbsolutePath);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Contains("/events/graph-series-1", handler.Requests[1].RequestUri!.AbsolutePath);
+
+        db.ChangeTracker.Clear();
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        var batch = await db.Set<OutlookSyncBatchEntity>().SingleAsync();
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+        Assert.Equal(batch.Id, operation.OutlookSyncBatchId);
+        Assert.Equal("conflict", operation.State);
+        Assert.Equal(1, batch.ConflictCount);
+        Assert.Equal("Stored master snapshot", (await db.Set<EventEntity>()
+            .SingleAsync(entity => entity.Id == masterId)).Title);
+        Assert.Equal("Stored exception snapshot", (await db.Set<EventEntity>()
+            .SingleAsync(entity => entity.Id == exceptionId)).Title);
+    }
+
+    [Fact]
+    public async Task Update_SeriesOccurrence_IfMatchUsesLatestGraphMasterEtagWhenNoExplicitEtag()
     {
         await using var db = CreateDb();
         var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
@@ -2001,7 +2553,12 @@ public sealed class OutlookEventWriteServiceTests
             .FirstAsync(e => e.OutlookEventId == "graph-occ-1");
 
         var handler = new ScriptedHttpMessageHandler();
-        handler.Enqueue(HttpStatusCode.OK, MasterUpdateResponseJson("graph-series-1"));
+        handler.Enqueue(
+            HttpStatusCode.OK,
+            MasterUpdateResponseJson("graph-series-1", "graph-latest-master-etag"));
+        handler.Enqueue(
+            HttpStatusCode.OK,
+            MasterUpdateResponseJson("graph-series-1", "graph-updated-master-etag"));
         var service = CreateService(db, handler);
 
         var request = new OutlookWriteRequest(
@@ -2010,9 +2567,11 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("updated", result.Status);
-        var req = Assert.Single(handler.Requests);
-        Assert.Contains("graph-series-1", req.RequestUri!.AbsoluteUri);
-        Assert.Equal("W/\"master-etag\"", req.Headers.IfMatch.ToString());
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Contains("graph-series-1", handler.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[1].Method);
+        Assert.Equal("graph-latest-master-etag", handler.Requests[1].Headers.IfMatch.ToString());
     }
 
     [Fact]
@@ -2041,7 +2600,37 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Delete_SeriesOccurrence_IfMatchUsesLocalMasterEtagWhenNoExplicitEtag()
+    public async Task Delete_SeriesOccurrence_IfMatchUsesLatestGraphMasterEtagWhenNoExplicitEtag()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        SeedSeriesMasterAndOccurrence(db, connectionId, bindingId, calendarId);
+        await db.SaveChangesAsync();
+        var occurrence = await db.Set<EventEntity>().IgnoreQueryFilters()
+            .FirstAsync(e => e.OutlookEventId == "graph-occ-1");
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(
+            HttpStatusCode.OK,
+            MasterUpdateResponseJson("graph-series-1", "graph-latest-master-etag"));
+        handler.Enqueue(HttpStatusCode.NoContent);
+        var service = CreateService(db, handler);
+
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, occurrence.Id, null, "series", OpId);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("deleted", result.Status);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Contains("graph-series-1", handler.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        Assert.Equal("graph-latest-master-etag", handler.Requests[1].Headers.IfMatch.ToString());
+    }
+
+    [Fact]
+    public async Task Delete_SeriesOccurrence_ExplicitEtagSkipsGraphPreReadAndUsesExactIfMatch()
     {
         await using var db = CreateDb();
         var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
@@ -2053,16 +2642,16 @@ public sealed class OutlookEventWriteServiceTests
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
-
         var request = new OutlookWriteRequest(
-            "delete", bindingId, occurrence.Id, null, "series", OpId);
+            "delete", bindingId, occurrence.Id, null, "series", OpId,
+            ExpectedEtag: "W/\"caller-saw-this-etag\"");
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("deleted", result.Status);
-        var req = Assert.Single(handler.Requests);
-        Assert.Contains("graph-series-1", req.RequestUri!.AbsoluteUri);
-        Assert.Equal("W/\"master-etag\"", req.Headers.IfMatch.ToString());
+        var graphRequest = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Delete, graphRequest.Method);
+        Assert.Equal("W/\"caller-saw-this-etag\"", graphRequest.Headers.IfMatch.ToString());
     }
 
     [Fact]
@@ -2105,7 +2694,7 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Update_SeriesOccurrence_SoftDeletedMasterRow_IfMatchUsesMasterEtag()
+    public async Task Update_SeriesOccurrence_SoftDeletedMasterRow_UsesLatestGraphMasterEtag()
     {
         await using var db = CreateDb();
         var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
@@ -2121,7 +2710,12 @@ public sealed class OutlookEventWriteServiceTests
             .FirstAsync(e => e.OutlookEventId == "graph-occ-1");
 
         var handler = new ScriptedHttpMessageHandler();
-        handler.Enqueue(HttpStatusCode.OK, MasterUpdateResponseJson("graph-series-1"));
+        handler.Enqueue(
+            HttpStatusCode.OK,
+            MasterUpdateResponseJson("graph-series-1", "graph-latest-master-etag"));
+        handler.Enqueue(
+            HttpStatusCode.OK,
+            MasterUpdateResponseJson("graph-series-1", "graph-updated-master-etag"));
         var service = CreateService(db, handler);
 
         var request = new OutlookWriteRequest(
@@ -2130,9 +2724,11 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("updated", result.Status);
-        var req = Assert.Single(handler.Requests);
-        Assert.Contains("graph-series-1", req.RequestUri!.AbsoluteUri);
-        Assert.Equal("W/\"master-etag\"", req.Headers.IfMatch.ToString());
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Contains("graph-series-1", handler.Requests[0].RequestUri!.AbsoluteUri);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[1].Method);
+        Assert.Equal("graph-latest-master-etag", handler.Requests[1].Headers.IfMatch.ToString());
     }
 
     [Fact]
@@ -2273,7 +2869,8 @@ public sealed class OutlookEventWriteServiceTests
     {
         // Create success
         {
-            await using var db = CreateDb();
+            await using var db = CreateDb(
+                $"writeback-batch-confirmation-create-{Guid.NewGuid():N}", SharedDatabaseRoot);
             var (_, bid, cid) = await SetupStandardAsync(db, UserId);
             var h = new ScriptedHttpMessageHandler();
             h.Enqueue(HttpStatusCode.Created, GraphEventJson);
@@ -2288,7 +2885,8 @@ public sealed class OutlookEventWriteServiceTests
 
         // Update conflict
         {
-            await using var db = CreateDb();
+            await using var db = CreateDb(
+                $"writeback-batch-confirmation-update-{Guid.NewGuid():N}", SharedDatabaseRoot);
             var (_, bid, cid, eid) = await SetupUpdateAsync(db, UserId);
             var h = new ScriptedHttpMessageHandler();
             h.Enqueue(HttpStatusCode.PreconditionFailed);
@@ -2305,7 +2903,8 @@ public sealed class OutlookEventWriteServiceTests
 
         // Delete fail
         {
-            await using var db = CreateDb();
+            await using var db = CreateDb(
+                $"writeback-batch-confirmation-delete-{Guid.NewGuid():N}", SharedDatabaseRoot);
             var (_, bid, _, eid) = await SetupUpdateAsync(db, UserId);
             var h = new ScriptedHttpMessageHandler();
             h.Enqueue(HttpStatusCode.InternalServerError);
@@ -2370,11 +2969,12 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Delete_MissingExpectedEtag_UsesLocalEtagAndSucceeds()
+    public async Task Delete_MissingExpectedEtag_ReadsLatestGraphEtagBeforeDelete()
     {
         await using var db = CreateDb();
         var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
 
@@ -2384,9 +2984,10 @@ public sealed class OutlookEventWriteServiceTests
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("deleted", result.Status);
-        var graphRequest = Assert.Single(handler.Requests);
-        Assert.Equal(HttpMethod.Delete, graphRequest.Method);
-        Assert.Equal("W/\"original-etag\"", graphRequest.Headers.IfMatch.ToString());
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        Assert.Equal("latest-etag", handler.Requests[1].Headers.IfMatch.ToString());
     }
 
     // ---------- Fix 1: Exact batch ownership and reauthentication ----------
@@ -2530,6 +3131,7 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("failed", batch.Status);
         Assert.Equal(1, batch.FailureCount);
         Assert.NotNull(batch.FinishedAt);
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -2562,6 +3164,285 @@ public sealed class OutlookEventWriteServiceTests
         var batch = Assert.Single(batches);
         Assert.Equal("failed", batch.Status);
         Assert.NotNull(batch.FinishedAt);
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Update_UnknownWrite_ReconcilesMatchingGraphPayloadWithoutSecondPatch()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var draft = MakeDraft(calendarId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.OK, GraphEventMatchingDraftJson(draft));
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, draft, "instance", OpId,
+            ExpectedEtag: "W/\"expected-etag\"");
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        var recovered = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal("updated", recovered.Status);
+        Assert.Equal(unknown.OutlookSyncBatchId, recovered.OutlookSyncBatchId);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("completed", operation.State);
+        Assert.Equal(unknown.OutlookSyncBatchId, operation.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Update_UnknownWrite_ReconcilesPersistedExceptionOnlyForItsMasterAndRecurrence()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        var master = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        master.UpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
+        var exceptionId = Guid.NewGuid();
+        db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = exceptionId,
+            CalendarId = calendarId,
+            Uid = "ical-series",
+            Title = "Changed occurrence",
+            DtStart = new DateTimeOffset(2026, 7, 9, 11, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 9, 12, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            Status = "CONFIRMED",
+            IsException = true,
+            SeriesMasterId = masterId,
+            RecurrenceId = recurrenceId,
+            OutlookEventId = "graph-occ-real-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "exception",
+            OutlookSeriesMasterId = "graph-series-1",
+            OutlookEtag = "W/\"occ-etag\""
+        });
+        await db.SaveChangesAsync();
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Changed occurrence\"}");
+        var request = new OutlookWriteRequest(
+            "update", bindingId, SyntheticOccurrenceId(masterId, recurrenceId), MakeDraft(calendarId),
+            "instance", OpId, ExpectedEtag: "W/\"occ-etag\"",
+            OriginalEventId: masterId, RecurrenceId: recurrenceId,
+            ExpectedUpdatedAt: master.UpdatedAt,
+            SparseBodyJson: PatchEventRequest.Parse(patchJson.RootElement).CanonicalJson);
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        var recovered = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal("updated", recovered.Status);
+        Assert.Equal(unknown.OutlookSyncBatchId, recovered.OutlookSyncBatchId);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        var storedException = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == exceptionId);
+        Assert.Equal(masterId, storedException.SeriesMasterId);
+        Assert.Equal(recurrenceId, storedException.RecurrenceId);
+        Assert.True(master.UpdatedAt > request.ExpectedUpdatedAt);
+    }
+
+    [Fact]
+    public async Task Update_UnknownWrite_ChangedPersistedExceptionIdentityRemainsUnknown()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        var exceptionId = Guid.NewGuid();
+        db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = exceptionId,
+            CalendarId = calendarId,
+            Uid = "ical-series",
+            Title = "Changed occurrence",
+            DtStart = new DateTimeOffset(2026, 7, 9, 11, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 9, 12, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            Status = "CONFIRMED",
+            IsException = true,
+            SeriesMasterId = masterId,
+            RecurrenceId = recurrenceId,
+            OutlookEventId = "graph-occ-real-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "exception",
+            OutlookSeriesMasterId = "graph-series-1",
+            OutlookEtag = "W/\"occ-etag\""
+        });
+        await db.SaveChangesAsync();
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceExceptionJson);
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Changed occurrence\"}");
+        var request = new OutlookWriteRequest(
+            "update", bindingId, exceptionId, MakeDraft(calendarId), "instance", OpId,
+            ExpectedEtag: "W/\"occ-etag\"", OriginalEventId: masterId,
+            RecurrenceId: recurrenceId,
+            SparseBodyJson: PatchEventRequest.Parse(patchJson.RootElement).CanonicalJson);
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        var storedException = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == exceptionId);
+        storedException.RecurrenceId = "2026-07-16T09:00:00.0000000+00:00";
+        await db.SaveChangesAsync();
+
+        var unresolved = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal("unknown", unresolved.Status);
+        Assert.Equal(unknown.OutlookSyncBatchId, unresolved.OutlookSyncBatchId);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Equal("2026-07-16T09:00:00.0000000+00:00", storedException.RecurrenceId);
+        Assert.Equal("unknown", (await db.Set<OutlookWritebackOperationEntity>().SingleAsync()).State);
+    }
+
+    [Fact]
+    public async Task Update_UnknownWrite_MismatchingGraphPayloadRemainsUnknownWithoutSecondPatch()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, MakeDraft(calendarId), "instance", OpId,
+            ExpectedEtag: "W/\"expected-etag\"");
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        var unresolved = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal("unknown", unresolved.Status);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Equal(1, handler.Requests.Count(graphRequest => graphRequest.Method == HttpMethod.Patch));
+        Assert.Equal(unknown.OutlookSyncBatchId, unresolved.OutlookSyncBatchId);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("unknown", operation.State);
+    }
+
+    [Fact]
+    public async Task Delete_UnknownWrite_FinalizesLocallyOnlyAfterExactGraphTargetIsMissing()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.NotFound);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, eventId, null, "instance", OpId);
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        var recovered = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal("deleted", recovered.Status);
+        Assert.Equal(unknown.OutlookSyncBatchId, recovered.OutlookSyncBatchId);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[2].Method);
+        Assert.Equal(1, handler.Requests.Count(graphRequest => graphRequest.Method == HttpMethod.Delete));
+        var stored = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == eventId);
+        Assert.NotNull(stored.DeletedAt);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("completed", operation.State);
+        Assert.Equal(unknown.OutlookSyncBatchId, operation.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Delete_UnknownWrite_ExistingRemoteTargetRemainsUnknownWithoutSecondDelete()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, eventId, null, "instance", OpId);
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        var unresolved = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal("unknown", unresolved.Status);
+        Assert.Equal(unknown.OutlookSyncBatchId, unresolved.OutlookSyncBatchId);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(1, handler.Requests.Count(graphRequest => graphRequest.Method == HttpMethod.Delete));
+        var stored = await db.Set<EventEntity>().IgnoreQueryFilters().SingleAsync(e => e.Id == eventId);
+        Assert.Null(stored.DeletedAt);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("unknown", operation.State);
+        Assert.Equal(unknown.OutlookSyncBatchId, operation.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Delete_ExpiredProcessingClaim_ReconcilesMissingTargetOnPersistedBatch()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var clock = new StubTimeProvider();
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        handler.EnqueueTimeout();
+        handler.Enqueue(HttpStatusCode.NotFound);
+        var service = CreateService(db, handler, timeProvider: clock);
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, eventId, null, "instance", OpId);
+
+        var unknown = await service.ExecuteAsync(UserId, request, default);
+        Assert.Equal("unknown", unknown.Status);
+        Assert.NotNull(unknown.OutlookSyncBatchId);
+
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal(unknown.OutlookSyncBatchId, operation.OutlookSyncBatchId);
+        Assert.NotNull(operation.ResultJson);
+        operation.State = "processing";
+        operation.UpdatedAt = clock.GetUtcNow() - TimeSpan.FromMinutes(5);
+        operation.ConcurrencyVersion++;
+        await db.SaveChangesAsync();
+
+        var recovered = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("deleted", recovered.Status);
+        Assert.Equal(unknown.OutlookSyncBatchId, recovered.OutlookSyncBatchId);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[2].Method);
+        Assert.Single(handler.Requests.Where(graphRequest => graphRequest.Method == HttpMethod.Delete));
+
+        db.ChangeTracker.Clear();
+        var completedOperation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("completed", completedOperation.State);
+        Assert.Equal(unknown.OutlookSyncBatchId, completedOperation.OutlookSyncBatchId);
+        var batch = await db.Set<OutlookSyncBatchEntity>().SingleAsync();
+        Assert.Equal(unknown.OutlookSyncBatchId, batch.Id);
+        Assert.Equal("completed", batch.Status);
+        Assert.NotNull((await db.Set<EventEntity>().IgnoreQueryFilters()
+            .SingleAsync(entity => entity.Id == eventId)).DeletedAt);
     }
 
     // ---------- Fix 1 (task): 412 recovery cancellation ----------
@@ -2740,21 +3621,23 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("completed", batch.Status);
         Assert.Equal(1, batch.CreatedCount);
 
-        // Save 1 reserves the idempotency ledger; save 2 commits event + batch
-        // together; save 3 persists the audit row.
-        Assert.Equal(3, db.SaveCallCount);
+        // Save 1 reserves the idempotency operation; save 2 starts the batch;
+        // save 3 commits event + completed batch together; save 4 persists the audit row.
+        Assert.Equal(4, db.SaveCallCount);
         Assert.Single(await db.AuditLogs.ToListAsync());
     }
 
     [Fact]
-    public async Task Create_CompletionSaveFailure_ReturnsStructuredUnknownAndBlocksReplay()
+    public async Task Create_CompletionSaveFailure_ReconcilesUnknownUsingStableTransactionId()
     {
         var db = CreateCountingDb();
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         db.ResetSaveCallCount();
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
-        var service = CreateService(db, handler);
+        var logger = new CapturingLogger<OutlookEventWriteService>();
+        handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        var service = CreateService(db, handler, logger: logger);
         db.ThrowOnCallNumber = 2;
 
         var request = new OutlookWriteRequest(
@@ -2776,9 +3659,16 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Single(handler.Requests);
 
         var replay = await service.ExecuteAsync(UserId, request, default);
-        Assert.Equal("unknown", replay.Status);
-        Assert.Equal("OPERATION_OUTCOME_UNKNOWN", replay.ErrorCode);
-        Assert.Single(handler.Requests);
+        Assert.Equal("created", replay.Status);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Single(await db.Set<EventEntity>().IgnoreQueryFilters()
+            .Where(entity => entity.OutlookEventId == "graph-event-1").ToListAsync());
+        var loggedText = string.Join("\n", logger.Entries.Select(entry => entry.Message));
+        Assert.Contains(operation.Id.ToString("D"), loggedText);
+        Assert.DoesNotContain("graph-event-1", loggedText);
+        Assert.DoesNotContain("etag-1", loggedText);
+        Assert.DoesNotContain("change-1", loggedText);
+        Assert.All(logger.Entries, entry => Assert.Null(entry.Exception));
     }
 
     // ---------- Fix 4 (task): restore soft-deleted series master ----------
@@ -3109,7 +3999,7 @@ public sealed class OutlookEventWriteServiceTests
             "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
 
         var failed = await service.ExecuteAsync(UserId, request, default);
-        Assert.Equal("error", failed.Status);
+        Assert.Equal("unknown", failed.Status);
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
         operation.State = "processing";
         await db.SaveChangesAsync();
@@ -3122,7 +4012,7 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task ProcessingOperation_StaleLeaseBecomesOutcomeUnknownWithoutGraphCall()
+    public async Task ProcessingOperation_StaleLegacyLeaseWithoutRequestSnapshotStaysUnknown()
     {
         await using var db = CreateDb();
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
@@ -3134,9 +4024,10 @@ public sealed class OutlookEventWriteServiceTests
             "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
 
         var failed = await service.ExecuteAsync(UserId, request, default);
-        Assert.Equal("error", failed.Status);
+        Assert.Equal("unknown", failed.Status);
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
         operation.State = "processing";
+        operation.RequestJson = null;
         operation.UpdatedAt = clock.GetUtcNow() - TimeSpan.FromMinutes(3);
         await db.SaveChangesAsync();
 
@@ -3150,7 +4041,7 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Create_ProviderFailure_RetrySameIdResumesAndSucceeds()
+    public async Task Create_UnknownProviderOutcome_RetryReusesTransactionIdAndSucceeds()
     {
         await using var db = CreateDb();
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
@@ -3162,18 +4053,159 @@ public sealed class OutlookEventWriteServiceTests
             "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
 
         var failed = await service.ExecuteAsync(UserId, request, default);
-        Assert.Equal("error", failed.Status);
+        Assert.Equal("unknown", failed.Status);
         Assert.Equal("PROVIDER_UNAVAILABLE", failed.ErrorCode);
         var result = await service.ExecuteAsync(UserId, request, default);
 
         Assert.Equal("created", result.Status);
         Assert.Equal(2, handler.Requests.Count);
+        var transactionIds = new List<string?>();
+        foreach (var graphRequest in handler.Requests)
+        {
+            using var body = JsonDocument.Parse(await graphRequest.Content!.ReadAsStringAsync());
+            transactionIds.Add(body.RootElement.GetProperty("transactionId").GetString());
+        }
+        Assert.Equal(2, transactionIds.Count);
+        Assert.All(transactionIds, transactionId => Assert.Equal(OpId.ToString("D"), transactionId));
         Assert.Single(await db.Set<EventEntity>().IgnoreQueryFilters()
             .Where(e => e.OutlookEventId == "graph-event-1").ToListAsync());
         var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
         Assert.Equal("completed", operation.State);
         Assert.Equal(2, operation.AttemptCount);
         Assert.Equal(2, (await db.Set<OutlookSyncBatchEntity>().ToListAsync()).Count);
+    }
+
+    [Fact]
+    public async Task Create_UnknownReplayWithDeletedPimFile_RemainsUnknownWithoutAnotherGraphRequest()
+    {
+        await using var db = CreateDb();
+        PimDbContext.RegisterModuleAssembly(typeof(FileItemEntity).Assembly);
+        var (_, item) = SeedFileItem(db, UserId);
+        await db.SaveChangesAsync();
+        var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.InternalServerError);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "create", bindingId, null,
+            MakeDraft(calendarId) with
+            {
+                AttachmentReferences = new[]
+                {
+                    new EventAttachmentReferenceDto("pimFile", item.Id.ToString(), item.Name)
+                }
+            },
+            "instance", OpId);
+
+        var first = await service.ExecuteAsync(UserId, request, default);
+        Assert.Equal("unknown", first.Status);
+        Assert.NotNull(first.OutlookSyncBatchId);
+
+        item.IsDeleted = true;
+        await db.SaveChangesAsync();
+        var replay = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", replay.Status);
+        Assert.Equal("OPERATION_OUTCOME_UNKNOWN", replay.ErrorCode);
+        Assert.Equal(first.OutlookSyncBatchId, replay.OutlookSyncBatchId);
+        Assert.Single(handler.Requests);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("unknown", operation.State);
+        Assert.Equal(first.OutlookSyncBatchId, operation.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Create_ConcurrentUnknownRetries_OnlyOneClaimsAndSendsRemoteCreate()
+    {
+        const string databaseName = "writeback-concurrent-unknown-claim";
+        var root = SharedDatabaseRoot;
+        await using var setupDb = CreateDb(databaseName, root);
+        var (_, bindingId, calendarId) = await SetupStandardAsync(setupDb, UserId);
+        var request = new OutlookWriteRequest(
+            "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
+        var failedHandler = new ScriptedHttpMessageHandler();
+        failedHandler.Enqueue(HttpStatusCode.InternalServerError);
+        var failedService = CreateService(setupDb, failedHandler);
+        var unknown = await failedService.ExecuteAsync(UserId, request, default);
+        Assert.Equal("unknown", unknown.Status);
+
+        var barrier = new ClaimSaveBarrier();
+        await using var firstDb = CreateClaimBarrierDb(databaseName, root, barrier);
+        await using var secondDb = CreateClaimBarrierDb(databaseName, root, barrier);
+        var sharedHandler = new CountingHttpMessageHandler();
+        sharedHandler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        var firstService = CreateService(firstDb, sharedHandler);
+        var secondService = CreateService(secondDb, sharedHandler);
+
+        var firstRetry = firstService.ExecuteAsync(UserId, request, default);
+        var secondRetry = secondService.ExecuteAsync(UserId, request, default);
+        var outcomes = await Task.WhenAll(firstRetry, secondRetry);
+
+        Assert.Equal(1, sharedHandler.RequestCount);
+        Assert.Contains(outcomes, result => result.Status == "created");
+        Assert.Contains(outcomes, result => result.ErrorCode == "OPERATION_IN_PROGRESS");
+        await using var verifyDb = CreateDb(databaseName, root);
+        Assert.Single(await verifyDb.Set<EventEntity>().IgnoreQueryFilters()
+            .Where(entity => entity.OutlookEventId == "graph-event-1").ToListAsync());
+        var operation = await verifyDb.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("completed", operation.State);
+    }
+
+    [Fact]
+    public async Task Create_LostCompletionAcknowledgement_DoesNotReplaceCompletedReceiptWithUnknown()
+    {
+        const string databaseName = "writeback-completed-ack-loss-create";
+        var root = SharedDatabaseRoot;
+        await using var setupDb = CreateDb(databaseName, root);
+        var (_, bindingId, calendarId) = await SetupStandardAsync(setupDb, UserId);
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
+            .Options;
+        await using var db = new ThrowAfterCompletedWritebackSaveDbContext(options);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("created", result.Status);
+        Assert.Equal(1, handler.Requests.Count);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("completed", operation.State);
+        Assert.Equal(result.OutlookSyncBatchId, operation.OutlookSyncBatchId);
+    }
+
+    [Fact]
+    public async Task Delete_LostCompletionAcknowledgement_DoesNotReplaceCompletedReceiptWithPending()
+    {
+        const string databaseName = "writeback-completed-ack-loss-delete";
+        var root = SharedDatabaseRoot;
+        await using var setupDb = CreateDb(databaseName, root);
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(setupDb, UserId);
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
+            .Options;
+        await using var db = new ThrowAfterCompletedWritebackSaveDbContext(options);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
+        handler.Enqueue(HttpStatusCode.NoContent);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, eventId, null, "instance", OpId);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "deleted");
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("completed", operation.State);
+        Assert.Equal(result.OutlookSyncBatchId, operation.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -3289,6 +4321,7 @@ public sealed class OutlookEventWriteServiceTests
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler);
         var created = await service.ExecuteAsync(
@@ -3299,10 +4332,11 @@ public sealed class OutlookEventWriteServiceTests
 
         var undo = await service.UndoAsync(UserId, OpId, default);
 
-        Assert.Equal("deleted", undo.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, undo, "deleted");
         Assert.False(undo.UndoAvailable);
-        Assert.Equal(2, handler.Requests.Count);
-        Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[2].Method);
         var stored = await db.Set<EventEntity>().IgnoreQueryFilters()
             .SingleAsync(e => e.OutlookEventId == "graph-event-1");
         Assert.NotNull(stored.DeletedAt);
@@ -3311,7 +4345,7 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("used", original.UndoState);
 
         await Assert.ThrowsAsync<DomainException>(() => service.UndoAsync(UserId, OpId, default));
-        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(3, handler.Requests.Count);
     }
 
     [Fact]
@@ -3434,7 +4468,9 @@ public sealed class OutlookEventWriteServiceTests
     [Fact]
     public async Task Undo_InProgress_ExpiredChildLeaseIsReclaimedAndRetried()
     {
-        await using var db = CreateDb();
+        const string databaseName = "writeback-undo-expired-child-reclaim";
+        var root = SharedDatabaseRoot;
+        await using var db = CreateDb(databaseName, root);
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var clock = new StubTimeProvider
         {
@@ -3442,7 +4478,9 @@ public sealed class OutlookEventWriteServiceTests
         };
         var handler = new ScriptedHttpMessageHandler();
         handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.InternalServerError);
+        handler.Enqueue(HttpStatusCode.OK, LatestGraphEventJson);
         handler.Enqueue(HttpStatusCode.NoContent);
         var service = CreateService(db, handler, timeProvider: clock);
 
@@ -3452,7 +4490,9 @@ public sealed class OutlookEventWriteServiceTests
                 "create", bindingId, null, MakeDraft(calendarId), "instance", OpId),
             default);
         var failedUndo = await service.UndoAsync(UserId, OpId, default);
-        Assert.Equal("error", failedUndo.Status);
+        Assert.Equal("unknown", failedUndo.Status);
+        Assert.Equal("PROVIDER_UNAVAILABLE", failedUndo.ErrorCode);
+        Assert.False(failedUndo.NoChangesApplied);
 
         var original = await db.Set<OutlookWritebackOperationEntity>()
             .SingleAsync(o => o.ClientOperationId == OpId);
@@ -3463,11 +4503,22 @@ public sealed class OutlookEventWriteServiceTests
         undoOperation.State = "processing";
         undoOperation.UpdatedAt = clock.GetUtcNow() - TimeSpan.FromMinutes(3);
         await db.SaveChangesAsync();
+        await using var staleDb = CreateDb(databaseName, root);
+        var staleOriginal = await staleDb.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.ClientOperationId == OpId);
+        await using var staleChildDb = CreateDb(databaseName, root);
+        var staleUndo = await staleChildDb.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UndoOfOperationId == staleOriginal.Id);
+        var staleOriginalVersion = staleOriginal.ConcurrencyVersion;
+        var staleUndoVersion = staleUndo.ConcurrencyVersion;
 
         var recovered = await service.UndoAsync(UserId, OpId, default);
 
-        Assert.Equal("deleted", recovered.Status);
-        Assert.Equal(3, handler.Requests.Count);
+        await AssertWriteStatusWithDiagnosticsAsync(db, recovered, "deleted");
+        Assert.Equal(5, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
+        Assert.Equal(HttpMethod.Delete, handler.Requests[2].Method);
+        Assert.Equal(HttpMethod.Get, handler.Requests[3].Method);
         Assert.Equal(HttpMethod.Delete, handler.Requests[^1].Method);
 
         db.ChangeTracker.Clear();
@@ -3481,6 +4532,24 @@ public sealed class OutlookEventWriteServiceTests
             .SingleAsync(o => o.UndoOfOperationId == completedOriginal.Id);
         Assert.Equal("completed", completedUndo.State);
         Assert.Equal(2, completedUndo.AttemptCount);
+        Assert.True(completedOriginal.ConcurrencyVersion > staleOriginalVersion);
+        Assert.True(completedUndo.ConcurrencyVersion > staleUndoVersion);
+
+        staleOriginal.UndoState = "available";
+        staleOriginal.ConcurrencyVersion++;
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => staleDb.SaveChangesAsync());
+        staleDb.ChangeTracker.Clear();
+        var protectedOriginal = await staleDb.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(o => o.ClientOperationId == OpId);
+        Assert.Equal("used", protectedOriginal.UndoState);
+
+        staleUndo.State = "failed";
+        staleUndo.ConcurrencyVersion++;
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => staleChildDb.SaveChangesAsync());
+        staleChildDb.ChangeTracker.Clear();
+        var protectedUndo = await staleChildDb.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(o => o.UndoOfOperationId == protectedOriginal.Id);
+        Assert.Equal("completed", protectedUndo.State);
     }
 
     [Fact]
@@ -3530,7 +4599,7 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public async Task Gateway_ProviderFailure_ReturnsSanitizedRecoverableReceipt()
+    public async Task Gateway_ProviderFailure_ReturnsSanitizedUnknownReceiptWithBatchCorrelation()
     {
         await using var db = CreateDb();
         var (_, _, calendarId) = await SetupStandardAsync(db, UserId);
@@ -3544,10 +4613,14 @@ public sealed class OutlookEventWriteServiceTests
             UserId, MakeDraft(calendarId), Guid.NewGuid(), default);
 
         Assert.NotNull(result);
-        Assert.Equal("error", result!.Status);
+        Assert.Equal("unknown", result!.Status);
         Assert.Equal("PROVIDER_UNAVAILABLE", result.ErrorCode);
         Assert.DoesNotContain("super-secret", result.ErrorMessage);
         Assert.DoesNotContain("RAW-GRAPH-BODY-MARKER", result.UserMessage);
+        var batch = await db.Set<OutlookSyncBatchEntity>().SingleAsync();
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal(batch.Id, operation.OutlookSyncBatchId);
     }
 
     [Theory]
@@ -3670,6 +4743,120 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Gateway_UpdateReplayUsesRequestHashBeforeLocalDraftCanChange()
+    {
+        await using var db = CreateDb();
+        var (_, _, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        var gateway = new OutlookCalendarWritebackGateway(db, service);
+        var callerRequest = new UpdateEventRequest(
+            CalendarId: calendarId,
+            Title: "Updated Subject",
+            Description: "Updated desc",
+            Location: "Room C",
+            DtStart: new DateTimeOffset(2026, 7, 8, 14, 0, 0, TimeSpan.Zero),
+            DtEnd: new DateTimeOffset(2026, 7, 8, 15, 0, 0, TimeSpan.Zero),
+            RRule: null);
+        var first = await gateway.UpdateAsync(
+            UserId, eventId, callerRequest, "instance", null, null, OpId,
+            "W/\"original-etag\"", default);
+        Assert.Equal("updated", first?.Status);
+
+        var changed = await db.Set<EventEntity>().IgnoreQueryFilters()
+            .SingleAsync(entity => entity.Id == eventId);
+        changed.Title = "Local state changed after the original write";
+        changed.Description = "different local description";
+        changed.Location = "different room";
+        changed.DtStart = changed.DtStart.AddDays(2);
+        changed.DtEnd = changed.DtEnd.AddDays(2);
+        await db.SaveChangesAsync();
+
+        var replay = await gateway.UpdateAsync(
+            UserId, eventId, callerRequest, "instance", null, null, OpId,
+            "W/\"original-etag\"", default);
+
+        Assert.Equal("updated", replay?.Status);
+        Assert.True(replay!.Replayed);
+        Assert.Equal(first!.Event?.Title, replay.Event?.Title);
+        Assert.Equal(first.OutlookSyncBatchId, replay.OutlookSyncBatchId);
+        Assert.Single(handler.Requests);
+
+        var changedBodyWithReusedHash = await gateway.UpdateAsync(
+            UserId, eventId, callerRequest with { Title = "Different caller content" },
+            "instance", null, null, OpId, "W/\"original-etag\"", default);
+        Assert.Equal("IDEMPOTENCY_CONFLICT", changedBodyWithReusedHash?.ErrorCode);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Gateway_SparsePatchReplayIgnoresChangedSnapshotAndMcpClientId()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        var gateway = new OutlookCalendarWritebackGateway(db, service);
+        using var body = JsonDocument.Parse("""{"title":"Caller sparse title"}""");
+        using var changedBody = JsonDocument.Parse("""{"title":"Different sparse intent"}""");
+        var patch = PatchEventRequest.Parse(body.RootElement);
+        var changedPatch = PatchEventRequest.Parse(changedBody.RootElement);
+        var originalUpdatedAt = await db.Set<EventEntity>()
+            .Where(entity => entity.Id == eventId)
+            .Select(entity => entity.UpdatedAt)
+            .SingleAsync();
+        var firstMcpClientId = Guid.NewGuid();
+        var replayMcpClientId = Guid.NewGuid();
+
+        var first = await gateway.PatchAsync(
+            UserId, eventId, patch, "instance", null, null, OpId,
+            firstMcpClientId, "W/\"caller-etag\"", originalUpdatedAt, default);
+        Assert.Equal("updated", first?.Status);
+
+        var changedLocalEvent = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == eventId);
+        changedLocalEvent.Title = "Locally changed after the original request";
+        changedLocalEvent.UpdatedAt = originalUpdatedAt.AddSeconds(1);
+        await db.SaveChangesAsync();
+
+        var replay = await gateway.PatchAsync(
+            UserId, eventId, patch, "instance", null, null, OpId,
+            replayMcpClientId, "W/\"caller-etag\"", originalUpdatedAt, default);
+        Assert.Equal("updated", replay?.Status);
+        Assert.True(replay!.Replayed);
+        Assert.Equal(first!.OutlookSyncBatchId, replay.OutlookSyncBatchId);
+        Assert.Single(handler.Requests);
+
+        var changedRequest = await gateway.PatchAsync(
+            UserId, eventId, changedPatch, "instance", null, null, OpId,
+            replayMcpClientId, "W/\"caller-etag\"", originalUpdatedAt, default);
+        Assert.Equal("IDEMPOTENCY_CONFLICT", changedRequest?.ErrorCode);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task Gateway_PimOnlyPatchFieldsFallBackWithoutSendingEmptyGraphPayload()
+    {
+        await using var db = CreateDb();
+        var (_, _, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        var service = CreateService(db, handler);
+        var gateway = new OutlookCalendarWritebackGateway(db, service);
+        using var body = JsonDocument.Parse("""{"isMuted":true,"attachmentReferences":[]}""");
+        var patch = PatchEventRequest.Parse(body.RootElement);
+
+        var result = await gateway.PatchAsync(
+            UserId, eventId, patch, "instance", null, null, OpId, Guid.NewGuid(),
+            expectedEtag: null, expectedUpdatedAt: null, ct: default);
+
+        Assert.Null(result);
+        Assert.Empty(handler.Requests);
+        Assert.Empty(await db.Set<OutlookSyncBatchEntity>().ToListAsync());
+        Assert.Empty(await db.Set<OutlookWritebackOperationEntity>().ToListAsync());
+    }
+
+    [Fact]
     public async Task Create_WritesAuditMetadataWithoutEventBodyOrTokens()
     {
         await using var db = CreateDb();
@@ -3690,6 +4877,21 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Contains("\"requiresConfirmation\":\"false\"", audit.MetadataJson);
         Assert.DoesNotContain(DescriptionSecret, audit.MetadataJson);
         Assert.DoesNotContain("test-access-token", audit.MetadataJson);
+    }
+
+    [Fact]
+    public async Task CreateDb_ReusesEfProviderAcrossRepeatedContexts()
+    {
+        await using var first = CreateDb();
+        var modelCacheKeyFactory = first.GetService<IModelCacheKeyFactory>();
+        Assert.NotNull(first.Model);
+
+        for (var index = 0; index < 24; index++)
+        {
+            await using var db = CreateDb();
+            Assert.Same(modelCacheKeyFactory, db.GetService<IModelCacheKeyFactory>());
+            Assert.NotNull(db.Model);
+        }
     }
 
     // ---------- Helpers ----------
@@ -4572,6 +5774,131 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Create_AuditFailsOnce_BackgroundRecoveryPersistsPendingSuccessAudit()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.Created, GraphEventJson);
+        var auditLog = new OneShotFailingAuditLogService(new AuditLogService(db));
+        var service = CreateService(db, handler, auditLogService: auditLog);
+        var request = new OutlookWriteRequest(
+            "create", bindingId, null, MakeDraft(calendarId), "instance", OpId);
+
+        var firstResult = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("created", firstResult.Status);
+        Assert.False(firstResult.Replayed);
+        Assert.Equal(1, auditLog.EnqueueCallCount);
+        db.ChangeTracker.Clear();
+        var pendingOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.Equal("completed", pendingOperation.State);
+        Assert.True(pendingOperation.SuccessAuditPending);
+        Assert.False(await db.AuditLogs.AnyAsync());
+
+        var repairedCount = await service.RepairPendingSuccessAuditsAsync(default);
+
+        Assert.Equal(1, repairedCount);
+        Assert.Equal(2, auditLog.EnqueueCallCount);
+        Assert.Single(handler.Requests);
+        db.ChangeTracker.Clear();
+        var completedOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.False(completedOperation.SuccessAuditPending);
+        Assert.Null(completedOperation.SuccessAuditClaimedAt);
+        var audit = await db.AuditLogs.SingleAsync();
+        Assert.Equal(completedOperation.Id.ToString("D"), audit.CorrelationId);
+        Assert.Equal("outlook.event.create", audit.Action);
+    }
+
+    [Fact]
+    public async Task Update_AuditFailsOnce_BackgroundRecoveryPersistsPendingSuccessAudit()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var auditLog = new OneShotFailingAuditLogService(new AuditLogService(db));
+        var service = CreateService(db, handler, auditLogService: auditLog);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, MakeDraft(calendarId), "instance", OpId,
+            ExpectedEtag: "W/\"expected-etag\"");
+
+        var firstResult = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("updated", firstResult.Status);
+        Assert.False(firstResult.Replayed);
+        Assert.Equal(1, auditLog.EnqueueCallCount);
+        db.ChangeTracker.Clear();
+        var pendingOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.Equal("completed", pendingOperation.State);
+        Assert.True(pendingOperation.SuccessAuditPending);
+        Assert.False(await db.AuditLogs.AnyAsync());
+
+        var repairedCount = await service.RepairPendingSuccessAuditsAsync(default);
+
+        Assert.Equal(1, repairedCount);
+        Assert.Equal(2, auditLog.EnqueueCallCount);
+        Assert.Single(handler.Requests);
+        db.ChangeTracker.Clear();
+        var completedOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.False(completedOperation.SuccessAuditPending);
+        Assert.Null(completedOperation.SuccessAuditClaimedAt);
+        var audit = await db.AuditLogs.SingleAsync();
+        Assert.Equal(completedOperation.Id.ToString("D"), audit.CorrelationId);
+        Assert.Equal("outlook.event.update", audit.Action);
+    }
+
+    [Fact]
+    public async Task Delete_AuditFailsOnce_BackgroundRecoveryPersistsPendingSuccessAudit()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.NoContent);
+        var auditLog = new OneShotFailingAuditLogService(new AuditLogService(db));
+        var service = CreateService(db, handler, auditLogService: auditLog);
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, eventId, null, "instance", OpId,
+            ExpectedEtag: "W/\"etag\"");
+
+        var firstResult = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("deleted", firstResult.Status);
+        Assert.False(firstResult.Replayed);
+        Assert.Equal(1, auditLog.EnqueueCallCount);
+        db.ChangeTracker.Clear();
+        var pendingOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.Equal("completed", pendingOperation.State);
+        Assert.True(pendingOperation.SuccessAuditPending);
+        Assert.False(await db.AuditLogs.AnyAsync());
+
+        var repairedCount = await service.RepairPendingSuccessAuditsAsync(default);
+
+        Assert.Equal(1, repairedCount);
+        Assert.Equal(2, auditLog.EnqueueCallCount);
+        Assert.Single(handler.Requests);
+        db.ChangeTracker.Clear();
+        var completedOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.False(completedOperation.SuccessAuditPending);
+        Assert.Null(completedOperation.SuccessAuditClaimedAt);
+        var audit = await db.AuditLogs.SingleAsync();
+        Assert.Equal(completedOperation.Id.ToString("D"), audit.CorrelationId);
+        Assert.Equal("outlook.event.delete", audit.Action);
+    }
+
+    [Fact]
     public async Task Update_AuditThrows_ReturnsSuccess_BatchCompleted_NoAuditRow_OneAttempt()
     {
         await using var db = CreateDb();
@@ -5082,11 +6409,57 @@ public sealed class OutlookEventWriteServiceTests
 
     private static PimDbContext CreateDb()
     {
+        return CreateDb($"writeback-{Guid.NewGuid():N}", SharedDatabaseRoot);
+    }
+
+    private static PimDbContext CreateDb(string databaseName, InMemoryDatabaseRoot root)
+    {
         PimDbContext.RegisterModuleAssembly(typeof(EventEntity).Assembly);
         var options = new DbContextOptionsBuilder<PimDbContext>()
-            .UseInMemoryDatabase($"writeback-{Guid.NewGuid()}")
+            .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
-        return new PimDbContext(options);
+        return new WritebackTestDbContext(options);
+    }
+
+    private static async Task AssertWriteStatusWithDiagnosticsAsync(
+        PimDbContext db, OutlookWriteResult result, string expectedStatus)
+    {
+        if (string.Equals(result.Status, expectedStatus, StringComparison.Ordinal))
+            return;
+
+        db.ChangeTracker.Clear();
+        var operation = result.ClientOperationId is { } operationId
+            ? await db.Set<OutlookWritebackOperationEntity>()
+                .IgnoreQueryFilters()
+                .FirstOrDefaultAsync(item => item.UserId == UserId
+                    && item.ClientOperationId == operationId)
+            : null;
+        var batch = result.OutlookSyncBatchId is { } batchId
+            ? await db.Set<OutlookSyncBatchEntity>()
+                .IgnoreQueryFilters()
+                .FirstOrDefaultAsync(item => item.Id == batchId)
+            : null;
+
+        Assert.True(
+            string.Equals(result.Status, expectedStatus, StringComparison.Ordinal),
+            $"Expected write status '{expectedStatus}', got '{result.Status}'. "
+            + $"resultErrorCode={result.ErrorCode ?? "<none>"}; "
+            + $"operationState={operation?.State ?? "<missing>"}; "
+            + $"operationErrorCode={operation?.ErrorCode ?? "<none>"}; "
+            + $"batchStatus={batch?.Status ?? "<missing>"}; "
+            + $"batchErrors={batch?.ErrorsJson ?? "<missing>"}");
+    }
+
+    private static ClaimBarrierDbContext CreateClaimBarrierDb(
+        string databaseName, InMemoryDatabaseRoot root, ClaimSaveBarrier barrier)
+    {
+        PimDbContext.RegisterModuleAssembly(typeof(EventEntity).Assembly);
+        var options = new DbContextOptionsBuilder<PimDbContext>()
+            .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
+            .Options;
+        return new ClaimBarrierDbContext(options, barrier);
     }
 
     private static (FileProviderEntity Provider, FileItemEntity Item) SeedFileItem(
@@ -5264,7 +6637,7 @@ public sealed class OutlookEventWriteServiceTests
 
     private static OutlookEventWriteService CreateService(
         PimDbContext db,
-        ScriptedHttpMessageHandler handler,
+        HttpMessageHandler handler,
         FakeOutlookAccessTokenProvider? tokens = null,
         StubTimeProvider? timeProvider = null,
         IAuditLogService? auditLogService = null,
@@ -5299,11 +6672,11 @@ public sealed class OutlookEventWriteServiceTests
         DtEnd: new DateTimeOffset(2026, 7, 8, 10, 0, 0, TimeSpan.Zero),
         RRule: null);
 
-    private static string UpdatedEventJson() => """
+    private static string UpdatedEventJson(string subject = "Updated Subject") => $$"""
     {
         "@odata.etag": "updated-etag",
         "id": "graph-event-1",
-        "subject": "Updated Subject",
+        "subject": "{{subject}}",
         "body": {"contentType": "text", "content": "Updated desc"},
         "start": {"dateTime": "2026-07-08T14:00:00.0000000Z", "timeZone": "UTC"},
         "end": {"dateTime": "2026-07-08T15:00:00.0000000Z", "timeZone": "UTC"},
@@ -5318,6 +6691,41 @@ public sealed class OutlookEventWriteServiceTests
         "originalEndTimeZone": "UTC"
     }
     """;
+
+    private static string GraphEventMatchingDraftJson(CreateEventRequest draft)
+    {
+        static string Format(DateTimeOffset value)
+            => value.UtcDateTime.ToString(
+                "yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
+
+        var bodyContentType = string.Equals(
+            draft.DescriptionFormat, "html", StringComparison.OrdinalIgnoreCase)
+            ? "html"
+            : "text";
+        var bodyContent = bodyContentType == "html"
+            ? EventDescriptionSanitizer.NormalizeHtml(draft.Description ?? string.Empty)
+            : draft.Description ?? string.Empty;
+        var json = new
+        {
+            odataEtag = "reconciled-etag",
+            id = "graph-event-1",
+            subject = draft.Title,
+            body = new { contentType = bodyContentType, content = bodyContent },
+            location = new { displayName = draft.Location ?? string.Empty },
+            start = new { dateTime = Format(draft.DtStart), timeZone = "UTC" },
+            end = new { dateTime = Format(draft.DtEnd), timeZone = "UTC" },
+            isAllDay = draft.IsAllDay,
+            type = "singleInstance",
+            seriesMasterId = (string?)null,
+            recurrence = (object?)null,
+            iCalUId = "ical-1",
+            changeKey = "change-reconciled",
+            originalStartTimeZone = "UTC",
+            originalEndTimeZone = "UTC"
+        };
+        var serialized = JsonSerializer.Serialize(json, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return serialized.Replace("odataEtag", "@odata.etag", StringComparison.Ordinal);
+    }
 
     private static string RestoredOriginalEventJson(string id = "graph-event-1") => $$"""
     {
@@ -5339,12 +6747,13 @@ public sealed class OutlookEventWriteServiceTests
     }
     """;
 
-    private static string MasterUpdateResponseJson(string? id = null)
+    private static string MasterUpdateResponseJson(
+        string? id = null, string etag = "master-etag")
     {
         var eid = id ?? "graph-series-1";
         return $@"
 {{
-    ""@odata.etag"": ""master-etag"",
+    ""@odata.etag"": ""{etag}"",
     ""id"": ""{eid}"",
     ""subject"": ""Updated Master"",
     ""body"": {{""contentType"": ""text"", ""content"": ""Master desc""}},
@@ -5404,7 +6813,15 @@ public sealed class OutlookEventWriteServiceTests
             e.DeletedAt, e.DeletedByOperationId, e.DeletedByOperationKind);
     }
 
-    private sealed class SaveCountingDbContext : PimDbContext
+    private class WritebackTestDbContext : PimDbContext
+    {
+        public WritebackTestDbContext(DbContextOptions<PimDbContext> options) : base(options) { }
+
+        // The shared test provider registers the model-cache factory directly.
+        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) { }
+    }
+
+    private sealed class SaveCountingDbContext : WritebackTestDbContext
     {
         public int SaveCallCount { get; private set; }
         public int? ThrowOnCallNumber { get; set; }
@@ -5419,6 +6836,133 @@ public sealed class OutlookEventWriteServiceTests
             if (ThrowOnCallNumber.HasValue && SaveCallCount == ThrowOnCallNumber.Value)
                 throw new InvalidOperationException($"forced-save-failure-on-call-{SaveCallCount}");
             return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+        }
+    }
+
+    private sealed class ClaimSaveBarrier
+    {
+        private readonly TaskCompletionSource _bothArrived =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _arrivals;
+
+        public async Task WaitForBothAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _arrivals) == 2)
+                _bothArrived.TrySetResult();
+            await _bothArrived.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<LogEntry> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull
+            => NullScope.Instance;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Entries.Add(new LogEntry(logLevel, formatter(state, exception), exception));
+
+        public sealed record LogEntry(LogLevel Level, string Message, Exception? Exception);
+
+        private sealed class NullScope : IDisposable
+        {
+            public static NullScope Instance { get; } = new();
+            public void Dispose() { }
+        }
+    }
+
+    private sealed class ClaimBarrierDbContext : WritebackTestDbContext
+    {
+        private readonly ClaimSaveBarrier _barrier;
+        private int _barrierUsed;
+
+        public ClaimBarrierDbContext(
+            DbContextOptions<PimDbContext> options, ClaimSaveBarrier barrier) : base(options)
+            => _barrier = barrier;
+
+        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+            => SaveChangesWithBarrierAsync(true, cancellationToken);
+
+        public override Task<int> SaveChangesAsync(
+            bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+            => SaveChangesWithBarrierAsync(acceptAllChangesOnSuccess, cancellationToken);
+
+        private async Task<int> SaveChangesWithBarrierAsync(
+            bool acceptAllChangesOnSuccess, CancellationToken cancellationToken)
+        {
+            var claim = ChangeTracker.Entries<OutlookWritebackOperationEntity>()
+                .Any(entry => entry.State == EntityState.Modified
+                    && entry.Entity.State == "processing"
+                    && entry.Entity.ConcurrencyVersion > 0);
+            if (claim && Interlocked.Exchange(ref _barrierUsed, 1) == 0)
+                await _barrier.WaitForBothAsync(cancellationToken);
+            return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+        }
+    }
+
+    private sealed class ThrowAfterCompletedWritebackSaveDbContext : WritebackTestDbContext
+    {
+        private int _thrown;
+
+        public ThrowAfterCompletedWritebackSaveDbContext(DbContextOptions<PimDbContext> options)
+            : base(options)
+        {
+        }
+
+        public override Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+            => SaveChangesAndDropAcknowledgementAsync(true, cancellationToken);
+
+        public override Task<int> SaveChangesAsync(
+            bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+            => SaveChangesAndDropAcknowledgementAsync(acceptAllChangesOnSuccess, cancellationToken);
+
+        private async Task<int> SaveChangesAndDropAcknowledgementAsync(
+            bool acceptAllChangesOnSuccess, CancellationToken cancellationToken)
+        {
+            var completingWriteback = ChangeTracker.Entries<OutlookWritebackOperationEntity>()
+                .Any(entry => entry.State != EntityState.Unchanged
+                    && entry.Entity.State == "completed");
+            var savedCount = await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+            if (completingWriteback && Interlocked.Exchange(ref _thrown, 1) == 0)
+                throw new InvalidOperationException("simulated lost database acknowledgement");
+            return savedCount;
+        }
+    }
+
+    private sealed class CountingHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly ConcurrentQueue<Func<HttpRequestMessage, HttpResponseMessage>> _responses = new();
+        private int _requestCount;
+
+        public int RequestCount => Volatile.Read(ref _requestCount);
+
+        public void Enqueue(HttpStatusCode statusCode, string? body = null)
+        {
+            _responses.Enqueue(_ =>
+            {
+                var response = new HttpResponseMessage(statusCode);
+                if (body is not null)
+                    response.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                return response;
+            });
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _requestCount);
+            if (!_responses.TryDequeue(out var createResponse))
+                throw new InvalidOperationException("No scripted HTTP response remains.");
+            var response = createResponse(request);
+            return Task.FromResult(response);
         }
     }
 
@@ -5445,6 +6989,28 @@ public sealed class OutlookEventWriteServiceTests
                 request.ResourceType, request.ResourceId, request.Source,
                 AuditResult.Success, null, DateTimeOffset.UtcNow));
         }
+    }
+
+    private sealed class OneShotFailingAuditLogService : IAuditLogService
+    {
+        private readonly IAuditLogService _inner;
+        private int _enqueueCallCount;
+
+        public OneShotFailingAuditLogService(IAuditLogService inner)
+            => _inner = inner;
+
+        public int EnqueueCallCount => Volatile.Read(ref _enqueueCallCount);
+
+        public AuditLogDto Enqueue(CreateAuditLogRequest request)
+        {
+            if (Interlocked.Increment(ref _enqueueCallCount) == 1)
+                throw new InvalidOperationException("one-shot audit enqueue failure");
+            return _inner.Enqueue(request);
+        }
+
+        public Task<AuditLogDto> RecordAsync(
+            CreateAuditLogRequest request, CancellationToken ct = default)
+            => _inner.RecordAsync(request, ct);
     }
 
     private sealed class CancellingDisposeContent : HttpContent

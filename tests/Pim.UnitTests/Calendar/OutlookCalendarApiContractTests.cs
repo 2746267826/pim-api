@@ -99,10 +99,15 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
 
         app.Use(async (ctx, next) =>
         {
-            ctx.User = new ClaimsPrincipal(new ClaimsIdentity(new[]
+            var claims = new List<Claim>
             {
-                new Claim(ClaimTypes.NameIdentifier, UserId.ToString())
-            }, "TestScheme"));
+                new(ClaimTypes.NameIdentifier, UserId.ToString())
+            };
+            if (ctx.Request.Headers.TryGetValue("X-Test-Mcp-Tool", out var mcpTool))
+                claims.Add(new Claim("mcp_tool", mcpTool.ToString()));
+            if (ctx.Request.Headers.TryGetValue("X-Test-Mcp-Client-Id", out var mcpClientId))
+                claims.Add(new Claim("mcp_client_id", mcpClientId.ToString()));
+            ctx.User = new ClaimsPrincipal(new ClaimsIdentity(claims, "TestScheme"));
             await next();
         });
 
@@ -123,6 +128,639 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         await _app.DisposeAsync();
         _client.Dispose();
         await _db.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task EventPatch_RequiresUpdateEventScopedClaimsAndOperationId()
+    {
+        var eventId = Guid.NewGuid();
+        var body = new StringContent(
+            "{\"title\":\"Patch\"}", System.Text.Encoding.UTF8, "application/json");
+
+        var noClaims = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}", body);
+        Assert.Equal(HttpStatusCode.Forbidden, noClaims.StatusCode);
+
+        SetTestMcpClaims("create_event", ClientIdStr);
+        var wrongTool = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Patch\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Forbidden, wrongTool.StatusCode);
+
+        SetTestMcpClaims("update_event", "not-a-guid");
+        var invalidClient = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Patch\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Forbidden, invalidClient.StatusCode);
+
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var missingOperation = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}",
+            new StringContent("{\"title\":\"Patch\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, missingOperation.StatusCode);
+    }
+
+    [Fact]
+    public async Task EventPatch_LocalSparseIdentityCanonicalizesAndReplaysBeforeSnapshotRead()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = eventId,
+            CalendarId = calendarId,
+            Uid = "local-patch-event",
+            Title = "Before",
+            Description = "clear me",
+            DtStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero),
+            Source = "manual",
+            Status = "CONFIRMED"
+        });
+        await _db.SaveChangesAsync();
+
+        var operationId = Guid.NewGuid();
+        var snapshotUpdatedAt = await _db.Set<EventEntity>()
+            .Where(item => item.Id == eventId)
+            .Select(item => item.UpdatedAt)
+            .SingleAsync();
+        var concurrencyQuery = $"expectedEtag=caller-etag&expectedUpdatedAt={Uri.EscapeDataString(snapshotUpdatedAt.ToString("O"))}";
+        var first = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}&{concurrencyQuery}",
+            new StringContent(
+                "{\"title\":\"Sparse title\",\"description\":null}",
+                System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        using var firstJson = JsonDocument.Parse(await first.Content.ReadAsStringAsync());
+        var firstData = firstJson.RootElement.GetProperty("data");
+        Assert.Equal("Sparse title", firstData.GetProperty("title").GetString());
+        Assert.Equal(JsonValueKind.Null, firstData.GetProperty("description").ValueKind);
+        Assert.False(firstData.GetProperty("replayed").GetBoolean());
+
+        _db.ChangeTracker.Clear();
+        var operation = await _db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(item => item.UserId == UserId && item.ClientOperationId == operationId);
+        Assert.Equal("completed", operation.State);
+        Assert.Equal("update", operation.Operation);
+        var requestHash = operation.RequestHash;
+        var changedEvent = await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId);
+        changedEvent.Title = "External change after patch";
+        changedEvent.UpdatedAt = changedEvent.UpdatedAt.AddSeconds(1);
+        await _db.SaveChangesAsync();
+
+        SetTestMcpClaims("update_event", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        var replay = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}&{concurrencyQuery}",
+            new StringContent(
+                "{\"description\":null,\"title\":\"Sparse title\"}",
+                System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, replay.StatusCode);
+        using var replayJson = JsonDocument.Parse(await replay.Content.ReadAsStringAsync());
+        var replayData = replayJson.RootElement.GetProperty("data");
+        Assert.Equal("Sparse title", replayData.GetProperty("title").GetString());
+        Assert.True(replayData.GetProperty("replayed").GetBoolean());
+        Assert.Equal(requestHash, operation.RequestHash);
+
+        _db.ChangeTracker.Clear();
+        var storedEvent = await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId);
+        Assert.Equal("External change after patch", storedEvent.Title);
+        var differentRequest = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}&{concurrencyQuery}",
+            new StringContent(
+                "{\"title\":\"Different sparse request\"}",
+                System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Conflict, differentRequest.StatusCode);
+        using var conflictJson = JsonDocument.Parse(await differentRequest.Content.ReadAsStringAsync());
+        Assert.Equal(
+            "IDEMPOTENCY_CONFLICT",
+            conflictJson.RootElement.GetProperty("data").GetProperty("errorCode").GetString());
+
+        var changedEtag = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}&expectedEtag=another-etag&expectedUpdatedAt={Uri.EscapeDataString(snapshotUpdatedAt.ToString("O"))}",
+            new StringContent(
+                "{\"description\":null,\"title\":\"Sparse title\"}",
+                System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Conflict, changedEtag.StatusCode);
+
+        var changedUpdatedAt = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}&expectedEtag=caller-etag&expectedUpdatedAt={Uri.EscapeDataString(snapshotUpdatedAt.AddSeconds(1).ToString("O"))}",
+            new StringContent(
+                "{\"description\":null,\"title\":\"Sparse title\"}",
+                System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.Conflict, changedUpdatedAt.StatusCode);
+    }
+
+    [Fact]
+    public async Task EventPatch_StoredOccurrenceExceptionMatchesMasterOnlyForItsRecurrence()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        const string recurrenceId = "2026-09-08T09:00:00.0000000+00:00";
+        var start = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Id = masterId,
+                CalendarId = calendarId,
+                Uid = "local-series",
+                Title = "Weekly",
+                DtStart = start,
+                DtEnd = start.AddHours(1),
+                RRule = "FREQ=WEEKLY;COUNT=4",
+                IsSeriesMaster = true
+            },
+            new EventEntity
+            {
+                Id = exceptionId,
+                CalendarId = calendarId,
+                Uid = "local-series",
+                Title = "Occurrence before",
+                DtStart = new DateTimeOffset(2026, 9, 8, 11, 0, 0, TimeSpan.Zero),
+                DtEnd = new DateTimeOffset(2026, 9, 8, 12, 0, 0, TimeSpan.Zero),
+                IsException = true,
+                SeriesMasterId = masterId,
+                RecurrenceId = recurrenceId
+            });
+        await _db.SaveChangesAsync();
+
+        var operationId = Guid.NewGuid();
+        var updated = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={operationId:D}",
+            new StringContent("{\"title\":\"Occurrence after\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        using var updatedJson = JsonDocument.Parse(await updated.Content.ReadAsStringAsync());
+        Assert.Equal("Occurrence after", updatedJson.RootElement.GetProperty("data").GetProperty("title").GetString());
+
+        var seriesOperationId = Guid.NewGuid();
+        var seriesUpdated = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?scope=series&clientOperationId={seriesOperationId:D}",
+            new StringContent("{\"title\":\"Series after\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, seriesUpdated.StatusCode);
+        _db.ChangeTracker.Clear();
+        var updatedMaster = await _db.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
+        Assert.Equal("Series after", updatedMaster.Title);
+        Assert.True(updatedMaster.IsSeriesMaster);
+        Assert.Equal("FREQ=WEEKLY;COUNT=4", updatedMaster.RRule);
+        Assert.Equal(start, updatedMaster.DtStart);
+        Assert.Equal(start.AddHours(1), updatedMaster.DtEnd);
+
+        var mismatch = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?scope=this&originalEventId={masterId:D}&recurrenceId=2026-09-15T09%3A00%3A00Z&clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Must not apply\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.BadRequest, mismatch.StatusCode);
+        _db.ChangeTracker.Clear();
+        Assert.Equal("Occurrence after", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Title);
+    }
+
+    [Fact]
+    public async Task EventPatch_OutlookSameCalendarIdWithPimOnlyPatchPersistsAndCrossCalendarMoveIsRejected()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var connectionId = await SeedUserConnectionAsync(UserId, "connected");
+        var (calendarId, bindingId) = await SeedCalendarBindingAsync(UserId, connectionId, "calendar-id-patch");
+        var otherCalendarId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = otherCalendarId,
+            UserId = UserId,
+            Name = "Other calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = eventId,
+            CalendarId = calendarId,
+            OutlookCalendarBindingId = bindingId,
+            OutlookEventId = "graph-event-calendar-id-patch",
+            Uid = "outlook-calendar-id-patch",
+            Title = "Outlook event",
+            DtStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero),
+            IsMuted = true,
+            Source = "outlook",
+            Status = "CONFIRMED"
+        });
+        await _db.SaveChangesAsync();
+
+        var graphHandler = _app.Services.GetRequiredService<ContractGraphHandler>();
+        var requestsBefore = graphHandler.Requests.Count;
+        var isMutedOnlyOperationId = Guid.NewGuid();
+        var isMutedOnly = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={isMutedOnlyOperationId:D}",
+            new StringContent(
+                """{"isMuted":false}""",
+                System.Text.Encoding.UTF8,
+                "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, isMutedOnly.StatusCode);
+        using var isMutedOnlyJson = JsonDocument.Parse(await isMutedOnly.Content.ReadAsStringAsync());
+        Assert.Equal(
+            calendarId.ToString(),
+            isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
+        Assert.False(isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
+        Assert.Equal(requestsBefore, graphHandler.Requests.Count);
+        _db.ChangeTracker.Clear();
+        Assert.False((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
+        Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(item => item.ClientOperationId == isMutedOnlyOperationId)).State);
+
+        var operationId = Guid.NewGuid();
+        var sameCalendar = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}",
+            new StringContent(
+                JsonSerializer.Serialize(new { calendarId, isMuted = true }),
+                System.Text.Encoding.UTF8,
+                "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, sameCalendar.StatusCode);
+        using var sameCalendarJson = JsonDocument.Parse(await sameCalendar.Content.ReadAsStringAsync());
+        Assert.Equal(
+            calendarId.ToString(),
+            sameCalendarJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
+        Assert.True(sameCalendarJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
+        Assert.Equal(requestsBefore, graphHandler.Requests.Count);
+        _db.ChangeTracker.Clear();
+        Assert.True((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
+        Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(item => item.ClientOperationId == operationId)).State);
+
+        var crossCalendar = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}",
+            new StringContent(
+                JsonSerializer.Serialize(new { calendarId = otherCalendarId }),
+                System.Text.Encoding.UTF8,
+                "application/json"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, crossCalendar.StatusCode);
+        Assert.Equal(requestsBefore, graphHandler.Requests.Count);
+        Assert.Equal(calendarId, (await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).CalendarId);
+    }
+
+    [Fact]
+    public async Task EventPatch_SyntheticThisTitleOnlyKeepsOccurrenceBoundsAndRejectsRecurrenceOnlyBody()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var seriesStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        var occurrenceStart = seriesStart.AddDays(7);
+        var recurrenceId = occurrenceStart.ToString("O");
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = masterId,
+            CalendarId = calendarId,
+            Uid = "synthetic-local-series",
+            Title = "Weekly",
+            DtStart = seriesStart,
+            DtEnd = seriesStart.AddHours(1),
+            RRule = "FREQ=WEEKLY;COUNT=4",
+            IsSeriesMaster = true
+        });
+        await _db.SaveChangesAsync();
+        var occurrenceId = RecurrenceService.DeriveOccurrenceId(masterId, occurrenceStart);
+
+        var updated = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{occurrenceId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Occurrence title\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        var exception = await _db.Set<EventEntity>().SingleAsync(item => item.IsException);
+        Assert.Equal(occurrenceStart, exception.DtStart);
+        Assert.Equal(occurrenceStart.AddHours(1), exception.DtEnd);
+        Assert.Equal(recurrenceId, exception.RecurrenceId);
+
+        var recurrenceOnly = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{occurrenceId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}",
+            new StringContent(
+                JsonSerializer.Serialize(new { recurrenceId }),
+                System.Text.Encoding.UTF8,
+                "application/json"));
+
+        Assert.Equal(HttpStatusCode.BadRequest, recurrenceOnly.StatusCode);
+        Assert.Single(await _db.Set<EventEntity>().Where(item => item.IsException).ToListAsync());
+    }
+
+    [Fact]
+    public async Task EventPatch_MasterAddressedThisTitleOnlyKeepsOccurrenceBounds()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var seriesStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        var occurrenceStart = seriesStart.AddDays(7);
+        var recurrenceId = occurrenceStart.ToString("O");
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = masterId,
+            CalendarId = calendarId,
+            Uid = "master-addressed-series",
+            Title = "Weekly",
+            DtStart = seriesStart,
+            DtEnd = seriesStart.AddHours(1),
+            RRule = "FREQ=WEEKLY;COUNT=4",
+            IsSeriesMaster = true
+        });
+        await _db.SaveChangesAsync();
+
+        var response = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{masterId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Occurrence title\"}", System.Text.Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using var responseJson = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var data = responseJson.RootElement.GetProperty("data");
+        Assert.Equal("Occurrence title", data.GetProperty("title").GetString());
+        Assert.Equal(occurrenceStart, DateTimeOffset.Parse(data.GetProperty("dtStart").GetString()!));
+        Assert.Equal(occurrenceStart.AddHours(1), DateTimeOffset.Parse(data.GetProperty("dtEnd").GetString()!));
+
+        _db.ChangeTracker.Clear();
+        var master = await _db.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
+        var exception = await _db.Set<EventEntity>().SingleAsync(item => item.IsException);
+        Assert.Equal("Weekly", master.Title);
+        Assert.Equal(seriesStart, master.DtStart);
+        Assert.Equal(seriesStart.AddHours(1), master.DtEnd);
+        Assert.Equal(occurrenceStart, exception.DtStart);
+        Assert.Equal(occurrenceStart.AddHours(1), exception.DtEnd);
+        Assert.Equal("Occurrence title", exception.Title);
+        Assert.Equal(masterId, exception.SeriesMasterId);
+        Assert.Equal(recurrenceId, exception.RecurrenceId);
+    }
+
+    [Fact]
+    public async Task EventPatch_ExplicitNullClearsFieldsWithOutlookDefaults()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        var entity = new EventEntity
+        {
+            Id = eventId,
+            CalendarId = calendarId,
+            Uid = "local-null-patch",
+            Title = "Before",
+            DtStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero),
+            Source = "manual",
+            Status = "CONFIRMED",
+            TimeZoneId = "America/New_York",
+            SourceTimeZoneId = "Eastern Standard Time",
+            ShowAs = "busy",
+            Importance = "high",
+            Sensitivity = "private",
+            CategoriesJson = "[\"Focus\"]",
+            AttendeesJson = "[{\"email\":\"person@example.com\",\"type\":\"required\"}]",
+            IsReminderOn = true,
+            ReminderMinutesBeforeStart = 15,
+            IsOnlineMeeting = true
+        };
+        _db.Set<EventEntity>().Add(entity);
+        await _db.SaveChangesAsync();
+
+        var omittedFields = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}",
+            new StringContent("{\"title\":\"Still configured\"}", System.Text.Encoding.UTF8, "application/json"));
+        Assert.Equal(HttpStatusCode.OK, omittedFields.StatusCode);
+        Assert.Equal("America/New_York", entity.TimeZoneId);
+        Assert.Equal("busy", entity.ShowAs);
+        Assert.Equal("high", entity.Importance);
+        Assert.True(entity.IsReminderOn);
+
+        _db.ChangeTracker.Clear();
+        entity = await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId);
+
+        var updated = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}",
+            new StringContent(
+                "{\"timeZoneId\":null,\"showAs\":null,\"importance\":null,\"sensitivity\":null,\"categories\":null,\"attendees\":null,\"isReminderOn\":null,\"isOnlineMeeting\":null}",
+                System.Text.Encoding.UTF8,
+                "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+        _db.ChangeTracker.Clear();
+        entity = await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId);
+        Assert.Null(entity.TimeZoneId);
+        Assert.Null(entity.SourceTimeZoneId);
+        Assert.Equal("free", entity.ShowAs);
+        Assert.Equal("normal", entity.Importance);
+        Assert.Equal("normal", entity.Sensitivity);
+        Assert.Empty(EventFieldCodec.DeserializeCategories(entity.CategoriesJson));
+        Assert.Empty(EventFieldCodec.DeserializeAttendees(entity.AttendeesJson));
+        Assert.False(entity.IsReminderOn);
+        Assert.False(entity.IsOnlineMeeting);
+    }
+
+    [Fact]
+    public async Task EventPatch_StaleExpectedUpdatedAtReturnsStructuredConflictReceipt()
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var eventId = Guid.NewGuid();
+        var currentVersion = DateTimeOffset.UtcNow;
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = eventId,
+            CalendarId = calendarId,
+            Uid = "local-stale-patch",
+            Title = "Current title",
+            DtStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero),
+            UpdatedAt = currentVersion,
+            Source = "manual",
+            Status = "CONFIRMED"
+        });
+        await _db.SaveChangesAsync();
+
+        var response = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={Guid.NewGuid():D}&expectedUpdatedAt={Uri.EscapeDataString(currentVersion.AddSeconds(-1).ToString("O"))}",
+            new StringContent("{\"title\":\"Must not apply\"}", System.Text.Encoding.UTF8, "application/json"));
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var receipt = json.RootElement.GetProperty("data");
+        Assert.Equal("conflict", receipt.GetProperty("status").GetString());
+        Assert.Equal("CONFLICT", receipt.GetProperty("errorCode").GetString());
+        Assert.True(receipt.GetProperty("noChangesApplied").GetBoolean());
+        Assert.Equal("Current title", receipt.GetProperty("latestEvent").GetProperty("title").GetString());
+        Assert.Equal("Current title", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).Title);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("instance")]
+    public async Task EventPatch_StaleExpectedUpdatedAtOnOccurrenceReturnsOccurrenceSnapshot(string? scope)
+    {
+        SetTestMcpClaims("update_event", ClientIdStr);
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        var seriesStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        var occurrenceStart = seriesStart.AddDays(7);
+        var recurrenceId = occurrenceStart.ToString("O");
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Id = masterId,
+                CalendarId = calendarId,
+                Uid = "stale-occurrence-series",
+                Title = "Series title",
+                DtStart = seriesStart,
+                DtEnd = seriesStart.AddHours(1),
+                RRule = "FREQ=WEEKLY;COUNT=4",
+                IsSeriesMaster = true
+            },
+            new EventEntity
+            {
+                Id = exceptionId,
+                CalendarId = calendarId,
+                Uid = "stale-occurrence-series",
+                Title = "Moved occurrence",
+                DtStart = occurrenceStart.AddHours(2),
+                DtEnd = occurrenceStart.AddHours(3),
+                IsException = true,
+                SeriesMasterId = masterId,
+                RecurrenceId = recurrenceId
+            });
+        await _db.SaveChangesAsync();
+        _db.ChangeTracker.Clear();
+        var currentVersion = await _db.Set<EventEntity>()
+            .Where(item => item.Id == masterId)
+            .Select(item => item.UpdatedAt)
+            .SingleAsync();
+        var scopeQuery = scope is null ? string.Empty : $"scope={scope}&";
+        var response = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?{scopeQuery}originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}&expectedUpdatedAt={Uri.EscapeDataString(currentVersion.AddSeconds(-1).ToString("O"))}",
+            new StringContent("{\"title\":\"Must not apply\"}", System.Text.Encoding.UTF8, "application/json"));
+
+        var responseBody = await response.Content.ReadAsStringAsync();
+        Assert.True(
+            response.StatusCode == HttpStatusCode.Conflict,
+            $"Expected a conflict response, got {(int)response.StatusCode}. Body: {responseBody}");
+        using var responseJson = JsonDocument.Parse(responseBody);
+        var receipt = responseJson.RootElement.GetProperty("data");
+        var latestEvent = receipt.GetProperty("latestEvent");
+        Assert.Equal("Moved occurrence", latestEvent.GetProperty("title").GetString());
+        Assert.Equal(occurrenceStart.AddHours(2), DateTimeOffset.Parse(latestEvent.GetProperty("dtStart").GetString()!));
+        Assert.Equal(occurrenceStart.AddHours(3), DateTimeOffset.Parse(latestEvent.GetProperty("dtEnd").GetString()!));
+        Assert.Equal(masterId, latestEvent.GetProperty("seriesMasterId").GetGuid());
+        Assert.Equal(recurrenceId, latestEvent.GetProperty("recurrenceId").GetString());
+
+        _db.ChangeTracker.Clear();
+        Assert.Equal("Moved occurrence",
+            (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Title);
+    }
+
+    [Fact]
+    public async Task EventDelete_StoredOccurrenceExceptionAcceptsItsMasterAndRejectsAnotherRecurrence()
+    {
+        var calendarId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        const string recurrenceId = "2026-09-08T09:00:00.0000000+00:00";
+        var start = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero);
+        _db.Set<CalendarEntity>().Add(new CalendarEntity
+        {
+            Id = calendarId,
+            UserId = UserId,
+            Name = "Local calendar",
+            Kind = "calendar"
+        });
+        _db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Id = masterId,
+                CalendarId = calendarId,
+                Uid = "local-series",
+                Title = "Weekly",
+                DtStart = start,
+                DtEnd = start.AddHours(1),
+                RRule = "FREQ=WEEKLY;COUNT=4",
+                IsSeriesMaster = true
+            },
+            new EventEntity
+            {
+                Id = exceptionId,
+                CalendarId = calendarId,
+                Uid = "local-series",
+                Title = "Occurrence before",
+                DtStart = new DateTimeOffset(2026, 9, 8, 11, 0, 0, TimeSpan.Zero),
+                DtEnd = new DateTimeOffset(2026, 9, 8, 12, 0, 0, TimeSpan.Zero),
+                IsException = true,
+                SeriesMasterId = masterId,
+                RecurrenceId = recurrenceId
+            });
+        await _db.SaveChangesAsync();
+
+        var deleted = await _client.DeleteAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}");
+        Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+        _db.ChangeTracker.Clear();
+        Assert.Equal("CANCELLED", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Status);
+
+        var mismatch = await _client.DeleteAsync(
+            $"/api/v1/calendar/events/{exceptionId:D}?scope=this&originalEventId={masterId:D}&recurrenceId=2026-09-15T09%3A00%3A00Z&clientOperationId={Guid.NewGuid():D}");
+        Assert.Equal(HttpStatusCode.BadRequest, mismatch.StatusCode);
+        _db.ChangeTracker.Clear();
+        Assert.Equal("CANCELLED", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Status);
+    }
+
+    private void SetTestMcpClaims(string tool, string clientId)
+    {
+        _client.DefaultRequestHeaders.Remove("X-Test-Mcp-Tool");
+        _client.DefaultRequestHeaders.Remove("X-Test-Mcp-Client-Id");
+        _client.DefaultRequestHeaders.Add("X-Test-Mcp-Tool", tool);
+        _client.DefaultRequestHeaders.Add("X-Test-Mcp-Client-Id", clientId);
     }
 
     [Fact]
@@ -582,6 +1220,10 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
                 ClientOperationId: Guid.NewGuid(),
                 ExpectedEtag: "old-etag"));
         Assert.Equal(HttpStatusCode.Conflict, writeResp.StatusCode);
+        var operation = await _db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal(
+            operation.OutlookSyncBatchId?.ToString("D"),
+            Assert.Single(writeResp.Headers.GetValues("X-Pim-Outlook-Sync-Batch-Id")));
 
         var body = await writeResp.Content.ReadAsStringAsync();
         Assert.DoesNotContain("graph-xss", body);
@@ -611,6 +1253,43 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         Assert.False(TryGetPropertyIgnoreCase(data, "externalMetadataJson", out _));
         Assert.DoesNotContain("externalMetadataJson", body, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("latestOutlookJson", body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task EventCreate_OutlookSuccess_ReturnsBatchCorrelationHeader()
+    {
+        await SeedConnectedAsync();
+        SeedGraphCalendars();
+        await _client.PostAsync("/api/v1/calendar/outlook/calendars/discover", null);
+
+        var binding = await _db.Set<OutlookCalendarBindingEntity>().SingleAsync();
+        var handler = _app.Services.GetRequiredService<ContractGraphHandler>();
+        handler.QueueResponse(new HttpResponseMessage(HttpStatusCode.Created)
+        {
+            Content = new StringContent(
+                """{"@odata.etag":"etag-1","id":"graph-created-1","subject":"Created Event","start":{"dateTime":"2026-07-13T12:00:00Z","timeZone":"UTC"},"end":{"dateTime":"2026-07-13T13:00:00Z","timeZone":"UTC"}}""",
+                System.Text.Encoding.UTF8, "application/json")
+        });
+
+        var operationId = Guid.NewGuid();
+        var response = await _client.PostAsJsonAsync(
+            $"/api/v1/calendar/events?clientOperationId={operationId:D}",
+            new CreateEventRequest(
+                CalendarId: binding.PimCalendarId,
+                Title: "Created Event",
+                Description: null,
+                Location: null,
+                DtStart: new DateTimeOffset(2026, 7, 13, 12, 0, 0, TimeSpan.Zero),
+                DtEnd: new DateTimeOffset(2026, 7, 13, 13, 0, 0, TimeSpan.Zero),
+                RRule: null));
+
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var operation = await _db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(item => item.ClientOperationId == operationId);
+        Assert.NotNull(operation.OutlookSyncBatchId);
+        Assert.Equal(
+            operation.OutlookSyncBatchId?.ToString("D"),
+            Assert.Single(response.Headers.GetValues("X-Pim-Outlook-Sync-Batch-Id")));
     }
 
     [Fact]

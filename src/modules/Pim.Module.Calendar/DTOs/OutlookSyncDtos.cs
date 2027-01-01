@@ -67,7 +67,9 @@ public sealed record OutlookWriteRequest(
     Guid ClientOperationId,
     string? ExpectedEtag = null,
     Guid? OriginalEventId = null,
-    string? RecurrenceId = null);
+    string? RecurrenceId = null,
+    DateTimeOffset? ExpectedUpdatedAt = null,
+    string? SparseBodyJson = null);
 
 public sealed record OutlookWriteResult(
     string Status,
@@ -81,7 +83,8 @@ public sealed record OutlookWriteResult(
     bool UndoAvailable = false,
     string? UserMessage = null,
     bool Replayed = false,
-    bool NoChangesApplied = false);
+    bool NoChangesApplied = false,
+    Guid? OutlookSyncBatchId = null);
 
 public sealed record UpdateOutlookClientIdRequest(Guid ClientId);
 public sealed record OutlookAuthorizationSessionRequest(Guid SessionId);

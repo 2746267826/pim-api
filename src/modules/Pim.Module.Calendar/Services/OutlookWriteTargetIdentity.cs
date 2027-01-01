@@ -29,6 +29,10 @@ internal static class OutlookWriteTargetIdentity
         {
             if (originalEvent is not null && originalEvent.Id != urlEvent.Id)
             {
+                if (IsStoredExceptionOfMaster(
+                        urlEventId, urlEvent, originalEvent, scope, recurrenceId))
+                    return;
+
                 throw new DomainException(
                     02009,
                     "originalEventId 与 URL 事件不一致，已拒绝写回以避免修改另一条日程。");
@@ -39,7 +43,9 @@ internal static class OutlookWriteTargetIdentity
         if (originalEvent is null)
             throw new DomainException(02009, "事件不存在。");
 
-        var normalizedScope = scope?.Trim().ToLowerInvariant();
+        var normalizedScope = string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(recurrenceId)
+            ? "this"
+            : scope?.Trim().ToLowerInvariant();
         if (normalizedScope is not ("this" or "instance" or "series"))
         {
             throw new DomainException(
@@ -76,6 +82,41 @@ internal static class OutlookWriteTargetIdentity
         throw new DomainException(
             02009,
             "originalEventId 与 URL occurrence 不匹配，已拒绝写回以避免修改另一条日程。");
+    }
+
+    public static bool IsStoredExceptionOfMaster(
+        Guid urlEventId,
+        EventEntity urlEvent,
+        EventEntity originalEvent,
+        string? scope,
+        string? recurrenceId)
+    {
+        var effectiveScope = string.IsNullOrWhiteSpace(scope) && !string.IsNullOrWhiteSpace(recurrenceId)
+            ? "this"
+            : scope?.Trim();
+        if (!string.Equals(effectiveScope, "this", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(effectiveScope, "instance", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(effectiveScope, "series", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (!urlEvent.IsException || urlEvent.SeriesMasterId != originalEvent.Id
+            || !IsSeriesMasterLike(originalEvent)
+            || string.IsNullOrWhiteSpace(recurrenceId)
+            || string.IsNullOrWhiteSpace(urlEvent.RecurrenceId))
+            return false;
+
+        if (!string.Equals(
+            RecurrenceService.StoredRecurrenceKey(urlEvent.RecurrenceId),
+            RecurrenceService.StoredRecurrenceKey(recurrenceId),
+            StringComparison.Ordinal))
+            return false;
+
+        if (urlEventId == urlEvent.Id)
+            return true;
+        if (!TryParseRecurrenceStart(recurrenceId, out var occurrenceStart))
+            return false;
+
+        return MatchesDerivedOccurrence(originalEvent.Id, occurrenceStart, urlEventId)
+            || MatchesDerivedOccurrence(originalEvent.Id, occurrenceStart.ToUniversalTime(), urlEventId);
     }
 
     private static bool MatchesDerivedOccurrence(

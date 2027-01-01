@@ -112,9 +112,9 @@ public sealed class McpToolContractTests
         {
             var isWrite = writeNames.Contains(tool.Name);
             var spec = McpToolTable.TryGet(tool.Name)!;
-            // Write tools map to POST/PUT/DELETE routes; read tools to GET or read-semantic POST.
+            // Write tools map to POST/PUT/PATCH/DELETE routes; read tools to GET or read-semantic POST.
             if (isWrite)
-                Assert.True(spec.Method is "POST" or "PUT" or "DELETE", $"{tool.Name} must be a write route");
+                Assert.True(spec.Method is "POST" or "PUT" or "PATCH" or "DELETE", $"{tool.Name} must be a write route");
             else
                 Assert.True(spec.Method is "GET" or "POST", $"{tool.Name} must be a read route");
         }
