@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.Json;
 using Pim.Infrastructure.Notes;
 using SkiaSharp;
 using Xunit;
@@ -100,6 +101,26 @@ public sealed class NoteDerivedImageAdapterTests
             tiles[1].View.RegionX);
         Assert.All(adaptation.Views, view =>
             Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256));
+    }
+
+    [Fact]
+    public void DisabledPressureRendersTheSamePixelsForDifferentPointPressureValues()
+    {
+        const string lowPressure = """
+            {"width":100,"height":100,"strokes":[{"width":12,"pressureEnabled":false,"points":[{"x":15,"y":50,"pressure":0.1},{"x":85,"y":50,"pressure":0.2}]}]}
+            """;
+        const string highPressure = """
+            {"width":100,"height":100,"strokes":[{"width":12,"pressureEnabled":false,"points":[{"x":15,"y":50,"pressure":0.8},{"x":85,"y":50,"pressure":0.9}]}]}
+            """;
+
+        using var lowDocument = JsonDocument.Parse(lowPressure);
+        using var highDocument = JsonDocument.Parse(highPressure);
+        var lowPreview = NoteDerivedInkRenderer.Render(lowDocument.RootElement,
+            0, 0, 100, 100, 100, 100, "image/png");
+        var highPreview = NoteDerivedInkRenderer.Render(highDocument.RootElement,
+            0, 0, 100, 100, 100, 100, "image/png");
+
+        Assert.Equal(lowPreview, highPreview);
     }
 
     private static byte[] CreateWebp(int width = 2, int height = 2)
