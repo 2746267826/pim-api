@@ -2666,9 +2666,21 @@ public sealed class OutlookEventWriteService
         if (target.IsSyntheticOccurrence && target.Master is { } master
             && request.EventId is { } requestedEventId)
         {
+            var occurrenceEventId = requestedEventId;
+            if (requestedEventId == master.Id)
+            {
+                var recurrenceId = target.RecurrenceId
+                    ?? throw new InvalidOperationException(
+                        "A synthetic occurrence target must include its recurrence identity.");
+                var occurrenceStart = DateTimeOffset.Parse(
+                    recurrenceId,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
+                occurrenceEventId = RecurrenceService.DeriveOccurrenceId(master.Id, occurrenceStart);
+            }
             latestEvent = latestEvent with
             {
-                Id = requestedEventId,
+                Id = occurrenceEventId,
                 OriginalEventId = master.Id,
                 IsSeriesMaster = false,
                 IsException = true,

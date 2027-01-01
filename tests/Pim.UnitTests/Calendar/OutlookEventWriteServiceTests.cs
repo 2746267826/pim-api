@@ -1865,6 +1865,52 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("available", operation.UndoState);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("instance")]
+    public async Task Patch_StaleMasterAddressedOccurrenceReturnsOccurrenceSnapshot(string? scope)
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        var master = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        master.UpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
+        await db.SaveChangesAsync();
+        var expectedUpdatedAt = master.UpdatedAt.AddTicks(-1);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, SeriesOccurrenceListJson);
+        var service = CreateService(db, handler);
+        var gateway = new OutlookCalendarWritebackGateway(db, service);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Changed occurrence\"}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+
+        var result = await gateway.PatchAsync(
+            UserId,
+            masterId,
+            patch,
+            scope,
+            recurrenceId,
+            masterId,
+            OpId,
+            Guid.NewGuid(),
+            expectedEtag: null,
+            expectedUpdatedAt: expectedUpdatedAt,
+            ct: default);
+
+        Assert.NotNull(result);
+        Assert.Equal("conflict", result.Status);
+        Assert.Equal(SyntheticOccurrenceId(masterId, recurrenceId), result.LatestEvent?.Id);
+        Assert.Equal(masterId, result.LatestEvent?.SeriesMasterId);
+        Assert.True(result.LatestEvent?.IsException == true);
+        Assert.Equal(recurrenceId, result.LatestEvent?.RecurrenceId);
+        Assert.Equal(
+            new DateTimeOffset(2026, 7, 9, 9, 0, 0, TimeSpan.Zero),
+            result.LatestEvent?.DtStart);
+        Assert.Equal(1, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
+    }
+
     [Fact]
     public async Task Update_SyntheticOccurrence_NotFound_ReturnsStructuredBatchFailureWithoutPatchingMaster()
     {
