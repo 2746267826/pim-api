@@ -9,6 +9,7 @@ const KIND_LABELS: Record<string, string> = {
   timeout: '请求超时',
   parse: '响应解析失败',
   http: '服务器返回错误',
+  storage: '本机缓存操作失败',
   unknown: '请求失败',
 }
 
@@ -56,7 +57,7 @@ export function ClientDiagnosticsPage() {
           </InlineAlert>
         )
       ) : recent.length === 0 ? (
-        <EmptyState title="暂无客户端失败记录" description="请求失败、超时、连接中断或响应解析失败会记录在这里。" />
+        <EmptyState title="暂无客户端失败记录" description="请求失败、超时、连接中断、响应解析失败或本机缓存清理失败会记录在这里。" />
       ) : (
         <Card className="divide-y divide-divider p-0">
           {recent.map((item) => (

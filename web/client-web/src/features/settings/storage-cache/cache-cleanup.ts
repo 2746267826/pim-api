@@ -61,7 +61,10 @@ function cacheClearFailureType(failure: unknown) {
     typeof failure.name === 'string'
     ? failure.name
     : ''
-  return cacheClearFailureTypes[name as keyof typeof cacheClearFailureTypes] ?? {
+  if (Object.prototype.hasOwnProperty.call(cacheClearFailureTypes, name)) {
+    return cacheClearFailureTypes[name as keyof typeof cacheClearFailureTypes]
+  }
+  return {
     code: 'unknown',
     message: '清理临时缓存失败（未知本机错误）',
   }
@@ -73,7 +76,7 @@ export function recordTemporaryCacheClearFailure(failure: unknown): void {
   recordClientDiagnosticFailure({
     method: 'LOCAL',
     path: `/client/storage-cache/clear/${failureType.code}`,
-    kind: 'unknown',
+    kind: 'storage',
   })
 }
 
