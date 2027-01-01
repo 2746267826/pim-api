@@ -313,6 +313,46 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
+    public async Task MixedSdkBodyBindsImageAndAudioPartsToTheirInputManifests()
+    {
+        var imageBytes = FirstPng;
+        var audioBytes = new byte[] { 1, 2, 3, 4, 5, 6 };
+        var imageId = Guid.NewGuid();
+        var imageDataUrl = "data:image/png;base64," + Convert.ToBase64String(imageBytes);
+        var audioSha = Convert.ToHexString(SHA256.HashData(audioBytes)).ToLowerInvariant();
+        var audio = new AiAudioContextInput("recording.wav", "audio/wav", audioSha, audioSha,
+            audioBytes.Length, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            1, 1, 0, 0, 160, "recordings/recording.wav", audioBytes);
+        using var capture = new AiTextWireCapture([new(imageId, imageDataUrl)], [audio],
+            maxRequestBytes: 2L * 1024 * 1024, useExplicitRequestBodyBudget: true);
+        capture.SetImageInputCapabilities(["image/png"], 64 * 1024);
+        capture.SetAudioInputCapabilities(["audio/wav"], 64 * 1024);
+        capture.SetDocumentedOutputLimitParameter("max_completion_tokens", 64);
+        capture.SetImageMaterialManifestHash(Convert.ToHexString(
+            SHA256.HashData(imageBytes)).ToLowerInvariant());
+        using var client = new AiProfileChatClientFactory(_wire).Create(new(
+            "https://synthetic-provider.invalid/v1/", "fixture-multimodal", "synthetic-key", 60, 64));
+        var message = new ChatMessage(ChatRole.User, "Keep the text, image, and recording together");
+        message.Contents.Add(new DataContent(audioBytes, "audio/wav"));
+        message.Contents.Add(new DataContent(imageBytes, "image/png"));
+
+        await client.Client.GetResponseAsync([message],
+            new ChatOptions { MaxOutputTokens = 64 }, default);
+
+        Assert.Equal(1, _wire.Calls);
+        Assert.Contains("pim-ai-audio:00001", capture.RequestBody, StringComparison.Ordinal);
+        Assert.Contains($"pim-ai-image:{imageId:D}", capture.RequestBody, StringComparison.Ordinal);
+        Assert.DoesNotContain(Convert.ToBase64String(imageBytes), capture.RequestBody,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(Convert.ToBase64String(audioBytes), capture.RequestBody,
+            StringComparison.Ordinal);
+        var actualBody = Encoding.UTF8.GetBytes(_wire.Bodies.Single());
+        Assert.Equal(actualBody.LongLength, capture.ProviderRequestBodyBytes);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(actualBody)).ToLowerInvariant(),
+            capture.ProviderRequestBodySha256);
+    }
+
+    [Fact]
     public async Task LegacyCallWithoutProfileBodyBudgetKeepsTheDefaultTwelveMiBLimit()
     {
         using var capture = new AiTextWireCapture(maxRequestBytes: 16L * 1024 * 1024);

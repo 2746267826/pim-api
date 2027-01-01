@@ -160,6 +160,31 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void FittingCompleteMaterialUsesOneMultimodalRecordCall()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1, 2, 3]), 128);
+        var audioBytes = material.Content[^1];
+        var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1,
+            material.Content.Count - 1, $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
+            NoteDerivedFixture.Digest(audioBytes), 0, 160, audioBytes.LongLength,
+            "recording-audio.wav");
+        var input = NoteDerivedFixture.Snapshot(material, [image]) with { Audio = [audio] };
+        var plan = new NoteDerivedPlanner().Build(input);
+
+        var record = Assert.Single(plan.Steps.Where(step =>
+            step.Kind == NoteDerivedStepKind.RecordSynthesis));
+        Assert.Empty(plan.Steps.Where(step => step.Kind is
+            NoteDerivedStepKind.ImageEvidence or NoteDerivedStepKind.AudioBatchEvidence));
+        Assert.Single(record.Images);
+        Assert.Single(record.Audio!);
+        Assert.Empty(record.DependsOn);
+        Assert.Equal(1, plan.InitialCoverage.VisionBatches);
+        Assert.Empty(plan.InitialCoverage.Issues);
+    }
+
+    [Fact]
     public void ImageBatchCountFollowsProfileBudgetsInsteadOfLegacyFourImageLimit()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
