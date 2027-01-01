@@ -342,8 +342,10 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             var outputTokens = capabilities.EffectiveOutputTokens ??
                 capabilities.ProviderMaxOutputTokens!.Value;
             var budgetedTokens = checked(textTokens + audioTokens + outputTokens);
-            var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
-                capabilities.ProviderRequestBodyMaxBytes.Value);
+            var requestBodyCeiling = Math.Min(
+                AiTextResponseLimitHandler.MaxRequestBodyBytes,
+                Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                    capabilities.ProviderRequestBodyMaxBytes.Value));
             return bodyBytes <= requestBodyCeiling &&
                 budgetedTokens <= capabilities.ContextWindowTokens.Value;
         }
