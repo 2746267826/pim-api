@@ -5,7 +5,15 @@ import {
   type StoredAiDraftSummary,
 } from '@/features/ai/note-derived/draft-storage'
 import { uploadEngine } from '@/features/files/upload-engine'
-import { recordClientDiagnosticFailure } from '@/lib/client-diagnostics'
+import {
+  recordLocalCleanupError,
+  type LocalCleanupErrorContext,
+  type LocalCleanupErrorType,
+} from '@/features/diagnostics/local-errors'
+import {
+  captureClientDiagnosticScope,
+  recordClientDiagnosticFailure,
+} from '@/lib/client-diagnostics'
 import {
   clearObjectUrlCache,
   objectUrlCacheCounts,
@@ -39,24 +47,34 @@ export interface TemporaryCacheClearResult {
 
 const cacheClearFailureTypes = {
   QuotaExceededError: {
+    errorType: 'QuotaExceededError',
     code: 'quota-exceeded',
     message: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
   },
   SecurityError: {
+    errorType: 'SecurityError',
     code: 'permission-denied',
     message: '浏览器拒绝访问本机缓存（SecurityError）',
   },
   InvalidStateError: {
+    errorType: 'InvalidStateError',
     code: 'invalid-state',
     message: '本机缓存当前不可用（InvalidStateError）',
   },
   AbortError: {
+    errorType: 'AbortError',
     code: 'aborted',
     message: '浏览器中止了缓存清理（AbortError）',
   },
 } as const
 
-function cacheClearFailureType(failure: unknown) {
+type CacheClearFailureType = {
+  readonly errorType: LocalCleanupErrorType
+  readonly code: string
+  readonly message: LocalCleanupErrorContext
+}
+
+function cacheClearFailureType(failure: unknown): CacheClearFailureType {
   const name = failure && typeof failure === 'object' && 'name' in failure &&
     typeof failure.name === 'string'
     ? failure.name
@@ -65,19 +83,57 @@ function cacheClearFailureType(failure: unknown) {
     return cacheClearFailureTypes[name as keyof typeof cacheClearFailureTypes]
   }
   return {
+    errorType: 'UnknownError',
     code: 'unknown',
     message: '清理临时缓存失败（未知本机错误）',
   }
 }
 
+type CacheClearDiagnosticInput = Parameters<typeof recordClientDiagnosticFailure>[0] & {
+  errorType: LocalCleanupErrorType
+  context: LocalCleanupErrorContext
+  scope: string
+}
+export type CacheClearDiagnosticWriter = (input: CacheClearDiagnosticInput) => void
+
+function writeCacheClearDiagnostic(input: CacheClearDiagnosticInput): void {
+  try {
+    recordClientDiagnosticFailure({
+      method: input.method,
+      path: input.path,
+      kind: input.kind,
+    }, input.scope)
+  } catch {
+    // Keep local error details available even if the request-style record fails.
+  }
+  recordLocalCleanupError(input.errorType, input.context, input.scope)
+}
+
+export interface CacheClearDiagnosticOptions {
+  readonly scope?: string
+  readonly writeDiagnostic?: CacheClearDiagnosticWriter
+}
+
 /** Persist an allowlisted local failure category without error text, content, credentials or URLs. */
-export function recordTemporaryCacheClearFailure(failure: unknown): void {
+export function recordTemporaryCacheClearFailure(
+  failure: unknown,
+  options: CacheClearDiagnosticOptions = {},
+): void {
   const failureType = cacheClearFailureType(failure)
-  recordClientDiagnosticFailure({
-    method: 'LOCAL',
-    path: `/client/storage-cache/clear/${failureType.code}`,
-    kind: 'storage',
-  })
+  try {
+    const scope = options.scope ?? captureClientDiagnosticScope()
+    const writeDiagnostic = options.writeDiagnostic ?? writeCacheClearDiagnostic
+    writeDiagnostic({
+      method: 'LOCAL',
+      path: `/client/storage-cache/clear/${failureType.code}`,
+      kind: 'storage',
+      errorType: failureType.errorType,
+      context: failureType.message,
+      scope,
+    })
+  } catch {
+    // A diagnostics failure must not hide the cleanup error from the user.
+  }
 }
 
 export function temporaryCacheClearFailureMessage(failure: unknown): string {

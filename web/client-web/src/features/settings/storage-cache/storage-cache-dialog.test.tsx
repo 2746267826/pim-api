@@ -14,6 +14,7 @@ import {
 import { resetUnsavedDraftsForTests, useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { clientDiagnosticStorageKey, listClientDiagnostics } from '@/lib/client-diagnostics'
 import { notifySuccess } from '@/lib/notify'
+import { listLocalCleanupDiagnostics } from '@/features/diagnostics/local-errors'
 import { StorageCacheLauncher } from './storage-cache-dialog'
 import * as cacheCleanup from './cache-cleanup'
 
@@ -134,12 +135,54 @@ describe('常驻存储与缓存入口', () => {
       resolved: false,
       attempts: [{ outcome: 'failed', kind: 'storage' }],
     })
+    expect(listLocalCleanupDiagnostics()).toMatchObject([{
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+    }])
     const diagnosticLog = localStorage.getItem(clientDiagnosticStorageKey()) ?? ''
     expect(diagnosticLog).not.toContain('secret-access-token')
     expect(diagnosticLog).not.toContain('Q07-PRIVATE-NOTE-CONTENT')
     expect(diagnosticLog).not.toContain('access_token=')
     expect(diagnosticLog).not.toContain('https://pim-a.example/')
     expect(diagnosticLog).toContain('/client/storage-cache/clear/quota-exceeded')
+  })
+
+  it('首次清理成功后再次失败时撤销旧清理回执', async () => {
+    const user = userEvent.setup()
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const cleanupSpy = vi.spyOn(cacheCleanup, 'clearTemporaryWebCache')
+      .mockResolvedValueOnce({
+        serverBinding: 'https://pim-a.example',
+        queryEntries: 1,
+        thumbnailEntries: 1,
+        playerEntries: 1,
+        transferHistoryEntries: 1,
+        preservedUnsavedDrafts: 0,
+        preservedAiDrafts: 0,
+        clearedAt: '2027-01-01T00:00:00Z',
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('private detail'), { name: 'SecurityError' }))
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <StorageCacheLauncher />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await user.click(screen.getByRole('button', { name: '存储与缓存' }))
+    const clearButton = screen.getByRole('button', { name: '只清理临时缓存' })
+    await user.click(clearButton)
+    expect(await screen.findByText('上次清理回执')).toBeTruthy()
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: '只清理临时缓存' }) as HTMLButtonElement).disabled).toBe(false)
+    })
+
+    await user.click(clearButton)
+
+    expect(await screen.findByText('浏览器拒绝访问本机缓存（SecurityError）')).toBeTruthy()
+    expect(screen.queryByText('上次清理回执')).toBeNull()
+    expect(cleanupSpy).toHaveBeenCalledTimes(2)
   })
 
   it('同一服务器切换到其他账号后，弹窗不显示前一个账号的草稿或保存入口', async () => {

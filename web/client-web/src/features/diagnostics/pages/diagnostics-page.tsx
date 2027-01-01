@@ -290,7 +290,7 @@ export function DiagnosticsPage() {
           <Card className="p-4">
             <CardTitle>导出诊断包</CardTitle>
             <CardSubtitle className="mt-1">
-              在此浏览器生成，包含页面版本、浏览器环境与路由、渲染错误和组件堆栈、失败请求状态与关联编号。凭据会自动遮盖。
+              在此浏览器生成，包含页面版本、浏览器环境与路由、渲染错误、缓存清理错误和失败请求状态。凭据会自动遮盖。
             </CardSubtitle>
             <ul className="mt-2 list-inside list-disc text-xs text-text-3">
               {LOCAL_DIAGNOSTIC_FILES.map((file) => <li key={file}>{file}</li>)}
