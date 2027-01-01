@@ -129,11 +129,6 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             issues.Add(new("application_request_body_budget_unknown",
                 "PIM 无法证明该请求的整体传输资源上限；旧整理结果保持可读"));
         }
-        if (capabilities.ProviderRequestBodyMaxBytes is not > 0)
-        {
-            issues.Add(new("model_request_body_budget_unknown",
-                "所选模型的 provider 整包请求正文预算未知；不能以 PIM 资源上限替代 provider 上限，旧整理结果保持可读"));
-        }
         var effectiveOutputTokens = capabilities.EffectiveOutputTokens ??
             capabilities.ProviderMaxOutputTokens;
         if (capabilities.ProviderMaxOutputTokens is not > 0 ||

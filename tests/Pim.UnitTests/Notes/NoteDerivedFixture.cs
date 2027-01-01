@@ -13,6 +13,12 @@ namespace Pim.UnitTests.Notes;
 internal static class NoteDerivedFixture
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly string InkVectorJson = JsonSerializer.Serialize(new
+    {
+        width = 320.0,
+        height = 180.0,
+        strokes = Array.Empty<object>()
+    }, Json);
     internal static readonly byte[] PhotoBytes = CreateRgbaPng(2, 2, 214, 73, 52, 255);
     internal static readonly byte[] InkBytes = CreateRgbaPng(320, 180, 255, 255, 255, 255);
 
@@ -32,8 +38,8 @@ internal static class NoteDerivedFixture
         }).ToArray();
         var inkBlock = Guid.NewGuid();
         var text = "## Complete markdown\n\nEvery source line must remain visible.";
-        var ink = new { width = 320.0, height = 180.0, strokes = Array.Empty<object>() };
-        var inkJson = JsonSerializer.Serialize(ink, Json);
+        var inkJson = InkVectorJson;
+        var ink = JsonSerializer.Deserialize<JsonElement>(inkJson, Json);
         var inkPath = $"assets/{inkBlock:D}-{Digest(Encoding.UTF8.GetBytes(inkJson))}.png";
         var photoPaths = photos.Select(photo => $"assets/{photo.assetId}.png").ToArray();
         object[] blocks = withVisuals
@@ -227,21 +233,28 @@ internal static class NoteDerivedFixture
         long sizeBytes, string? path = null)
     {
         var extension = ".png";
+        var isInkPreview = kind == "InkPreview";
+        var widthPixels = isInkPreview ? 320 : 64;
+        var heightPixels = isInkPreview ? 180 : 64;
+        var inkRevisionSha256 = isInkPreview
+            ? Digest(Encoding.UTF8.GetBytes(InkVectorJson))
+            : null;
         var image = new NoteDerivedImageInput(ordinal, fileIndex,
             path ?? $"assets/{ordinal:D4}-{kind.ToLowerInvariant()}{extension}",
             kind, sha256, sizeBytes, "image/png", Guid.NewGuid().ToString("D"),
-            InkRevisionSha256: kind == "InkPreview" ? sha256 : null);
+            InkRevisionSha256: inkRevisionSha256);
         var tokens = AiModelImageTokenEstimator.Estimate(
-            AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId, 64, 64);
-        var view = new NoteDerivedImageView("whole", "whole", 0, 0, 64, 64, 64, 64,
+            AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId, widthPixels, heightPixels);
+        var view = new NoteDerivedImageView("whole", "whole", 0, 0, widthPixels, heightPixels,
+            widthPixels, heightPixels,
             "image/png", sizeBytes, sha256,
             AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId, tokens,
             sha256, image.InkRevisionSha256,
             NoteDerivedImageAdapter.PolicyRevision);
         return image with
         {
-            WidthPixels = 64,
-            HeightPixels = 64,
+            WidthPixels = widthPixels,
+            HeightPixels = heightPixels,
             Views = [view],
             View = view
         };

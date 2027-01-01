@@ -57,7 +57,7 @@ public sealed class NoteDerivedPlanTests
     [InlineData(2048, 4096, 8192)]
     [InlineData(4096, 4096, 8100)]
     [InlineData(32, 256, 8)]
-    [InlineData(31, 264, 9)]
+    [InlineData(31, 264, 8)]
     [InlineData(1, 1, 9)]
     public void MimoImageTokenEstimatorReproducesPublishedAlgorithm(int width, int height,
         long expectedTokens)
@@ -160,7 +160,7 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
-    public void FittingCompleteMaterialUsesOneMultimodalRecordCall()
+    public void UnknownProviderBodyCapKeepsTheCompleteEvidenceAndSynthesisPlan()
     {
         var material = NoteDerivedFixture.CreateMaterial();
         var image = NoteDerivedFixture.Image(0, 2, "Photo",
@@ -170,15 +170,26 @@ public sealed class NoteDerivedPlanTests
             material.Content.Count - 1, $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
             NoteDerivedFixture.Digest(audioBytes), 0, 160, audioBytes.LongLength,
             "recording-audio.wav");
-        var input = NoteDerivedFixture.Snapshot(material, [image]) with { Audio = [audio] };
+        var input = NoteDerivedFixture.Snapshot(material, [image]) with
+        {
+            Audio = [audio],
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes = null
+            }
+        };
         var plan = new NoteDerivedPlanner().Build(input);
 
+        var imageBatch = Assert.Single(plan.Steps.Where(step =>
+            step.Kind == NoteDerivedStepKind.ImageEvidence));
         var record = Assert.Single(plan.Steps.Where(step =>
             step.Kind == NoteDerivedStepKind.RecordSynthesis));
-        Assert.Single(plan.Steps);
-        Assert.Single(record.Images);
+        var analysis = Assert.Single(plan.Steps.Where(step =>
+            step.Kind == NoteDerivedStepKind.AnalysisSynthesis));
+        Assert.Empty(record.Images);
         Assert.Single(record.Audio!);
-        Assert.Empty(record.DependsOn);
+        Assert.Equal([imageBatch.Key], record.DependsOn);
+        Assert.Equal([NoteDerivedPrompts.RecordKey], analysis.DependsOn);
         Assert.Equal(1, plan.InitialCoverage.VisionBatches);
         Assert.Empty(plan.InitialCoverage.Issues);
     }

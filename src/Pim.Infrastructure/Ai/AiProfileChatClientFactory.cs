@@ -191,12 +191,26 @@ public sealed class AiTextWireCapture : IDisposable
         }
         if (_documentedOutputLimitParameter is not null)
             ValidateDocumentedOutputLimit(bytes);
+        if (_audio is null && _images is null)
+        {
+            RequestBody = System.Text.Encoding.UTF8.GetString(bytes);
+            RecordProviderRequestBody(bytes);
+            return;
+        }
+
+        var body = JsonNode.Parse(bytes) as JsonObject ??
+            throw new InvalidDataException("SDK 请求正文不是 JSON 对象");
+        var messageParts = body["messages"] is JsonArray messages
+            ? messages.SelectMany(message => message?["content"] is JsonArray content
+                ? content.OfType<JsonObject>() : Enumerable.Empty<JsonObject>()).ToArray()
+            : [];
+        var audioParts = messageParts
+            .Where(part => part["type"]?.GetValue<string>() == "input_audio").ToArray();
+        var imageParts = messageParts
+            .Where(part => part["type"]?.GetValue<string>() == "image_url").ToArray();
+
         if (_audio is not null)
         {
-            var audioBody = JsonNode.Parse(bytes)!;
-            var audioParts = audioBody["messages"]!.AsArray().SelectMany(m => m?["content"] is JsonArray content
-                ? content.OfType<JsonObject>() : Enumerable.Empty<JsonObject>())
-                .Where(p => p["type"]?.GetValue<string>() == "input_audio").ToArray();
             if (audioParts.Length != _audio.Count) RejectAudio();
             for (var index = 0; index < audioParts.Length; index++)
             {
@@ -212,31 +226,28 @@ public sealed class AiTextWireCapture : IDisposable
                     format.GetValue<string>() != _audio[index].AudioFormat) RejectAudio();
                 input!["data"] = $"pim-ai-audio:{index + 1:D5}";
             }
-            RequestBody = audioBody.ToJsonString();
-            RecordProviderRequestBody(bytes);
-            return;
         }
-        if (_images is null)
+        else if (audioParts.Length > 0)
         {
-            RequestBody = System.Text.Encoding.UTF8.GetString(bytes);
-            RecordProviderRequestBody(bytes);
-            return;
+            RejectAudio();
         }
+
         // Normalize only the SDK's binary image parts for audit storage. Sent bytes remain untouched.
         // All referenced bytes are separately stored and hashed; text is never summarized/replaced.
-        var body = JsonNode.Parse(bytes)!;
-        var parts = body["messages"]!.AsArray().SelectMany(m => m?["content"] is JsonArray content
-            ? content.OfType<JsonObject>() : Enumerable.Empty<JsonObject>())
-            .Where(p => p["type"]?.GetValue<string>() == "image_url").ToArray();
-        if (parts.Length != _images.Count) Reject();
-        for (var index = 0; index < parts.Length; index++)
+        if (_images is not null)
         {
-            var dataUrl = parts[index]["image_url"]?["url"]?.GetValue<string>();
-            if (dataUrl != _images[index].DataUrl) Reject();
-            if (_acceptedImageMediaTypes is not null || _maxImageBase64PayloadBytes is not null)
-                ValidateImageInputBudget(dataUrl!);
-            parts[index]["image_url"]!["url"] = $"pim-ai-image:{_images[index].Id:D}";
+            if (imageParts.Length != _images.Count) Reject();
+            for (var index = 0; index < imageParts.Length; index++)
+            {
+                var dataUrl = imageParts[index]["image_url"]?["url"]?.GetValue<string>();
+                if (dataUrl != _images[index].DataUrl) Reject();
+                if (_acceptedImageMediaTypes is not null || _maxImageBase64PayloadBytes is not null)
+                    ValidateImageInputBudget(dataUrl!);
+                imageParts[index]["image_url"]!["url"] = $"pim-ai-image:{_images[index].Id:D}";
+            }
         }
+        else if (imageParts.Length > 0) Reject();
+
         RequestBody = body.ToJsonString();
         RecordProviderRequestBody(bytes);
     }
