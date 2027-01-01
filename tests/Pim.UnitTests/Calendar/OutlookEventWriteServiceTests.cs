@@ -2450,6 +2450,7 @@ public sealed class OutlookEventWriteServiceTests
         var masterUpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
         var exceptionUpdatedAt = masterUpdatedAt.AddHours(2);
         var recurrenceId = new DateTimeOffset(2026, 7, 9, 9, 0, 0, TimeSpan.Zero).ToString("O");
+        var masterAttachment = new EventAttachmentReferenceDto("pimFile", "master-local-file", "Master.pdf");
         db.Set<EventEntity>().AddRange(
             new EventEntity
             {
@@ -2464,6 +2465,7 @@ public sealed class OutlookEventWriteServiceTests
                 IsSeriesMaster = true,
                 RRule = "FREQ=DAILY;COUNT=5",
                 IsMuted = true,
+                AttachmentReferencesJson = EventFieldCodec.SerializeAttachments([masterAttachment]),
                 UpdatedAt = masterUpdatedAt,
                 OutlookEventId = "graph-series-1",
                 OutlookCalendarBindingId = bindingId,
@@ -2518,6 +2520,7 @@ public sealed class OutlookEventWriteServiceTests
         Assert.True(latestEvent.IsSeriesMaster);
         Assert.False(latestEvent.IsException);
         Assert.True(latestEvent.IsMuted);
+        Assert.Equal(masterAttachment.Id, Assert.Single(latestEvent.AttachmentReferences ?? []).Id);
         Assert.Equal("latest-master-etag", result.LatestEtag);
         Assert.Equal(result.LatestEtag, latestEvent.OutlookEtag);
         Assert.Equal(3, handler.Requests.Count);

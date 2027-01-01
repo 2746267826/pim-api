@@ -2585,16 +2585,22 @@ public sealed class OutlookEventWriteService
                 transient, latest.Value, binding.Id, binding.PimCalendarId,
                 binding.ConnectionId, Guid.NewGuid());
 
-            // PR2: the typed latest event must carry remote attachment
-            // references so the client re-compare does not report spurious
-            // attachment diffs. Hydration is best-effort: a failure keeps the
-            // typed latest event usable without attachments.
+            // Hydrate latest Graph attachment references while retaining the
+            // series master's PIM-only file references. A failure keeps the
+            // typed latest event usable with its local attachment snapshot.
             try
             {
                 var references = await _attachments.GetOutlookAttachmentReferencesAsync(
                     binding.ConnectionId, graphCalendarId, graphEventId, ct);
-                transient.AttachmentReferencesJson =
-                    EventFieldCodec.SerializeAttachments(references);
+                var pimFileReferences = string.Equals(operation, "update", StringComparison.Ordinal)
+                    && string.Equals(operationRecord.Scope, "series", StringComparison.OrdinalIgnoreCase)
+                    ? EventFieldCodec.DeserializeAttachments(localEvent.AttachmentReferencesJson)
+                        .Where(reference => string.Equals(
+                            reference.Kind, "pimFile", StringComparison.OrdinalIgnoreCase))
+                        .ToArray()
+                    : Array.Empty<EventAttachmentReferenceDto>();
+                transient.AttachmentReferencesJson = MergeAttachmentReferences(
+                    pimFileReferences, EventFieldCodec.SerializeAttachments(references));
             }
             catch (OutlookReauthenticationRequiredException)
             {
