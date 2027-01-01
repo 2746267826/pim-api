@@ -107,10 +107,10 @@ public sealed class NoteDerivedImageAdapterTests
     public void DisabledPressureRendersTheSamePixelsForDifferentPointPressureValues()
     {
         const string lowPressure = """
-            {"width":100,"height":100,"strokes":[{"width":12,"pressureEnabled":false,"points":[{"x":15,"y":50,"pressure":0.1},{"x":85,"y":50,"pressure":0.2}]}]}
+            {"width":100,"height":100,"strokes":[{"width":12,"pressureEnabled":false,"points":[{"x":15,"y":50,"pressure":0.1},{"x":85,"y":50,"pressure":0.2}]},{"width":12,"pressureEnabled":false,"points":[{"x":50,"y":20,"pressure":0.1}]}]}
             """;
         const string highPressure = """
-            {"width":100,"height":100,"strokes":[{"width":12,"pressureEnabled":false,"points":[{"x":15,"y":50,"pressure":0.8},{"x":85,"y":50,"pressure":0.9}]}]}
+            {"width":100,"height":100,"strokes":[{"width":12,"pressureEnabled":false,"points":[{"x":15,"y":50,"pressure":0.8},{"x":85,"y":50,"pressure":0.9}]},{"width":12,"pressureEnabled":false,"points":[{"x":50,"y":20,"pressure":0.9}]}]}
             """;
 
         using var lowDocument = JsonDocument.Parse(lowPressure);

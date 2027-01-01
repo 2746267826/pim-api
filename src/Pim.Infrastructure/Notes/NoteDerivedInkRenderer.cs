@@ -93,9 +93,7 @@ internal static class NoteDerivedInkRenderer
     private static void DrawPoint(SKCanvas canvas, JsonElement point,
         string colorText, double baseWidth)
     {
-        var pressure = Pressure(point);
-        if (pressure <= 0) return;
-        using var paint = Paint(colorText, baseWidth * pressure);
+        using var paint = Paint(colorText, baseWidth);
         canvas.DrawCircle((float)Number(point, "x"), (float)Number(point, "y"),
             paint.StrokeWidth / 2, paint);
     }
@@ -103,9 +101,7 @@ internal static class NoteDerivedInkRenderer
     private static void DrawSegment(SKCanvas canvas, JsonElement start, JsonElement end,
         string colorText, double baseWidth)
     {
-        var pressure = (Pressure(start) + Pressure(end)) / 2;
-        if (pressure <= 0) return;
-        using var paint = Paint(colorText, baseWidth * pressure);
+        using var paint = Paint(colorText, baseWidth);
         canvas.DrawLine((float)Number(start, "x"), (float)Number(start, "y"),
             (float)Number(end, "x"), (float)Number(end, "y"), paint);
     }
