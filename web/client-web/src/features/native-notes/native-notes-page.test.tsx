@@ -1068,6 +1068,90 @@ describe('NativeNotesPage', () => {
     expect(nativeApi.versions).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps upload history isolated while the account or server binding changes', async () => {
+    const accountAVersionId = 'a0000000-0000-4000-8000-000000000001'
+    const accountBVersionId = 'b0000000-0000-4000-8000-000000000002'
+    const serverBVersionId = 'c0000000-0000-4000-8000-000000000003'
+    const accountAPage = {
+      total: 1,
+      offset: 0,
+      items: [uploadSource({
+        versionId: accountAVersionId,
+        title: '账号甲记录',
+        phase: 'Uploaded',
+        isCurrent: true,
+      })],
+      snapshotId: 'account-a-snapshot',
+    }
+    const accountBPage = {
+      total: 1,
+      offset: 0,
+      items: [uploadSource({
+        versionId: accountBVersionId,
+        title: '账号乙记录',
+        phase: 'Uploading',
+      })],
+      snapshotId: 'account-b-snapshot',
+    }
+    const serverBPage = {
+      total: 1,
+      offset: 0,
+      items: [uploadSource({
+        versionId: serverBVersionId,
+        title: '服务器乙记录',
+        phase: 'Uploaded',
+        isCurrent: true,
+      })],
+      snapshotId: 'server-b-snapshot',
+    }
+    let releaseAccountB!: (value: typeof accountBPage) => void
+    let releaseServerB!: (value: typeof serverBPage) => void
+    nativeApi.uploadSources
+      .mockResolvedValueOnce(accountAPage)
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseAccountB = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { releaseServerB = resolve }))
+
+    const view = page()
+    await screen.findByText('课堂笔记')
+    let dialog = await openAccountUploads()
+    expect(await within(dialog).findByText('账号甲记录')).toBeTruthy()
+
+    authState.userId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const nextRouter = createMemoryRouter([{
+      path: '/native-notes',
+      element: <QueryClientProvider client={client}><NativeNotesPage /></QueryClientProvider>,
+    }], { initialEntries: ['/native-notes'] })
+    testRouter = nextRouter
+    view.rerender(<RouterProvider key={authState.userId} router={nextRouter} />)
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+    await screen.findByText('课堂笔记')
+
+    dialog = await openAccountUploads()
+    await waitFor(() => expect(nativeApi.uploadSources).toHaveBeenCalledTimes(2))
+    expect(within(dialog).getByRole('status', { name: '正在读取上传记录' })).toBeTruthy()
+    expect(within(dialog).queryByText('账号甲记录')).toBeNull()
+    expect(within(dialog).queryByText('账号乙记录')).toBeNull()
+    releaseAccountB(accountBPage)
+    expect(await within(dialog).findByText('账号乙记录')).toBeTruthy()
+    expect(within(dialog).getByText('上传中')).toBeTruthy()
+    expect(within(dialog).queryByText('账号甲记录')).toBeNull()
+
+    const listReadsBeforeServerChange = nativeApi.notes.mock.calls.length
+    setApiBase('https://other-server.synthetic.invalid')
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传记录' })).toBeNull())
+    await waitFor(() => expect(nativeApi.notes).toHaveBeenCalledTimes(listReadsBeforeServerChange + 1))
+    await screen.findByText('课堂笔记')
+    dialog = await openAccountUploads()
+    await waitFor(() => expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3))
+    expect(within(dialog).getByRole('status', { name: '正在读取上传记录' })).toBeTruthy()
+    expect(within(dialog).queryByText('账号乙记录')).toBeNull()
+    expect(within(dialog).queryByText('服务器乙记录')).toBeNull()
+    releaseServerB(serverBPage)
+    expect(await within(dialog).findByText('服务器乙记录')).toBeTruthy()
+    expect(within(dialog).queryByText('账号乙记录')).toBeNull()
+    expect(nativeApi.uploadSources).toHaveBeenCalledTimes(3)
+  })
+
   it('keeps cached rows and both failures when reopening A/B/C and retrying successfully', async () => {
     const cached = uploadSource({
       versionId,
