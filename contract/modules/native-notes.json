@@ -7094,11 +7094,35 @@
             "format": "int32",
             "type": "integer"
           },
+          "maxEvidenceCharsPerStep": {
+            "format": "int32",
+            "type": "integer"
+          },
           "maxEvidenceSteps": {
             "format": "int32",
             "type": "integer"
           },
+          "maxImageBytes": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maxImages": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maxImagesPerVisionCall": {
+            "format": "int32",
+            "type": "integer"
+          },
           "maxSynthesisInputChars": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maxVisionCallBytes": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "maxVisionCalls": {
             "format": "int32",
             "type": "integer"
           },
@@ -7112,8 +7136,14 @@
         "required": [
           "applicationRequestBodyCeilingBytes",
           "maxDerivedContentCharacters",
+          "maxEvidenceCharsPerStep",
           "maxEvidenceSteps",
+          "maxImageBytes",
+          "maxImages",
+          "maxImagesPerVisionCall",
           "maxSynthesisInputChars",
+          "maxVisionCallBytes",
+          "maxVisionCalls",
           "requiresCalibratedTextTokenEstimator",
           "visionBudgetsAreModelSpecific"
         ],

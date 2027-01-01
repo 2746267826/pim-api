@@ -174,13 +174,12 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         else if (visionInputCapabilities is not null &&
             (visionInputCapabilities.Status != "documented" ||
              visionInputCapabilities.ApplicationRequestBodyCeilingBytes is not > 0 ||
-             visionInputCapabilities.ProviderRequestBodyMaxBytes is not > 0 ||
              visionInputCapabilities.ContextWindowTokens is not > 0 ||
              visionInputCapabilities.ProviderMaxOutputTokens is not > 0 ||
              string.IsNullOrWhiteSpace(visionInputCapabilities.DocumentedOutputLimitParameter) ||
              string.IsNullOrWhiteSpace(visionInputCapabilities.TextTokenEstimatorId) ||
              profile.MaxOutputTokens > visionInputCapabilities.ProviderMaxOutputTokens))
-            configurationError = "所选模型的 PIM 或 provider 整包请求资源、上下文、输出参数或校准 tokenizer 预算未知；旧整理结果保持可读";
+            configurationError = "所选模型的 PIM 请求资源、上下文、输出参数或校准 tokenizer 预算未知；旧整理结果保持可读";
         else if (visionInputCapabilities is not null && profile is not null &&
             !FitsDocumentedContextBudget(request, images, audio, profile,
                 visionInputCapabilities, out var contextBudgetIssue))

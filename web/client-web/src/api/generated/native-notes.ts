@@ -13142,9 +13142,21 @@ export interface components {
             /** Format: int32 */
             maxDerivedContentCharacters: number;
             /** Format: int32 */
+            maxEvidenceCharsPerStep: number;
+            /** Format: int32 */
             maxEvidenceSteps: number;
             /** Format: int32 */
+            maxImageBytes: number;
+            /** Format: int32 */
+            maxImages: number;
+            /** Format: int32 */
+            maxImagesPerVisionCall: number;
+            /** Format: int32 */
             maxSynthesisInputChars: number;
+            /** Format: int32 */
+            maxVisionCallBytes: number;
+            /** Format: int32 */
+            maxVisionCalls: number;
             requiresCalibratedTextTokenEstimator: boolean;
             visionBudgetsAreModelSpecific: boolean;
         };

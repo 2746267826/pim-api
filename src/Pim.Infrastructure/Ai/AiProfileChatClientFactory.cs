@@ -319,7 +319,7 @@ public sealed class AiTextWireCapture : IDisposable
     {
         RequestRejected = true;
         RequestRejectionCode = "request_body_too_large";
-        RequestRejectionMessage = "实际 SDK 请求正文超过独立的 12 MiB 发送前上限；请求正文已捕获并核验，未发送模型";
+        RequestRejectionMessage = "实际 SDK 请求正文超过所选 profile 与 PIM 资源上限；请求正文已捕获并核验，未发送模型";
         RequestBodyTooLarge = true;
     }
     public void Attempt() => ProviderAttempted = true;
@@ -483,12 +483,6 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             }
             capture?.Request(bytes);
             capture?.ValidateProviderRequestBodyLimit(bytes.LongLength);
-            if (bytes.LongLength > MaxRequestBodyBytes)
-            {
-                capture?.RejectRequestBodyTooLarge();
-                throw new InvalidDataException(
-                    "实际 SDK 请求正文超过独立的 12 MiB 发送前上限；请求正文已捕获并核验，未发送模型");
-            }
             var replacement = new ByteArrayContent(bytes);
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();

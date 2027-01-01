@@ -181,7 +181,7 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task RealSdkVisionBodyAboveTwelveMibWithinProfileBudgetIsCapturedAndRejectedBeforeTransport()
+    public async Task RealSdkVisionBodyAboveTwelveMibWithinProfileBudgetIsSentAndAuditBindsTheSameBody()
     {
         var imageBytes = CreatePaddedPng(9 * 1024 * 1024);
         var digest = Convert.ToHexString(SHA256.HashData(imageBytes)).ToLowerInvariant();
@@ -195,7 +195,7 @@ public sealed class AiVisionCallTests : IDisposable
         };
         await EnsureOwnerAsync();
         var capabilities = new AiModelInputCapabilityDto("documented", ["image/png"],
-            50_000_000, [], null, 20L * 1024 * 1024,
+            50_000_000, [], null, null,
             AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes, 120_000, 8_192,
             "max_completion_tokens", "synthetic-test-utf8-byte-count-v1", [],
             MaxImagePixels: 8_388_608,
@@ -205,29 +205,35 @@ public sealed class AiVisionCallTests : IDisposable
             "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
             inputCapabilities: capabilities);
 
-        Assert.Equal(AiRequestStatus.Failed, result.Status);
-        Assert.Equal(0, _wire.Calls);
+        Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+        Assert.Equal(1, _wire.Calls);
         var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
-        Assert.Equal("request_body_too_large", log.ErrorCode);
-        Assert.Equal("failed", log.Status);
+        Assert.Null(log.ErrorCode);
+        Assert.Equal("succeeded", log.Status);
         Assert.Equal(imageBytes.LongLength, (await Materials.ListAsync(log.Id, default)).Single().SizeBytes);
         Assert.Equal(digest, (await Materials.ListAsync(log.Id, default)).Single().Sha256);
         using var metadata = JsonDocument.Parse(log.MetadataJson);
         var bodyBytes = metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64();
         Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
-        Assert.True(bodyBytes <= capabilities.ProviderRequestBodyMaxBytes!.Value);
+        Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
         Assert.True(bodyBytes <= capabilities.ApplicationRequestBodyCeilingBytes);
-        Assert.False(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
         var bodySha256 = metadata.RootElement.GetProperty("providerRequestBodySha256").GetString();
         Assert.NotNull(bodySha256);
         Assert.Equal(64, bodySha256.Length);
+        var sentBody = _wire.Bodies.Single();
+        Assert.Equal(bodyBytes, Encoding.UTF8.GetByteCount(sentBody));
+        Assert.Equal(bodySha256, Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes(sentBody))).ToLowerInvariant());
+        using var sent = JsonDocument.Parse(sentBody);
+        Assert.Equal(123, sent.RootElement.GetProperty("max_completion_tokens").GetInt32());
         Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
         Assert.Equal(metadata.RootElement.GetProperty("visionMaterialManifestHash").GetString(),
             metadata.RootElement.GetProperty("providerRequestImageManifestSha256").GetString());
     }
 
     [Fact]
-    public async Task UnknownProviderBodyLimitBlocksCapabilityAwareVisionCallBeforeTransport()
+    public async Task UnknownProviderBodyLimitUsesIndependentApplicationCeiling()
     {
         var request = await Request();
         await EnsureOwnerAsync();
@@ -241,9 +247,8 @@ public sealed class AiVisionCallTests : IDisposable
             "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
             inputCapabilities: capabilities);
 
-        Assert.Equal(AiRequestStatus.Blocked, result.Status);
-        Assert.Equal(0, _wire.Calls);
-        Assert.Equal(0, _files.Writes);
+        Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+        Assert.Equal(1, _wire.Calls);
     }
 
     [Fact]
@@ -295,6 +300,25 @@ public sealed class AiVisionCallTests : IDisposable
 
         await Assert.ThrowsAsync<InvalidDataException>(() => client.Client.GetResponseAsync(
             [message], new ChatOptions { MaxOutputTokens = 64 }, default));
+
+        Assert.Equal(0, _wire.Calls);
+        Assert.True(capture.RequestRejected);
+        Assert.Equal("output_limit_parameter_mismatch", capture.RequestRejectionCode);
+        Assert.False(capture.ProviderAttempted);
+        Assert.Null(capture.ProviderRequestBodyBytes);
+    }
+
+    [Fact]
+    public async Task RealSdkRequestIsRejectedWhenSerializedOutputLimitDiffersFromProfileBudget()
+    {
+        using var capture = new AiTextWireCapture();
+        capture.SetDocumentedOutputLimitParameter("max_completion_tokens", 64);
+        using var client = new AiProfileChatClientFactory(_wire).Create(new(
+            "https://synthetic-provider.invalid/v1/", "fixture-vision", "synthetic-key", 60, 64));
+        var message = new ChatMessage(ChatRole.User, "Check the output budget value");
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.Client.GetResponseAsync(
+            [message], new ChatOptions { MaxOutputTokens = 32 }, default));
 
         Assert.Equal(0, _wire.Calls);
         Assert.True(capture.RequestRejected);

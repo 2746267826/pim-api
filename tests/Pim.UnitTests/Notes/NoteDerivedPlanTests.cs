@@ -33,7 +33,7 @@ public sealed class NoteDerivedPlanTests
 
         Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_text_token_estimator_unknown");
-        Assert.Contains(plan.InitialCoverage.Issues,
+        Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_request_body_budget_unknown");
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "application_request_body_budget_unknown");
@@ -141,19 +141,16 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
-    public void ImageBatchAboveIndependentTwelveMiBLimitIsBlockedWithinLargerProfileBudgets()
+    public void ImageBatchAboveTwelveMiBRemainsPlannableWithinDeclaredProfileAndPimBudgets()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         var image = NoteDerivedFixture.Image(0, 2, "Photo",
             NoteDerivedFixture.Digest([1]), 9 * 1024 * 1024);
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, [image]));
 
-        Assert.Contains(plan.InitialCoverage.Issues,
-            issue => issue.Code == "vision_request_body_budget" &&
-                issue.Message.Contains("12 MiB", StringComparison.Ordinal));
-        Assert.DoesNotContain(plan.Steps,
-            step => step.Kind == NoteDerivedStepKind.ImageEvidence);
-        Assert.False(plan.InitialCoverage.Complete);
+        Assert.Single(plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence));
+        Assert.DoesNotContain(plan.InitialCoverage.Issues,
+            issue => issue.Code == "vision_request_body_budget");
     }
 
     [Fact]
