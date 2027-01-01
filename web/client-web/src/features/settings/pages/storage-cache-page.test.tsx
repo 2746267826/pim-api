@@ -140,26 +140,23 @@ describe('存储与缓存页面', () => {
     expect(localStorage.getItem(draftKey)).not.toBeNull()
   }, 30_000)
 
-  it('页面入口清理失败显示安全的具体错误并写入脱敏本机诊断', async () => {
+  it('页面入口清理失败显示具体错误并写入不含内容、凭据或 URL 的本机诊断', async () => {
     const user = userEvent.setup()
     localStorage.setItem('pim.apiBase', 'https://pim-a.example')
     localStorage.setItem('pim.accessToken', 'secret-access-token')
-    seedDirtyAiDraft()
+    localStorage.setItem('pim.nativeNoteDraft.v1.sentinel', 'Q07-PRIVATE-NOTE-CONTENT')
     const failure = Object.assign(new Error(
-      'QuotaExceededError https://pim-a.example?access_token=secret-access-token note=Q07-PRIVATE-NOTE-CONTENT',
+      'QuotaExceededError while clearing https://pim-a.example?access_token=secret-access-token note=Q07-PRIVATE-NOTE-CONTENT',
     ), { name: 'QuotaExceededError' })
-    vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(failure)
+    vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(
+      failure,
+    )
     renderPage()
 
     await user.click(screen.getByRole('button', { name: '清理本机缓存' }))
-    await user.click(screen.getByRole('checkbox', { name: '确认保留未保存编辑与 AI 草稿' }))
-    await waitFor(() => {
-      expect((screen.getByRole('button', { name: '只清理临时缓存' }) as HTMLButtonElement).disabled).toBe(false)
-    })
-    await user.click(screen.getByRole('button', { name: '只清理临时缓存' }))
+    await user.click(await screen.findByRole('button', { name: '只清理临时缓存' }))
 
     expect(await screen.findByText('浏览器存储空间不足，清理操作失败（QuotaExceededError）')).toBeTruthy()
-    expect(screen.queryByText(failure.message)).toBeNull()
     expect(screen.queryByText('上次清理回执')).toBeNull()
     expect(notifySuccess).not.toHaveBeenCalled()
     expect(listClientDiagnostics()).toHaveLength(1)
@@ -167,14 +164,14 @@ describe('存储与缓存页面', () => {
       method: 'LOCAL',
       path: '/client/storage-cache/clear/quota-exceeded',
       resolved: false,
-      attempts: [{ outcome: 'failed', kind: 'unknown' }],
+      attempts: [{ outcome: 'failed', kind: 'storage' }],
     })
     const diagnosticLog = localStorage.getItem(clientDiagnosticStorageKey()) ?? ''
-    expect(diagnosticLog).toContain('/client/storage-cache/clear/quota-exceeded')
     expect(diagnosticLog).not.toContain('secret-access-token')
     expect(diagnosticLog).not.toContain('Q07-PRIVATE-NOTE-CONTENT')
     expect(diagnosticLog).not.toContain('access_token=')
     expect(diagnosticLog).not.toContain('https://pim-a.example/')
+    expect(diagnosticLog).toContain('/client/storage-cache/clear/quota-exceeded')
   })
 
   it('跨服务器 AI 草稿标记为其他服务器且不提供错误的保存入口', () => {

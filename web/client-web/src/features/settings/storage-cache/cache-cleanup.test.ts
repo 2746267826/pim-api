@@ -43,14 +43,22 @@ afterEach(() => {
 })
 
 async function loadModules() {
-  const [cleanup, objectUrls, drafts, unsaved, upload] = await Promise.all([
+  const [cleanup, objectUrls, drafts, unsaved, upload, diagnostics] = await Promise.all([
     import('./cache-cleanup'),
     import('@/lib/object-url-cache'),
     import('@/features/ai/note-derived/draft-storage'),
     import('@/lib/unsaved-drafts'),
     import('@/features/files/upload-engine'),
+    import('@/lib/client-diagnostics'),
   ])
-  return { ...cleanup, objectUrls, drafts, unsaved, uploadEngine: upload.uploadEngine }
+  return {
+    ...cleanup,
+    objectUrls,
+    drafts,
+    unsaved,
+    uploadEngine: upload.uploadEngine,
+    diagnostics,
+  }
 }
 
 describe('Web 临时缓存清理', () => {
@@ -67,12 +75,43 @@ describe('Web 临时缓存清理', () => {
     expect(writeDiagnostic).toHaveBeenCalledWith({
       method: 'LOCAL',
       path: '/client/storage-cache/clear/quota-exceeded',
-      kind: 'unknown',
+      kind: 'storage',
     })
     const diagnostic = JSON.stringify(writeDiagnostic.mock.calls)
     expect(diagnostic).not.toContain('secret-token')
     expect(diagnostic).not.toContain('PRIVATE-NOTE')
     expect(diagnostic).not.toContain('https://pim-a.example')
+  })
+
+  it('原型链上的异常名称按未知错误分类并且不写入异常原文', async () => {
+    const modules = await loadModules()
+    for (const name of ['toString', 'constructor'] as const) {
+      const failure = Object.assign(
+        new Error('https://private.example/?access_token=secret-access-token note=PRIVATE-NOTE'),
+        { name },
+      )
+      expect(modules.temporaryCacheClearFailureMessage(failure)).toBe(
+        '清理临时缓存失败（未知本机错误）',
+      )
+      modules.recordTemporaryCacheClearFailure(failure)
+    }
+
+    const records = modules.diagnostics.listClientDiagnostics()
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({
+      method: 'LOCAL',
+      path: '/client/storage-cache/clear/unknown',
+      attempts: [
+        { outcome: 'failed', kind: 'storage' },
+        { outcome: 'failed', kind: 'storage' },
+      ],
+    })
+    const diagnosticLog = localStorage.getItem(modules.diagnostics.clientDiagnosticStorageKey()) ?? ''
+    expect(diagnosticLog).not.toContain('toString')
+    expect(diagnosticLog).not.toContain('constructor')
+    expect(diagnosticLog).not.toContain('private.example')
+    expect(diagnosticLog).not.toContain('secret-access-token')
+    expect(diagnosticLog).not.toContain('PRIVATE-NOTE')
   })
 
   it('只清理查询、缩略图、播放器和传输历史，保留草稿、令牌与服务器配置', async () => {

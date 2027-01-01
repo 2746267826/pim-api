@@ -8,12 +8,17 @@ import type { NativeNotesClient } from '@/features/native-notes/api'
 import type { NoteMaterialVersion } from '@/features/native-notes/material-model'
 import { NoteEditorPane } from '@/features/native-notes/note-material-editor'
 import { SidebarContent } from '@/app/shell/sidebar'
+import {
+  createStoredDraft,
+  editStoredDraft,
+  noteDerivedDraftStorageKey,
+  persistStoredDraft,
+} from '@/features/ai/note-derived/draft-storage'
 import { uploadEngine } from '@/features/files/upload-engine'
 import { clearObjectUrlCache, objectUrlCacheCounts, putCachedObjectUrl } from '@/lib/object-url-cache'
 import { STORAGE_KEYS } from '@/lib/storage'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import { clearTemporaryWebCache, snapshotTemporaryCache } from './cache-cleanup'
-import { StorageCacheLauncher } from './storage-cache-dialog'
 
 const authState = vi.hoisted(() => ({
   user: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', role: 'user' as const },
@@ -96,10 +101,28 @@ afterEach(() => {
 })
 
 describe('临时缓存清理与真实笔记编辑器', () => {
-  it('真实编辑器与清理弹窗同屏显示 dirty note 和保存目标，确认前不触碰任一缓存', async () => {
+  it('真实 NoteEditorPane 与 SidebarContent 联测确认门禁、保存目标和跨账号 AI 草稿保护', async () => {
     const user = userEvent.setup()
     localStorage.setItem('pim.apiBase', serverBinding)
     localStorage.setItem('pim.accessToken', 'secret-access-token')
+    const otherAccountDraftScope = {
+      ownerId: '99999999-9999-4999-8999-999999999999',
+      serverBinding,
+      artifactId: '88888888-8888-4888-8888-888888888888',
+      sourceVersionId: '77777777-7777-4777-8777-777777777777',
+      kind: 'CompleteRecord' as const,
+      noteId: '66666666-6666-4666-8666-666666666666',
+    }
+    const cleanOtherAccountDraft = createStoredDraft(otherAccountDraftScope, '另一账号已保存正文', 'head-other')
+    const editedOtherAccountDraft = editStoredDraft(cleanOtherAccountDraft, '另一账号未保存的 AI 草稿')
+    expect(editedOtherAccountDraft.ok).toBe(true)
+    if (!editedOtherAccountDraft.ok) throw new Error('failed to seed other-account AI draft')
+    expect(persistStoredDraft(editedOtherAccountDraft.value).ok).toBe(true)
+    const otherAccountDraftKey = noteDerivedDraftStorageKey(otherAccountDraftScope)
+    expect(otherAccountDraftKey).not.toBeNull()
+    if (!otherAccountDraftKey) throw new Error('missing other-account AI draft key')
+    const otherAccountDraftBefore = localStorage.getItem(otherAccountDraftKey)
+    expect(otherAccountDraftBefore).not.toBeNull()
     localStorage.setItem(STORAGE_KEYS.transferHistory, JSON.stringify([{
       id: 'history-1',
       fileName: 'ordinary.txt',
@@ -153,6 +176,7 @@ describe('临时缓存清理与真实笔记编辑器', () => {
 
     await user.click(screen.getByRole('button', { name: '存储与缓存' }))
     expect(await screen.findByText('笔记「课堂笔记」')).toBeTruthy()
+    expect(screen.queryByText('另一账号未保存的 AI 草稿')).toBeNull()
     const saveLink = screen.getByRole('link', { name: '去保存' })
     expect(saveLink.getAttribute('href')).toBe(`/native-notes?note=${noteId}`)
     const clearButton = screen.getByRole('button', { name: '只清理临时缓存' }) as HTMLButtonElement
@@ -162,6 +186,16 @@ describe('临时缓存清理与真实笔记编辑器', () => {
     expect(objectUrlCacheCounts()).toEqual({ thumbnail: 1, player: 1 })
     expect(uploadEngine.historyCount()).toBe(1)
     expect(localStorage.getItem(STORAGE_KEYS.transferHistory)).not.toBeNull()
+    expect(localStorage.getItem(otherAccountDraftKey)).toBe(otherAccountDraftBefore)
+    expect(textarea.value).toBe('Q07-PRIVATE-NOTE-CONTENT')
+    await user.click(clearButton)
+    expect(client.getQueryCache().find({ queryKey: ['inactive-query'] })).toBeDefined()
+    expect(objectUrlCacheCounts()).toEqual({ thumbnail: 1, player: 1 })
+    expect(uploadEngine.historyCount()).toBe(1)
+    expect(localStorage.getItem(STORAGE_KEYS.transferHistory)).not.toBeNull()
+    expect(localStorage.getItem(otherAccountDraftKey)).toBe(otherAccountDraftBefore)
+    expect(snapshotTemporaryCache(client, ownerId).aiDrafts).toHaveLength(0)
+    expect(screen.queryByText('上次清理回执')).toBeNull()
     expect(textarea.value).toBe('Q07-PRIVATE-NOTE-CONTENT')
 
     await user.click(screen.getByRole('checkbox', { name: '确认保留未保存编辑与 AI 草稿' }))
@@ -173,6 +207,7 @@ describe('临时缓存清理与真实笔记编辑器', () => {
     expect(objectUrlCacheCounts()).toEqual({ thumbnail: 0, player: 0 })
     expect(uploadEngine.historyCount()).toBe(0)
     expect(localStorage.getItem(STORAGE_KEYS.transferHistory)).toBeNull()
+    expect(localStorage.getItem(otherAccountDraftKey)).toBe(otherAccountDraftBefore)
     expect(screen.getByLabelText('正文块 1')).toBe(textarea)
     expect(textarea.value).toBe('Q07-PRIVATE-NOTE-CONTENT')
   }, 30_000)

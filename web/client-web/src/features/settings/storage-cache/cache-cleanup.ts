@@ -71,9 +71,9 @@ function cacheClearFailureType(failure: unknown) {
 }
 
 type CacheClearDiagnosticInput = Parameters<typeof recordClientDiagnosticFailure>[0]
-export type CacheClearDiagnosticWriter = (input: CacheClearDiagnosticInput) => unknown
+export type CacheClearDiagnosticWriter = (input: CacheClearDiagnosticInput) => void
 
-/** Persist only an allowlisted local failure category, never raw error text or URL data. */
+/** Persist an allowlisted local failure category without error text, content, credentials or URLs. */
 export function recordTemporaryCacheClearFailure(
   failure: unknown,
   writeDiagnostic: CacheClearDiagnosticWriter = recordClientDiagnosticFailure,
@@ -83,7 +83,7 @@ export function recordTemporaryCacheClearFailure(
     writeDiagnostic({
       method: 'LOCAL',
       path: `/client/storage-cache/clear/${failureType.code}`,
-      kind: 'unknown',
+      kind: 'storage',
     })
   } catch {
     // A diagnostics failure must not hide the cleanup error from the user.
