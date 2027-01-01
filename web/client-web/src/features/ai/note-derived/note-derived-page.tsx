@@ -672,7 +672,9 @@ function StartTaskCard({ ownerId, serverBinding, role, source, destinations, def
     {destination && <details className="text-xs text-text-3"><summary className="cursor-pointer">诊断与高级限制</summary><div className="mt-2 space-y-2 rounded-ctl bg-surface p-3">
       <p>目标能力：{destination.capabilities.join(' / ') || '由服务端判定'}</p>
       {canViewVersions && <p className="break-all font-mono">服务地址：{destination.endpoint}</p>}
-      {limits && <p>单步证据最多 {limits.maxEvidenceCharsPerStep.toLocaleString()} 字符 · 最多 {limits.maxVisionCalls} 次图片调用</p>}
+      {limits && <p>应用请求正文资源上限 {(limits.applicationRequestBodyCeilingBytes / (1024 * 1024)).toLocaleString()} MiB · 最多 {limits.maxEvidenceSteps.toLocaleString()} 个处理步骤 · 单次提示最多 {limits.maxSynthesisInputChars.toLocaleString()} 字符</p>}
+      {limits?.visionBudgetsAreModelSpecific && <p>图片与视觉调用预算由所选模型能力决定</p>}
+      {limits?.requiresCalibratedTextTokenEstimator && <p>正文 token 估值未校准时将记录问题并保留既有结果</p>}
     </div></details>}
     <label className="flex items-start gap-2 rounded-ctl border border-border p-3 text-xs leading-5 text-text-2">
       <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={consentedTo === approvalWithSelection && approvedKey(source.versionId, destinationId, completedAsr?.taskId ?? '', needsAsr) === approval} disabled={!ready || busy}

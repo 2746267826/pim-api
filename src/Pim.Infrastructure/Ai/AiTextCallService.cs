@@ -952,7 +952,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     });
                 };
             var requestBodyCeiling = visionInputCapabilities is null
-                ? AiTextResponseLimitHandler.DefaultMaxRequestBodyBytes
+                ? AiTextResponseLimitHandler.MaxRequestBodyBytes
                 : Math.Min(visionInputCapabilities.ApplicationRequestBodyCeilingBytes,
                     AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes);
             using var wire = new AiTextWireCapture(audio: audio,

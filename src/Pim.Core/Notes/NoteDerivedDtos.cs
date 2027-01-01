@@ -61,6 +61,12 @@ public sealed record RetryNoteDerivedTaskRequest(
     bool AcknowledgePossibleDuplicateCharge);
 
 public sealed record NoteDerivedLimitsDto(
+    int MaxImages,
+    int MaxImagesPerVisionCall,
+    int MaxImageBytes,
+    int MaxVisionCallBytes,
+    int MaxVisionCalls,
+    int MaxEvidenceCharsPerStep,
     long ApplicationRequestBodyCeilingBytes,
     int MaxEvidenceSteps,
     int MaxSynthesisInputChars,

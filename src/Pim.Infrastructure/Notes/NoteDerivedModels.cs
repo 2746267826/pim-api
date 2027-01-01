@@ -8,6 +8,12 @@ internal static class NoteDerivedLimits
 {
     internal const string PlanVersion = "note-derived-v9";
     internal const long ApplicationRequestBodyCeilingBytes = 64L * 1024 * 1024;
+    // Retained in /limits for older clients while the adaptive planner no longer uses them.
+    internal const int LegacyMaxImages = 32;
+    internal const int LegacyMaxImagesPerVisionCall = 4;
+    internal const int LegacyMaxImageBytes = 4 * 1024 * 1024;
+    internal const int LegacyMaxVisionCallBytes = 8 * 1024 * 1024;
+    internal const int LegacyMaxVisionCalls = 8;
     // Server-side decode allocation ceiling. This is independent of provider/model pixel limits.
     internal const long MaxDecodedImagePixels = 24_000_000;
     internal const int MaxEvidenceCharsPerStep = 50_000;
@@ -18,6 +24,8 @@ internal static class NoteDerivedLimits
     internal const int MaxDerivedContentCharacters = 1_000_000;
 
     internal static NoteDerivedLimitsDto Describe() => new(
+        LegacyMaxImages, LegacyMaxImagesPerVisionCall, LegacyMaxImageBytes,
+        LegacyMaxVisionCallBytes, LegacyMaxVisionCalls, MaxEvidenceCharsPerStep,
         ApplicationRequestBodyCeilingBytes, MaxEvidenceSteps, MaxSynthesisInputChars,
         MaxDerivedContentCharacters, VisionBudgetsAreModelSpecific: true,
         RequiresCalibratedTextTokenEstimator: true);

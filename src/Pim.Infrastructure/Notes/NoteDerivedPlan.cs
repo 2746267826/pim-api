@@ -129,6 +129,11 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             issues.Add(new("application_request_body_budget_unknown",
                 "PIM 无法证明该请求的整体传输资源上限；旧整理结果保持可读"));
         }
+        if (capabilities.ProviderRequestBodyMaxBytes is not > 0)
+        {
+            issues.Add(new("model_request_body_budget_unknown",
+                "所选模型的 provider 整包请求正文预算未知；不能以 PIM 资源上限或独立 12 MiB 发送前上限替代 provider 上限，旧整理结果保持可读"));
+        }
         var effectiveOutputTokens = capabilities.EffectiveOutputTokens ??
             capabilities.ProviderMaxOutputTokens;
         if (capabilities.ProviderMaxOutputTokens is not > 0 ||
@@ -244,7 +249,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             if (!candidateFits)
             {
                 issues.Add(new("audio_batch_input_budget",
-                    $"录音片段 {slice.Ordinal} 连同提示词、Base64 和输出预留后超过所选模型的实际可核对预算；未发送",
+                    $"录音片段 {slice.Ordinal} 连同提示词、Base64 和输出预留后超过所选模型的实际可核对预算；请求正文另受独立 12 MiB 发送前上限，未发送",
                     slice.Path));
                 return [];
             }
@@ -342,7 +347,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             var budgetedTokens = checked(textTokens + audioTokens + outputTokens);
             var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
                 Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
-                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+                    Math.Min(AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes,
+                        AiTextResponseLimitHandler.MaxRequestBodyBytes)));
             return bodyBytes <= requestBodyCeiling &&
                 budgetedTokens <= capabilities.ContextWindowTokens.Value;
         }
@@ -494,7 +500,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         var current = new List<NoteDerivedImageInput>();
         var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
             Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
-                AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+                Math.Min(AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes,
+                    AiTextResponseLimitHandler.MaxRequestBodyBytes)));
         foreach (var image in valid)
         {
             current.Add(image);
@@ -511,7 +518,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                     out var estimatedTokens))
             {
                 issues.Add(new("vision_request_body_budget",
-                    $"单张派生图片与完整提示词组合后的预算超限（估算 token {estimatedTokens}、SDK body {EstimatedSdkBodyBytes(input, current)} 字节）；未发送",
+                    $"单张派生图片与完整提示词组合后的预算超限（估算 token {estimatedTokens}、SDK body {EstimatedSdkBodyBytes(input, current)} 字节，另受独立 12 MiB 发送前上限）；未发送",
                     image.Path, image.BlockId));
                 current.Clear();
             }

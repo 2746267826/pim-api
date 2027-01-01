@@ -319,7 +319,7 @@ public sealed class AiTextWireCapture : IDisposable
     {
         RequestRejected = true;
         RequestRejectionCode = "request_body_too_large";
-        RequestRejectionMessage = "实际 SDK 请求正文超过 PIM 传输资源上限，未发送模型";
+        RequestRejectionMessage = "实际 SDK 请求正文超过独立的 12 MiB 发送前上限；请求正文已捕获并核验，未发送模型";
         RequestBodyTooLarge = true;
     }
     public void Attempt() => ProviderAttempted = true;
@@ -461,7 +461,8 @@ public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiPro
 public sealed class AiTextResponseLimitHandler : DelegatingHandler
 {
     public const int MaxBytes = 4 * 1024 * 1024;
-    public const long DefaultMaxRequestBodyBytes = 12L * 1024 * 1024;
+    public const long MaxRequestBodyBytes = 12L * 1024 * 1024;
+    public const long DefaultMaxRequestBodyBytes = MaxRequestBodyBytes;
     public const long PimRequestBodyResourceLimitBytes = 64L * 1024 * 1024;
     public const long HardMaxBytes = 64L * 1024 * 1024;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
@@ -482,6 +483,12 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             }
             capture?.Request(bytes);
             capture?.ValidateProviderRequestBodyLimit(bytes.LongLength);
+            if (bytes.LongLength > MaxRequestBodyBytes)
+            {
+                capture?.RejectRequestBodyTooLarge();
+                throw new InvalidDataException(
+                    "实际 SDK 请求正文超过独立的 12 MiB 发送前上限；请求正文已捕获并核验，未发送模型");
+            }
             var replacement = new ByteArrayContent(bytes);
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();

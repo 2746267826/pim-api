@@ -33,6 +33,8 @@ public sealed class NoteDerivedPlanTests
 
         Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_text_token_estimator_unknown");
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "model_request_body_budget_unknown");
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "application_request_body_budget_unknown");
         Assert.DoesNotContain(plan.Steps,
@@ -136,6 +138,22 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal(9, plan.InitialCoverage.Photos + plan.InitialCoverage.InkPreviews);
         Assert.Equal(5, plan.InitialCoverage.VisionBatches);
         Assert.Empty(plan.InitialCoverage.Issues);
+    }
+
+    [Fact]
+    public void ImageBatchAboveIndependentTwelveMiBLimitIsBlockedWithinLargerProfileBudgets()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1]), 9 * 1024 * 1024);
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, [image]));
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "vision_request_body_budget" &&
+                issue.Message.Contains("12 MiB", StringComparison.Ordinal));
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind == NoteDerivedStepKind.ImageEvidence);
+        Assert.False(plan.InitialCoverage.Complete);
     }
 
     [Fact]
@@ -433,6 +451,42 @@ public sealed class NoteDerivedPlanTests
             issue => issue.Code == "audio_batch_input_budget");
         Assert.DoesNotContain(plan.Steps,
             step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+    }
+
+    [Fact]
+    public void AudioTokensAreAddedToSharedContextBudgetBeforePlanning()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        const long audioBytes = 1024 * 1024;
+        var audioSamples = (audioBytes - 44) / 2;
+        var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1, 0,
+            $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
+            NoteDerivedFixture.Digest([4, 5, 6]), 0, audioSamples, audioBytes,
+            "recording-audio-context-budget.wav");
+        var input = NoteDerivedFixture.Snapshot(material) with { Audio = [audio] };
+        var batchPrompt = NoteDerivedPrompts.AudioBatch("audio-batch:0001", 0, 64, [audio], []);
+        Assert.True(AiModelTextTokenEstimator.TryEstimate(
+            NoteDerivedFixture.SyntheticCapabilities.TextTokenEstimatorId, batchPrompt,
+            out var textTokens));
+        Assert.True(AiModelAudioTokenEstimator.TryEstimate(
+            NoteDerivedFixture.SyntheticCapabilities.AudioTokenEstimatorId, [audioBytes],
+            out var audioTokens));
+        var outputTokens = NoteDerivedFixture.SyntheticCapabilities.EffectiveOutputTokens ??
+            NoteDerivedFixture.SyntheticCapabilities.ProviderMaxOutputTokens!.Value;
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ContextWindowTokens = textTokens + outputTokens + audioTokens - 1
+        };
+
+        var plan = new NoteDerivedPlanner().Build(input with { InputCapabilities = capabilities });
+
+        Assert.True(textTokens + outputTokens <= capabilities.ContextWindowTokens);
+        Assert.True(textTokens + outputTokens + audioTokens > capabilities.ContextWindowTokens);
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "audio_batch_input_budget");
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+        Assert.False(plan.InitialCoverage.Complete);
     }
 
     private static NoteDerivedImageView View(NoteDerivedImageInput image, string id,
