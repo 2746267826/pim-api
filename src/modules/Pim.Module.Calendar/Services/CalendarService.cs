@@ -1053,7 +1053,8 @@ public class CalendarService
                 .FirstOrDefaultAsync(e => e.Id == entity.SeriesMasterId.Value && e.Calendar.UserId == UserId, ct)
                 ?? throw new DomainException(02001, "系列主事件不存在");
 
-            if (masterEntity.OutlookCalendarBindingId != null)
+            if (masterEntity.OutlookCalendarBindingId != null
+                && !boundCalendarPimPatchCanBeSavedLocally)
                 throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
 
             masterEntity.Title = request.Title;
