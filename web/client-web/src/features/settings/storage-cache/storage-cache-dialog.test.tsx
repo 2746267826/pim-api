@@ -14,6 +14,7 @@ import {
 import { resetUnsavedDraftsForTests, useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { clientDiagnosticStorageKey, listClientDiagnostics } from '@/lib/client-diagnostics'
 import { notifySuccess } from '@/lib/notify'
+import { listLocalCleanupDiagnostics } from '@/features/diagnostics/local-errors'
 import { StorageCacheLauncher } from './storage-cache-dialog'
 import * as cacheCleanup from './cache-cleanup'
 
@@ -134,6 +135,10 @@ describe('常驻存储与缓存入口', () => {
       resolved: false,
       attempts: [{ outcome: 'failed', kind: 'storage' }],
     })
+    expect(listLocalCleanupDiagnostics()).toMatchObject([{
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+    }])
     const diagnosticLog = localStorage.getItem(clientDiagnosticStorageKey()) ?? ''
     expect(diagnosticLog).not.toContain('secret-access-token')
     expect(diagnosticLog).not.toContain('Q07-PRIVATE-NOTE-CONTENT')

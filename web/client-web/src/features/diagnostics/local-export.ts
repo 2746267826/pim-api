@@ -5,9 +5,10 @@ import { clientDiagnosticScope, listClientDiagnostics } from '@/lib/client-diagn
 import { STORAGE_KEYS } from '@/lib/storage'
 import { redactDiagnosticText } from './redaction'
 import { diagnosticQueue } from './queue'
+import { listLocalCleanupDiagnostics } from './local-errors'
 
 export const LOCAL_DIAGNOSTIC_FILES = [
-  'manifest.json', 'browser-environment.json', 'render-errors.json', 'failed-requests.json',
+  'manifest.json', 'browser-environment.json', 'render-errors.json', 'failed-requests.json', 'cleanup-errors.json',
 ] as const
 
 const LOCAL_RENDER_KEY = STORAGE_KEYS.localRenderDiagnosticsPrefix
@@ -74,6 +75,13 @@ export async function buildLocalDiagnosticZip(
     ...queuedErrors,
     ...localRenderErrors.filter((event) => Date.parse(event.occurredAtUtc) >= cutoff),
   ]
+  const cleanupErrors = listLocalCleanupDiagnostics()
+    .filter((event) => Date.parse(event.occurredAtUtc) >= cutoff)
+    .map((event) => ({
+      occurredAtUtc: event.occurredAtUtc,
+      errorType: redactDiagnosticText(event.errorType, 128, true),
+      context: redactDiagnosticText(event.context, 512),
+    }))
   const requests = listClientDiagnostics().filter((record) => Date.parse(record.updatedAt) >= cutoff)
     .map((record) => ({
       clientDiagnosticId: redactDiagnosticText(record.id, 128, true),
@@ -97,13 +105,14 @@ export async function buildLocalDiagnosticZip(
     schemaVersion: 'pim.web-diagnostics.v1', generatedAtUtc: new Date().toISOString(),
     files: LOCAL_DIAGNOSTIC_FILES,
     days: params.days ?? 7,
-    renderEventCount: errors.length, failedRequestCount: requests.length,
+    renderEventCount: errors.length, failedRequestCount: requests.length, cleanupErrorCount: cleanupErrors.length,
     localHistoryLimits: { renderEvents: 100, renderBytes: 512 * 1024, requests: 50 },
   }
   const files: Record<string, Uint8Array> = {}
   for (const [name, value] of [
     [LOCAL_DIAGNOSTIC_FILES[0], manifest], [LOCAL_DIAGNOSTIC_FILES[1], environment],
     [LOCAL_DIAGNOSTIC_FILES[2], errors], [LOCAL_DIAGNOSTIC_FILES[3], requests],
+    [LOCAL_DIAGNOSTIC_FILES[4], cleanupErrors],
   ] as const) {
     // A final pass also protects old local records and environment strings.
     files[name] = strToU8(redactDiagnosticText(JSON.stringify(value, null, 2), Number.MAX_SAFE_INTEGER, true))
