@@ -6,7 +6,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v9";
+    internal const string PlanVersion = "note-derived-v10";
     internal const long ApplicationRequestBodyCeilingBytes = 64L * 1024 * 1024;
     // Retained in /limits for older clients while the adaptive planner no longer uses them.
     internal const int LegacyMaxImages = 32;
@@ -32,6 +32,9 @@ internal static class NoteDerivedLimits
 }
 
 internal sealed record NoteDerivedTextInput(int Ordinal, Guid BlockId, string Text);
+
+internal sealed record NoteDerivedTextRange(int BlockOrdinal, Guid BlockId, int Start, int Length,
+    string Sha256);
 
 internal sealed record NoteDerivedTranscriptSentenceInput(
     string Id, double StartSeconds, double EndSeconds, string Text,
@@ -135,6 +138,7 @@ internal sealed record NoteDerivedInputSnapshot(
     public bool StructuredOutput { get; init; }
     public AiModelInputCapabilityDto? InputCapabilities { get; init; }
     public int? DocumentFileIndex { get; init; }
+    public string? DocumentSha256 { get; init; }
 }
 
 internal sealed record NoteDerivedPlanStep(
@@ -145,7 +149,9 @@ internal sealed record NoteDerivedPlanStep(
     int InputCharacters,
     IReadOnlyList<NoteDerivedAudioInput>? Audio = null,
     IReadOnlyList<int>? TranscriptOrdinals = null,
-    int MaxOutputCharacters = 0);
+    int MaxOutputCharacters = 0,
+    IReadOnlyList<NoteDerivedTextRange>? TextRanges = null,
+    bool SingleCall = false);
 
 internal sealed record NoteDerivedPlan(
     string PlanVersion,
@@ -192,8 +198,10 @@ internal sealed class NoteDerivedStepState
     public IReadOnlyList<string> DependsOn { get; set; } = [];
     public IReadOnlyList<NoteDerivedImageInput> Images { get; set; } = [];
     public IReadOnlyList<NoteDerivedAudioInput> Audio { get; set; } = [];
+    public IReadOnlyList<NoteDerivedTextRange> TextRanges { get; set; } = [];
     public IReadOnlyList<int> TranscriptOrdinals { get; set; } = [];
     public int MaxOutputCharacters { get; set; }
+    public bool SingleCall { get; set; }
     public int InputCharacters { get; set; }
     public List<NoteDerivedAttemptState> Attempts { get; set; } = [new()];
     [JsonIgnore]

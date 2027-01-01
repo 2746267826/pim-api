@@ -184,17 +184,13 @@ public sealed class NoteDerivedPlanTests
         };
         var plan = new NoteDerivedPlanner().Build(input);
 
-        var imageBatch = Assert.Single(plan.Steps.Where(step =>
-            step.Kind == NoteDerivedStepKind.ImageEvidence));
-        var record = Assert.Single(plan.Steps.Where(step =>
-            step.Kind == NoteDerivedStepKind.RecordSynthesis));
-        var analysis = Assert.Single(plan.Steps.Where(step =>
-            step.Kind == NoteDerivedStepKind.AnalysisSynthesis));
-        Assert.Empty(record.Images);
+        var record = Assert.Single(plan.Steps);
+        Assert.Equal(NoteDerivedStepKind.RecordSynthesis, record.Kind);
+        Assert.True(record.SingleCall);
+        Assert.Single(record.Images);
         Assert.Single(record.Audio!);
-        Assert.Equal([imageBatch.Key], record.DependsOn);
-        Assert.Equal([NoteDerivedPrompts.RecordKey], analysis.DependsOn);
-        Assert.Equal(1, plan.InitialCoverage.VisionBatches);
+        Assert.Empty(record.DependsOn);
+        Assert.Equal(0, plan.InitialCoverage.VisionBatches);
         Assert.Empty(plan.InitialCoverage.Issues);
     }
 
@@ -207,9 +203,27 @@ public sealed class NoteDerivedPlanTests
 
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, images));
 
-        var batch = Assert.Single(plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence));
-        Assert.Equal(5, batch.Images.Count);
+        var record = Assert.Single(plan.Steps);
+        Assert.Equal(NoteDerivedStepKind.RecordSynthesis, record.Kind);
+        Assert.Equal(5, record.Images.Count);
+        Assert.True(record.SingleCall);
         Assert.Empty(plan.InitialCoverage.Issues);
+    }
+
+    [Fact]
+    public void PersistedV9MultimodalRecordRetainsItsSingleCallOutputShape()
+    {
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1, 2, 3]), 128);
+        var legacyStep = new NoteDerivedStepState
+        {
+            Key = NoteDerivedPrompts.RecordKey,
+            Kind = NoteDerivedStepKind.RecordSynthesis,
+            Images = [image]
+        };
+
+        Assert.True(NoteDerivedReceipts.IsSingleCall("note-derived-v9", legacyStep));
+        Assert.False(NoteDerivedReceipts.IsSingleCall(NoteDerivedLimits.PlanVersion, legacyStep));
     }
 
     [Fact]
@@ -222,7 +236,10 @@ public sealed class NoteDerivedPlanTests
 
         Assert.True(AiVisionMaterialService.Base64PayloadByteCount(image.SizeBytes) >
             AiTextResponseLimitHandler.MaxRequestBodyBytes);
-        Assert.Single(plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence));
+        var record = Assert.Single(plan.Steps);
+        Assert.Equal(NoteDerivedStepKind.RecordSynthesis, record.Kind);
+        Assert.True(record.SingleCall);
+        Assert.Single(record.Images);
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "vision_request_body_budget");
     }
@@ -249,7 +266,9 @@ public sealed class NoteDerivedPlanTests
 
         Assert.DoesNotContain(plan.InitialCoverage.Issues, x =>
             x.Code is "image_webp_unsupported" or "image_size_limit");
-        Assert.Single(plan.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence));
+        var record = Assert.Single(plan.Steps);
+        Assert.True(record.SingleCall);
+        Assert.Equal(2, record.Images.Count);
         Assert.Equal(2, plan.InitialCoverage.Photos + plan.InitialCoverage.InkPreviews);
         Assert.Empty(plan.InitialCoverage.Issues);
     }
@@ -276,12 +295,13 @@ public sealed class NoteDerivedPlanTests
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material,
             [second, first]));
 
-        var images = plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence)
+        var images = plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence ||
+                step.Kind == NoteDerivedStepKind.RecordSynthesis && step.SingleCall)
             .SelectMany(step => step.Images).ToArray();
         Assert.Equal(new[] { 0, 2 }, images.Select(image => image.Ordinal));
         Assert.Equal(new[] { first.BlockId, second.BlockId }, images.Select(image => image.BlockId));
         Assert.All(images, image => Assert.Equal("assets/shared.png", image.Path));
-        var prompt = NoteDerivedPrompts.ImageEvidence("image-batch:0001", images);
+        var prompt = NoteDerivedPrompts.Record(plan.Input, [], directMultimodal: true);
         Assert.Contains("Text before the first occurrence", prompt, StringComparison.Ordinal);
         Assert.Contains("Between image blocks", prompt, StringComparison.Ordinal);
         Assert.Contains("Text after the repeated occurrence", prompt, StringComparison.Ordinal);
@@ -599,23 +619,66 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
-    public void SynthesisOverActualSdkLimitStopsAndNeverSubstringsInput()
+    public void OversizedDocumentIsPartitionedIntoContiguousOriginalRangesWithoutTruncation()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         var oversized = new string('a', NoteDerivedLimits.MaxSynthesisInputChars) + "UNIQUE_TAIL";
         var snapshot = NoteDerivedFixture.Snapshot(material) with
         {
             NoteMarkdown = oversized,
-            TextBlocks = [new(0, Guid.NewGuid(), oversized)]
+            TextBlocks = [new(0, Guid.NewGuid(), oversized)],
+            DocumentSha256 = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(oversized))
         };
         var plan = new NoteDerivedPlanner().Build(snapshot);
-        var prompt = NoteDerivedPrompts.Record(snapshot, []);
+        var textSteps = plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.TextEvidence)
+            .OrderBy(step => step.Key, StringComparer.Ordinal).ToArray();
+        var ranges = textSteps.SelectMany(step => step.TextRanges ?? [])
+            .OrderBy(range => range.Start).ToArray();
 
-        Assert.Contains(plan.InitialCoverage.Issues, x => x.Code == "record_input_too_large");
-        Assert.True(prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars);
-        Assert.Contains("UNIQUE_TAIL", prompt, StringComparison.Ordinal);
-        Assert.True(plan.Steps.Single(x => x.Key == "record-synthesis").InputCharacters >
-            NoteDerivedLimits.MaxSynthesisInputChars);
+        Assert.NotEmpty(textSteps);
+        Assert.NotEmpty(ranges);
+        Assert.Equal(0, ranges[0].Start);
+        var nextStart = 0;
+        foreach (var range in ranges)
+        {
+            Assert.Equal(nextStart, range.Start);
+            var source = oversized.Substring(range.Start, range.Length);
+            Assert.Equal(NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(source)), range.Sha256);
+            nextStart += range.Length;
+        }
+        Assert.Equal(oversized.Length, nextStart);
+        var lastTextStep = textSteps[^1];
+        Assert.Contains("UNIQUE_TAIL", NoteDerivedPrompts.TextBatch(
+            lastTextStep.Key, plan.Input, lastTextStep.TextRanges!), StringComparison.Ordinal);
+        Assert.DoesNotContain(plan.InitialCoverage.Issues,
+            issue => issue.Code is "record_input_too_large" or "text_source_manifest_invalid");
+        Assert.Equal(new[] { NoteDerivedStepKind.TextEvidence, NoteDerivedStepKind.TextEvidence,
+                NoteDerivedStepKind.RecordSynthesis, NoteDerivedStepKind.AnalysisSynthesis],
+            plan.Steps.Select(step => step.Kind));
+    }
+
+    [Fact]
+    public void TextBatchPlanBlocksWithoutRetainingPartialEvidenceWhenStepBudgetCannotCoverDocument()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+        var markdown = new string('x', 100_000);
+        var snapshot = NoteDerivedFixture.Snapshot(material) with
+        {
+            NoteMarkdown = markdown,
+            TextBlocks = [new(0, Guid.NewGuid(), markdown)],
+            DocumentSha256 = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(markdown)),
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ContextWindowTokens = 1_024,
+                EffectiveOutputTokens = 128
+            }
+        };
+
+        var plan = new NoteDerivedPlanner().Build(snapshot);
+
+        Assert.Contains(plan.InitialCoverage.Issues, issue => issue.Code == "text_batch_step_limit");
+        Assert.DoesNotContain(plan.Steps, step => step.Kind == NoteDerivedStepKind.TextEvidence);
+        Assert.True(plan.Steps.Count <= NoteDerivedLimits.MaxEvidenceSteps);
     }
 
     [Fact]
@@ -727,7 +790,23 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal(NoteDerivedStepKind.RecordSynthesis, record.Kind);
         Assert.Equal(2, record.Images.Count);
         Assert.Single(record.Audio!);
+        Assert.True(record.SingleCall);
         Assert.True(record.InputCharacters > material.Markdown.Length);
+    }
+
+    [Fact]
+    public void CompleteTextOnlyMaterialUsesOneRecordAndOverviewCallWhenBudgetFits()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false);
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material));
+
+        var record = Assert.Single(plan.Steps);
+        Assert.Equal(NoteDerivedStepKind.RecordSynthesis, record.Kind);
+        Assert.True(record.SingleCall);
+        Assert.Contains("overview 对象", NoteDerivedPrompts.Record(
+            plan.Input, [], directMultimodal: true), StringComparison.Ordinal);
+        Assert.Empty(plan.InitialCoverage.Issues);
     }
 
     [Fact]
@@ -759,11 +838,14 @@ public sealed class NoteDerivedPlanTests
         var material = NoteDerivedFixture.CreateMaterial();
         var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1, 5,
             $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
-            NoteDerivedFixture.Digest([4, 5, 6]), 0, NoteDerivedAudioContext.MaxBytes / 2,
-            NoteDerivedAudioContext.ByteSize(NoteDerivedAudioContext.MaxBytes / 2), "recording-over-limit.wav");
+            NoteDerivedFixture.Digest([4, 5, 6]), 0, NoteDerivedAudioContext.MaxRawBatchBytes / 2,
+            NoteDerivedAudioContext.ByteSize(NoteDerivedAudioContext.MaxRawBatchBytes / 2), "recording-over-limit.wav");
         var snapshot = NoteDerivedFixture.Snapshot(material) with { Audio = [audio] };
 
-        var plan = new NoteDerivedPlanner().Build(snapshot);
+        var plan = new NoteDerivedPlanner(new NoteDerivedAudioContextOptions
+        {
+            MaxBatchBytes = 8 * 1024 * 1024
+        }).Build(snapshot);
 
         Assert.Contains(plan.InitialCoverage.Issues, issue => issue.Code == "audio_slice_too_large");
         Assert.Contains("未截断", plan.InitialCoverage.Issues
@@ -789,7 +871,10 @@ public sealed class NoteDerivedPlanTests
             Audio = audio
         };
 
-        var plan = new NoteDerivedPlanner().Build(snapshot);
+        var plan = new NoteDerivedPlanner(new NoteDerivedAudioContextOptions
+        {
+            MaxBatchBytes = 8 * 1024 * 1024
+        }).Build(snapshot);
 
         Assert.Empty(plan.InitialCoverage.Issues);
         var batches = plan.Steps.Where(x => x.Kind == NoteDerivedStepKind.AudioBatchEvidence)
@@ -800,7 +885,7 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal(audio.Select(x => x.Ordinal),
             batches.SelectMany(x => x.Audio!).Select(x => x.Ordinal));
         Assert.All(batches, batch =>
-            Assert.True(batch.Audio!.Sum(x => x.SizeBytes) <= NoteDerivedAudioContext.MaxBytes));
+            Assert.True(batch.Audio!.Sum(x => x.SizeBytes) <= NoteDerivedAudioContext.MaxRawBatchBytes));
         Assert.All(batches, batch => Assert.True(batch.MaxOutputCharacters >= 1000));
         var firstPrompt = NoteDerivedPrompts.AudioBatch(batches[0].Key, 0, 2,
             batches[0].Audio!, transcripts.Where(x => batches[0].TranscriptOrdinals!.Contains(x.Ordinal)));
@@ -866,7 +951,8 @@ public sealed class NoteDerivedPlanTests
         var options = new NoteDerivedAudioContextOptions
         {
             MaxTotalBytes = NoteDerivedAudioContextOptions.HardMaxTotalBytes,
-            MaxBatches = NoteDerivedAudioContextOptions.DefaultMaxBatches
+            MaxBatches = NoteDerivedAudioContextOptions.DefaultMaxBatches,
+            MaxBatchBytes = 8 * 1024 * 1024
         };
 
         var exact = new NoteDerivedPlanner(options).Build(NoteDerivedFixture.Snapshot(material)
@@ -899,7 +985,8 @@ public sealed class NoteDerivedPlanTests
         var options = new NoteDerivedAudioContextOptions
         {
             MaxTotalBytes = 8 * 1024 * 1024,
-            MaxBatches = 1
+            MaxBatches = 1,
+            MaxBatchBytes = 8 * 1024 * 1024
         };
 
         var plan = new NoteDerivedPlanner(options).Build(
@@ -1015,7 +1102,7 @@ public sealed class NoteDerivedPlanTests
     public void SingleSliceAboveTheSingleCallLimitBlocksWithoutDividingByZero()
     {
         var material = NoteDerivedFixture.CreateMaterial();
-        const long samples = (NoteDerivedAudioContext.MaxBytes - 44) / 2 + 1;
+        const long samples = (NoteDerivedAudioContext.MaxRawBatchBytes - 44) / 2 + 1;
         var audio = new NoteDerivedAudioInput(0, Guid.NewGuid(), 1, 1, 0,
             "recordings/recording-0.wav", NoteDerivedFixture.Digest([7]), 0,
             samples, NoteDerivedAudioContext.ByteSize(samples),

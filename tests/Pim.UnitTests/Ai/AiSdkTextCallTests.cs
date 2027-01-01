@@ -341,7 +341,8 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task AudioContextSendsExactSliceAndStoresOnlyServerReferences()
     {
-        var model = await Model(); await Enable(model); await EnsureOwnerAsync();
+        var model = await Model(capabilities: [AiModelCapability.Text,
+            AiModelCapability.AudioUnderstanding]); await Enable(model); await EnsureOwnerAsync();
         var bytes = Wave(160);
         var sourceSha = Digest([9, 8, 7]);
         var noteId = Guid.NewGuid();
@@ -405,7 +406,8 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task AudioEstimateIsAddedToSharedContextBeforeProviderDispatch()
     {
-        var model = await Model();
+        var model = await Model(capabilities: [AiModelCapability.Text,
+            AiModelCapability.AudioUnderstanding], withProviderConnection: true);
         await Enable(model);
         await EnsureOwnerAsync();
         var bytes = Wave(160);
@@ -426,7 +428,7 @@ public sealed class AiSdkTextCallTests : IDisposable
             AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
             EffectiveOutputTokens: model.MaxOutputTokens, AudioInputTransport: "base64");
 
-        var result = await Caller.CallWithAudioForOwnerAsync(_owner.UserId!.Value,
+        var result = await RecoveryCaller.CallWithAudioForOwnerAsync(_owner.UserId!.Value,
             request, [audio], consent, "native-note-derived-task", "synthetic-task",
             "note.derived.record-synthesis", default, inputCapabilities: capabilities);
 
@@ -438,7 +440,8 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task ProfileBudgetAllowsAudioBodyAboveLegacyEightAndTwelveMiBCeilings()
     {
-        var model = await Model();
+        var model = await Model(capabilities: [AiModelCapability.Text,
+            AiModelCapability.AudioUnderstanding], withProviderConnection: true);
         await Enable(model);
         await EnsureOwnerAsync();
         var bytes = Wave(4_500_000);
@@ -457,7 +460,7 @@ public sealed class AiSdkTextCallTests : IDisposable
             AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
             EffectiveOutputTokens: model.MaxOutputTokens, AudioInputTransport: "base64");
 
-        var result = await Caller.CallWithAudioForOwnerAsync(_owner.UserId!.Value, request,
+        var result = await RecoveryCaller.CallWithAudioForOwnerAsync(_owner.UserId!.Value, request,
             [audio], consent, "native-note-derived-task", "synthetic-task",
             "note.derived.record-synthesis", default, inputCapabilities: capabilities);
 
@@ -478,7 +481,8 @@ public sealed class AiSdkTextCallTests : IDisposable
     [Fact]
     public async Task AudioContextAuditRedactsCredentialsWhenConfigurationBlocksSend()
     {
-        var model = await Model(); await Enable(model); await EnsureOwnerAsync();
+        var model = await Model(capabilities: [AiModelCapability.Text,
+            AiModelCapability.AudioUnderstanding]); await Enable(model); await EnsureOwnerAsync();
         var current = await Settings.GetSettingsAsync(default);
         await Settings.SaveSettingsAsync(new(current.Revision, false, model.Id, null, null), default);
         var bytes = Wave(160);
@@ -502,6 +506,116 @@ public sealed class AiSdkTextCallTests : IDisposable
         Assert.Contains("pim-ai-audio:00001", log.RequestMessagesJson);
         Assert.DoesNotContain(Key, log.RequestMessagesJson);
     }
+
+    [Fact]
+    public async Task RestartRecoveryRebuildsQueuedNoteAudioWithFixedPromptAndExactSource()
+    {
+        var queued = await CreateQueuedAudioCallAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(queued.LogId, default, [queued.Audio],
+            queued.Prompt, queued.InputHash);
+
+        var recovered = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == queued.LogId);
+        Assert.Equal("succeeded", recovered.Status);
+        Assert.Equal(2, _wire.Calls);
+        Assert.Contains(queued.Prompt, _wire.Requests[1], StringComparison.Ordinal);
+        Assert.Contains(Convert.ToBase64String(queued.Audio.Bytes), _wire.Requests[1],
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(Convert.ToBase64String(queued.Audio.Bytes), recovered.RequestMessagesJson,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RestartRecoveryClosesQueuedNoteAudioOnFingerprintMismatchWithoutResending()
+    {
+        var queued = await CreateQueuedAudioCallAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(queued.LogId, default, [queued.Audio],
+            queued.Prompt, "different-frozen-input");
+
+        var recovered = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == queued.LogId);
+        Assert.Equal("failed", recovered.Status);
+        Assert.Equal("recovery_audio_source_mismatch", recovered.ErrorCode);
+        Assert.Equal(1, _wire.Calls);
+    }
+
+    [Theory]
+    [InlineData(true, "none")]
+    [InlineData(false, "active")]
+    public async Task RestartRecoveryDoesNotResendAudioAfterProviderAttemptOrActiveLease(
+        bool providerAttempted, string leaseState)
+    {
+        var queued = await CreateQueuedAudioCallAsync();
+        var row = await _db.AiRequestLogs.SingleAsync(x => x.Id == queued.LogId);
+        row.MetadataJson = AiCallRecovery.SetProviderAttemptedMetadata(row.MetadataJson,
+            providerAttempted);
+        if (leaseState == "active")
+            _db.AiProviderDispatchLeases.Add(new AiProviderDispatchLeaseEntity
+            {
+                ConnectionId = row.ProviderConnectionId!.Value,
+                RequestLogId = row.Id,
+                RequestKey = row.Id.ToString("N"),
+                DispatchGroup = "note-derived-recovery",
+                Kind = AiProviderDispatchKinds.Standard,
+                Status = "running",
+                SchedulingRevision = Guid.NewGuid(),
+                LeaseDurationSeconds = 60,
+                LeaseExpiresAt = DateTimeOffset.UtcNow.AddMinutes(1)
+            });
+        await _db.SaveChangesAsync();
+
+        await RecoveryCaller.RecoverQueuedAsync(queued.LogId, default, [queued.Audio],
+            queued.Prompt, queued.InputHash);
+
+        var recovered = await _db.AiRequestLogs.AsNoTracking().SingleAsync(x => x.Id == queued.LogId);
+        Assert.Equal(1, _wire.Calls);
+        Assert.Equal(providerAttempted ? "incomplete" : "queued", recovered.Status);
+        if (providerAttempted) Assert.Equal("outcome_unknown", recovered.ErrorCode);
+    }
+
+    private async Task<QueuedAudioCall> CreateQueuedAudioCallAsync()
+    {
+        var model = await Model(capabilities: [AiModelCapability.Text,
+            AiModelCapability.AudioUnderstanding], withProviderConnection: true);
+        await Enable(model);
+        await EnsureOwnerAsync();
+        var bytes = Wave(160);
+        const string prompt = "恢复时必须使用固定原始正文";
+        const string inputHash = "fixed-note-audio-input";
+        var audio = new AiAudioContextInput("recording-fixture.wav", "audio/wav",
+            Digest([4, 2, 1]), Digest(bytes), bytes.Length, _owner.UserId!.Value,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 0, 1, 5, 0, 160,
+            "recordings/recording-fixture.wav", bytes);
+        var capabilities = new AiModelInputCapabilityDto("documented", [], null,
+            ["audio/wav"], 50_000_000, null, 64L * 1024 * 1024,
+            1_000_000, 128_000, "max_completion_tokens",
+            AiModelTextTokenEstimator.SyntheticUtf8ByteCountVersion, [],
+            AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
+            EffectiveOutputTokens: model.MaxOutputTokens, AudioInputTransport: "base64");
+        var consent = new AiVisionDestinationConsent(model.Id, model.Revision,
+            model.BaseUrl, true);
+        var result = await RecoveryCaller.CallWithAudioForOwnerAsync(_owner.UserId!.Value,
+            new(Guid.NewGuid(), _owner.UserId!.Value, prompt, ModelId: model.Id), [audio],
+            consent, "native-note-derived-task", "synthetic-task",
+            "note.derived.record-synthesis", default, inputCapabilities: capabilities,
+            inputFingerprintOverride: inputHash);
+        Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+
+        var log = await _db.AiRequestLogs.SingleAsync(x => x.Id == result.LogId);
+        log.Status = "queued";
+        log.FinishedAt = null;
+        log.ErrorCode = null;
+        log.ErrorMessage = null;
+        log.ContentRedacted = true;
+        log.MetadataJson = AiCallRecovery.SetProviderAttemptedMetadata(log.MetadataJson, false);
+        _db.AiProviderDispatchLeases.RemoveRange(await _db.AiProviderDispatchLeases
+            .Where(x => x.RequestLogId == log.Id).ToArrayAsync());
+        await _db.SaveChangesAsync();
+        return new(log.Id, audio, prompt, inputHash);
+    }
+
+    private sealed record QueuedAudioCall(Guid LogId, AiAudioContextInput Audio,
+        string Prompt, string InputHash);
 
     [Fact]
     public async Task DisabledCapabilitiesAndChangedActorNeverSendModelRequests()

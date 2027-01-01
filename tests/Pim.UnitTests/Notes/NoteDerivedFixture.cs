@@ -217,7 +217,10 @@ internal static class NoteDerivedFixture
             Digest(Encoding.UTF8.GetBytes(material.Request.ManifestJson)),
             "Derived fixture", material.Markdown,
             [new(0, Guid.NewGuid(), material.Markdown)], transcripts ?? [], images ?? [], issues ?? [])
-        { InputCapabilities = SyntheticCapabilities };
+        {
+            InputCapabilities = SyntheticCapabilities,
+            DocumentSha256 = Digest(Encoding.UTF8.GetBytes(material.Markdown))
+        };
     }
 
     internal static AiModelInputCapabilityDto SyntheticCapabilities { get; } = new(

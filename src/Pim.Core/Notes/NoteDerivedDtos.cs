@@ -22,6 +22,7 @@ public enum NoteDerivedStepKind
 {
     ImageEvidence,
     AudioBatchEvidence,
+    TextEvidence,
     RecordSynthesis,
     AnalysisSynthesis
 }
@@ -30,6 +31,7 @@ public enum NoteDerivedStepKind
 public enum NoteDerivedStepDisplayKind
 {
     ImageEvidence,
+    TextEvidence,
     RecordSynthesis,
     AnalysisSynthesis
 }
@@ -98,6 +100,7 @@ public sealed record NoteDerivedCoverageDto(
 public enum NoteDerivedSourceKind
 {
     TextBlock,
+    DocumentMarkdown,
     TranscriptSegment,
     Photo,
     InkPreview,

@@ -79,12 +79,13 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         AiVisionDestinationConsent destination, string sourceObjectType, string sourceObjectId, string purpose,
         CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null, AiModelInputCapabilityDto? inputCapabilities = null)
+            beforeProviderDispatch = null, AiModelInputCapabilityDto? inputCapabilities = null,
+        string? inputFingerprintOverride = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
         return await CallCoreAsync(owner, request, null, null, destination, scope, null, ct,
-            beforeProviderDispatch, inputCapabilities);
+            beforeProviderDispatch, inputCapabilities, inputFingerprintOverride);
     }
 
     /// <summary>
@@ -95,13 +96,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         IReadOnlyList<AiAudioContextInput> audio, AiVisionDestinationConsent destination,
         string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null, AiModelInputCapabilityDto? inputCapabilities = null)
+            beforeProviderDispatch = null, AiModelInputCapabilityDto? inputCapabilities = null,
+        string? inputFingerprintOverride = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
         ValidateAudioContext(owner, audio, inputCapabilities);
         return await CallCoreAsync(owner, request, null, audio, destination, scope, null, ct,
-            beforeProviderDispatch, inputCapabilities);
+            beforeProviderDispatch, inputCapabilities, inputFingerprintOverride);
     }
 
     internal async Task<AiTextCallResultDto> CallVisionForOwnerAsync(Guid owner, AiVisionCallRequest request,
@@ -161,7 +163,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     {
         var vision = images is not null;
         var audioMode = audio is not null;
-        var recordFormat = audioMode ? "sdk-audio-v1" : vision ? "sdk-vision-v1" : "sdk-text-v1";
+        var recordFormat = audioMode
+            ? vision ? "sdk-multimodal-v1" : "sdk-audio-v1"
+            : vision ? "sdk-vision-v1" : "sdk-text-v1";
         if (request.ExpectedUserId != userId) throw new DomainException(40301, "会话已改变，输入未发送；请重新核对账号后再调用");
         if (request.ClientRequestId == Guid.Empty || string.IsNullOrWhiteSpace(request.Prompt) ||
             request.Prompt.Length + (request.SystemPrompt?.Length ?? 0) > 200_000 || request.SystemPrompt?.Length > 32_000)
@@ -197,8 +201,11 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             ? $"未配置{AiPurposeModelResolver.DisplayName(missingPurpose)}默认模型"
             : audioMode ? "未选择有效音频上下文模型"
                 : vision ? "未选择有效视觉模型" : "未选择有效文本模型";
-        else if (!profile.Enabled || !AiModelCapabilityFlags.Has(profile.Capabilities,
-                     vision ? AiModelCapability.Vision : AiModelCapability.Text))
+        else if (!profile.Enabled ||
+            !AiModelCapabilityFlags.Has(profile.Capabilities,
+                vision ? AiModelCapability.Vision : AiModelCapability.Text) ||
+            audioMode && !AiModelCapabilityFlags.Has(profile.Capabilities,
+                AiModelCapability.AudioUnderstanding))
             configurationError = "模型未启用或未声明对应能力";
         else if (visionInputCapabilities is not null &&
             (visionInputCapabilities.Status != "documented" ||
@@ -209,6 +216,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
              string.IsNullOrWhiteSpace(visionInputCapabilities.TextTokenEstimatorId) ||
              profile.MaxOutputTokens > visionInputCapabilities.ProviderMaxOutputTokens))
             configurationError = "所选模型的 PIM 请求资源、上下文、输出参数或校准 tokenizer 预算未知；旧整理结果保持可读";
+        else if (visionInputCapabilities is not null && scope is not null &&
+            (profile?.ProviderConnectionId is null || dispatchScheduler is null))
+            configurationError = "H04 请求缺少持久化 Provider 调度连接，不能安全排队或恢复；本次未发送模型";
         else if (audioMode && visionInputCapabilities is not null &&
             visionInputCapabilities.AudioInputTransport != "base64")
             configurationError = "所选模型未证明支持本地音频 Base64 上传；原始录音未发送";
@@ -266,6 +276,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 audioEncoding = audioMode ? "sha256-reference" : null,
                 audioInputsReferenced = audio?.Count ?? 0,
                 audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray() ?? [],
+                audioBindingSha256 = audio is null ? null : AudioBindingHash(audio),
                 audioContextOwnerId = audio?.FirstOrDefault()?.OwnerId,
                 audioContextNoteId = audio?.FirstOrDefault()?.NoteId,
                 audioContextSourceVersionId = audio?.FirstOrDefault()?.SourceVersionId,
@@ -376,10 +387,14 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     /// must still prove that no provider attempt happened and may only have a queued standard
     /// lease. A running, terminal, or ambiguous lease is closed as an unknown outcome.
     /// </summary>
-    internal async Task RecoverQueuedAsync(Guid logId, CancellationToken ct)
+    internal async Task RecoverQueuedAsync(Guid logId, CancellationToken ct,
+        IReadOnlyList<AiAudioContextInput>? noteDerivedAudio = null,
+        string? noteDerivedPrompt = null, string? expectedInputHash = null)
     {
         var row = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == logId, ct);
-        if (row is null || !AiCallRecovery.IsNormalTextOrVision(row) || row.Status != "queued") return;
+        if (row is null || row.Status != "queued") return;
+        var noteDerivedAudioRequest = IsRecoverableNoteDerivedAudio(row);
+        if (!AiCallRecovery.IsNormalTextOrVision(row) && !noteDerivedAudioRequest) return;
         if (row.ProviderConnectionId is not { } connectionId)
         {
             await CloseQueuedRecoveryAsync(row, "failed", "recovery_not_schedulable",
@@ -388,7 +403,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
         var lease = await db.AiProviderDispatchLeases.AsNoTracking()
             .SingleOrDefaultAsync(x => x.ConnectionId == connectionId && x.RequestLogId == row.Id, ct);
-        var disposition = AiCallRecovery.ClassifyQueuedNormalRequest(row, lease, Now);
+        var disposition = noteDerivedAudioRequest
+            ? ClassifyQueuedNoteDerivedAudio(row, lease, Now)
+            : AiCallRecovery.ClassifyQueuedNormalRequest(row, lease, Now);
         if (disposition == AiCallRecovery.NormalRequestRecoveryDisposition.Ignore) return;
         if (disposition == AiCallRecovery.NormalRequestRecoveryDisposition.Cancel)
         {
@@ -402,10 +419,18 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 AiCallRecovery.WorkerLostOutcomeUnknownMessage, true, ct);
             return;
         }
-        if (row.ContentRedacted == true)
+        if (row.ContentRedacted == true && !noteDerivedAudioRequest)
         {
             await CloseQueuedRecoveryAsync(row, "failed", "recovery_payload_redacted",
                 "持久化输入已脱敏，无法安全重建原始普通Provider请求；请明确发起新调用", false, ct);
+            return;
+        }
+        if (noteDerivedAudioRequest && (noteDerivedAudio is null || noteDerivedPrompt is null ||
+            expectedInputHash is null || row.InputHash != expectedInputHash ||
+            !PersistedAudioBindingMatches(row.MetadataJson, noteDerivedAudio)))
+        {
+            await CloseQueuedRecoveryAsync(row, "failed", "recovery_audio_source_mismatch",
+                "固定任务中的原始录音无法与 queued 调用的逐片来源绑定完全核对；未重发", false, ct);
             return;
         }
         if (dispatchScheduler is null)
@@ -432,12 +457,15 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             ? await db.AiModelProfiles.AsNoTracking().SingleOrDefaultAsync(x => x.Id == profileId, ct)
             : null;
         var recordFormat = RecordFormat(row.MetadataJson);
-        var vision = recordFormat == "sdk-vision-v1";
+        var vision = recordFormat is "sdk-vision-v1" or "sdk-multimodal-v1";
+        var audioMode = recordFormat is "sdk-audio-v1" or "sdk-multimodal-v1";
         if (profile is null || !profile.Enabled || profile.ProviderConnectionId != connectionId ||
             row.ModelRevision != profile.Revision || !string.Equals(row.Model, profile.Model, StringComparison.Ordinal) ||
             !string.Equals(row.ModelEndpoint, profile.BaseUrl, StringComparison.Ordinal) ||
             !AiModelCapabilityFlags.Has(profile.Capabilities,
-                vision ? AiModelCapability.Vision : AiModelCapability.Text))
+                vision ? AiModelCapability.Vision : AiModelCapability.Text) ||
+            audioMode && !AiModelCapabilityFlags.Has(profile.Capabilities,
+                AiModelCapability.AudioUnderstanding))
         {
             await CloseQueuedRecoveryAsync(row, "failed", "configuration_changed",
                 "模型配置或授权已变化，普通Provider请求未发送模型；请明确发起新调用", false, ct);
@@ -460,9 +488,11 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         try
         {
             var inputCapabilities = ReadInputCapabilities(row.MetadataJson);
-            var recovered = await RebuildRecoveryInputAsync(row, vision, owner, ct, inputCapabilities);
+            var recovered = await RebuildRecoveryInputAsync(row, vision, owner, ct, inputCapabilities,
+                audioMode ? noteDerivedAudio : null,
+                noteDerivedAudioRequest ? noteDerivedPrompt : null);
             await ExecuteProviderAsync(row, profile, key, recovered.Messages, recovered.Images,
-                recovered.ImageRows, null, null, recordFormat, vision, false, ct, null,
+                recovered.ImageRows, recovered.Audio, null, recordFormat, vision, audioMode, ct, null,
                 recovery: true, cancelQueuedOnCancellation: false,
                 visionInputCapabilities: inputCapabilities);
         }
@@ -549,33 +579,38 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
 
     private async Task<RecoveredProviderInput> RebuildRecoveryInputAsync(
         AiRequestLogEntity row, bool vision, Guid owner, CancellationToken ct,
-        AiModelInputCapabilityDto? inputCapabilities)
+        AiModelInputCapabilityDto? inputCapabilities,
+        IReadOnlyList<AiAudioContextInput>? audio = null, string? fixedPrompt = null)
     {
-        if (!vision)
-            return new(ParsePersistedMessages(row.RequestMessagesJson, null), null, []);
-        if (visionMaterials is null)
+        if (vision && visionMaterials is null)
             throw new InvalidDataException("vision material service unavailable");
-        var imageRows = await db.AiCallImages.AsNoTracking().Where(x => x.LogId == row.Id)
-            .OrderBy(x => x.Index).ToListAsync(ct);
-        if (imageRows.Count < 1 || inputCapabilities is null &&
+        var imageRows = vision
+            ? await db.AiCallImages.AsNoTracking().Where(x => x.LogId == row.Id)
+                .OrderBy(x => x.Index).ToListAsync(ct)
+            : [];
+        if (vision && (imageRows.Count < 1 || inputCapabilities is null &&
             (imageRows.Count > AiVisionMaterialService.MaxImages ||
             !imageRows.Select((image, index) => image.Index == index).All(x => x) ||
             imageRows.Any(x => x.ObjectKey is null || string.IsNullOrWhiteSpace(x.ProviderKey) ||
                 x.ProviderId is null || x.ContentType is not ("image/png" or "image/jpeg") ||
                 x.SizeBytes is < 1 or > AiVisionMaterialService.MaxImageBytes ||
                 !AiVisionMaterialService.IsSha256(x.Sha256)) ||
-            imageRows.Sum(x => x.SizeBytes) > AiVisionMaterialService.MaxTotalBytes))
+            imageRows.Sum(x => x.SizeBytes) > AiVisionMaterialService.MaxTotalBytes)))
             throw new InvalidDataException("vision materials are not fully stored");
-        await visionMaterials.ValidateForRecoveryAsync(owner, row.Id, imageRows, ct, inputCapabilities);
-        VerifyVisionMaterialBinding(row, imageRows);
         var inputs = new Dictionary<Guid, AiVisionInput>();
-        foreach (var image in imageRows)
+        if (vision)
         {
-            var read = await visionMaterials.ReadForOwnerAsync(owner, row.Id, image.Id, ct);
-            inputs.Add(image.Id, new AiVisionInput(image.Name, read.ContentType, read.Bytes, image.Sha256));
+            await visionMaterials!.ValidateForRecoveryAsync(owner, row.Id, imageRows, ct, inputCapabilities);
+            VerifyVisionMaterialBinding(row, imageRows);
+            foreach (var image in imageRows)
+            {
+                var read = await visionMaterials.ReadForOwnerAsync(owner, row.Id, image.Id, ct);
+                inputs.Add(image.Id, new AiVisionInput(image.Name, read.ContentType, read.Bytes, image.Sha256));
+            }
         }
-        return new(ParsePersistedMessages(row.RequestMessagesJson, inputs, imageRows.Select(x => x.Id).ToArray()),
-            imageRows.Select(x => inputs[x.Id]).ToArray(), imageRows);
+        return new(ParsePersistedMessages(row.RequestMessagesJson, inputs,
+                imageRows.Select(x => x.Id).ToArray(), audio, fixedPrompt),
+            vision ? imageRows.Select(x => inputs[x.Id]).ToArray() : null, imageRows, audio);
     }
 
     private async Task CloseQueuedRecoveryAsync(AiRequestLogEntity row, string status,
@@ -587,7 +622,9 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             var now = Now;
             var current = await db.AiRequestLogs.SingleOrDefaultAsync(x => x.Id == row.Id, ct);
             if (current is null || current.Status != "queued" || current.ProviderConnectionId != connectionId ||
-                !AiCallRecovery.IsNormalTextOrVision(current) && !AiCallRecovery.IsMalformedGenericQueued(current))
+                !AiCallRecovery.IsNormalTextOrVision(current) &&
+                !IsRecoverableNoteDerivedAudio(current) &&
+                !AiCallRecovery.IsMalformedGenericQueued(current))
                 return false;
             if (AiCallRecovery.TryGetDispatchClaim(current, out _, out var claimExpires) && claimExpires > now)
                 return false;
@@ -808,6 +845,82 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         }
     }
 
+    private static bool IsRecoverableNoteDerivedAudio(AiRequestLogEntity row) =>
+        row.SourceObjectType == NoteDerivedPrompts.SourceObjectType &&
+        (row.Purpose is NoteDerivedPrompts.AudioBatchPurpose or NoteDerivedPrompts.RecordPurpose) &&
+        (RecordFormat(row.MetadataJson) is "sdk-audio-v1" or "sdk-multimodal-v1");
+
+    private static AiCallRecovery.NormalRequestRecoveryDisposition ClassifyQueuedNoteDerivedAudio(
+        AiRequestLogEntity row, AiProviderDispatchLeaseEntity? lease, DateTimeOffset now)
+    {
+        if (row.Status != "queued" || !IsRecoverableNoteDerivedAudio(row))
+            return AiCallRecovery.NormalRequestRecoveryDisposition.Ignore;
+        if (!AiCallRecovery.ProviderAttemptDefinitelyFalse(row))
+            return AiCallRecovery.NormalRequestRecoveryDisposition.Unknown;
+        if (AiCallRecovery.TryGetDispatchClaim(row, out _, out var claimExpires) && claimExpires > now)
+            return AiCallRecovery.NormalRequestRecoveryDisposition.Ignore;
+        if (lease is null) return AiCallRecovery.NormalRequestRecoveryDisposition.Resume;
+        if (lease.Kind != AiProviderDispatchKinds.Standard)
+            return AiCallRecovery.NormalRequestRecoveryDisposition.Unknown;
+        return lease.Status switch
+        {
+            "queued" => AiCallRecovery.NormalRequestRecoveryDisposition.Resume,
+            "cancelled" => AiCallRecovery.NormalRequestRecoveryDisposition.Cancel,
+            "running" when lease.LeaseExpiresAt is { } expires && expires > now
+                => AiCallRecovery.NormalRequestRecoveryDisposition.Ignore,
+            _ => AiCallRecovery.NormalRequestRecoveryDisposition.Unknown
+        };
+    }
+
+    private static string AudioBindingHash(IReadOnlyList<AiAudioContextInput> audio) =>
+        Hash(JsonSerializer.Serialize(AudioFingerprint(audio), Json));
+
+    private static bool PersistedAudioBindingMatches(string? metadata,
+        IReadOnlyList<AiAudioContextInput> audio)
+    {
+        if (audio.Count is < 1 or > 5_000 || audio.Any(item =>
+                item.SizeBytes != item.Bytes.LongLength ||
+                !string.Equals(item.Sha256, Digest(item.Bytes), StringComparison.Ordinal)))
+            return false;
+        try
+        {
+            using var document = JsonDocument.Parse(metadata ?? "{}");
+            var root = document.RootElement;
+            if (!root.TryGetProperty("audioEncoding", out var encoding) ||
+                encoding.ValueKind != JsonValueKind.String || encoding.GetString() != "sha256-reference" ||
+                !root.TryGetProperty("audioInputsReferenced", out var referenced) ||
+                referenced.ValueKind != JsonValueKind.Number || !referenced.TryGetInt32(out var count) ||
+                count != audio.Count ||
+                !root.TryGetProperty("audioInputsSha256", out var hashes) ||
+                hashes.ValueKind != JsonValueKind.Array || hashes.GetArrayLength() != audio.Count ||
+                !root.TryGetProperty("audioBindingSha256", out var binding) ||
+                binding.ValueKind != JsonValueKind.String ||
+                !string.Equals(binding.GetString(), AudioBindingHash(audio), StringComparison.Ordinal))
+                return false;
+            var expectedHashes = audio.Select(item => item.SourceSha256).ToArray();
+            if (!hashes.EnumerateArray().All(item => item.ValueKind == JsonValueKind.String) ||
+                !hashes.EnumerateArray().Select(item => item.GetString())
+                    .SequenceEqual(expectedHashes, StringComparer.Ordinal))
+                return false;
+            var first = audio[0];
+            return root.TryGetProperty("audioContextOwnerId", out var owner) &&
+                owner.ValueKind == JsonValueKind.String && owner.TryGetGuid(out var ownerId) &&
+                ownerId == first.OwnerId &&
+                root.TryGetProperty("audioContextNoteId", out var note) &&
+                note.ValueKind == JsonValueKind.String && note.TryGetGuid(out var noteId) &&
+                noteId == first.NoteId &&
+                root.TryGetProperty("audioContextSourceVersionId", out var version) &&
+                version.ValueKind == JsonValueKind.String && version.TryGetGuid(out var versionId) &&
+                versionId == first.SourceVersionId &&
+                audio.All(item => item.OwnerId == first.OwnerId && item.NoteId == first.NoteId &&
+                    item.SourceVersionId == first.SourceVersionId);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     private static AiModelInputCapabilityDto? ReadInputCapabilities(string? metadata)
     {
         try
@@ -828,7 +941,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
     }
 
     private static List<ChatMessage> ParsePersistedMessages(string json,
-        IReadOnlyDictionary<Guid, AiVisionInput>? images, IReadOnlyList<Guid>? expectedImageIds = null)
+        IReadOnlyDictionary<Guid, AiVisionInput>? images, IReadOnlyList<Guid>? expectedImageIds = null,
+        IReadOnlyList<AiAudioContextInput>? audio = null, string? fixedPrompt = null)
     {
         using var document = JsonDocument.Parse(json);
         if (document.RootElement.ValueKind != JsonValueKind.Array)
@@ -836,6 +950,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         var messages = new List<ChatMessage>();
         var usedImages = new HashSet<Guid>();
         var usedImageOrder = new List<Guid>();
+        var usedAudioOrder = new List<int>();
+        var fixedPromptParts = 0;
         foreach (var item in document.RootElement.EnumerateArray())
         {
             if (!item.TryGetProperty("role", out var roleValue) || roleValue.ValueKind != JsonValueKind.String)
@@ -851,10 +967,16 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 throw new InvalidDataException("persisted message content is missing");
             if (content.ValueKind == JsonValueKind.String)
             {
-                messages.Add(new ChatMessage(role, content.GetString() ?? string.Empty));
+                var messageText = content.GetString() ?? string.Empty;
+                if (fixedPrompt is not null && role == ChatRole.User)
+                {
+                    messageText = fixedPrompt;
+                    fixedPromptParts++;
+                }
+                messages.Add(new ChatMessage(role, messageText));
                 continue;
             }
-            if (content.ValueKind != JsonValueKind.Array || images is null)
+            if (content.ValueKind != JsonValueKind.Array || images is null && audio is null)
                 throw new InvalidDataException("persisted multimodal content is invalid");
             var parts = new List<Microsoft.Extensions.AI.AIContent>();
             foreach (var part in content.EnumerateArray())
@@ -864,17 +986,36 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                 switch (type.GetString())
                 {
                     case "text":
-                        parts.Add(new TextContent(part.GetProperty("text").GetString() ?? string.Empty));
+                        var textValue = part.GetProperty("text").GetString() ?? string.Empty;
+                        if (fixedPrompt is not null && role == ChatRole.User)
+                        {
+                            textValue = fixedPrompt;
+                            fixedPromptParts++;
+                        }
+                        parts.Add(new TextContent(textValue));
                         break;
                     case "image_url":
                         var url = part.GetProperty("image_url").GetProperty("url").GetString();
                         const string prefix = "pim-ai-image:";
-                        if (url is null || !url.StartsWith(prefix, StringComparison.Ordinal) ||
+                        if (images is null || url is null || !url.StartsWith(prefix, StringComparison.Ordinal) ||
                             !Guid.TryParse(url[prefix.Length..], out var imageId) ||
                             !images.TryGetValue(imageId, out var image) || !usedImages.Add(imageId))
                             throw new InvalidDataException("persisted image reference is invalid");
                         usedImageOrder.Add(imageId);
                         parts.Add(new DataContent(image.Bytes, image.ContentType));
+                        break;
+                    case "input_audio":
+                        var audioReference = part.GetProperty("input_audio").GetProperty("data").GetString();
+                        const string audioPrefix = "pim-ai-audio:";
+                        if (audioReference is null ||
+                            !audioReference.StartsWith(audioPrefix, StringComparison.Ordinal) ||
+                            !int.TryParse(audioReference[audioPrefix.Length..], out var audioIndex) ||
+                            audio is null || audioIndex < 1 || audioIndex > audio.Count ||
+                            usedAudioOrder.Contains(audioIndex - 1))
+                            throw new InvalidDataException("persisted audio reference is invalid");
+                        usedAudioOrder.Add(audioIndex - 1);
+                        var audioInput = audio[audioIndex - 1];
+                        parts.Add(new DataContent(audioInput.Bytes, audioInput.ContentType));
                         break;
                     default:
                         throw new InvalidDataException("persisted content part is unsupported");
@@ -883,14 +1024,16 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             messages.Add(new ChatMessage(role, parts));
         }
         if (messages.Count == 0 || images is not null &&
-            (expectedImageIds is null || !usedImageOrder.SequenceEqual(expectedImageIds)))
+            (expectedImageIds is null || !usedImageOrder.SequenceEqual(expectedImageIds)) ||
+            audio is not null && !usedAudioOrder.SequenceEqual(Enumerable.Range(0, audio.Count)) ||
+            fixedPrompt is not null && fixedPromptParts != 1)
             throw new InvalidDataException("persisted messages do not cover the fixed input");
         return messages;
     }
 
     private sealed record RecoveredProviderInput(
         List<ChatMessage> Messages, IReadOnlyList<AiVisionInput>? Images,
-        IReadOnlyList<AiCallImageEntity> ImageRows);
+        IReadOnlyList<AiCallImageEntity> ImageRows, IReadOnlyList<AiAudioContextInput>? Audio);
 
     private async Task<AiTextCallResultDto> ExecuteProviderAsync(
         AiRequestLogEntity row, AiModelProfileEntity activeProfile, string key,
@@ -1177,6 +1320,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     audioEncoding = audioMode ? "sha256-reference" : null,
                     audioInputsReferenced = audio?.Count ?? 0,
                     audioInputsSha256 = audio?.Select(x => x.SourceSha256).ToArray() ?? [],
+                    audioBindingSha256 = audio is null ? null : AudioBindingHash(audio),
                     audioContextOwnerId = audio?.FirstOrDefault()?.OwnerId,
                     audioContextNoteId = audio?.FirstOrDefault()?.NoteId,
                     audioContextSourceVersionId = audio?.FirstOrDefault()?.SourceVersionId,
@@ -1516,6 +1660,24 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         {
             // Existing HTTP text/vision/audio request IDs keep their original fingerprint shape.
             if (purpose is null)
+            {
+                if (vision && audioMode)
+                    return Hash(JsonSerializer.Serialize(new
+                    {
+                        kind = "multimodal",
+                        request.ModelId,
+                        request.SystemPrompt,
+                        request.Prompt,
+                        consent,
+                        images = images!.Select(x => new
+                        {
+                            x.Name,
+                            x.ContentType,
+                            x.Sha256,
+                            size = x.Bytes.Length
+                        }),
+                        audio = AudioFingerprint(audio!)
+                    }, Json));
                 return Hash(audioMode ? JsonSerializer.Serialize(new { kind = "audio", request.ModelId, request.SystemPrompt,
                     request.Prompt, consent, audio = AudioFingerprint(audio!) }, Json)
                     : vision ? JsonSerializer.Serialize(new { kind = "vision", request.ModelId, request.SystemPrompt, request.Prompt,
@@ -1524,6 +1686,26 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             return Hash(JsonSerializer.Serialize(new { kind = "purpose", purpose, request.ModelId,
                 request.SystemPrompt, request.Prompt }, Json));
         }
+        if (vision && audioMode)
+            return Hash(JsonSerializer.Serialize(new
+            {
+                kind = "multimodal",
+                sourceObjectType = scope.SourceObjectType,
+                sourceObjectId = scope.SourceObjectId,
+                purpose = scope.Purpose,
+                request.ModelId,
+                request.SystemPrompt,
+                request.Prompt,
+                consent,
+                images = images!.Select(x => new
+                {
+                    x.Name,
+                    x.ContentType,
+                    x.Sha256,
+                    size = x.Bytes.Length
+                }),
+                audio = AudioFingerprint(audio!)
+            }, Json));
         return Hash(audioMode ? JsonSerializer.Serialize(new { kind = "audio", sourceObjectType = scope.SourceObjectType,
             sourceObjectId = scope.SourceObjectId, purpose = scope.Purpose, request.ModelId, request.SystemPrompt,
             request.Prompt, consent, audio = AudioFingerprint(audio!) }, Json)

@@ -409,7 +409,8 @@ public sealed class NoteDerivedSnapshotBuilder(
             OrganizationInstruction = organization?.Instruction ?? string.Empty,
             StructuredOutput = organization is not null,
             InputCapabilities = inputCapabilities,
-            DocumentFileIndex = markdownFiles.Length == 1 ? markdownFiles[0].Index : null
+            DocumentFileIndex = markdownFiles.Length == 1 ? markdownFiles[0].Index : null,
+            DocumentSha256 = markdownFiles.Length == 1 ? markdownFiles[0].Sha256 : null
         };
         return new(snapshot, awaitingAsr);
     }
@@ -422,7 +423,7 @@ public sealed class NoteDerivedSnapshotBuilder(
         var files = version.Upload.Files.ToDictionary(x => x.Path, StringComparer.Ordinal);
         var identities = new HashSet<(Guid RecordingId, long TimelineOffset, long Samples)>();
         var configured = audioOptions.Value;
-        var maxBytes = Math.Clamp(configured.MaxTotalBytes, NoteDerivedAudioContext.MaxBytes,
+        var maxBytes = Math.Clamp(configured.MaxTotalBytes, 1024,
             NoteDerivedAudioContextOptions.HardMaxTotalBytes);
         var maxSlices = NoteDerivedAudioContext.MaxSlices *
             Math.Clamp(configured.MaxBatches, 1, NoteDerivedAudioContextOptions.HardMaxBatches);

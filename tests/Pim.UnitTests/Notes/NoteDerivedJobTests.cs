@@ -62,6 +62,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private readonly Dictionary<int, int> _audioBatchAttempts = [];
     private readonly List<(int Index, string Body)> _audioBatchBodies = [];
     private readonly List<(int Index, string Text)> _audioBatchResults = [];
+    private readonly List<(int Index, string Body)> _textBatchBodies = [];
 
     public async Task InitializeAsync()
     {
@@ -127,6 +128,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 {
                     Interlocked.Decrement(ref _activeAudioBatches);
                 }
+            }
+            if (prompt.Contains("固定正文的分批证据整理器", StringComparison.Ordinal))
+            {
+                var batch = TextBatchNumber(prompt);
+                lock (_textBatchBodies) _textBatchBodies.Add((batch, root.GetRawText()));
+                return Completion(call, $"正文批次证据 {batch}：范围内原文已按顺序完整整理。");
             }
             if (prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal))
             {
@@ -366,6 +373,59 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var calls = _calls;
         await Run(task.TaskId);
         Assert.Equal(calls, _calls);
+    }
+
+    [Fact]
+    public async Task CompleteMultimodalAudioAboveLegacyTwelveMiBUsesOneMeasuredSdkBody()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(
+            audioSamples: 16_000 * 320, withVisuals: true);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var audioContext = new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"]
+        };
+
+        var task = await StartWithAudioContextAsync(material, audioContext,
+            NoteDerivedFixture.SyntheticCapabilities);
+        var recordStep = Assert.Single(task.Steps);
+        Assert.Equal("record-synthesis", recordStep.Key);
+        Assert.Equal(2, recordStep.Images.Count);
+        Assert.NotEmpty(recordStep.Audio!);
+
+        await Run(task.TaskId, audioContext);
+
+        task = await Data<NoteDerivedTaskDto>(await _client.GetAsync(
+            $"{DerivedRoute}/{task.TaskId}"));
+        Assert.Equal("Succeeded", task.Phase);
+        Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
+        var wireBody = Assert.Single(_recordBodies);
+        var wireBytes = Encoding.UTF8.GetBytes(wireBody);
+        Assert.True(wireBytes.LongLength > AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        using var request = JsonDocument.Parse(wireBody);
+        Assert.Equal(2, ImageUrls(request.RootElement).Count());
+        Assert.True(AudioPayloads(wireBody).Count > 1);
+
+        using var scope = _factory.Services.CreateScope();
+        var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+            .ReadTaskAsync(_owner, task.TaskId, default);
+        var step = state.Steps.Single(x => x.Key == "record-synthesis");
+        var log = await scope.ServiceProvider.GetRequiredService<PimDbContext>().AiRequestLogs
+            .AsNoTracking().SingleAsync(x => x.Id == step.Current.LogId && x.UserId == _owner);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        var receipt = metadata.RootElement;
+        Assert.Equal(wireBytes.LongLength,
+            receipt.GetProperty("providerRequestBodyBytes").GetInt64());
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(wireBytes)).ToLowerInvariant(),
+            receipt.GetProperty("providerRequestBodySha256").GetString());
+        Assert.Equal(receipt.GetProperty("visionMaterialManifestHash").GetString(),
+            receipt.GetProperty("providerRequestImageManifestSha256").GetString());
+        Assert.True(wireBytes.LongLength <=
+            NoteDerivedFixture.SyntheticCapabilities.ProviderRequestBodyMaxBytes!.Value);
+        Assert.True(wireBytes.LongLength <=
+            NoteDerivedFixture.SyntheticCapabilities.ApplicationRequestBodyCeilingBytes);
+        Assert.Empty(NoteDerivedReceipts.ValidateSynthesisAudioWire(state, step, log));
     }
 
     [Fact]
@@ -1328,6 +1388,67 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             x.Purpose == NoteDerivedPrompts.RecordPurpose));
         Assert.Equal(1, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
             x.Purpose == NoteDerivedPrompts.AnalysisPurpose));
+    }
+
+    [Fact]
+    public async Task OversizedDocumentBatchesReachSdkAndReceiptsBindExactRangesAndWireBodies()
+    {
+        var oversized = string.Concat(Enumerable.Repeat("前置正文😀；连续来源必须完整保留。\n", 12_000)) +
+            "UNIQUE_DOCUMENT_TAIL";
+        var material = WithDocumentMarkdown(
+            NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false), oversized);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+
+        var task = await StartWithAudioContextAsync(material, new());
+        var initialState = await _factory.Services.GetRequiredService<NoteDerivedStore>()
+            .ReadTaskAsync(_owner, task.TaskId, default);
+        Assert.Equal(2, initialState.Steps.Count(step =>
+            step.Kind == NoteDerivedStepKind.TextEvidence));
+        Assert.Empty(NoteDerivedReceipts.ValidateTextBatchCoverage(initialState));
+        var firstBatch = initialState.Steps.First(step =>
+            step.Kind == NoteDerivedStepKind.TextEvidence);
+        var originalRanges = firstBatch.TextRanges;
+        firstBatch.TextRanges = [originalRanges[0] with { Start = originalRanges[0].Start + 1 }];
+        Assert.Contains(NoteDerivedReceipts.ValidateTextBatchCoverage(initialState),
+            issue => issue.Code == "text_batch_source_coverage_gap");
+        firstBatch.TextRanges = originalRanges;
+
+        await Run(task.TaskId);
+
+        using var scope = _factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var completed = NoteDerivedStore.DescribeTask(state);
+        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
+        Assert.Empty(NoteDerivedReceipts.ValidateTextBatchCoverage(state));
+        Assert.Equal(new[] { 1, 2 }, _textBatchBodies.OrderBy(item => item.Index)
+            .Select(item => item.Index));
+        Assert.Contains("UNIQUE_DOCUMENT_TAIL", _textBatchBodies
+            .Single(item => item.Index == 2).Body, StringComparison.Ordinal);
+        Assert.Single(_recordBodies);
+        Assert.Single(_analysisBodies);
+        Assert.Contains("正文批次证据 1", _recordRecordingPrompt!, StringComparison.Ordinal);
+        Assert.Contains("正文批次证据 2", _recordRecordingPrompt!, StringComparison.Ordinal);
+
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        foreach (var step in state.Steps.Where(step =>
+                     step.Kind == NoteDerivedStepKind.TextEvidence))
+        {
+            var log = await db.AiRequestLogs.AsNoTracking().SingleAsync(item =>
+                item.Id == step.Current.LogId && item.UserId == _owner);
+            Assert.Empty(NoteDerivedReceipts.ValidateTextBatchReceipt(state, step, log));
+            using var metadata = JsonDocument.Parse(log.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64() > 0);
+            Assert.False(string.IsNullOrWhiteSpace(metadata.RootElement
+                .GetProperty("providerRequestBodySha256").GetString()));
+        }
+        var receipt = await CreateJob(scope.ServiceProvider)
+            .ReceiptAsync(_owner, task.TaskId, default);
+        Assert.True(receipt.Complete, JsonSerializer.Serialize(receipt.Issues));
+        Assert.Contains(receipt.Sources, source =>
+            source.Kind == NoteDerivedSourceKind.DocumentMarkdown && source.Bindings.Count == 2);
     }
 
     [Fact]
@@ -2395,6 +2516,56 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         start += marker.Length;
         var end = prompt.IndexOf(" /", start, StringComparison.Ordinal);
         return end > start && int.TryParse(prompt[start..end], out var number) ? number : 0;
+    }
+
+    private static int TextBatchNumber(string prompt)
+    {
+        const string marker = "步骤：text-batch:";
+        var start = prompt.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0) return 0;
+        start += marker.Length;
+        var end = prompt.IndexOf(" |", start, StringComparison.Ordinal);
+        return end > start && int.TryParse(prompt[start..end], out var number) ? number : 0;
+    }
+
+    private static NoteDerivedFixture.Material WithDocumentMarkdown(
+        NoteDerivedFixture.Material material, string markdown)
+    {
+        var note = JsonNode.Parse(material.Content[0])!.AsObject();
+        var blocks = note["blocks"]!.AsArray();
+        var markdownBlock = blocks.Single(block =>
+            block?["kind"]?.GetValue<string>() == "markdown")!.AsObject();
+        markdownBlock["text"] = markdown;
+        var noteJson = note.ToJsonString();
+        var noteBytes = Encoding.UTF8.GetBytes(noteJson);
+        var markdownBytes = Encoding.UTF8.GetBytes(markdown);
+
+        var input = JsonNode.Parse(material.Request.InputJson)!.AsObject();
+        input["note"] = JsonNode.Parse(noteJson);
+        var inputJson = input.ToJsonString();
+        var manifest = JsonNode.Parse(material.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var noteFile = files[0]!.AsObject();
+        noteFile["sha256"] = NoteDerivedFixture.Digest(noteBytes);
+        noteFile["sizeBytes"] = noteBytes.Length;
+        var markdownFile = files[1]!.AsObject();
+        markdownFile["sha256"] = NoteDerivedFixture.Digest(markdownBytes);
+        markdownFile["sizeBytes"] = markdownBytes.Length;
+        manifest["inputSha256"] = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(inputJson));
+
+        var content = material.Content.ToList();
+        content[0] = noteBytes;
+        content[1] = markdownBytes;
+        return material with
+        {
+            Request = material.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString()
+            },
+            Content = content,
+            Markdown = markdown
+        };
     }
 
     private static IReadOnlyList<byte[]> AudioPayloads(string body)

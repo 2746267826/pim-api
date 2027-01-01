@@ -33,12 +33,11 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         ValidateAudio(input.Audio, issues);
         var imageInputs = batches.SelectMany(batch => batch).ToArray();
         if (issues.Count == issueCountBeforeMediaPlanning &&
-            (imageInputs.Length > 0 || input.Audio.Count > 0) &&
             FitsCompleteRecordCall(input, imageInputs))
         {
             var prompt = NoteDerivedPrompts.Record(input, [], directMultimodal: true);
             steps.Add(new(NoteDerivedPrompts.RecordKey, NoteDerivedStepKind.RecordSynthesis,
-                [], imageInputs, prompt.Length, input.Audio));
+                [], imageInputs, prompt.Length, input.Audio, SingleCall: true));
             var directCoverage = new NoteDerivedCoverageDto(
                 input.TextBlocks.Count, input.Transcripts.Count, input.Transcripts.Count,
                 input.Images.Count(x => x.Kind == "Photo"), 0,
@@ -81,18 +80,62 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             }
         }
         var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatchMode);
-        if (recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
+        var textBatchMode = recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            !FitsTextRequest(input, recordPrompt);
+        var textKeys = new List<string>();
+        if (textBatchMode)
+        {
+            var availableTextBatchSteps = NoteDerivedLimits.MaxEvidenceSteps - steps.Count - 2;
+            var textBatches = BuildTextBatches(input, issues, availableTextBatchSteps);
+            foreach (var batch in textBatches)
+            {
+                textKeys.Add(batch.Key);
+                steps.Add(batch);
+            }
+
+            if (textBatches.Count > 0)
+            {
+                var textOutputLimit = TextEvidenceOutputLimit(input, steps, textBatches.Count,
+                    audioBatchMode);
+                if (textOutputLimit < 1_000)
+                {
+                    issues.Add(new("text_evidence_output_budget_insufficient",
+                        $"固定正文需要 {textBatches.Count} 个原文批次，但完整记录输入无法为每批保留至少 1000 字符的详细中间证据；未截断、未发送"));
+                    steps.RemoveAll(step => textKeys.Contains(step.Key, StringComparer.Ordinal));
+                    textKeys.Clear();
+                }
+                else
+                {
+                    for (var index = 0; index < textKeys.Count; index++)
+                    {
+                        var key = textKeys[index];
+                        var stepIndex = steps.FindIndex(step => step.Key == key);
+                        steps[stepIndex] = steps[stepIndex] with
+                        {
+                            MaxOutputCharacters = textOutputLimit
+                        };
+                    }
+                }
+            }
+        }
+        var usesTextEvidence = textKeys.Count > 0;
+        recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatchMode,
+            textBatched: usesTextEvidence);
+        if (recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            !FitsTextRequest(input, recordPrompt))
             issues.Add(new("record_input_too_large",
-                $"完整记录基础输入为 {recordPrompt.Length} 字符，超过 SDK 实际输入上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
+                $"完整记录基础输入为 {recordPrompt.Length} 字符，超过实际 SDK 或所选模型预算；未截断且不会发送",
                 StepKey: NoteDerivedPrompts.RecordKey));
         steps.Add(new(NoteDerivedPrompts.RecordKey, NoteDerivedStepKind.RecordSynthesis,
-            imageKeys.Concat(audioKeys).ToArray(), [], recordPrompt.Length,
-            audioBatchMode ? [] : input.Audio));
+            imageKeys.Concat(audioKeys).Concat(textKeys).ToArray(), [], recordPrompt.Length,
+            audioBatchMode ? [] : input.Audio, SingleCall: false));
 
-        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [], audioBatchMode);
-        if (analysisPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
+        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [], audioBatchMode,
+            textBatched: usesTextEvidence);
+        if (analysisPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            !FitsTextRequest(input, analysisPrompt))
             issues.Add(new("analysis_input_too_large",
-                $"独立分析基础输入为 {analysisPrompt.Length} 字符，超过 SDK 实际输入上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
+                $"独立分析基础输入为 {analysisPrompt.Length} 字符，超过实际 SDK 或所选模型预算；未截断且不会发送",
                 StepKey: NoteDerivedPrompts.AnalysisKey));
         steps.Add(new(NoteDerivedPrompts.AnalysisKey, NoteDerivedStepKind.AnalysisSynthesis,
             [NoteDerivedPrompts.RecordKey], [], analysisPrompt.Length,
@@ -175,7 +218,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                     bodyBytes = checked(bodyBytes +
                         AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) + 1024L);
                 }
-                if (audioBytes > Math.Min(NoteDerivedAudioContext.MaxBytes, MaxBatchBytes))
+                if (audioBytes > MaxBatchBytes)
                     return false;
             }
 
@@ -192,6 +235,137 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         {
             return false;
         }
+    }
+
+    internal static bool FitsTextRequest(NoteDerivedInputSnapshot input, string prompt)
+    {
+        var capabilities = input.InputCapabilities;
+        if (capabilities?.ContextWindowTokens is not > 0 ||
+            capabilities.EffectiveOutputTokens is not > 0 &&
+                capabilities.ProviderMaxOutputTokens is not > 0 ||
+            prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            !AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
+                prompt, out var textTokens))
+            return false;
+
+        try
+        {
+            var outputTokens = capabilities.EffectiveOutputTokens ??
+                capabilities.ProviderMaxOutputTokens!.Value;
+            var bodyBytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
+            var bodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+            return checked(textTokens + outputTokens) <= capabilities.ContextWindowTokens.Value &&
+                bodyBytes <= bodyCeiling;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static List<NoteDerivedPlanStep> BuildTextBatches(NoteDerivedInputSnapshot input,
+        ICollection<NoteDerivedIssueDto> issues, int maxBatchCount)
+    {
+        if (string.IsNullOrWhiteSpace(input.NoteMarkdown) ||
+            !IsLowerSha256(input.DocumentSha256 ?? string.Empty) ||
+            Digest(input.NoteMarkdown) != input.DocumentSha256)
+        {
+            issues.Add(new("text_source_manifest_invalid",
+                "固定 document.md 缺少有效文件摘要，无法建立正文分批来源回执；未截断、未发送",
+                "document.md"));
+            return [];
+        }
+
+        var result = new List<NoteDerivedPlanStep>();
+        var offset = 0;
+        while (offset < input.NoteMarkdown.Length)
+        {
+            if (result.Count >= maxBatchCount)
+            {
+                issues.Add(new("text_batch_step_limit",
+                    $"固定 document.md 在 {maxBatchCount} 个可用正文批次后仍有 " +
+                    $"{input.NoteMarkdown.Length - offset} 个 UTF-16 单元未覆盖；任务超过总步骤上限 " +
+                    $"{NoteDerivedLimits.MaxEvidenceSteps}，未截断或派发正文批次",
+                    "document.md"));
+                return [];
+            }
+
+            var key = NoteDerivedPrompts.TextBatchKey(result.Count);
+            var largestCandidate = Math.Min(input.NoteMarkdown.Length - offset,
+                NoteDerivedLimits.MaxSynthesisInputChars);
+            var low = 1;
+            var high = largestCandidate;
+            var bestLength = 0;
+            while (low <= high)
+            {
+                var candidateLength = low + (high - low) / 2;
+                if (SplitsSurrogatePair(input.NoteMarkdown, offset, candidateLength))
+                    candidateLength--;
+                if (candidateLength <= 0)
+                {
+                    low++;
+                    continue;
+                }
+
+                var range = TextRange(input.NoteMarkdown, offset, candidateLength);
+                var prompt = NoteDerivedPrompts.TextBatch(key, input, [range]);
+                if (FitsTextRequest(input, prompt))
+                {
+                    bestLength = candidateLength;
+                    low = candidateLength + 1;
+                }
+                else
+                {
+                    high = candidateLength - 1;
+                }
+            }
+
+            if (bestLength == 0)
+            {
+                issues.Add(new("text_batch_input_budget",
+                    $"document.md 从 UTF-16 偏移 {offset} 开始的下一个 Unicode 字符，连同来源身份、提示和输出预留后不能适配所选 profile 或 PIM 请求预算；未截断、未发送",
+                    "document.md", StepKey: key));
+                return [];
+            }
+
+            var accepted = TextRange(input.NoteMarkdown, offset, bestLength);
+            var acceptedPrompt = NoteDerivedPrompts.TextBatch(key, input, [accepted]);
+            result.Add(new(key, NoteDerivedStepKind.TextEvidence, [], [], acceptedPrompt.Length,
+                TextRanges: [accepted]));
+            offset = checked(offset + bestLength);
+        }
+        return result;
+    }
+
+    private static NoteDerivedTextRange TextRange(string text, int start, int length)
+    {
+        var content = text.Substring(start, length);
+        return new(0, Guid.Empty, start, length, Digest(content));
+    }
+
+    private static bool SplitsSurrogatePair(string text, int start, int length)
+    {
+        var end = start + length;
+        return end < text.Length && length > 0 &&
+            char.IsHighSurrogate(text[end - 1]) && char.IsLowSurrogate(text[end]);
+    }
+
+    private static int TextEvidenceOutputLimit(NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedPlanStep> steps, int textBatchCount, bool audioBatched)
+    {
+        if (textBatchCount <= 0) return 0;
+        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched, textBatched: true).Length;
+        var otherEvidence = steps.Count(step =>
+            step.Kind is NoteDerivedStepKind.ImageEvidence or
+                NoteDerivedStepKind.AudioBatchEvidence) *
+            (long)NoteDerivedLimits.MaxEvidenceCharsPerStep;
+        var fixedReserve = 512L + textBatchCount * 128L;
+        var available = NoteDerivedLimits.MaxSynthesisInputChars - skeleton -
+            otherEvidence - fixedReserve;
+        return available <= 0 ? 0 :
+            (int)Math.Min(NoteDerivedLimits.MaxEvidenceCharsPerStep, available / textBatchCount);
     }
 
     private static bool HasComposedInputBudget(NoteDerivedInputSnapshot input,
@@ -270,10 +444,10 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         long total = 0;
         foreach (var item in audio)
         {
-            if (item.SizeBytes > NoteDerivedAudioContext.MaxBytes) return false;
+            if (item.SizeBytes > MaxBatchBytes) return false;
             if (total > long.MaxValue - item.SizeBytes) return false;
             total += item.SizeBytes;
-            if (total > Math.Min(NoteDerivedAudioContext.MaxBytes, MaxBatchBytes)) return false;
+            if (total > MaxBatchBytes) return false;
         }
         var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatched: false);
         var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [],
@@ -283,11 +457,11 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     }
 
     private int MaxBatchBytes => Math.Clamp(_audio.MaxBatchBytes, 1024,
-        NoteDerivedAudioContext.MaxBytes);
+        NoteDerivedAudioContextOptions.MaxRawBatchBytes);
     private int MaxBatches => Math.Clamp(_audio.MaxBatches, 1,
         NoteDerivedAudioContextOptions.HardMaxBatches);
-    private long MaxTotalBytes => Math.Clamp(_audio.MaxTotalBytes,
-        NoteDerivedAudioContext.MaxBytes, NoteDerivedAudioContextOptions.HardMaxTotalBytes);
+    private long MaxTotalBytes => Math.Clamp(_audio.MaxTotalBytes, 1024,
+        NoteDerivedAudioContextOptions.HardMaxTotalBytes);
 
     private List<NoteDerivedPlanStep> BuildAudioBatches(NoteDerivedInputSnapshot input,
         List<NoteDerivedIssueDto> issues, int imageBatchCount)
@@ -300,7 +474,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         long currentBytes = 0;
         foreach (var slice in ordered)
         {
-            if (slice.SizeBytes is < 1 or > NoteDerivedAudioContext.MaxBytes) continue;
+            if (slice.SizeBytes is < 1 or > NoteDerivedAudioContextOptions.MaxRawBatchBytes)
+                continue;
             if (slice.SizeBytes > MaxBatchBytes)
             {
                 issues.Add(new("audio_batch_slice_too_large",
@@ -853,9 +1028,9 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             if (!identities.Add((item.RecordingId, offset, item.Samples, item.Path)))
                 issues.Add(new("audio_context_duplicate",
                     "原始录音上下文包含重复片段", item.Path));
-            if (item.SizeBytes > NoteDerivedAudioContext.MaxBytes)
+            if (item.SizeBytes > MaxBatchBytes)
                 issues.Add(new("audio_slice_too_large",
-                    $"单个原始录音片段为 {item.SizeBytes} 字节，超过单次 {NoteDerivedAudioContext.MaxBytes} 字节上限；未截断",
+                    $"单个原始录音片段为 {item.SizeBytes} 字节，超过本任务单批 {MaxBatchBytes} 字节资源预算；未截断",
                     item.Path));
             if (total > long.MaxValue - item.SizeBytes)
             {
@@ -868,7 +1043,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 total += item.SizeBytes;
             }
         }
-        if (total > Math.Clamp(_audio.MaxTotalBytes, NoteDerivedAudioContext.MaxBytes,
+        if (total > Math.Clamp(_audio.MaxTotalBytes, 1024,
                 NoteDerivedAudioContextOptions.HardMaxTotalBytes))
             issues.Add(new("audio_total_budget_exceeded",
                 $"原始录音上下文合计 {total} 字节，超过任务总预算；未截断、未发送"));
@@ -891,9 +1066,10 @@ internal static class NoteDerivedPrompts
     internal const string SourceObjectType = "native-note-derived-task";
     internal const string VisionPurpose = "note.derived.vision";
     internal const string AudioBatchPurpose = "note.derived.audio-batch";
+    internal const string TextBatchPurpose = "note.derived.text-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v7";
+    internal const string PromptVersion = "note-derived-prompts-v8";
 
     internal static string PromptVersionForPlan(string planVersion) =>
         planVersion switch
@@ -902,6 +1078,7 @@ internal static class NoteDerivedPrompts
             "note-derived-v3" => "note-derived-prompts-v4",
             "note-derived-v4" => "note-derived-prompts-v5",
             "note-derived-v5" => "note-derived-prompts-v6",
+            "note-derived-v9" => "note-derived-prompts-v7",
             _ => PromptVersion
         };
 
@@ -928,9 +1105,14 @@ internal static class NoteDerivedPrompts
         "你是长录音分批整理器。只处理本批 WAV 分片及其与本批时间范围重叠的 ASR 转写；" +
         "按录音与时间顺序完整整理本批内容，保留说话人/时间线索、事实和不确定点。" +
         "不得声称读取了其他批次，不得编造未提供的音频或转写，也不得输出完整记录或独立分析。";
+    private const string TextBatchSystem =
+        "你是固定正文的分批证据整理器。只处理本次请求中明确给出的 document.md 原文范围。" +
+        "完整覆盖范围内的事实、定义、推导、表格、代码和不确定点，保留顺序及可核验原文摘录；" +
+        "不得声称读取范围以外的正文，不得虚构、截断或生成整篇总结。";
 
     internal static string ImageBatchKey(int zeroBasedIndex) => $"image-batch:{zeroBasedIndex + 1:D4}";
     internal static string AudioBatchKey(int zeroBasedIndex) => $"audio-batch:{zeroBasedIndex + 1:D4}";
+    internal static string TextBatchKey(int zeroBasedIndex) => $"text-batch:{zeroBasedIndex + 1:D4}";
 
     internal static string ImageName(NoteDerivedImageInput image)
     {
@@ -983,14 +1165,14 @@ internal static class NoteDerivedPrompts
     }
 
     internal static string Record(NoteDerivedInputSnapshot input, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false, bool directMultimodal = false)
+        bool audioBatched = false, bool directMultimodal = false, bool textBatched = false)
     {
         var text = new StringBuilder();
         text.AppendLine(input.StructuredOutput ? StructuredRecordSystem : RecordSystem);
         AppendOrganizationGuidance(text, input);
         text.AppendLine();
         AppendSourceMaterial(text, input, evidence, !audioBatched, !audioBatched, audioBatched,
-            directMultimodal);
+            directMultimodal, includeMarkdown: !textBatched);
         text.AppendLine();
         if (input.StructuredOutput)
         {
@@ -1011,7 +1193,7 @@ internal static class NoteDerivedPrompts
 
     internal static string Analysis(NoteDerivedInputSnapshot input, Guid completeRecordVersionId,
         string completeRecordMarkdown, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false, bool includeRecommendations = true)
+        bool audioBatched = false, bool includeRecommendations = true, bool textBatched = false)
     {
         ArgumentNullException.ThrowIfNull(completeRecordMarkdown);
         var text = new StringBuilder();
@@ -1024,9 +1206,9 @@ internal static class NoteDerivedPrompts
         text.AppendLine("## 已校验的完整记录正文");
         text.AppendLine(completeRecordMarkdown);
         text.AppendLine();
-        if (audioBatched)
+        if (audioBatched || textBatched)
         {
-            text.AppendLine("本任务的长录音已由受控批次按原始顺序整理为上述完整记录；独立分析只引用该已校验版本，不重复拼接各批原始分片。");
+            text.AppendLine("本任务的超限原始材料已按固定来源顺序分批形成可核验详细证据，并纳入上述完整记录；独立分析只引用该已校验版本，不重复拼接各批原始输入。");
             text.AppendLine();
         }
         else
@@ -1044,6 +1226,33 @@ internal static class NoteDerivedPrompts
             text.AppendLine("输出 JSON 对象，字段严格为 headline、introduction、modules。modules 至少 1 条、最多 20 条，每条严格包含 kind、title、contentMarkdown。kind 只能为 text、bullets、comparison、formula、quote、timeline。comparison 的 contentMarkdown 必须包含列数一致的 Markdown 表格表头、分隔行和至少一条数据。按材料实际内容选择模块，不需要的类型省略。");
         else
             text.AppendLine("输出：只输出笔记概览 Markdown，包含结论、说明和按材料选择的模块速览；用简洁标题组织要点，避免逐段复述。");
+        return text.ToString();
+    }
+
+    internal static string TextBatch(string stepKey, NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedTextRange> ranges)
+    {
+        var text = new StringBuilder();
+        text.AppendLine(TextBatchSystem);
+        text.AppendLine();
+        text.AppendLine($"固定材料版本：{input.SourceVersionId:D} | inputSha256={input.InputSha256}");
+        text.AppendLine($"固定 document.md SHA-256：{input.DocumentSha256}");
+        text.AppendLine($"步骤：{stepKey} | 原文范围数：{ranges.Count}");
+        foreach (var range in ranges)
+        {
+            if (range.Start < 0 || range.Length < 1 ||
+                range.Start > input.NoteMarkdown.Length - range.Length)
+                throw new InvalidDataException("fixed Markdown text range is outside the source");
+            var sourceText = input.NoteMarkdown.Substring(range.Start, range.Length);
+            if (Digest(sourceText) != range.Sha256)
+                throw new InvalidDataException("fixed Markdown text range digest does not match");
+            text.AppendLine($"### document.md UTF-16 range [{range.Start}, {range.Start + range.Length})");
+            text.AppendLine($"rangeSha256={range.Sha256} | documentSha256={input.DocumentSha256}");
+            text.AppendLine(sourceText);
+            text.AppendLine();
+        }
+        text.AppendLine("输出要求：以本批范围身份为依据，给出详细、可核验的中间整理。保留关键原文短句和顺序，" +
+            "明确列出不确定或缺失内容。本批输出不得冒充完整记录。");
         return text.ToString();
     }
 
@@ -1169,7 +1378,8 @@ internal static class NoteDerivedPrompts
 
     private static void AppendSourceMaterial(StringBuilder text, NoteDerivedInputSnapshot input,
         IReadOnlyList<NoteDerivedEvidence> evidence, bool includeTranscripts,
-        bool includeAudioContext, bool audioBatched, bool directMultimodal = false)
+        bool includeAudioContext, bool audioBatched, bool directMultimodal = false,
+        bool includeMarkdown = true)
     {
         text.AppendLine($"# 固定材料：{input.NoteTitle}");
         text.AppendLine($"笔记：{input.NoteId:D}");
@@ -1180,9 +1390,11 @@ internal static class NoteDerivedPrompts
             text.AppendLine($"ASR 任务：{asrTaskId:D} | revision={input.AsrRevision?.ToString("D") ?? "unknown"}");
         text.AppendLine();
         text.AppendLine("## 全部 Markdown");
-        text.AppendLine(string.IsNullOrEmpty(input.NoteMarkdown)
-            ? string.Join("\n\n", input.TextBlocks.OrderBy(x => x.Ordinal).Select(x => x.Text))
-            : input.NoteMarkdown);
+        text.AppendLine(includeMarkdown
+            ? string.IsNullOrEmpty(input.NoteMarkdown)
+                ? string.Join("\n\n", input.TextBlocks.OrderBy(x => x.Ordinal).Select(x => x.Text))
+                : input.NoteMarkdown
+            : $"（固定 document.md 共 {input.NoteMarkdown.Length} 个 UTF-16 单元，已按有摘要的连续原文范围完整形成正文批次证据；见对应 text-batch 回执。）");
 
         text.AppendLine();
         text.AppendLine("## 全部成功 ASR 转写");
@@ -1238,7 +1450,11 @@ internal static class NoteDerivedPrompts
         text.AppendLine();
         var imageEvidence = evidence.Where(x => x.Images.Count > 0)
             .OrderBy(x => x.StepKey, StringComparer.Ordinal).ToArray();
-        var audioEvidence = evidence.Where(x => x.Images.Count == 0)
+        var audioEvidence = evidence.Where(x =>
+                x.StepKey.StartsWith("audio-batch:", StringComparison.Ordinal))
+            .OrderBy(x => x.StepKey, StringComparer.Ordinal).ToArray();
+        var textEvidence = evidence.Where(x =>
+                x.StepKey.StartsWith("text-batch:", StringComparison.Ordinal))
             .OrderBy(x => x.StepKey, StringComparer.Ordinal).ToArray();
         if (imageEvidence.Length == 0)
         {
@@ -1250,6 +1466,20 @@ internal static class NoteDerivedPrompts
         {
             text.AppendLine($"### {item.StepKey} | aiLog={item.LogId:D}");
             text.AppendLine(item.Text);
+        }
+        text.AppendLine();
+        text.AppendLine("## 全部正文批次证据");
+        if (textEvidence.Length == 0)
+        {
+            text.AppendLine("（本固定材料未按批次发送 document.md 正文。）");
+        }
+        else
+        {
+            foreach (var item in textEvidence)
+            {
+                text.AppendLine($"### {item.StepKey} | aiLog={item.LogId:D}");
+                text.AppendLine(item.Text);
+            }
         }
         text.AppendLine();
         text.AppendLine("## 全部录音批次证据");

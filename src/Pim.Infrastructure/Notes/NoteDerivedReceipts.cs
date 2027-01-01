@@ -20,6 +20,11 @@ internal sealed record NoteDerivedReceiptContext(
 
 internal static class NoteDerivedReceipts
 {
+    internal static bool IsSingleCall(string planVersion, NoteDerivedStepState step) =>
+        step.SingleCall || string.Equals(planVersion, "note-derived-v9", StringComparison.Ordinal) &&
+        step.Kind == NoteDerivedStepKind.RecordSynthesis &&
+        (step.Images.Count > 0 || step.Audio.Count > 0);
+
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     internal static NoteDerivedTaskReceiptDto Build(
@@ -34,6 +39,7 @@ internal static class NoteDerivedReceipts
         var evidence = new List<NoteDerivedEvidence>();
         var audioBatched = state.Steps.Any(x =>
             x.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+        var textBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.TextEvidence);
 
         foreach (var step in state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
                      .OrderBy(x => x.Key, StringComparer.Ordinal))
@@ -58,6 +64,18 @@ internal static class NoteDerivedReceipts
                 evidence.Add(new(step.Key, logId, log.ResponseText, []));
         }
 
+        foreach (var step in state.Steps.Where(x =>
+                     x.Kind == NoteDerivedStepKind.TextEvidence)
+                     .OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            var verification = VerifyTextBatchStep(state, step, context, allIssues);
+            verifications[step.Key] = verification;
+            if (verification.Binding is { Verified: true, AiCallLogId: { } logId } &&
+                context.LogsById.TryGetValue(logId, out var log) &&
+                !string.IsNullOrWhiteSpace(log.ResponseText))
+                evidence.Add(new(step.Key, logId, log.ResponseText, []));
+        }
+
         var visionComplete = state.Steps
             .Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
             .All(x => verifications.TryGetValue(x.Key, out var verified) &&
@@ -72,13 +90,20 @@ internal static class NoteDerivedReceipts
         if (!audioComplete)
             AddIssue(allIssues, "audio_batch_evidence_incomplete",
                 "录音批次没有全部形成可核验的实际输入、输出与审计绑定；完整记录不得标记完成");
+        var textComplete = state.Steps
+            .Where(x => x.Kind == NoteDerivedStepKind.TextEvidence)
+            .All(x => verifications.TryGetValue(x.Key, out var verified) &&
+                verified.Binding is { Verified: true });
+        if (!textComplete)
+            AddIssue(allIssues, "text_batch_evidence_incomplete",
+                "超限正文批次没有全部形成可核验的原文范围、实际请求与输出绑定；完整记录不得标记完成");
 
         var record = state.Steps.SingleOrDefault(x => x.Kind == NoteDerivedStepKind.RecordSynthesis);
         if (record is not null)
         {
-            var directMultimodal = record.Images.Count > 0 || record.Audio.Count > 0;
+            var directMultimodal = IsSingleCall(state.Plan.PlanVersion, record);
             var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
-                directMultimodal);
+                directMultimodal, textBatched);
             verifications[record.Key] = VerifyTextStep(state, record, context, allIssues, prompt, null,
                 actualImages);
         }
@@ -95,7 +120,7 @@ internal static class NoteDerivedReceipts
             else
                 prompt = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersion.VersionId,
                     recordVersion.ContentMarkdown, evidence, audioBatched,
-                    NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
+                    NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched);
             verifications[analysis.Key] = VerifyTextStep(state, analysis, context, allIssues, prompt,
                 recordVersion?.VersionId, actualImages);
         }
@@ -138,6 +163,37 @@ internal static class NoteDerivedReceipts
                 SourceStatus(sourceIssues, bindings),
                 bindings,
                 Distinct(sourceIssues)));
+        }
+
+        if (textBatched && state.Plan.Input.DocumentSha256 is { } documentSha256)
+        {
+            var documentSteps = state.Steps
+                .Where(step => step.Kind == NoteDerivedStepKind.TextEvidence)
+                .OrderBy(step => step.Key, StringComparer.Ordinal)
+                .ToArray();
+            var documentBindings = documentSteps
+                .Select(step => verifications.GetValueOrDefault(step.Key)?.Binding)
+                .Where(binding => binding is not null)
+                .Cast<NoteDerivedReceiptBindingDto>()
+                .ToArray();
+            var documentIssues = documentSteps
+                .SelectMany(step => verifications.GetValueOrDefault(step.Key)?.Issues ?? [])
+                .Concat(recordIssues)
+                .ToArray();
+            sources.Add(new(
+                "document.md",
+                NoteDerivedSourceKind.DocumentMarkdown,
+                0,
+                null,
+                "document.md",
+                documentSha256,
+                documentSha256,
+                Encoding.UTF8.GetByteCount(state.Plan.Input.NoteMarkdown),
+                state.Plan.Input.NoteMarkdown.Length,
+                null,
+                SourceStatus(documentIssues, documentBindings),
+                documentBindings,
+                Distinct(documentIssues)));
         }
 
         foreach (var transcript in state.Plan.Input.Transcripts.OrderBy(x => x.Ordinal))
@@ -260,6 +316,30 @@ internal static class NoteDerivedReceipts
                 0,
                 binding,
                 Distinct(verification.Issues)));
+        }
+
+        foreach (var step in state.Steps.Where(x =>
+                     x.Kind == NoteDerivedStepKind.TextEvidence)
+                     .OrderBy(x => x.Key, StringComparer.Ordinal))
+        {
+            var verification = verifications[step.Key];
+            var sourceIds = step.TextRanges.Select(range =>
+                $"document.md:{range.Start}:{range.Length}:{range.Sha256}").ToArray();
+            var logId = verification.Binding?.AiCallLogId;
+            var log = logId is { } actualLogId
+                ? context.LogsById.GetValueOrDefault(actualLogId)
+                : null;
+            var bodyReceipt = ReadVisionBodyReceipt(log?.MetadataJson);
+            batches.Add(new(
+                step.Key,
+                StepStatus(step, verification),
+                sourceIds,
+                0,
+                0,
+                verification.Binding,
+                Distinct(verification.Issues),
+                ProviderRequestBodyBytes: bodyReceipt.Bytes,
+                ProviderRequestBodySha256: bodyReceipt.Sha256));
         }
 
         foreach (var audio in state.Plan.Input.Audio.OrderBy(x => x.Ordinal))
@@ -476,6 +556,76 @@ internal static class NoteDerivedReceipts
         return new(step, binding, local, verified);
     }
 
+    private static StepVerification VerifyTextBatchStep(NoteDerivedTaskState state,
+        NoteDerivedStepState step,
+        NoteDerivedReceiptContext context,
+        ICollection<NoteDerivedIssueDto> allIssues)
+    {
+        var local = new List<NoteDerivedIssueDto>();
+        if (step.Current.Status != "Succeeded")
+            return NotSucceeded(step, "text_batch");
+
+        AddIssues(local, ValidateTextBatchCoverage(state));
+        if (local.Count > 0)
+        {
+            var missing = EmptyBinding("TextBatchEvidence", step, null,
+                step.Current.ResultSha256);
+            AddIssues(allIssues, local);
+            return new(step, missing, local, false);
+        }
+
+        var expectedPrompt = NoteDerivedPrompts.TextBatch(step.Key, state.Plan.Input,
+            step.TextRanges);
+        var expectedInput = TextBatchInputFingerprint(state, step, expectedPrompt);
+        var expectedOutput = step.Current.ResultSha256;
+        var log = FindLog(step.Current.LogId, step.Current.RequestId, context);
+        if (log is null)
+        {
+            AddIssue(local, "text_batch_receipt_missing",
+                "正文批次标记成功，但找不到与当前尝试对应的实际调用回执", stepKey: step.Key);
+            var missing = EmptyBinding("TextBatchEvidence", step, expectedInput, expectedOutput);
+            AddIssues(allIssues, local);
+            return new(step, missing, local, false);
+        }
+
+        AddIssues(local, ValidateTextBatchReceipt(state, step, log));
+        if (string.IsNullOrWhiteSpace(log.ResponseText))
+            AddIssue(local, "text_batch_output_missing",
+                "正文批次成功回执没有可核验正文", stepKey: step.Key);
+        else
+        {
+            var responseHash = Digest(log.ResponseText);
+            if (log.OutputHash != responseHash || expectedOutput != responseHash)
+                AddIssue(local, "text_batch_output_mismatch",
+                    "正文批次保存的输出摘要与实际回执正文不一致", stepKey: step.Key);
+            var limit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+            if (log.ResponseText.Length > limit)
+                AddIssue(local, "text_batch_output_too_large",
+                    "正文批次输出超过为完整记录保留的证据预算；未截断", stepKey: step.Key);
+        }
+
+        var verified = local.Count == 0;
+        var binding = new NoteDerivedReceiptBindingDto(
+            "TextBatchEvidence",
+            step.Key,
+            step.Current.RequestId,
+            log.Id,
+            null,
+            verified ? "Consumed" : "Gap",
+            NoteDerivedPrompts.SourceObjectType,
+            state.Request.TaskId.ToString("D"),
+            log.SourceObjectType,
+            log.SourceObjectId,
+            expectedInput,
+            log.InputHash,
+            expectedOutput,
+            log.OutputHash,
+            verified);
+        AddIssues(allIssues, local);
+        return new(step, binding, local, verified);
+    }
+
     /// <summary>
     /// Check the incoming result against the receipt and any existing checkpoint. Publication
     /// repeats the verification using the durable checkpoint alone.
@@ -545,6 +695,154 @@ internal static class NoteDerivedReceipts
                 step.Key);
         CheckAudioBatchWire(issues, log, state, step, step.Key);
         return issues;
+    }
+
+    internal static IReadOnlyList<NoteDerivedIssueDto> ValidateTextBatchReceipt(
+        NoteDerivedTaskState state, NoteDerivedStepState step, AiRequestLogEntity log,
+        Guid? pendingLogId = null)
+    {
+        var issues = new List<NoteDerivedIssueDto>();
+        AddIssues(issues, ValidateTextBatchCoverage(state));
+        if (issues.Count > 0) return issues;
+        var expectedPrompt = NoteDerivedPrompts.TextBatch(step.Key, state.Plan.Input,
+            step.TextRanges);
+        var expectedInput = TextBatchInputFingerprint(state, step, expectedPrompt);
+        CheckCommonLog(issues, log, state, step.Current.RequestId,
+            NoteDerivedPrompts.TextBatchPurpose, "text_batch", step.Key);
+        if ((step.Current.LogId ?? pendingLogId) != log.Id)
+            AddIssue(issues, "text_batch_log_id_mismatch",
+                "正文批次保存的调用记录标识与实际回执不一致", stepKey: step.Key);
+        if (log.InputHash != expectedInput)
+            AddIssue(issues, "text_batch_input_mismatch",
+                "正文批次实际输入指纹与固定 document.md 范围、摘要或模型目标不一致",
+                step.Key);
+        CheckTextBatchWire(issues, log, state, step);
+        return issues;
+    }
+
+    internal static IReadOnlyList<NoteDerivedIssueDto> ValidateTextBatchCoverage(
+        NoteDerivedTaskState state)
+    {
+        var steps = state.Steps.Where(step => step.Kind == NoteDerivedStepKind.TextEvidence)
+            .OrderBy(step => step.Key, StringComparer.Ordinal).ToArray();
+        if (steps.Length == 0) return [];
+
+        var input = state.Plan.Input;
+        if (string.IsNullOrWhiteSpace(input.NoteMarkdown) ||
+            !NoteMaterialManifestValidator.IsDigest(input.DocumentSha256 ?? string.Empty) ||
+            Digest(input.NoteMarkdown) != input.DocumentSha256)
+            return [new("text_source_manifest_invalid",
+                "正文批次没有与固定 document.md 字节一致的来源摘要", "document.md")];
+
+        var issues = new List<NoteDerivedIssueDto>();
+        var ranges = steps.SelectMany(step => step.TextRanges.Select(range =>
+                (Step: step, Range: range)))
+            .OrderBy(item => item.Range.Start)
+            .ThenBy(item => item.Range.Length)
+            .ToArray();
+        var coveredUntil = 0;
+        foreach (var (step, range) in ranges)
+        {
+            if (range.Start < 0 || range.Length < 1 ||
+                range.Start > input.NoteMarkdown.Length - range.Length)
+            {
+                AddIssue(issues, "text_batch_source_range_invalid",
+                    "正文批次范围超出固定 document.md", step.Key);
+                continue;
+            }
+            if (range.Start != coveredUntil)
+                AddIssue(issues, "text_batch_source_coverage_gap",
+                    "正文批次范围存在重叠或空洞，不能证明完整连续覆盖 document.md",
+                    step.Key);
+            var end = checked(range.Start + range.Length);
+            if ((range.Start > 0 && range.Start < input.NoteMarkdown.Length &&
+                 char.IsHighSurrogate(input.NoteMarkdown[range.Start - 1]) &&
+                 char.IsLowSurrogate(input.NoteMarkdown[range.Start])) ||
+                (end > 0 && end < input.NoteMarkdown.Length &&
+                 char.IsHighSurrogate(input.NoteMarkdown[end - 1]) &&
+                 char.IsLowSurrogate(input.NoteMarkdown[end])))
+                AddIssue(issues, "text_batch_surrogate_split",
+                    "正文批次边界拆开了 Unicode surrogate pair", step.Key);
+            if (!NoteMaterialManifestValidator.IsDigest(range.Sha256) ||
+                Digest(input.NoteMarkdown.Substring(range.Start, range.Length)) != range.Sha256)
+                AddIssue(issues, "text_batch_range_hash_mismatch",
+                    "正文批次范围摘要与冻结 document.md 原文字节不一致",
+                    step.Key);
+            coveredUntil = Math.Max(coveredUntil, end);
+        }
+        if (ranges.Length == 0 || coveredUntil != input.NoteMarkdown.Length)
+            AddIssue(issues, "text_batch_source_coverage_incomplete",
+                "正文批次没有覆盖固定 document.md 的全部 UTF-16 范围");
+        return issues;
+    }
+
+    private static void CheckTextBatchWire(ICollection<NoteDerivedIssueDto> issues,
+        AiRequestLogEntity log, NoteDerivedTaskState state, NoteDerivedStepState step)
+    {
+        var capabilities = state.Plan.Input.InputCapabilities;
+        if (capabilities is null || capabilities.ApplicationRequestBodyCeilingBytes <= 0)
+        {
+            AddIssue(issues, "text_batch_wire_budget_unknown",
+                "正文批次回执没有可用的 PIM 实际请求体 ceiling", step.Key);
+            return;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(log.MetadataJson);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !Flag(root, "providerAttempted") || !Flag(root, "requestBodyCaptured") ||
+                !Flag(root, "responseBodyComplete"))
+            {
+                AddIssue(issues, "text_batch_wire_incomplete",
+                    "正文批次回执缺少 providerAttempted、requestBodyCaptured 或 responseBodyComplete 证据",
+                    step.Key);
+                return;
+            }
+            var body = ReadVisionBodyReceipt(log.MetadataJson);
+            var ceiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+            if (body.Bytes is not { } bytes || bytes > ceiling || body.Sha256 is null)
+                AddIssue(issues, "text_batch_wire_body_unverifiable",
+                    "正文批次实际序列化 SDK 请求体缺少有效字节数/SHA-256，或超过 profile/PIM ceiling",
+                    step.Key);
+            var prompt = NoteDerivedPrompts.TextBatch(step.Key, state.Plan.Input,
+                step.TextRanges);
+            if (!TextRequestSnapshotMatchesExactly(log.RequestMessagesJson, prompt))
+                AddIssue(issues, "text_batch_wire_snapshot_mismatch",
+                    "正文批次调用快照与固定原文范围、提示或消息数量不一致", step.Key);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or
+            InvalidDataException or ArgumentOutOfRangeException)
+        {
+            AddIssue(issues, "text_batch_wire_incomplete",
+                "正文批次回执没有可核对的实际 SDK 请求体与消息快照", step.Key);
+        }
+    }
+
+    private static bool TextRequestSnapshotMatchesExactly(string requestMessagesJson,
+        string expectedPrompt)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(requestMessagesJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Array ||
+                document.RootElement.GetArrayLength() != 1)
+                return false;
+            var message = document.RootElement[0];
+            return message.ValueKind == JsonValueKind.Object &&
+                message.TryGetProperty("role", out var role) &&
+                role.ValueKind == JsonValueKind.String && role.GetString() == "user" &&
+                message.TryGetProperty("content", out var content) &&
+                content.ValueKind == JsonValueKind.String &&
+                string.Equals(content.GetString(), expectedPrompt, StringComparison.Ordinal);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -677,6 +975,14 @@ internal static class NoteDerivedReceipts
         return TextFingerprint(state, purpose, prompt, audio, step.Images);
     }
 
+    internal static string AudioBatchInputFingerprint(NoteDerivedTaskState state,
+        NoteDerivedStepState step, string prompt) =>
+        TextFingerprint(state, NoteDerivedPrompts.AudioBatchPurpose, prompt, step.Audio);
+
+    internal static string TextBatchInputFingerprint(NoteDerivedTaskState state,
+        NoteDerivedStepState step, string prompt) =>
+        TextFingerprint(state, NoteDerivedPrompts.TextBatchPurpose, prompt);
+
     private static void CheckAudioBatchWire(ICollection<NoteDerivedIssueDto> issues,
         AiRequestLogEntity log, NoteDerivedTaskState state, NoteDerivedStepState step,
         string stepKey)
@@ -687,10 +993,10 @@ internal static class NoteDerivedReceipts
                 "录音批次计划数量无效，不能证明实际发送内容", stepKey);
             return;
         }
-        if (step.Audio.Sum(x => x.SizeBytes) > NoteDerivedAudioContext.MaxBytes)
+        if (step.Audio.Sum(x => x.SizeBytes) > NoteDerivedAudioContext.MaxRawBatchBytes)
         {
             AddIssue(issues, "audio_batch_wire_too_large",
-                "录音批次计划超过单次 8MiB 上限，不能证明未超限发送", stepKey);
+                "录音批次计划超过 PIM 原始媒体资源 ceiling，不能证明未超限发送", stepKey);
             return;
         }
         try
@@ -1105,7 +1411,7 @@ internal static class NoteDerivedReceipts
         {
             if (step.Kind == NoteDerivedStepKind.RecordSynthesis)
             {
-                var directMultimodal = step.Images.Count > 0 || step.Audio.Count > 0;
+                var directMultimodal = IsSingleCall(state.Plan.PlanVersion, step);
                 var singleCall = directMultimodal
                     ? NoteDerivedStructuredOutput.ParseSingleCall(response) : null;
                 var record = singleCall?.Record ?? NoteDerivedStructuredOutput.ParseRecord(response);
@@ -1300,6 +1606,25 @@ internal static class NoteDerivedReceipts
             !string.Equals(log.ModelEndpoint, state.Request.Consent.Endpoint, StringComparison.Ordinal))
             AddIssue(issues, $"{prefix}_model_mismatch",
                 "实际调用模型、revision 或目标地址与固定同意不一致", stepKey);
+        if (log.Status == "succeeded")
+            CheckRequestBodyBudget(issues, log, state, prefix, stepKey);
+    }
+
+    private static void CheckRequestBodyBudget(ICollection<NoteDerivedIssueDto> issues,
+        AiRequestLogEntity log, NoteDerivedTaskState state, string prefix, string stepKey)
+    {
+        var capabilities = state.Plan.Input.InputCapabilities;
+        var applicationLimit = capabilities?.ApplicationRequestBodyCeilingBytes is > 0
+            ? capabilities.ApplicationRequestBodyCeilingBytes
+            : AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes;
+        var ceiling = Math.Min(applicationLimit,
+            Math.Min(capabilities?.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+        var body = ReadVisionBodyReceipt(log.MetadataJson);
+        if (body.Bytes is not { } bytes || body.Sha256 is null || bytes > ceiling)
+            AddIssue(issues, $"{prefix}_request_body_budget_invalid",
+                $"实际 SDK 请求体缺少有效字节数/SHA-256，或 {body.Bytes?.ToString() ?? "未知"} 字节超过 profile/PIM ceiling {ceiling}；不能核验本次派发正文",
+                stepKey);
     }
 
     private static void CheckAsrLog(ICollection<NoteDerivedIssueDto> issues,

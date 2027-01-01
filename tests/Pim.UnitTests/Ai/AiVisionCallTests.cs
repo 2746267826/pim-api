@@ -151,7 +151,7 @@ public sealed class AiVisionCallTests : IDisposable
     [Fact]
     public async Task RealSdkSendsEveryImageAndExactText_AuditReferencesReproduceBytes_AndReplayDoesNotCallAgain()
     {
-        var request = await Request();
+        var request = await Request(useUsageLimits: true);
         var result = await Caller().CallVisionAsync(request, default);
         Assert.Equal(AiRequestStatus.Succeeded, result.Status); Assert.Equal("完整视觉回执", result.ResponseText);
         Assert.Equal(1, _wire.Calls); Assert.Equal(2, _files.Writes);
@@ -185,7 +185,7 @@ public sealed class AiVisionCallTests : IDisposable
     {
         var imageBytes = CreatePaddedPng(9 * 1024 * 1024);
         var digest = Convert.ToHexString(SHA256.HashData(imageBytes)).ToLowerInvariant();
-        var request = await Request();
+        var request = await Request(useUsageLimits: true);
         request = request with
         {
             ClientRequestId = Guid.NewGuid(),
@@ -201,7 +201,7 @@ public sealed class AiVisionCallTests : IDisposable
             MaxImagePixels: 8_388_608,
             ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId);
 
-        var result = await Caller().CallVisionForOwnerAsync(_user.UserId!.Value, request,
+        var result = await RecoveryCaller.CallVisionForOwnerAsync(_user.UserId!.Value, request,
             "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
             inputCapabilities: capabilities);
 
@@ -238,7 +238,7 @@ public sealed class AiVisionCallTests : IDisposable
     [Fact]
     public async Task UnknownProviderBodyLimitUsesBoundedApplicationCeilingAndCapturesTheActualBody()
     {
-        var request = await Request();
+        var request = await Request(useUsageLimits: true);
         var imageBytes = CreatePaddedPng(9 * 1024 * 1024);
         request = request with
         {
@@ -254,7 +254,7 @@ public sealed class AiVisionCallTests : IDisposable
             MaxImagePixels: 8_388_608,
             ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId);
 
-        var result = await Caller().CallVisionForOwnerAsync(_user.UserId!.Value, request,
+        var result = await RecoveryCaller.CallVisionForOwnerAsync(_user.UserId!.Value, request,
             "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
             inputCapabilities: capabilities);
 

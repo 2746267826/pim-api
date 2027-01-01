@@ -75,6 +75,7 @@ const phaseNames: Record<string, string> = {
 const stepNames: Record<string, string> = {
   ImageEvidence: '图片证据',
   AudioBatchEvidence: '录音批次整理',
+  TextEvidence: '正文分批证据',
   RecordSynthesis: '总结生成',
   AnalysisSynthesis: '概览生成',
 }

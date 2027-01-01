@@ -30,6 +30,8 @@ canonical contract 现为 `e38d1991b372174a3a4bac10df0a35eee90de92d268a5f1d35762
 
 当前 API 已实现的关键不变量不只停留在设计：固定版本 `document.md` 原文和 hash 校验；成功 ASR 按完整计划、slice offset、audio/owner/version/receipt 目标核对；照片/手写图使用原字节 SHA 并读取原图；视觉按每批最多 4 张、单图 4 MiB、单批 8 MiB，最多 32 图/8 批；合成输入上限 200,000 字符、单证据 50,000 字符；WebP/超限明确 blocked，且不改变上传 32/40 MiB 与既有 WebP 能力。`record-synthesis` 与 `analysis-synthesis` 独立调用、独立不可变 version；分析实际读取记录正文与来源；生成不移动人工 head；人工 payload 幂等，CAS 冲突保存双方全文，`Mutation.IsHead` 区分 crash 候选；locator 可修复；no-op 不变 Revision；stop 保留 success/unknown、不自动重发，retry 只覆盖显式范围并要求 ack。
 
+以上旧图片数/尺寸/批量限制是历史基线。H04 分支按精确模型能力和适配后 SDK body 预算处理图片，保留 64 MiB PIM 实际序列化请求资源 ceiling；带 profile capability 的 H04 派发不受 legacy 12 MiB fallback 限制。当前分支的 GitHub exact-head CI 和 contract refresh 仍需核验后，才能更新下面的验收状态。
+
 **保留的公开可观察性限制**：当前 P2 公开 coverage 只聚合 count，没有逐图/逐 block 成功 receipt；内部测试已证明实际 provider bytes 和逐图消费，但不能据此宣称用户已获得逐项 audit 能力。DA-07/DA-31 因此只能记“内部受控覆盖 PASS，公开逐图回执 NOT-VERIFIED”。
 
 ## 2. 概念模型
@@ -66,21 +68,21 @@ canonical contract 现为 `e38d1991b372174a3a4bac10df0a35eee90de92d268a5f1d35762
 
 没有录音时，固定版本仍可由 Markdown 和照片组成；此时 ASR 任务关联为空是合法状态。只有存在录音时，才要求对应成功 ASR 转写与回执；不能因 `AsrTaskId` 为空而拒绝纯文字/照片笔记，也不能凭空生成 ASR 证据。
 
-### 3.2 当前 SDK 图像与正文限制
+### 3.2 H04 模型能力与正文预算
 
-本切片直接复用当前视觉 SDK 的既有输入边界，不扩成新的上传限制：
+早期限制是旧 PIM 实现值，不代表供应商能力。H04 按精确 canonical endpoint、model ID 和有来源的 capability snapshot 规划实际输入：
 
-| 项目 | 当前本切片限制 | 处理要求 |
+| 项目 | 预算来源 | 处理要求 |
 | --- | --- | --- |
-| 图片格式 | 下游 SDK 仅接受 PNG/JPEG | WebP 或其他未支持格式必须明确阻断并显示缺口；上传侧既有 WebP 能力保持不变，不得因上传成功冒充模型可消费 |
-| 单次图片数 | 最多 4 张 | 超过 4 张必须设计可审计的多批覆盖，不得只发送前 N 张 |
-| 单张大小 | 最多 4 MiB | 超过时明确阻断；不得静默缩放、截取或转码来绕过 |
-| 单次图片总量 | 最多 8 MiB | 可按批次拆分，但每批、每图及批次合并结果都要进入覆盖证明 |
-| 正文/转写 | 受当前 SDK 输入上限约束 | 超限明确阻断；不得静默截正文、转写或其他材料。只有完整分块及可核对的合并覆盖才可使用，不能用前几段冒充全量 |
+| 图片格式和单资产 Base64 | 所选 profile 的 ImageMediaTypes、MaxBase64ImagePayloadBytes | 先核对 profile 支持范围。仅在必要时适配格式，并对源与派生图建立摘要回执 |
+| 图像尺寸与输入 token | 所选 profile 的像素参数和有版本的图像 estimator | 需要时派生 overview 与互相重叠的细节 tile，验证源边界、tile union、overlap 和顺序 |
+| 音频格式、单资产 Base64 和 audio tokens | 所选 profile 的 transport、media types、payload cap 与 audio estimator | hosted 文档仅支持 URL 的模型不能通过当前本地 WAV/Base64 SDK 发送；没有安全短期 URL 路径时报告具体 capability issue |
+| 整体 context 与输出预留 | profile context window、可执行 text/image/audio estimator、输出参数语义 | 整份材料预算内时使用一次多模态调用；超限时才对固定原材料分批并校验覆盖。未知 text estimator 时不把字节或字符冒充 provider token oracle |
+| SDK 请求正文 | 可选且有证据的 provider whole-body cap，及独立 PIM 64 MiB 序列化请求资源 ceiling | 在派发前测量实际 SDK JSON 字节数与 SHA-256，并使图片/音频 manifest 指向同次捕获。单图 cap、context tokens 和 whole-body cap 分别核对 |
 
 多批不是降低完整性：必须记录每个原始图片/文本来源在哪一批被消费、得到了何种结果及如何合并。任何一批失败、未知或未覆盖时，完整记录和独立分析都不能标记完整。若多批方案无法证明全部材料被实际消费，必须阻断，不能退回“只处理前 N 张”。
 
-上传容量的既有边界保持不变：照片 32 MiB、手写派生图 40 MiB，并保留既有 WebP 上传能力。上传接受不等于当前 SDK 能直接推理；在本切片限制内，超过 4 MiB 的单图、WebP 或总图数/总量超限资料必须被明确标为不可处理/缺口，由后续独立能力扩展解决，不能在本切片静默转码或降级。
+上传容量继续由材料上传契约单独控制，照片 32 MiB、手写派生图 40 MiB，既有 WebP 上传仍可用。上传接受不等于所选模型可以直接推理。provider whole-body cap 未公布时只施加有依据的 PIM 资源 ceiling，并将 provider 是否接受该 JSON 总尺寸保持 NOT-VERIFIED。
 
 ### 3.2.1 原始录音上下文最小切片
 
@@ -88,14 +90,14 @@ canonical contract 现为 `e38d1991b372174a3a4bac10df0a35eee90de92d268a5f1d35762
 
 - 只有 `NativeNotes:AudioContext:ModelIds` 或 `ModelNames` 命中的模型配置才允许接收原始录音；两个列表默认均为空，未配置时继续要求同版本 ASR，现有纯文本、无录音和 ASR 转写路径不变。
 - 音频只从固定材料版本中已提交的 `AudioChunk` 读取，按 owner、note、version、file index、录音/分片身份、偏移、样本数和文件 SHA-256 绑定；提示词只列录音身份和摘要，不下发任意路径或令牌。
-- 每次 provider 调用仍严格最多 8 MiB、5,000 个上下文片段，原始音频上下文按 60 秒 `SamplesPerCall` 切片（单次本地读取硬上限为 10 分钟）。超出单次调用的音频由下方长音频分批链路处理；单个片段自身超过 8 MiB、片段数或任务总预算超限时分别阻断为 `audio_slice_too_large`、`audio_slice_limit`、`audio_total_budget_exceeded`，不截断、不转码、不发送部分音频。
+- 原始音频上下文按 60 秒 `SamplesPerCall` 切片，每个实际 SDK 请求同时受 profile 单资产 Base64 cap、profile context/audio token budget、配置的 per-call raw-media budget 和 PIM 序列化请求 ceiling 约束。64 MiB PIM wire ceiling 对应的 raw media 48 MiB 只是资源上界，提示和 JSON envelope 会使实际可用量更小。超过单次组合预算时才走下方原材料分批链路。MiMo v2.6 文档当前给出 URL-only 本地录音限制，受控 URL 发送尚未实现，因此其 raw audio 保持 blocked/NOT-VERIFIED。
 - 音频字节不写入任务 JSON、请求快照或日志；审计只保存 `pim-ai-audio:{index}` 引用、源摘要、数量及 owner/note/version 身份。任务执行前会重新校验模型仍在该白名单，失败时保留阻断状态。
 
 ### 3.2.2 长音频自动分批与汇总
 
-长音频不再因超过单次 8 MiB 直接阻断，而是在固定材料快照和模型白名单校验之后自动规划受控批次：
+长音频按固定材料快照、所选 profile 和 PIM 实际请求资源 ceiling 的组合预算自动规划受控批次；历史 8 MiB 请求值不再作为 H04 批次限制：
 
-- **预算**：任务级默认总预算 256 MiB、32 批；硬上限 1 GiB、64 批。每批仍受单次 8 MiB/5,000 片限制（`MaxBatchBytes` 只允许调低，不允许超过 8 MiB）。总预算、批数、单片段或证据字符预算不足均产生输入级阻断，不截断、不静默丢弃。音频批次规划还先为全部图片批次预留单步证据上限（`MaxEvidenceCharsPerStep + 128` 每批），避免音频 provider 调用完成后才发现汇总输入放不下图片证据。
+- **预算**：任务级默认总预算 256 MiB、32 批；硬上限 1 GiB、64 批。单批 raw-media ceiling 由 PIM 64 MiB serialized body ceiling 的 3/4 推导，exact body planner 与 pre-dispatch handler、profile asset/body caps 和 token budget 会进一步限制。`MaxBatchBytes` 可由 operator 调低。总量、批数、单片段或证据字符预算不足时产生输入级 issue，不截断、不静默丢弃。音频批次规划还先为全部图片批次预留单步证据上限（每批 `MaxEvidenceCharsPerStep + 128` 字符）。
 - **确定性批次**：按固定片段 `Ordinal` 顺序切批，每批写入 `audio-batch:{NNNN}` 步骤；批次、依赖和本批转写序号持久化在任务 JSON 中。能一次容纳时仍保留原有单次原始音频路径，不额外产生批次步骤。无任何有效片段（例如唯一片段自身超过单次上限）时返回明确的 `audio_batch_no_valid_slices` 输入级阻断和空批次，不进入除法或除零路径。
 - **时间顺序上下文**：每批只附带与本批片段 `(recording, segment, chunk, sourceOffset, samples)` 时间范围重叠的成功 ASR 转写；跨批边界的转写只归属于第一个重叠批次，不能重复进入多个批次。完整记录的提示词只拼接按步骤键排序的批次证据，不再重复发送原始音频。
 - **汇总门禁**：`record-synthesis` 依赖全部图片批次和全部录音批次成功后才可发送；`analysis-synthesis` 依赖已校验的完整记录具体版本。最终汇总和独立分析都不再携带 `input_audio`，避免二次 provider 调用重复计费。
@@ -295,8 +297,8 @@ CAS 冲突候选的版本 ID 表达和 `hasConflict`/`isHead` 已进入 canonica
 | DA-28 | AI-04、SYNC-02 | 用户可比较自动稿、人工稿、重生成稿和来源差异，并显式选择；选择不改写历史 | 比较/选择界面与 API 集成测试 | Web 候选/选择路径受控 PASS；完整差异比较视觉与 Android E2E NOT-VERIFIED |
 | DA-29 | 跨端 | Web/Android 先完成本机人工稿；API 官方合并契约冻结后，两端口径只消费同一实际 Swagger/官方生成类型，网络读取与双产物状态可端到端读取 | 本机人工稿测试、真实 Test API、生成物 freshness、受控 Web/Android E2E | Web 最终真实受控 PASS；Android typed 14 operations、PR/CI/merge/release 与四链分轮次 PASS（9/6/6/9）；OPPO/OEM/课堂、完整视觉与 production/fullMVP 仍 NOT-VERIFIED |
 | DA-30 | AI-03/04/06/07/08 | 真实受控 API 全链：全部材料 → 双产物 → 人工修订 → 材料变化/重生成 → 并发/重放/恢复选择 | 隔离 Test API、受控真实模型目标、完整审计回执；不使用生产 | Web 最终 phone/narrow core + negative PASS；完整并发/恢复压力与 Android E2E NOT-VERIFIED |
-| DA-31 | AI-06/07 | 当前 SDK 以 PNG/JPEG、单次最多 4 张、单张最多 4 MiB、单次合计最多 8 MiB 消费材料；超过单批时经可审计多批覆盖，不丢图/文 | SDK 请求回执、逐图/逐块覆盖清单、多批失败与合并测试 | 内部本机 PASS（32 图/8 批上限、真实 loopback 字节）；公开逐图 receipt NOT-VERIFIED |
-| DA-32 | AI-06/07 | WebP、超大单图、超总量或正文超限等当前 SDK 不支持/超限资料明确阻断并显示缺口；不静默前 N 张、截正文或转码 | 负向夹具、原始上传字节不变、无隐式转码/截断断言 | API/Web 负向受控 PASS；Android E2E NOT-VERIFIED |
+| DA-31 | AI-06/07 | 按精确模型 profile 检查格式、单资产 Base64、像素、图像/音频 token、整体 context/output 与实际 SDK body；完整材料适配预算时一次多模态调用，超限后才对固定原材料分批 | planner、实际 SDK wire capture、逐图/逐块/逐音频来源回执、多批失败与合并测试；H04 exact-head CI 待跑 | NOT-VERIFIED；真实 hosted text tokenizer、MiMo whole-body acceptance、raw audio URL 和公开逐图 receipt 仍未验证 |
+| DA-32 | AI-06/07 | 适配需要保留固定源摘要、EXIF 归一方向、区域顺序/重叠覆盖、Ink vector revision 与 policy revision；不静默丢材料 | WebP/方向/超限、tile union/holes/overlap、Ink fixture 和 receipt regression；H04 exact-head CI 待跑 | NOT-VERIFIED；B07 端到端原件恢复与完整导出链仍未验证 |
 | DA-33 | AI-03/04、NOTE-04 | 无录音纯文字/照片笔记可以生成 `record-synthesis` 与 `analysis-synthesis`，ASR 任务关联为空；有录音但无成功 ASR 时阻断完整 | 无录音合法闭环、有录音缺 ASR 负向路径 | API/Web PASS（进入最终 CI）；Android functional E2E NOT-VERIFIED |
 | DA-34 | AI-04 | `record-synthesis` 与 `analysis-synthesis` 的类型、head 和候选互不混用；任一自动生成完成后 head 保持原值 | 双产物存储、API 和 UI 的候选/head 断言 | API/Web PASS（最终受控 head 断言）；Android E2E NOT-VERIFIED |
 | DA-35 | AI-04、SYNC-02 | 人工 CAS 冲突保存候选且现 head 不变；最终版本 ID 与 `hasConflict` 表达在唯一契约冻结后补齐 | 并发冲突回执、head 前后快照、冻结契约对照 | canonical contract 含 `hasConflict`/`isHead`，API/Web CAS 双留 PASS；Android E2E NOT-VERIFIED |
