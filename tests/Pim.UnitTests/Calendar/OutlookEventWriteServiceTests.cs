@@ -2441,6 +2441,102 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Update_Series412OnStoredExceptionReturnsMasterSnapshot()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        var masterUpdatedAt = new DateTimeOffset(2026, 7, 8, 8, 0, 0, TimeSpan.Zero);
+        var exceptionUpdatedAt = masterUpdatedAt.AddHours(2);
+        var recurrenceId = new DateTimeOffset(2026, 7, 9, 9, 0, 0, TimeSpan.Zero).ToString("O");
+        db.Set<EventEntity>().AddRange(
+            new EventEntity
+            {
+                Id = masterId,
+                CalendarId = calendarId,
+                Uid = "ical-series",
+                Title = "Stored master snapshot",
+                DtStart = new DateTimeOffset(2026, 7, 8, 9, 0, 0, TimeSpan.Zero),
+                DtEnd = new DateTimeOffset(2026, 7, 8, 10, 0, 0, TimeSpan.Zero),
+                Source = "outlook",
+                Status = "CONFIRMED",
+                IsSeriesMaster = true,
+                RRule = "FREQ=DAILY;COUNT=5",
+                IsMuted = true,
+                UpdatedAt = masterUpdatedAt,
+                OutlookEventId = "graph-series-1",
+                OutlookCalendarBindingId = bindingId,
+                OutlookConnectionId = connectionId,
+                OutlookEventType = "seriesMaster",
+                OutlookEtag = "W/\"master-etag\""
+            },
+            new EventEntity
+            {
+                Id = exceptionId,
+                CalendarId = calendarId,
+                Uid = "ical-series",
+                Title = "Stored exception snapshot",
+                DtStart = new DateTimeOffset(2026, 7, 9, 11, 0, 0, TimeSpan.Zero),
+                DtEnd = new DateTimeOffset(2026, 7, 9, 12, 0, 0, TimeSpan.Zero),
+                Source = "outlook",
+                Status = "CONFIRMED",
+                IsException = true,
+                SeriesMasterId = masterId,
+                RecurrenceId = recurrenceId,
+                IsMuted = false,
+                UpdatedAt = exceptionUpdatedAt,
+                OutlookEventId = "graph-occ-real-1",
+                OutlookSeriesMasterId = "graph-series-1",
+                OutlookCalendarBindingId = bindingId,
+                OutlookConnectionId = connectionId,
+                OutlookEventType = "exception",
+                OutlookEtag = "W/\"exception-etag\""
+            });
+        await db.SaveChangesAsync();
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.PreconditionFailed);
+        handler.Enqueue(HttpStatusCode.OK, MasterUpdateResponseJson("graph-series-1", "latest-master-etag"));
+        handler.Enqueue(HttpStatusCode.OK, "{\"value\":[]}");
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Requested series title\"}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, exceptionId, null, "series", OpId,
+            ExpectedEtag: "W/\"stale-master-etag\"",
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("conflict", result.Status);
+        Assert.True(result.NoChangesApplied);
+        var latestEvent = Assert.IsType<EventResponse>(result.LatestEvent);
+        Assert.Equal(masterId, latestEvent.Id);
+        Assert.Equal("Updated Master", latestEvent.Title);
+        Assert.Equal(masterUpdatedAt, latestEvent.UpdatedAt);
+        Assert.True(latestEvent.IsSeriesMaster);
+        Assert.False(latestEvent.IsException);
+        Assert.True(latestEvent.IsMuted);
+        Assert.Equal("latest-master-etag", result.LatestEtag);
+        Assert.Equal(result.LatestEtag, latestEvent.OutlookEtag);
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(HttpMethod.Patch, handler.Requests[0].Method);
+
+        db.ChangeTracker.Clear();
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        var batch = await db.Set<OutlookSyncBatchEntity>().SingleAsync();
+        Assert.Equal(batch.Id, result.OutlookSyncBatchId);
+        Assert.Equal(batch.Id, operation.OutlookSyncBatchId);
+        Assert.Equal("conflict", operation.State);
+        Assert.Equal(1, batch.ConflictCount);
+        Assert.Equal("Stored master snapshot", (await db.Set<EventEntity>()
+            .SingleAsync(entity => entity.Id == masterId)).Title);
+        Assert.Equal("Stored exception snapshot", (await db.Set<EventEntity>()
+            .SingleAsync(entity => entity.Id == exceptionId)).Title);
+    }
+
+    [Fact]
     public async Task Update_SeriesOccurrence_IfMatchUsesLatestGraphMasterEtagWhenNoExplicitEtag()
     {
         await using var db = CreateDb();
