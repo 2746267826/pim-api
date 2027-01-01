@@ -36,6 +36,10 @@ export type NativeNoteBulkPreviewRequest = components['schemas']['NativeNoteBulk
 export type NativeNoteBulkPreview = components['schemas']['NativeNoteBulkPreviewDto']
 export type NativeNoteBulkExecuteRequest = components['schemas']['NativeNoteBulkExecuteRequest']
 export type NativeNoteBulkReceipt = components['schemas']['NativeNoteBulkReceiptDto']
+export type NativeNoteMemberResolutionRequest = {
+  memberId: string
+  useCandidate: boolean
+}
 export type NativeNoteFolder = components['schemas']['NativeNoteFolderDto']
 export type NativeNoteFolderAssignment = components['schemas']['NativeNoteFolderAssignmentDto']
 export type NativeNoteTag = {
@@ -97,6 +101,8 @@ export type NativeNoteFolderRecycle = {
 }
 export type NativeNoteVersion = components['schemas']['NoteMaterialVersionDto']
 export type NativeNoteUpload = components['schemas']['NoteMaterialUploadDto']
+export type NativeNoteMembers = components['schemas']['NativeNoteMembersDto']
+export type BeginNoteMemberSync = components['schemas']['BeginNoteMemberSyncRequest']
 export type NativeNoteUploadSource = components['schemas']['NoteAsrSourceDto']
 export type NativeNoteUploadSourcePage = components['schemas']['NoteAsrSourcesSnapshotDto']
 export type NoteProcessingStatus = components['schemas']['NoteProcessingStatusDto']
@@ -501,6 +507,58 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
+    members: (noteId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiGet<NativeNoteMembers>(
+          `/api/v1/native-notes/${encodeURIComponent(noteId)}/members`,
+          options,
+        )),
+
+    beginMemberSync: (noteId: string, body: BeginNoteMemberSync, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/${encodeURIComponent(noteId)}/member-sync`,
+          body,
+          options,
+        )),
+
+    beginRecordingSegment: (
+      noteId: string,
+      recordingId: string,
+      segmentIndex: number,
+      chunkIndex: number,
+      body: BeginNoteMemberSync,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) =>
+      apiPost<NoteMaterialUpload>(
+        `/api/v1/native-notes/${encodeURIComponent(noteId)}/recordings/${encodeURIComponent(recordingId)}/segments/${segmentIndex}/chunks/${chunkIndex}/uploads`,
+        body,
+        options,
+      )),
+
+    uploadMemberPart: (
+      versionId: string,
+      fileIndex: number,
+      partIndex: number,
+      body: Blob,
+      sha256: string,
+      signal?: AbortSignal,
+    ) => scoped(signal, (options) =>
+      apiPutBinary<string>(
+        `/api/v1/native-notes/member-sync/${encodeURIComponent(versionId)}/members/${fileIndex}/parts/${partIndex}?sha256=${encodeURIComponent(sha256)}`,
+        body,
+        'application/octet-stream',
+        options,
+      )),
+
+    completeMemberSync: (versionId: string, signal?: AbortSignal) =>
+      scoped(signal, (options) =>
+        apiPost<NoteMaterialUpload>(
+          `/api/v1/native-notes/member-sync/${encodeURIComponent(versionId)}/complete`,
+          {},
+          options,
+        )),
+
     versions: (noteId: string, signal?: AbortSignal) =>
       scoped(signal, (options) =>
         apiGet<NativeNoteUpload[]>(
@@ -572,23 +630,37 @@ function createNativeNotesApi(context: NativeNotesRequestContext) {
           options,
         )),
 
-    promote: (versionId: string, expectedCurrentVersionId: string | null, signal?: AbortSignal) =>
+    promote: (
+      versionId: string,
+      expectedCurrentVersionId: string | null,
+      operationId: string,
+      signal?: AbortSignal,
+    ) =>
       scoped(signal, (options) =>
         apiPost<NoteMaterialUpload>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/promote`,
-          { expectedCurrentVersionId },
+          {
+            expectedCurrentVersionId,
+            operationId,
+          } satisfies components['schemas']['PromoteNoteMaterialVersionRequest'],
           options,
         )),
 
     resolveConflict: (
       versionId: string,
       expectedCurrentVersionId: string,
+      operationId: string,
+      memberResolutions?: NativeNoteMemberResolutionRequest[],
       signal?: AbortSignal,
     ) =>
       scoped(signal, (options) =>
         apiPost<NoteMaterialUpload>(
           `/api/v1/native-notes/versions/${encodeURIComponent(versionId)}/resolve-conflict`,
-          { expectedCurrentVersionId } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
+          {
+            expectedCurrentVersionId,
+            operationId,
+            ...(memberResolutions?.length ? { memberResolutions } : {}),
+          } satisfies components['schemas']['ResolveNoteMaterialConflictRequest'],
           options,
         )),
 

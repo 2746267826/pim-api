@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { getString } from '@/lib/storage'
 import type { MaterialDraftBlock } from './material-model'
 import {
   NOTE_DRAFT_MAX_AGE_MS,
   clearNoteDraft,
+  clearNoteDraftForConfirmedUpload,
   clearNoteDraftForSnapshot,
   draftRestoreWarning,
   listNoteDrafts,
@@ -128,6 +130,29 @@ describe('原生笔记本机草稿存储', () => {
       ink: { width: 320, height: 240, strokes: [] },
       bytes: new Uint8Array([4, 5, 6]),
     })
+  })
+
+  it('恢复同一服务器保存意向和上传版本身份以便刷新后续传', () => {
+    const pendingUpload = {
+      versionId: '22222222-2222-4222-8222-222222222222',
+      revision: 3,
+      savedAtMillis: now.getTime(),
+    }
+    const noteCreatedAtMillis = now.getTime() - 24 * 60 * 60 * 1_000
+    const saved = saveNoteDraft(scope, {
+      ...snapshot(),
+      noteCreatedAtMillis,
+      storageConsent: true,
+      pendingUpload,
+    }, undefined, now)
+    expect(saved.ok).toBe(true)
+
+    const loaded = loadNoteDraft(scope, now)
+    expect(loaded.status).toBe('ok')
+    if (loaded.status !== 'ok') return
+    expect(loaded.draft.storageConsent).toBe(true)
+    expect(loaded.draft.noteCreatedAtMillis).toBe(noteCreatedAtMillis)
+    expect(loaded.draft.pendingUpload).toEqual(pendingUpload)
   })
 
   it('本机草稿保留编辑后照片的派生图、显示宽度和 PhotoOriginal 原图', () => {
@@ -306,6 +331,7 @@ describe('原生笔记本机草稿存储', () => {
       }],
       baseVersionId: 'version-1',
       folderId: null,
+      storageConsent: false,
       updatedAt: now.toISOString(),
       localRevision: 1,
       localWriteId: 'draft-write',
@@ -422,6 +448,89 @@ describe('原生笔记本机草稿存储', () => {
     expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '另一标签页的新内容' } })
   })
 
+  it('服务器确认同一上传版本后按内容清理草稿，重试元数据变化不影响确认', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    const original = {
+      ...snapshot('服务器已收到'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }
+    const saved = saveNoteDraft(scope, original, undefined, now)
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+
+    const confirmed = {
+      ...original,
+      pendingUpload: { versionId, revision: 4, savedAtMillis: now.getTime() + 1 },
+    }
+    expect(clearNoteDraftForConfirmedUpload(scope, confirmed, versionId, saved.draft.localWriteId))
+      .toMatchObject({ ok: true })
+    expect(loadNoteDraft(scope, now).status).toBe('none')
+  })
+
+  it('服务器确认后仍保留同上传版本下另一标签页的内容修改', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    const submitted = saveNoteDraft(scope, {
+      ...snapshot('本页刚保存的内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, undefined, now)
+    expect(submitted.ok).toBe(true)
+    if (!submitted.ok) return
+
+    const otherTabWrite = saveNoteDraft(scope, {
+      ...snapshot('另一标签页的新内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, submitted.draft.localRevision, now)
+    expect(otherTabWrite.ok).toBe(true)
+    if (!otherTabWrite.ok) return
+    expect(otherTabWrite.draft.localWriteId).not.toBe(submitted.draft.localWriteId)
+
+    const cleared = clearNoteDraftForConfirmedUpload(scope, {
+      ...snapshot('本页刚保存的内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, versionId, submitted.draft.localWriteId)
+    expect(cleared.ok).toBe(false)
+    if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '另一标签页的新内容' } })
+  })
+
+  it('服务器确认后保留另一标签页对同内容的后续写入', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    const original = {
+      ...snapshot('同一内容'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }
+    const submitted = saveNoteDraft(scope, original, undefined, now)
+    expect(submitted.ok).toBe(true)
+    if (!submitted.ok) return
+
+    const otherTabWrite = saveNoteDraft(scope, original, submitted.draft.localRevision, now)
+    expect(otherTabWrite.ok).toBe(true)
+    if (!otherTabWrite.ok) return
+    expect(otherTabWrite.draft.localWriteId).not.toBe(submitted.draft.localWriteId)
+
+    const cleared = clearNoteDraftForConfirmedUpload(scope, original, versionId, submitted.draft.localWriteId)
+    expect(cleared.ok).toBe(false)
+    if (!cleared.ok) expect(cleared.error.code).toBe('cross-tab-conflict')
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '同一内容' } })
+  })
+
+  it('服务器确认其他上传版本时不清理当前草稿', () => {
+    const versionId = '22222222-2222-4222-8222-222222222222'
+    const saved = saveNoteDraft(scope, {
+      ...snapshot('待续传草稿'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, undefined, now)
+    expect(saved.ok).toBe(true)
+    if (!saved.ok) return
+
+    const cleared = clearNoteDraftForConfirmedUpload(scope, {
+      ...snapshot('待续传草稿'),
+      pendingUpload: { versionId, revision: 3, savedAtMillis: now.getTime() },
+    }, '33333333-3333-4333-8333-333333333333', saved.draft.localWriteId)
+    expect(cleared.ok).toBe(false)
+    expect(loadNoteDraft(scope, now)).toMatchObject({ status: 'ok', draft: { title: '待续传草稿' } })
+  })
+
   it('过期草稿在读取和列出时清理', () => {
     saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
     expect(loadNoteDraft(scope, now).status).toBe('none')
@@ -431,7 +540,47 @@ describe('原生笔记本机草稿存储', () => {
     expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now)).toEqual([])
   })
 
-  it('损坏草稿在显式保全清理前不会被新内容覆盖', () => {
+  it('读取过期草稿时保留另一标签页已经写入的新草稿', () => {
+    const key = noteDraftStorageKey(scope)!
+    saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
+    let replaced = false
+    const nativeGetItem = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, storageKey: string) {
+      const raw = nativeGetItem.call(this, storageKey)
+      if (storageKey === key && !replaced) {
+        replaced = true
+        saveNoteDraft(scope, snapshot('另一标签页的新草稿'), 1, now)
+      }
+      return raw
+    })
+
+    expect(loadNoteDraft(scope, now)).toMatchObject({
+      status: 'ok',
+      draft: { title: '另一标签页的新草稿' },
+    })
+    expect(getString(key)).toContain('另一标签页的新草稿')
+  })
+
+  it('列出过期草稿时保留另一标签页已经写入的新草稿', () => {
+    const key = noteDraftStorageKey(scope)!
+    saveNoteDraft(scope, snapshot('过期草稿'), undefined, new Date(now.getTime() - NOTE_DRAFT_MAX_AGE_MS - 1))
+    let replaced = false
+    const nativeGetItem = Storage.prototype.getItem
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, storageKey: string) {
+      const raw = nativeGetItem.call(this, storageKey)
+      if (storageKey === key && !replaced) {
+        replaced = true
+        saveNoteDraft(scope, snapshot('另一标签页的新草稿'), 1, now)
+      }
+      return raw
+    })
+
+    expect(listNoteDrafts(scope.ownerId, scope.serverBinding, now).map(({ draft }) => draft.title))
+      .toEqual(['另一标签页的新草稿'])
+    expect(getString(key)).toContain('另一标签页的新草稿')
+  })
+
+  it('损坏 JSON 不被自动覆盖，恢复副本可保留并释放草稿键', () => {
     const key = noteDraftStorageKey(scope)!
     const corrupt = '{not-json'
     localStorage.setItem(key, corrupt)

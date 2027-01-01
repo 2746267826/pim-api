@@ -27,6 +27,7 @@ import {
   type NativeNoteBulkReceipt,
   type NativeNoteTag,
   type NativeNoteTagRenamePreview,
+  type NativeNoteMemberResolutionRequest,
 } from './api'
 import { allowedFolderParents, descendantFolderIds, folderPathLabel, folderPathSegments } from './folder-model'
 import { bulkSelectionKey, bulkSelectionRoots, mergeBulkSelection, normalizeBulkSelection, toggleBulkSelection } from './bulk-selection-model'
@@ -56,6 +57,17 @@ import { UploadRecordsDialog, type UploadRecordsTarget } from './upload-records-
 
 function currentBinding() {
   return getApiBase() || window.location.origin
+}
+
+async function retryUncertainMaterialOperation<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (failure) {
+    const responseMayHaveBeenLost = failure instanceof TypeError ||
+      failure instanceof ApiError && (failure.status === 0 || failure.status >= 500)
+    if (!responseMayHaveBeenLost) throw failure
+    return operation()
+  }
 }
 
 /**
@@ -250,6 +262,7 @@ function Workspace({
   const packageInputRef = useRef<HTMLInputElement>(null)
   const sessionGenerationRef = useRef(0)
   const promoteInFlightRef = useRef(false)
+  const pendingMaterialOperationRef = useRef<{ fingerprint: string; operationId: string } | null>(null)
   const [promoteInFlight, setPromoteInFlight] = useState(false)
   const versionPanelRef = useRef<HTMLDivElement>(null)
   const editorAnchorRef = useRef<HTMLDivElement>(null)
@@ -296,6 +309,29 @@ function Workspace({
     }
     if (currentTagId) next.set('tag', currentTagId)
     return next
+  }
+
+  function materialOperationId(
+    action: 'promote' | 'resolve',
+    versionId: string,
+    expectedCurrentVersionId: string | null,
+    memberResolutions: NativeNoteMemberResolutionRequest[] = [],
+  ) {
+    const choices = [...memberResolutions].sort((left, right) =>
+      left.memberId.localeCompare(right.memberId))
+    const fingerprint = JSON.stringify([action, versionId, expectedCurrentVersionId, choices])
+    if (pendingMaterialOperationRef.current?.fingerprint === fingerprint) {
+      return pendingMaterialOperationRef.current.operationId
+    }
+    const operationId = createMaterialId()
+    pendingMaterialOperationRef.current = { fingerprint, operationId }
+    return operationId
+  }
+
+  function clearMaterialOperation(operationId: string) {
+    if (pendingMaterialOperationRef.current?.operationId === operationId) {
+      pendingMaterialOperationRef.current = null
+    }
   }
 
   useEffect(() => {
@@ -1135,7 +1171,7 @@ function Workspace({
       const imported = await importAndroidNotePackage(bytes)
       assertSessionActive()
       if (beginNew({ noteId: createMaterialId(), title: imported.title, body: '', blocks: imported.blocks })) {
-        setMessage(`已校验并打开 Android schema-v1 笔记包（${imported.blocks.length} 个有序正文块）。内容尚未上传；保存时仍需明确确认服务器存储。`)
+        setMessage(`已校验并打开 Android schema-v1 笔记包（${imported.blocks.length} 个有序正文块）。内容尚未上传；未提交修改会保存在本机草稿，联网后可保存到当前服务器。`)
       }
     } catch (failure) {
       if (failure instanceof Error && failure.name === 'AbortError') return
@@ -1495,9 +1531,21 @@ function Workspace({
     changeInternalNavigation(() => setParams(next, { replace: true }))
   }
 
-  async function saved(upload: NoteMaterialUpload, outcome: 'save' | 'end' = 'save') {
+  async function saved(
+    upload: NoteMaterialUpload,
+    outcome: 'save' | 'end' = 'save',
+    background = false,
+  ) {
     if (!sessionIsActive()) return
     clearSaveFailure(upload.noteId)
+    if (background) {
+      setLocalDraftLibraryVersion((current) => current + 1)
+      void Promise.all([
+        qc.invalidateQueries({ queryKey: ['native-notes', ownerId, serverBinding] }),
+        qc.invalidateQueries({ queryKey: ['native-note-material'] }),
+      ]).catch(() => undefined)
+      return
+    }
     updateEditorDirty(false)
     setLocalDraftLibraryVersion((current) => current + 1)
     setSeed(null)
@@ -1579,16 +1627,20 @@ function Workspace({
     if (promoteInFlightRef.current) {
       return { status: 'failed', message: `上一次${selectionNoun}仍在等待服务器确认，请勿重复提交。` }
     }
+    const operationId = materialOperationId('promote', versionId, expectedCurrentVersionId)
+    const signal = getSessionSignal()
     promoteInFlightRef.current = true
     setPromoteInFlight(true)
     setPromotingVersionId(versionId)
     setMessage('')
     setError('')
     try {
-      const upload = await requestApi.promote(versionId, expectedCurrentVersionId, getSessionSignal())
+      const upload = await retryUncertainMaterialOperation(() =>
+        requestApi.promote(versionId, expectedCurrentVersionId, operationId, signal))
       assertSessionActive()
       setRefreshIssueState({ noteId: selectedNoteId, failed: [] })
       const failed = await refreshVersionState()
+      clearMaterialOperation(operationId)
       assertSessionActive()
       setError('')
       setMessage(canViewVersions
@@ -1609,12 +1661,14 @@ function Workspace({
       }
     } catch (failure) {
       if (isAbortError(failure) || !sessionIsActive()) {
+        clearMaterialOperation(operationId)
         return {
           status: 'failed',
           message: `账号或服务器已切换，本次${selectionNoun}已停止；未确认是否生效，请在新会话中重新读取。`,
         }
       }
       if (failure instanceof ApiError && failure.status === 409) {
+        clearMaterialOperation(operationId)
         const failed = await refreshVersionState()
         assertSessionActive()
         if (failed.length > 0) {
@@ -1651,7 +1705,10 @@ function Workspace({
     }
   }
 
-  async function resolveConflictVersion(candidateVersionId: string): Promise<PromoteVersionOutcome> {
+  async function resolveConflictVersion(
+    candidateVersionId: string,
+    memberResolutions: NativeNoteMemberResolutionRequest[] = [],
+  ): Promise<PromoteVersionOutcome> {
     if (!sessionIsActive()) {
       return { status: 'failed', message: '账号或服务器已切换，本次确认云端未提交；请在新会话中重新读取。' }
     }
@@ -1666,25 +1723,36 @@ function Workspace({
     if (promoteInFlightRef.current) {
       return { status: 'failed', message: '上一次内容处理仍在等待服务器确认，请勿重复提交。' }
     }
+    const operationId = materialOperationId('resolve', candidateVersionId,
+      expectedCurrentVersionId, memberResolutions)
+    const signal = getSessionSignal()
     promoteInFlightRef.current = true
     setPromoteInFlight(true)
     setResolvingVersionId(candidateVersionId)
     setMessage('')
     setError('')
     try {
-      const upload = await requestApi.resolveConflict(
+      const upload = await retryUncertainMaterialOperation(() => requestApi.resolveConflict(
         candidateVersionId,
         expectedCurrentVersionId,
-        getSessionSignal(),
-      )
+        operationId,
+        memberResolutions,
+        signal,
+      ))
       assertSessionActive()
       setRefreshIssueState({ noteId: selectedNoteId, failed: [] })
       const failed = await refreshVersionState()
+      clearMaterialOperation(operationId)
       assertSessionActive()
       void qc.invalidateQueries({ queryKey: ['search', 'global'] })
-      const success = canViewVersions
-        ? '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突段落保留服务器内容。该候选已退出日常检索，原始版本仍保留在版本历史中。'
-        : '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突段落保留服务器内容。另一份待确认内容已退出日常检索，原始版本仍保留在服务器。'
+      const selectedDeviceMedia = memberResolutions.some((resolution) => resolution.useCandidate)
+      const success = selectedDeviceMedia
+        ? canViewVersions
+          ? '已应用冲突选择；此设备选择的照片或手写成员已并入当前版本，其他兼容修改也已保留。服务器版与候选原始版本仍在版本历史中。'
+          : '已应用冲突选择；此设备选择的照片或手写成员已并入当前内容，其他兼容修改也已保留。双方原始版本仍保存在服务器。'
+        : canViewVersions
+          ? '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突内容保留服务器版本。该候选已退出日常检索，原始版本仍保留在版本历史中。'
+          : '已确认云端；候选独有的兼容修改已合入新的当前版本，冲突内容保留服务器版本。另一份待确认内容已退出日常检索，原始版本仍保留在服务器。'
       setMessage(success)
       return {
         status: 'confirmed',
@@ -1696,6 +1764,7 @@ function Workspace({
       }
     } catch (failure) {
       if (isAbortError(failure) || !sessionIsActive()) {
+        clearMaterialOperation(operationId)
         return {
           status: 'failed',
           message: '账号或服务器已切换，本次确认云端已停止；未确认是否生效，请在新会话中重新读取。',
@@ -1703,6 +1772,7 @@ function Workspace({
       }
       const detail = selectionFailureText(failure)
       if (failure instanceof ApiError && failure.status === 409) {
+        clearMaterialOperation(operationId)
         const failed = await refreshVersionState()
         assertSessionActive()
         if (failed.length > 0) {
@@ -2277,7 +2347,7 @@ function Workspace({
             </section>
             <section className="space-y-3 border-t border-divider pt-4" aria-labelledby="note-import-title">
               <h2 id="note-import-title" className="text-sm font-semibold text-text-1">从 Android 导入</h2>
-              <p className="text-xs leading-5 text-text-3">云端笔记会直接显示在笔记列表中，无需导入。此处仅用于可选的 Android 文件交换或备份恢复；内容先进入编辑器，保存到服务器前仍需确认。</p>
+              <p className="text-xs leading-5 text-text-3">云端笔记会直接显示在笔记列表中，无需导入。此处用于 Android 文件交换或备份恢复；导入内容进入编辑器后会作为本机草稿保留，联网保存时同步到当前服务器。</p>
               <Button size="sm" variant="secondary" loading={packageBusy} disabled={packageBusy} onClick={() => packageInputRef.current?.click()}>
                 <Upload className="size-4" aria-hidden />选择笔记包
               </Button>
@@ -2368,9 +2438,9 @@ function Workspace({
           </Button>
         </InlineAlert>}
         <div ref={editorAnchorRef} className="min-w-0">
-          {selectedNoteId && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
+          {selectedNoteId && !seed && !selectedVersionId && selectedCurrent.isPending && !selectedCurrent.data
             ? <Card className="p-6"><Skeleton className="h-8 w-2/3" /><Skeleton className="mt-4 h-56" /><p className="mt-3 text-xs text-text-3">{canViewVersions ? '正在读取当前版本…' : '正在读取笔记…'}</p></Card>
-            : selectedNoteId && !selectedVersionId && currentReadFailedBeforeLoad
+            : selectedNoteId && !seed && !selectedVersionId && currentReadFailedBeforeLoad
               ? <Card className="space-y-3 p-5">
                 <InlineAlert tone="crit" title={canViewVersions ? '当前版本读取失败' : '笔记读取失败'}>{errorText(selectedCurrent.error)}</InlineAlert>
                 <Button size="sm" variant="secondary" loading={selectedCurrent.isFetching} onClick={() => void selectedCurrent.refetch()}>就地重试</Button>
@@ -2390,7 +2460,7 @@ function Workspace({
                 surroundingLayoutReady={editorSurroundingLayoutReady}
                 onSearchTargetStatus={setSearchTargetStatus}
                 onDirtyChange={updateEditorDirty}
-                onSaved={(upload, outcome) => void saved(upload, outcome)}
+                onSaved={(upload, outcome, background) => void saved(upload, outcome, background)}
                 onEnded={endedWithoutSave}
                 onSaveFailed={recordSaveFailure}
                 promoteInFlight={promoteInFlight}

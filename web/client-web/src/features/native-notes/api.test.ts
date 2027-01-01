@@ -4,11 +4,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const apiGet = vi.hoisted(() => vi.fn())
 const apiPost = vi.hoisted(() => vi.fn())
 const apiPut = vi.hoisted(() => vi.fn())
+const apiPutBinary = vi.hoisted(() => vi.fn())
 const apiDelete = vi.hoisted(() => vi.fn())
 
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
-  return { ...actual, apiGet, apiPost, apiPut, apiDelete }
+  return { ...actual, apiGet, apiPost, apiPut, apiPutBinary, apiDelete }
 })
 
 import { bindNativeNotesApi } from './api'
@@ -17,6 +18,7 @@ beforeEach(() => {
   apiGet.mockReset()
   apiPost.mockReset()
   apiPut.mockReset()
+  apiPutBinary.mockReset()
   apiDelete.mockReset()
 })
 
@@ -50,37 +52,96 @@ describe('native notes workspace-bound API', () => {
     })
 
     expect(() => api.current('note-id')).toThrow(switched)
-    expect(() => api.promote('version-id', 'current-id')).toThrow(switched)
-    expect(() => api.resolveConflict('candidate-id', 'current-id')).toThrow(switched)
+    expect(() => api.promote('version-id', 'current-id', 'operation-id')).toThrow(switched)
+    expect(() => api.resolveConflict('candidate-id', 'current-id', 'operation-id')).toThrow(switched)
     expect(apiGet).not.toHaveBeenCalled()
     expect(apiPost).not.toHaveBeenCalled()
   })
 
-  it('passes the workspace assertion and expected current version to promote', async () => {
+  it('passes the workspace assertion, expected current version, and operation ID to promote', async () => {
     const assertActive = vi.fn()
     const api = bindNativeNotesApi({ assertActive })
     apiPost.mockResolvedValue({ versionId: 'version-id' })
 
-    await api.promote('version-id', 'current-id')
+    await api.promote('version-id', 'current-id', 'operation-id')
 
     expect(apiPost).toHaveBeenCalledWith(
       '/api/v1/native-notes/versions/version-id/promote',
-      { expectedCurrentVersionId: 'current-id' },
+      { expectedCurrentVersionId: 'current-id', operationId: 'operation-id' },
       expect.objectContaining({ assertActive }),
     )
   })
 
-  it('posts resolve-conflict with the candidate path and expected current version', async () => {
+  it('posts resolve-conflict with the candidate, expected current version, and operation ID', async () => {
     const assertActive = vi.fn()
     const api = bindNativeNotesApi({ assertActive })
     apiPost.mockResolvedValue({ versionId: 'candidate-id' })
 
-    await api.resolveConflict('candidate-id', 'current-id')
+    await api.resolveConflict('candidate-id', 'current-id', 'operation-id', [
+      { memberId: 'photo-block-id', useCandidate: true },
+    ])
 
     expect(apiPost).toHaveBeenCalledWith(
       '/api/v1/native-notes/versions/candidate-id/resolve-conflict',
-      { expectedCurrentVersionId: 'current-id' },
+      {
+        expectedCurrentVersionId: 'current-id',
+        operationId: 'operation-id',
+        memberResolutions: [{ memberId: 'photo-block-id', useCandidate: true }],
+      },
       expect.objectContaining({ assertActive }),
+    )
+  })
+
+  it('routes online member reads, snapshots, chunk uploads, and completion through the workspace session', async () => {
+    const assertActive = vi.fn()
+    const api = bindNativeNotesApi({ assertActive })
+    const body = {
+      versionId: 'version-id',
+      baseVersionId: 'base-version-id',
+      inputJson: '{}',
+      manifestJson: '{}',
+    }
+    const bytes = new Blob([new Uint8Array([1, 2, 3])])
+    apiGet.mockResolvedValue({ versionId: 'version-id', members: [] })
+    apiPost.mockResolvedValue({ versionId: 'version-id' })
+    apiPutBinary.mockResolvedValue('ok')
+
+    await api.members('note-id')
+    await api.beginMemberSync('note-id', body)
+    await api.uploadMemberPart('version-id', 2, 3, bytes, 'abc123')
+    await api.completeMemberSync('version-id')
+
+    expect(apiGet).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/members',
+      expect.objectContaining({ assertActive }),
+    )
+    expect(apiPost).toHaveBeenNthCalledWith(1,
+      '/api/v1/native-notes/note-id/member-sync', body, expect.objectContaining({ assertActive }),
+    )
+    expect(apiPutBinary).toHaveBeenCalledWith(
+      '/api/v1/native-notes/member-sync/version-id/members/2/parts/3?sha256=abc123',
+      bytes, 'application/octet-stream', expect.objectContaining({ assertActive }),
+    )
+    expect(apiPost).toHaveBeenNthCalledWith(2,
+      '/api/v1/native-notes/member-sync/version-id/complete', {}, expect.objectContaining({ assertActive }),
+    )
+  })
+
+  it('routes one sealed recording chunk through the recording identity endpoint', async () => {
+    const api = bindNativeNotesApi({ assertActive: vi.fn() })
+    const body = {
+      versionId: 'version-id',
+      baseVersionId: 'base-version-id',
+      inputJson: '{}',
+      manifestJson: '{}',
+    }
+    apiPost.mockResolvedValue({ versionId: 'version-id' })
+
+    await api.beginRecordingSegment('note-id', 'recording-id', 4, 7, body)
+
+    expect(apiPost).toHaveBeenCalledWith(
+      '/api/v1/native-notes/note-id/recordings/recording-id/segments/4/chunks/7/uploads',
+      body, expect.objectContaining({ assertActive: expect.any(Function) }),
     )
   })
 

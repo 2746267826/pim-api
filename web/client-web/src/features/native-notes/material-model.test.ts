@@ -50,6 +50,7 @@ function asMaterialVersion(bundle: Awaited<ReturnType<typeof buildMaterialBundle
       expiresAt: '2026-11-01T11:00:00Z',
       isCurrent: true,
       hasConflict: false,
+      conflicts: [],
       limits: {
         partSizeBytes: 1024,
         maxMetadataCharacters: 8_388_608,

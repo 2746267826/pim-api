@@ -11,8 +11,21 @@ export interface NoteDraftSnapshot {
   readonly title: string
   readonly blocks: readonly MaterialDraftBlock[]
   readonly baseVersionId: string | null
+  /** Stable creation clock for a new note, reused by the same pending upload after reload. */
+  readonly noteCreatedAtMillis?: number
   /** Folder context for a brand-new note; null/undefined means the actual root. */
   readonly folderId?: string | null
+  /** The user has confirmed server storage for this owner/server/note draft. */
+  readonly storageConsent?: boolean
+  /** Immutable identity and clocks for an upload that may need to resume after reload. */
+  readonly pendingUpload?: PendingNoteUpload
+}
+
+export interface PendingNoteUpload {
+  readonly versionId: string
+  readonly revision: number
+  readonly savedAtMillis: number
+  readonly manualRetryRequired?: boolean
 }
 
 type SavedMarkdownDraftBlock = {
@@ -105,8 +118,11 @@ export interface StoredNoteDraft {
   readonly title: string
   readonly blocks: readonly StoredNoteDraftBlock[]
   readonly baseVersionId: string | null
+  readonly noteCreatedAtMillis?: number
   /** Actual folder at the time the draft was written; null is the root, not "unknown". */
   readonly folderId: string | null
+  readonly storageConsent: boolean
+  readonly pendingUpload?: PendingNoteUpload
   readonly updatedAt: string
   /** Local compare-and-swap revision; stale writers must not overwrite a newer tab. */
   readonly localRevision: number
@@ -305,21 +321,44 @@ function normalizeStoredDraft(value: unknown): StoredNoteDraft | null {
       !Array.isArray(value.blocks) ||
       !value.blocks.every(isStoredBlock) ||
       (value.baseVersionId !== null && typeof value.baseVersionId !== 'string') ||
+      (value.noteCreatedAtMillis !== undefined &&
+        (!Number.isSafeInteger(value.noteCreatedAtMillis) || Number(value.noteCreatedAtMillis) < 0)) ||
       (value.folderId !== undefined && value.folderId !== null && typeof value.folderId !== 'string') ||
       typeof value.updatedAt !== 'string' ||
+      (value.storageConsent !== undefined && typeof value.storageConsent !== 'boolean') ||
       !Number.isSafeInteger(value.localRevision) ||
       Number(value.localRevision) < 0 ||
       typeof value.localWriteId !== 'string' ||
       !value.localWriteId) return null
   if (value.omittedAttachmentCount !== undefined &&
       (!Number.isSafeInteger(value.omittedAttachmentCount) || Number(value.omittedAttachmentCount) < 0)) return null
+  let pendingUpload: PendingNoteUpload | undefined
+  if (value.pendingUpload !== undefined) {
+    if (!isRecord(value.pendingUpload) ||
+        typeof value.pendingUpload.versionId !== 'string' || !value.pendingUpload.versionId ||
+        !Number.isSafeInteger(value.pendingUpload.revision) || Number(value.pendingUpload.revision) < 1 ||
+        !Number.isSafeInteger(value.pendingUpload.savedAtMillis) || Number(value.pendingUpload.savedAtMillis) < 0 ||
+        (value.pendingUpload.manualRetryRequired !== undefined &&
+          typeof value.pendingUpload.manualRetryRequired !== 'boolean')) return null
+    pendingUpload = {
+      versionId: value.pendingUpload.versionId,
+      revision: Number(value.pendingUpload.revision),
+      savedAtMillis: Number(value.pendingUpload.savedAtMillis),
+      ...(value.pendingUpload.manualRetryRequired === true ? { manualRetryRequired: true } : {}),
+    }
+  }
   return {
     schemaVersion: 1,
     binding: value.binding as unknown as NoteDraftScope,
     title: value.title,
     blocks: value.blocks as StoredNoteDraftBlock[],
     baseVersionId: value.baseVersionId as string | null,
+    ...(value.noteCreatedAtMillis !== undefined
+      ? { noteCreatedAtMillis: value.noteCreatedAtMillis as number }
+      : {}),
     folderId: typeof value.folderId === 'string' ? value.folderId : null,
+    storageConsent: value.storageConsent === true,
+    ...(pendingUpload ? { pendingUpload } : {}),
     updatedAt: value.updatedAt,
     localRevision: value.localRevision as number,
     localWriteId: value.localWriteId,
@@ -346,6 +385,7 @@ function normalizeLegacyDraft(
     blocks: value.blocks,
     baseVersionId: value.baseVersionId ?? null,
     folderId: null,
+    storageConsent: false,
     updatedAt: value.updatedAt,
     localRevision: 0,
     localWriteId: `legacy-${newWriteId()}`,
@@ -392,6 +432,27 @@ function readDraft(
   return { status: 'ok', draft: normalized }
 }
 
+function readNonExpiredDraft(
+  scope: NoteDraftScope,
+  key: string,
+  now: Date,
+): NoteDraftLoadResult {
+  const raw = safeGet(key)
+  if (raw == null) return { status: 'none' }
+  const loaded = readDraft(scope, key, raw)
+  if (loaded.status !== 'ok') return loaded
+  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS >= now.getTime()) return loaded
+
+  // Re-read before removing an expired draft so a newer write from another tab survives.
+  const currentRaw = safeGet(key)
+  if (currentRaw == null) return { status: 'none' }
+  const current = readDraft(scope, key, currentRaw)
+  if (current.status !== 'ok' ||
+      current.draft.localRevision !== loaded.draft.localRevision ||
+      current.draft.localWriteId !== loaded.draft.localWriteId) return current
+  return safeRemove(key) ? { status: 'none' } : loaded
+}
+
 export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraftLoadResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
@@ -401,15 +462,7 @@ export function loadNoteDraft(scope: NoteDraftScope, now = new Date()): NoteDraf
       error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，不能读取本机草稿。' },
     }
   }
-  const raw = safeGet(key)
-  if (raw == null) return { status: 'none' }
-  const loaded = readDraft(scope, key, raw)
-  if (loaded.status !== 'ok') return loaded
-  if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
-    safeRemove(key)
-    return { status: 'none' }
-  }
-  return loaded
+  return readNonExpiredDraft(scope, key, now)
 }
 
 function scopedDraftPrefix(ownerId: string, serverBinding: string): string | null {
@@ -443,14 +496,8 @@ export function listNoteDrafts(
     }
     const scope = { ownerId, serverBinding, noteId }
     if (noteDraftStorageKey(scope) !== key) continue
-    const raw = safeGet(key)
-    if (raw == null) continue
-    const loaded = readDraft(scope, key, raw)
+    const loaded = readNonExpiredDraft(scope, key, now)
     if (loaded.status !== 'ok') continue
-    if (Date.parse(loaded.draft.updatedAt) + NOTE_DRAFT_MAX_AGE_MS < now.getTime()) {
-      safeRemove(key)
-      continue
-    }
     summaries.push({ draft: loaded.draft, storageKey: key })
   }
   return summaries.sort((left, right) =>
@@ -584,9 +631,11 @@ function serializeSnapshot(
   return { blocks, omittedAttachmentCount }
 }
 
-function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
-  if (draft.title !== snapshot.title || draft.baseVersionId !== snapshot.baseVersionId ||
-      draft.folderId !== (snapshot.folderId ?? null)) return false
+function storedDraftContentMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
+  if (draft.title !== snapshot.title || draft.baseVersionId !== (snapshot.baseVersionId ?? null) ||
+      draft.noteCreatedAtMillis !== snapshot.noteCreatedAtMillis ||
+      draft.folderId !== (snapshot.folderId ?? null) ||
+      draft.storageConsent !== (snapshot.storageConsent ?? false)) return false
   const omittedAttachmentCount = draft.omittedAttachmentCount ?? 0
   const serialized = serializeSnapshot(snapshot, omittedAttachmentCount > 0)
   if (serialized.omittedAttachmentCount === omittedAttachmentCount &&
@@ -594,6 +643,11 @@ function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftS
   if (omittedAttachmentCount > 0) return false
   const fallback = serializeSnapshot(snapshot, true)
   return fallback.omittedAttachmentCount === 0 && JSON.stringify(fallback.blocks) === JSON.stringify(draft.blocks)
+}
+
+function storedDraftMatchesSnapshot(draft: StoredNoteDraft, snapshot: NoteDraftSnapshot): boolean {
+  return storedDraftContentMatchesSnapshot(draft, snapshot) &&
+    JSON.stringify(draft.pendingUpload ?? null) === JSON.stringify(snapshot.pendingUpload ?? null)
 }
 
 function recoveryKey(key: string, now: Date): string {
@@ -619,7 +673,12 @@ function recordFor(
     title: snapshot.title,
     blocks: serialized.blocks,
     baseVersionId: snapshot.baseVersionId,
+    ...(snapshot.noteCreatedAtMillis !== undefined
+      ? { noteCreatedAtMillis: snapshot.noteCreatedAtMillis }
+      : {}),
     folderId: snapshot.folderId ?? null,
+    storageConsent: snapshot.storageConsent ?? false,
+    ...(snapshot.pendingUpload ? { pendingUpload: snapshot.pendingUpload } : {}),
     updatedAt: nowIso(now),
     localRevision: (previous?.localRevision ?? 0) + 1,
     localWriteId: newWriteId(),
@@ -675,7 +734,12 @@ export function saveNoteDraft(
       title: snapshot.title,
       blocks: serializeSnapshot(snapshot, false).blocks,
       baseVersionId: snapshot.baseVersionId,
+      ...(snapshot.noteCreatedAtMillis !== undefined
+        ? { noteCreatedAtMillis: snapshot.noteCreatedAtMillis }
+        : {}),
       folderId: snapshot.folderId ?? null,
+      storageConsent: snapshot.storageConsent ?? false,
+      ...(snapshot.pendingUpload ? { pendingUpload: snapshot.pendingUpload } : {}),
       updatedAt: nowIso(now),
       localRevision: revision,
       localWriteId: newWriteId(),
@@ -753,6 +817,34 @@ export function clearNoteDraftForSnapshot(
   scope: NoteDraftScope,
   snapshot: NoteDraftSnapshot,
 ): NoteDraftClearResult {
+  return clearMatchingNoteDraft(scope,
+    (draft) => storedDraftMatchesSnapshot(draft, snapshot),
+    '本机草稿内容已与本次保存不同，未自动清理，请核对后再决定。')
+}
+
+/**
+ * Clear the submitted local write after the server confirms its pending upload version.
+ * The local write ID acts as a compare-and-swap token so a later tab write survives even
+ * when it happens to contain the same content. A write without a returned token is kept.
+ */
+export function clearNoteDraftForConfirmedUpload(
+  scope: NoteDraftScope,
+  snapshot: NoteDraftSnapshot,
+  confirmedVersionId: string,
+  expectedLocalWriteId: string,
+): NoteDraftClearResult {
+  return clearMatchingNoteDraft(scope,
+    (draft) => draft.pendingUpload?.versionId === confirmedVersionId &&
+      snapshot.pendingUpload?.versionId === confirmedVersionId &&
+      draft.localWriteId === expectedLocalWriteId,
+    '本机草稿内容或上传版本已与服务器确认的提交不同，未自动清理，请核对后再决定。')
+}
+
+function clearMatchingNoteDraft(
+  scope: NoteDraftScope,
+  matches: (draft: StoredNoteDraft) => boolean,
+  conflictMessage: string,
+): NoteDraftClearResult {
   const key = noteDraftStorageKey(scope)
   if (!key) {
     return { ok: false, error: { code: 'unbound', message: '当前账号、服务器或笔记尚未绑定，未清理本机草稿。' } }
@@ -761,13 +853,10 @@ export function clearNoteDraftForSnapshot(
   if (raw == null) return { ok: true }
   const loaded = readDraft(scope, key, raw)
   if (loaded.status !== 'ok') return { ok: false, error: loaded.error }
-  if (!storedDraftMatchesSnapshot(loaded.draft, snapshot)) {
+  if (!matches(loaded.draft)) {
     return {
       ok: false,
-      error: {
-        code: 'cross-tab-conflict',
-        message: '本机草稿内容已与本次保存不同，未自动清理，请核对后再决定。',
-      },
+      error: { code: 'cross-tab-conflict', message: conflictMessage },
     }
   }
   return clearNoteDraft(scope, loaded.draft.localRevision)

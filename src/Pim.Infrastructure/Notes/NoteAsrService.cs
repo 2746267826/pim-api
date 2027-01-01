@@ -1178,7 +1178,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
     }
 
     public async Task<NoteMaterialUploadDto> ResolveMaterialConflictAsync(Guid versionId,
-        Guid expectedCurrentVersionId, Guid requestedOperationId, CancellationToken ct)
+        Guid expectedCurrentVersionId, Guid requestedOperationId, CancellationToken ct,
+        IReadOnlyList<NativeNoteMemberResolutionRequest>? memberResolutions = null)
     {
         var owner = await RequireActiveOwnerAsync(ct);
         var version = await materials.GetAsync(owner, versionId, ct);
@@ -1188,18 +1189,18 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             var recordsHistory = current.Upload.VersionId == expectedCurrentVersionId &&
                 current.Upload.VersionId != versionId;
             var fingerprint = NoteMaterialUploadStore.MaterialResolutionFingerprint(versionId,
-                expectedCurrentVersionId);
+                expectedCurrentVersionId, memberResolutions);
             var operationId = requestedOperationId == Guid.Empty
                 ? MaterialHistoryOperationId(fingerprint) : requestedOperationId;
             var pending = recordsHistory
                 ? await BeginMaterialHistoryOperationLockedAsync(owner, version.Upload.NoteId,
                     "material-resolve", expectedCurrentVersionId, versionId, operationId,
-                    fingerprint, lockedCt)
+                    fingerprint, lockedCt, memberResolutions)
                 : null;
             try
             {
                 var resolved = await materials.ResolveConflictAsync(owner, versionId,
-                    expectedCurrentVersionId, lockedCt, operationId);
+                    expectedCurrentVersionId, lockedCt, operationId, memberResolutions);
                 if (pending is not null)
                     _ = await ReconcileTranscriptEditHistoryLockedAsync(owner,
                         resolved.NoteId, lockedCt);
@@ -1217,7 +1218,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
 
     private async Task<NoteAsrTranscriptEditHistoryPending?> BeginMaterialHistoryOperationLockedAsync(
         Guid owner, Guid noteId, string action, Guid beforeVersionId, Guid targetVersionId,
-        Guid operationId, string fingerprint, CancellationToken ct)
+        Guid operationId, string fingerprint, CancellationToken ct,
+        IReadOnlyList<NativeNoteMemberResolutionRequest>? memberResolutions = null)
     {
         var history = await ReconcileTranscriptEditHistoryLockedAsync(owner, noteId, ct);
         if (history.OperationReceipts.TryGetValue(operationId, out var receipt))
@@ -1250,7 +1252,8 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
             Action = action,
             Entry = entry,
             ExpectedVersionId = beforeVersionId,
-            TargetVersionId = targetVersionId
+            TargetVersionId = targetVersionId,
+            MemberResolutions = memberResolutions?.ToList()
         };
         history.Pending.Add(pending);
         await tasks.SaveTranscriptEditHistoryLockedAsync(history, ct);
@@ -1295,7 +1298,7 @@ public sealed class NoteAsrService(NoteAsrTaskStore tasks, NoteMaterialUploadSto
                     await materials.PromoteAsync(owner, targetVersionId, expectedVersionId, ct,
                         pending.OperationId),
                 "material-resolve" => await materials.ResolveConflictAsync(owner, targetVersionId,
-                    expectedVersionId, ct, pending.OperationId),
+                    expectedVersionId, ct, pending.OperationId, pending.MemberResolutions),
                 _ => throw new InvalidDataException("Material history operation has an unknown action")
             };
             return result.CurrentVersionId ?? result.VersionId;
