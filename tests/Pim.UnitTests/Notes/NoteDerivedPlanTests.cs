@@ -175,8 +175,7 @@ public sealed class NoteDerivedPlanTests
 
         var record = Assert.Single(plan.Steps.Where(step =>
             step.Kind == NoteDerivedStepKind.RecordSynthesis));
-        Assert.Empty(plan.Steps.Where(step => step.Kind is
-            NoteDerivedStepKind.ImageEvidence or NoteDerivedStepKind.AudioBatchEvidence));
+        Assert.Single(plan.Steps);
         Assert.Single(record.Images);
         Assert.Single(record.Audio!);
         Assert.Empty(record.DependsOn);
