@@ -1172,9 +1172,10 @@ public sealed class NoteDerivedJob(
             var request = new AiVisionCallRequest(requestId, owner, prepared.Prompt!, prepared.Images.Count,
                 prepared.Images, new(consent.ModelId, consent.ModelRevision, consent.Endpoint, consent.Confirmed),
                 ModelId: consent.ModelId);
+            var inputFingerprint = NoteDerivedReceipts.VisionFingerprint(state, step, prepared.Prompt!);
             return await calls.CallVisionForOwnerAsync(owner, request, NoteDerivedPrompts.SourceObjectType,
                 state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct,
-                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities);
+                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities, inputFingerprint);
         }
         var text = new AiTextCallRequest(requestId, owner, prepared.Prompt!, ModelId: consent.ModelId);
         var purpose = step.Kind switch

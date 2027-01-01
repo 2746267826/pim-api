@@ -107,7 +107,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         string sourceObjectType, string sourceObjectId, string purpose, CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
             beforeProviderDispatch = null,
-        AiModelInputCapabilityDto? inputCapabilities = null)
+        AiModelInputCapabilityDto? inputCapabilities = null,
+        string? inputFingerprintOverride = null)
     {
         var scope = RequireOwnerCallScope(sourceObjectType, sourceObjectId, purpose);
         await RequireActiveOwnerAsync(owner, ct);
@@ -120,7 +121,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         return await CallCoreAsync(owner,
             new(request.ClientRequestId, request.ExpectedUserId, request.Prompt, request.SystemPrompt, request.ModelId),
             images, null, request.Consent, scope, null, ct,
-            beforeProviderDispatch, inputCapabilities);
+            beforeProviderDispatch, inputCapabilities, inputFingerprintOverride);
     }
 
     private async Task<AiTextCallResultDto> CallCoreAsync(Guid userId, AiTextCallRequest request,
@@ -129,7 +130,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         CancellationToken ct,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
             beforeProviderDispatch,
-        AiModelInputCapabilityDto? visionInputCapabilities = null)
+        AiModelInputCapabilityDto? visionInputCapabilities = null,
+        string? inputFingerprintOverride = null)
     {
         var vision = images is not null;
         var audioMode = audio is not null;
@@ -138,7 +140,8 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
         if (request.ClientRequestId == Guid.Empty || string.IsNullOrWhiteSpace(request.Prompt) ||
             request.Prompt.Length + (request.SystemPrompt?.Length ?? 0) > 200_000 || request.SystemPrompt?.Length > 32_000)
             throw new DomainException(40001, "需要有效请求标识和正文；系统提示最多32000字符，总输入最多200000字符");
-        var fingerprint = Fingerprint(request, images, audio, consent, scope, purpose);
+        var fingerprint = inputFingerprintOverride ??
+            Fingerprint(request, images, audio, consent, scope, purpose);
         await AiCallRecovery.RecoverExpiredAsync(db, ct);
         var old = await FindAsync(userId, request.ClientRequestId, ct);
         if (old is not null) return Replay(old, fingerprint);

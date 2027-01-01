@@ -123,7 +123,13 @@ public sealed class NoteDerivedPlanTests
         var images = Enumerable.Range(0, 9).Select(index => NoteDerivedFixture.Image(
             index, index + 2, index % 2 == 0 ? "Photo" : "InkPreview",
             NoteDerivedFixture.Digest([(byte)index]), 3 * 1024 * 1024)).ToArray();
-        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, images));
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, images) with
+        {
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes = 10L * 1024 * 1024
+            }
+        });
 
         Assert.Equal(new[]
         {
@@ -454,7 +460,7 @@ public sealed class NoteDerivedPlanTests
         });
 
         Assert.Contains(plan.InitialCoverage.Issues,
-            issue => issue.Code == "audio_batch_input_budget");
+            issue => issue.Code == "model_audio_budget_unknown");
         Assert.DoesNotContain(plan.Steps,
             step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
     }

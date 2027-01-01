@@ -242,7 +242,8 @@ internal static class NoteDerivedFixture
         {
             WidthPixels = 64,
             HeightPixels = 64,
-            Views = [view]
+            Views = [view],
+            View = view
         };
     }
 

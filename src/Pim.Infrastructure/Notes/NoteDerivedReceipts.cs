@@ -1261,7 +1261,7 @@ internal static class NoteDerivedReceipts
         return Hash(JsonSerializer.Serialize(new { request, noteAudioProvenance = provenance }, Json));
     }
 
-    private static string? VisionFingerprint(NoteDerivedTaskState state,
+    internal static string? VisionFingerprint(NoteDerivedTaskState state,
         NoteDerivedStepState step,
         string prompt)
     {
@@ -1299,7 +1299,8 @@ internal static class NoteDerivedReceipts
                 size.TryGetInt64(out var parsedSize) && parsedSize > 0 ? parsedSize : null;
             var sha256 = root.TryGetProperty("providerRequestBodySha256", out var digest) &&
                 digest.ValueKind == JsonValueKind.String ? digest.GetString() : null;
-            return (bytes, NoteMaterialManifestValidator.IsDigest(sha256) ? sha256 : null);
+            return (bytes, sha256 is not null && NoteMaterialManifestValidator.IsDigest(sha256)
+                ? sha256 : null);
         }
         catch (JsonException)
         {

@@ -32,16 +32,16 @@ public sealed class NoteDerivedCoverageTests
 
         var onlyPhoto = NoteDerivedCoverage.Reconcile(snapshot,
             plan.Steps.ToDictionary(x => x.Key, StringComparer.Ordinal), states,
-            [new(logId, 0, NoteDerivedPrompts.ImageName(images[0]), images[0].ContentType,
-                images[0].SizeBytes, images[0].Sha256, true)], new HashSet<Guid>(), []);
+            [new(logId, 0, NoteDerivedPrompts.ImageName(images[0]), images[0].View!.ContentType,
+                images[0].View.SizeBytes, images[0].View.Sha256, true)], new HashSet<Guid>(), []);
         Assert.Equal(1, onlyPhoto.CompletedPhotos);
         Assert.Equal(0, onlyPhoto.CompletedInkPreviews);
         Assert.Equal(0, onlyPhoto.CompletedVisionBatches);
         Assert.False(onlyPhoto.Complete);
 
         var actual = images.Select((image, index) => new NoteDerivedActualImage(logId, index,
-            NoteDerivedPrompts.ImageName(image), image.ContentType, image.SizeBytes, image.Sha256,
-            true)).ToArray();
+            NoteDerivedPrompts.ImageName(image), image.View!.ContentType, image.View.SizeBytes,
+            image.View.Sha256, true)).ToArray();
         var complete = NoteDerivedCoverage.Reconcile(snapshot,
             plan.Steps.ToDictionary(x => x.Key, StringComparer.Ordinal), states,
             actual, new HashSet<Guid>(), []);

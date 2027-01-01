@@ -680,9 +680,9 @@ public sealed class NoteDerivedReceiptTests
         var actual = new[]
         {
             new NoteDerivedActualImage(visionLog.Id, 0, NoteDerivedPrompts.ImageName(images[0]),
-                images[0].ContentType, images[0].SizeBytes, images[0].Sha256, true),
+                images[0].View!.ContentType, images[0].View.SizeBytes, images[0].View.Sha256, true),
             new NoteDerivedActualImage(visionLog.Id, 1, NoteDerivedPrompts.ImageName(images[1]),
-                images[1].ContentType, images[1].SizeBytes, images[1].Sha256, true)
+                images[1].View!.ContentType, images[1].View.SizeBytes, images[1].View.Sha256, true)
         };
         return new(state, actual, visionLog,
             new NoteDerivedReceiptContext(logsById, logsByRequest, versions,
