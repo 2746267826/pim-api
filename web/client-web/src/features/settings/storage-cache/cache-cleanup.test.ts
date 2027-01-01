@@ -54,6 +54,27 @@ async function loadModules() {
 }
 
 describe('Web 临时缓存清理', () => {
+  it('注入诊断 writer 时只传入脱敏后的失败类别与清理阶段', async () => {
+    const modules = await loadModules()
+    const writeDiagnostic = vi.fn()
+    const failure = Object.assign(new Error(
+      'https://pim-a.example?access_token=secret-token note=PRIVATE-NOTE',
+    ), { name: 'QuotaExceededError' })
+
+    modules.recordTemporaryCacheClearFailure(failure, writeDiagnostic)
+
+    expect(writeDiagnostic).toHaveBeenCalledTimes(1)
+    expect(writeDiagnostic).toHaveBeenCalledWith({
+      method: 'LOCAL',
+      path: '/client/storage-cache/clear/quota-exceeded',
+      kind: 'unknown',
+    })
+    const diagnostic = JSON.stringify(writeDiagnostic.mock.calls)
+    expect(diagnostic).not.toContain('secret-token')
+    expect(diagnostic).not.toContain('PRIVATE-NOTE')
+    expect(diagnostic).not.toContain('https://pim-a.example')
+  })
+
   it('只清理查询、缩略图、播放器和传输历史，保留草稿、令牌与服务器配置', async () => {
     localStorage.setItem('pim.apiBase', 'https://pim-a.example')
     localStorage.setItem('pim.accessToken', 'secret-token')

@@ -61,20 +61,33 @@ function cacheClearFailureType(failure: unknown) {
     typeof failure.name === 'string'
     ? failure.name
     : ''
-  return cacheClearFailureTypes[name as keyof typeof cacheClearFailureTypes] ?? {
+  if (Object.prototype.hasOwnProperty.call(cacheClearFailureTypes, name)) {
+    return cacheClearFailureTypes[name as keyof typeof cacheClearFailureTypes]
+  }
+  return {
     code: 'unknown',
     message: '清理临时缓存失败（未知本机错误）',
   }
 }
 
-/** Persist an allowlisted local failure category without error text, content, credentials or URLs. */
-export function recordTemporaryCacheClearFailure(failure: unknown): void {
+type CacheClearDiagnosticInput = Parameters<typeof recordClientDiagnosticFailure>[0]
+export type CacheClearDiagnosticWriter = (input: CacheClearDiagnosticInput) => unknown
+
+/** Persist only an allowlisted local failure category, never raw error text or URL data. */
+export function recordTemporaryCacheClearFailure(
+  failure: unknown,
+  writeDiagnostic: CacheClearDiagnosticWriter = recordClientDiagnosticFailure,
+): void {
   const failureType = cacheClearFailureType(failure)
-  recordClientDiagnosticFailure({
-    method: 'LOCAL',
-    path: `/client/storage-cache/clear/${failureType.code}`,
-    kind: 'unknown',
-  })
+  try {
+    writeDiagnostic({
+      method: 'LOCAL',
+      path: `/client/storage-cache/clear/${failureType.code}`,
+      kind: 'unknown',
+    })
+  } catch {
+    // A diagnostics failure must not hide the cleanup error from the user.
+  }
 }
 
 export function temporaryCacheClearFailureMessage(failure: unknown): string {

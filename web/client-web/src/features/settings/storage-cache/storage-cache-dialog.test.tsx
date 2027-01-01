@@ -14,6 +14,7 @@ import {
 import { resetUnsavedDraftsForTests, useUnsavedDraft } from '@/lib/unsaved-drafts'
 import { clientDiagnosticStorageKey, listClientDiagnostics } from '@/lib/client-diagnostics'
 import { notifySuccess } from '@/lib/notify'
+import { SidebarContent } from '@/app/shell/sidebar'
 import { StorageCacheLauncher } from './storage-cache-dialog'
 import * as cacheCleanup from './cache-cleanup'
 
@@ -23,6 +24,8 @@ const authState = vi.hoisted(() => ({
   user: { id: '11111111-1111-4111-8111-111111111111', role: 'admin' } as { id: string; role: 'admin' | 'user' } | null,
 }))
 vi.mock('@/features/auth/auth-context', () => ({ useAuth: () => authState }))
+vi.mock('@/api/version', () => ({ useStatusSummary: () => ({ data: undefined }) }))
+vi.mock('@/features/calendar/components/calendar-books-manager', () => ({ CalendarBooksManager: () => null }))
 
 let client: QueryClient
 
@@ -108,15 +111,13 @@ describe('常驻存储与缓存入口', () => {
     localStorage.setItem('pim.nativeNoteDraft.v1.sentinel', 'Q07-PRIVATE-NOTE-CONTENT')
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     const failure = Object.assign(new Error(
-      'QuotaExceededError while clearing https://pim-a.example?access_token=secret-access-token note=Q07-PRIVATE-NOTE-CONTENT',
+      'QuotaExceededError https://pim-a.example?access_token=secret-access-token note=Q07-PRIVATE-NOTE-CONTENT',
     ), { name: 'QuotaExceededError' })
-    vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(
-      failure,
-    )
+    vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(failure)
     render(
       <QueryClientProvider client={client}>
         <MemoryRouter>
-          <StorageCacheLauncher />
+          <SidebarContent />
         </MemoryRouter>
       </QueryClientProvider>,
     )
@@ -125,6 +126,7 @@ describe('常驻存储与缓存入口', () => {
     await user.click(screen.getByRole('button', { name: '只清理临时缓存' }))
 
     expect(await screen.findByText('浏览器存储空间不足，清理操作失败（QuotaExceededError）')).toBeTruthy()
+    expect(screen.queryByText(failure.message)).toBeNull()
     expect(screen.queryByText('上次清理回执')).toBeNull()
     expect(notifySuccess).not.toHaveBeenCalled()
     expect(listClientDiagnostics()).toHaveLength(1)

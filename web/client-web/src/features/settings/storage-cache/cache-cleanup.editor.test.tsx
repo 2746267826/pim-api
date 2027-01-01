@@ -13,6 +13,7 @@ import { clearObjectUrlCache, objectUrlCacheCounts, putCachedObjectUrl } from '@
 import { STORAGE_KEYS } from '@/lib/storage'
 import { resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import { clearTemporaryWebCache, snapshotTemporaryCache } from './cache-cleanup'
+import { StorageCacheLauncher } from './storage-cache-dialog'
 
 const authState = vi.hoisted(() => ({
   user: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', role: 'user' as const },
