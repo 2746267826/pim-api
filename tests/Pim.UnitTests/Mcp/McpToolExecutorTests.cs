@@ -1128,7 +1128,8 @@ public sealed class McpToolExecutorTests : IDisposable
     [Theory]
     [InlineData(502)]
     [InlineData(503)]
-    public async Task CalendarWrite_502Or503WithoutReceiptReturnsUnknown(int statusCode)
+    [InlineData(504)]
+    public async Task CalendarWrite_502Or503Or504WithoutReceiptReturnsUnknown(int statusCode)
     {
         CreateExecutor(withWritePermission: true);
         _routes["PATCH /api/v1/calendar/events/e1"] = new(statusCode, string.Empty);

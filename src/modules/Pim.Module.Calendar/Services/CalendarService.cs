@@ -875,19 +875,21 @@ public class CalendarService
 
         var sourceCalendarHasBinding = await _db.Set<OutlookCalendarBindingEntity>()
             .AnyAsync(b => b.PimCalendarId == entity.CalendarId, ct);
-        var sameBoundCalendarWasRequested = patch is not null
-            && patch.ProvidedFields.Contains("calendarId")
+        var boundCalendarPimPatchCanBeSavedLocally = patch is not null
+            && !OutlookCalendarWritebackGateway.HasGraphPatchFields(patch)
             && request.CalendarId == entity.CalendarId
             && (entity.OutlookCalendarBindingId is not null || sourceCalendarHasBinding);
-        if (sameBoundCalendarWasRequested && patch?.ProvidedFields.Count == 1)
+        if (boundCalendarPimPatchCanBeSavedLocally
+            && patch?.ProvidedFields.Count == 1
+            && patch.ProvidedFields.Contains("calendarId"))
         {
             return await SaveEventAsync(entity, ct, patchOperation);
         }
 
-        if (entity.OutlookCalendarBindingId != null && !sameBoundCalendarWasRequested)
+        if (entity.OutlookCalendarBindingId != null && !boundCalendarPimPatchCanBeSavedLocally)
             throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
 
-        if (sourceCalendarHasBinding && !sameBoundCalendarWasRequested)
+        if (sourceCalendarHasBinding && !boundCalendarPimPatchCanBeSavedLocally)
             throw new DomainException(02009, "Microsoft 日历的日程必须通过确认写回流程修改。");
 
         if (request.CalendarId != entity.CalendarId)

@@ -361,11 +361,31 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
 
         var graphHandler = _app.Services.GetRequiredService<ContractGraphHandler>();
         var requestsBefore = graphHandler.Requests.Count;
+        var isMutedOnlyOperationId = Guid.NewGuid();
+        var isMutedOnly = await _client.PatchAsync(
+            $"/api/v1/calendar/events/{eventId:D}?clientOperationId={isMutedOnlyOperationId:D}",
+            new StringContent(
+                """{"isMuted":true}""",
+                System.Text.Encoding.UTF8,
+                "application/json"));
+
+        Assert.Equal(HttpStatusCode.OK, isMutedOnly.StatusCode);
+        using var isMutedOnlyJson = JsonDocument.Parse(await isMutedOnly.Content.ReadAsStringAsync());
+        Assert.Equal(
+            calendarId.ToString(),
+            isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
+        Assert.True(isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
+        Assert.Equal(requestsBefore, graphHandler.Requests.Count);
+        _db.ChangeTracker.Clear();
+        Assert.True((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
+        Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(item => item.ClientOperationId == isMutedOnlyOperationId)).State);
+
         var operationId = Guid.NewGuid();
         var sameCalendar = await _client.PatchAsync(
             $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}",
             new StringContent(
-                JsonSerializer.Serialize(new { calendarId, isMuted = true }),
+                JsonSerializer.Serialize(new { calendarId, isMuted = false }),
                 System.Text.Encoding.UTF8,
                 "application/json"));
 
@@ -374,10 +394,10 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         Assert.Equal(
             calendarId.ToString(),
             sameCalendarJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
-        Assert.True(sameCalendarJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
+        Assert.False(sameCalendarJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
         Assert.Equal(requestsBefore, graphHandler.Requests.Count);
         _db.ChangeTracker.Clear();
-        Assert.True((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
+        Assert.False((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
         Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
             .SingleAsync(item => item.ClientOperationId == operationId)).State);
 

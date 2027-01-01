@@ -14,7 +14,8 @@ public sealed class CalendarEventQueryOperationFilter : IOperationFilter
     {
         var path = context.ApiDescription.RelativePath?.TrimEnd('/');
         if (string.Equals(context.ApiDescription.HttpMethod, "PATCH", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(path, "api/v1/calendar/events/{id}", StringComparison.OrdinalIgnoreCase))
+            && (string.Equals(path, "api/v1/calendar/events/{id}", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(path, "api/v1/calendar/events/{id:guid}", StringComparison.OrdinalIgnoreCase)))
         {
             DescribePatchBody(operation);
             return;

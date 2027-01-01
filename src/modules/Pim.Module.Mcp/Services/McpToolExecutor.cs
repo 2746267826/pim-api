@@ -696,7 +696,9 @@ public sealed class McpToolExecutor
             data = topLevelData;
         }
 
-        if (httpStatus is StatusCodes.Status502BadGateway or StatusCodes.Status503ServiceUnavailable
+        if (httpStatus is StatusCodes.Status502BadGateway
+                or StatusCodes.Status503ServiceUnavailable
+                or StatusCodes.Status504GatewayTimeout
             && !CalendarWritebackErrorFields.Any(field => envelope.ContainsKey(field)
                 || data?.ContainsKey(field) == true))
         {

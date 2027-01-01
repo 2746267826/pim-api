@@ -23,8 +23,9 @@ namespace Pim.UnitTests.Calendar;
 
 public sealed class OutlookEventWriteServiceTests
 {
-    // Reusing the root lets unique database names share EF's internal provider.
+    // A stable database name and shared root keep each isolated fixture on one EF provider.
     private static readonly InMemoryDatabaseRoot SharedDatabaseRoot = new();
+    private const string SharedDatabaseName = "outlook-event-write-service-tests";
     private static readonly Guid UserId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static readonly Guid OtherUserId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     private static readonly Guid OpId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
@@ -50,6 +51,12 @@ public sealed class OutlookEventWriteServiceTests
         "originalEndTimeZone": "UTC"
     }
     """;
+
+    public OutlookEventWriteServiceTests()
+    {
+        using var db = CreateDb();
+        db.Database.EnsureDeleted();
+    }
 
     private const string LatestGraphEventJson = """
     {
@@ -2599,7 +2606,8 @@ public sealed class OutlookEventWriteServiceTests
     {
         // Create success
         {
-            await using var db = CreateDb();
+            await using var db = CreateDb(
+                $"writeback-batch-confirmation-create-{Guid.NewGuid():N}", SharedDatabaseRoot);
             var (_, bid, cid) = await SetupStandardAsync(db, UserId);
             var h = new ScriptedHttpMessageHandler();
             h.Enqueue(HttpStatusCode.Created, GraphEventJson);
@@ -2614,7 +2622,8 @@ public sealed class OutlookEventWriteServiceTests
 
         // Update conflict
         {
-            await using var db = CreateDb();
+            await using var db = CreateDb(
+                $"writeback-batch-confirmation-update-{Guid.NewGuid():N}", SharedDatabaseRoot);
             var (_, bid, cid, eid) = await SetupUpdateAsync(db, UserId);
             var h = new ScriptedHttpMessageHandler();
             h.Enqueue(HttpStatusCode.PreconditionFailed);
@@ -2631,7 +2640,8 @@ public sealed class OutlookEventWriteServiceTests
 
         // Delete fail
         {
-            await using var db = CreateDb();
+            await using var db = CreateDb(
+                $"writeback-batch-confirmation-delete-{Guid.NewGuid():N}", SharedDatabaseRoot);
             var (_, bid, _, eid) = await SetupUpdateAsync(db, UserId);
             var h = new ScriptedHttpMessageHandler();
             h.Enqueue(HttpStatusCode.InternalServerError);
@@ -3845,7 +3855,7 @@ public sealed class OutlookEventWriteServiceTests
     public async Task Create_ConcurrentUnknownRetries_OnlyOneClaimsAndSendsRemoteCreate()
     {
         const string databaseName = "writeback-concurrent-unknown-claim";
-        var root = new InMemoryDatabaseRoot();
+        var root = SharedDatabaseRoot;
         await using var setupDb = CreateDb(databaseName, root);
         var (_, bindingId, calendarId) = await SetupStandardAsync(setupDb, UserId);
         var request = new OutlookWriteRequest(
@@ -3882,7 +3892,7 @@ public sealed class OutlookEventWriteServiceTests
     public async Task Create_LostCompletionAcknowledgement_DoesNotReplaceCompletedReceiptWithUnknown()
     {
         const string databaseName = "writeback-completed-ack-loss-create";
-        var root = new InMemoryDatabaseRoot();
+        var root = SharedDatabaseRoot;
         await using var setupDb = CreateDb(databaseName, root);
         var (_, bindingId, calendarId) = await SetupStandardAsync(setupDb, UserId);
         var options = new DbContextOptionsBuilder<PimDbContext>()
@@ -3908,7 +3918,7 @@ public sealed class OutlookEventWriteServiceTests
     public async Task Delete_LostCompletionAcknowledgement_DoesNotReplaceCompletedReceiptWithPending()
     {
         const string databaseName = "writeback-completed-ack-loss-delete";
-        var root = new InMemoryDatabaseRoot();
+        var root = SharedDatabaseRoot;
         await using var setupDb = CreateDb(databaseName, root);
         var (_, bindingId, _, eventId) = await SetupUpdateAsync(setupDb, UserId);
         var options = new DbContextOptionsBuilder<PimDbContext>()
@@ -4189,7 +4199,7 @@ public sealed class OutlookEventWriteServiceTests
     public async Task Undo_InProgress_ExpiredChildLeaseIsReclaimedAndRetried()
     {
         const string databaseName = "writeback-undo-expired-child-reclaim";
-        var root = new InMemoryDatabaseRoot();
+        var root = SharedDatabaseRoot;
         await using var db = CreateDb(databaseName, root);
         var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
         var clock = new StubTimeProvider
@@ -4593,15 +4603,18 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
-    public void CreateDb_ReusesEfServiceProviderAcrossUniqueDatabaseNames()
+    public async Task CreateDb_ReusesEfProviderAcrossRepeatedContexts()
     {
-        using var first = CreateDb();
-        using var second = CreateDb();
+        await using var first = CreateDb();
+        var modelCacheKeyFactory = first.GetService<IModelCacheKeyFactory>();
+        Assert.NotNull(first.Model);
 
-        var firstProvider = ((IInfrastructure<IServiceProvider>)first).Instance;
-        var secondProvider = ((IInfrastructure<IServiceProvider>)second).Instance;
-
-        Assert.Same(firstProvider, secondProvider);
+        for (var index = 0; index < 24; index++)
+        {
+            await using var db = CreateDb();
+            Assert.Same(modelCacheKeyFactory, db.GetService<IModelCacheKeyFactory>());
+            Assert.NotNull(db.Model);
+        }
     }
 
     // ---------- Helpers ----------
@@ -6119,7 +6132,7 @@ public sealed class OutlookEventWriteServiceTests
 
     private static PimDbContext CreateDb()
     {
-        return CreateDb($"writeback-{Guid.NewGuid()}", SharedDatabaseRoot);
+        return CreateDb(SharedDatabaseName, SharedDatabaseRoot);
     }
 
     private static PimDbContext CreateDb(string databaseName, InMemoryDatabaseRoot root)

@@ -23,6 +23,9 @@ public sealed class OutlookCalendarWritebackGateway
         "isOnlineMeeting", "onlineMeetingProvider", "rRule"
     };
 
+    internal static bool HasGraphPatchFields(PatchEventRequest patch)
+        => patch.ProvidedFields.Any(GraphPatchFields.Contains);
+
     private readonly PimDbContext _db;
     private readonly OutlookEventWriteService _writeService;
 
@@ -193,7 +196,7 @@ public sealed class OutlookCalendarWritebackGateway
                 "Outlook 日程暂不支持跨日历移动，请在目标日历中重新创建。");
         }
 
-        if (!patch.ProvidedFields.Any(GraphPatchFields.Contains))
+        if (!HasGraphPatchFields(patch))
         {
             if (patch.ProvidedFields.All(field => field == "recurrenceId"))
                 throw new DomainException(02009, "PATCH body must include an event field to update.");
