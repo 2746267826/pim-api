@@ -9,6 +9,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Pim.Core.Ai;
 using Pim.Core.Common;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Data;
 using Pim.Module.Files.Entities;
@@ -125,7 +126,7 @@ public sealed class AiAsrEndpointsE2ETests(AiAsrEndpointFixture host) : IClassFi
         var runtime = await Data<AiModelSettingsDto>(await client.GetAsync("/api/v1/ai/model-settings"));
         await Data<AiModelSettingsDto>(await client.PutAsJsonAsync("/api/v1/ai/model-settings",
             new SaveAiModelSettingsRequest(runtime.Revision, true, null, null, model.Id)));
-        var audio = BuildWave(9 * 1024 * 1024);
+        var audio = BuildWave(50 * 1024 * 1024);
         var request = new AiAsrCallRequest(Guid.NewGuid(), owner.UserId,
             new AiAsrAudioRequest("large.wav", "wav", Convert.ToBase64String(audio)),
             new AiAsrDestinationConsent(model.Id, model.Revision,
@@ -136,7 +137,8 @@ public sealed class AiAsrEndpointsE2ETests(AiAsrEndpointFixture host) : IClassFi
 
         Assert.True(result.Status == AiRequestStatus.Succeeded,
             $"Large MiMo call failed: {result.ErrorMessage}");
-        Assert.True(providerRequestBodyBytes > 12L * 1024 * 1024);
+        Assert.True(providerRequestBodyBytes > AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes);
+        Assert.True(providerRequestBodyBytes <= AiAsrMaterialService.MaxMimoRequestJsonBytes);
         var bytes = await client.GetAsync($"/api/v1/ai/requests/{result.LogId}/audio/content");
         Assert.Equal(HttpStatusCode.OK, bytes.StatusCode);
         Assert.Equal(audio, await bytes.Content.ReadAsByteArrayAsync());

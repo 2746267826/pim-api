@@ -81,7 +81,7 @@ public sealed class AiTextWireCapture : IDisposable
     private readonly long? _configuredRequestLimitBytes;
     public bool UsesExplicitRequestBodyBudget { get; private set; }
     public long MaxRequestBytes => _requestAudit is not null
-        ? Math.Min(_requestLimitBytes, AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes)
+        ? Math.Min(_requestLimitBytes, AiTextResponseLimitHandler.AsrRequestBodyResourceLimitBytes)
         : Math.Min(_configuredRequestLimitBytes ?? (_audio is not null
             ? 16 * 1024 * 1024
             : _images is null ? 2 * 1024 * 1024 : AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes),
@@ -469,6 +469,8 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
     public const long MaxRequestBodyBytes = 12L * 1024 * 1024;
     public const long DefaultMaxRequestBodyBytes = MaxRequestBodyBytes;
     public const long PimRequestBodyResourceLimitBytes = 64L * 1024 * 1024;
+    // MiMo's 50 MiB decoded audio expands to about 67 MiB before the finite JSON envelope.
+    public const long AsrRequestBodyResourceLimitBytes = 72L * 1024 * 1024;
     public const long HardMaxBytes = 64L * 1024 * 1024;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
