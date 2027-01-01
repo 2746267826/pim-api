@@ -2337,6 +2337,110 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Update_SeriesSparseTitleOnStoredException_PreservesOmittedMasterPimFields()
+    {
+        await using var db = CreateDb();
+        var (connectionId, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var (masterId, recurrenceId) = await SeedSyntheticOccurrenceSeriesAsync(
+            db, connectionId, bindingId, calendarId);
+        var master = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        var masterFileId = Guid.NewGuid();
+        var exceptionFileId = Guid.NewGuid();
+        var fileProvider = new FileProviderEntity
+        {
+            Id = Guid.NewGuid(),
+            UserId = UserId,
+            Provider = "onedrive",
+            AccountId = "series-patch-test-account",
+            Status = "connected"
+        };
+        db.Set<FileProviderEntity>().Add(fileProvider);
+        db.Set<FileItemEntity>().AddRange(
+            new FileItemEntity
+            {
+                Id = masterFileId,
+                ProviderId = fileProvider.Id,
+                Provider = fileProvider,
+                Name = "Master.pdf",
+                ExternalFileId = "master-file",
+                ItemType = "file"
+            },
+            new FileItemEntity
+            {
+                Id = exceptionFileId,
+                ProviderId = fileProvider.Id,
+                Provider = fileProvider,
+                Name = "Occurrence.pdf",
+                ExternalFileId = "occurrence-file",
+                ItemType = "file"
+            });
+        var masterAttachment = new EventAttachmentReferenceDto(
+            "pimFile", masterFileId.ToString("D"), "Master.pdf");
+        var exceptionAttachment = new EventAttachmentReferenceDto(
+            "pimFile", exceptionFileId.ToString("D"), "Occurrence.pdf");
+        master.IsMuted = false;
+        master.AttachmentReferencesJson = EventFieldCodec.SerializeAttachments([masterAttachment]);
+
+        var exceptionId = Guid.NewGuid();
+        db.Set<EventEntity>().Add(new EventEntity
+        {
+            Id = exceptionId,
+            CalendarId = calendarId,
+            Uid = "ical-series",
+            Title = "Stored occurrence exception",
+            DtStart = new DateTimeOffset(2026, 7, 9, 11, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 9, 12, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            Status = "CONFIRMED",
+            IsMuted = true,
+            AttachmentReferencesJson = EventFieldCodec.SerializeAttachments([exceptionAttachment]),
+            IsException = true,
+            SeriesMasterId = masterId,
+            RecurrenceId = recurrenceId,
+            OutlookEventId = "graph-occ-real-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "exception",
+            OutlookSeriesMasterId = "graph-series-1",
+            OutlookEtag = "W/\"occ-etag\""
+        });
+        await db.SaveChangesAsync();
+
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, MasterUpdateResponseJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("{\"title\":\"Updated series title\"}");
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, exceptionId, null, "series", OpId,
+            ExpectedEtag: "W/\"master-etag\"",
+            RecurrenceId: recurrenceId,
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
+        Assert.Equal(masterId, result.Event!.Id);
+        var graphPatch = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Patch, graphPatch.Method);
+        Assert.Contains("graph-series-1", graphPatch.RequestUri!.AbsoluteUri);
+        using var graphPayload = JsonDocument.Parse(await graphPatch.Content!.ReadAsStringAsync());
+        Assert.Equal(new[] { "subject" }, graphPayload.RootElement.EnumerateObject()
+            .Select(property => property.Name).ToArray());
+        Assert.Equal("Updated series title", graphPayload.RootElement.GetProperty("subject").GetString());
+
+        db.ChangeTracker.Clear();
+        var storedMaster = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        Assert.False(storedMaster.IsMuted);
+        Assert.Equal(masterFileId.ToString("D"), Assert.Single(
+            EventFieldCodec.DeserializeAttachments(storedMaster.AttachmentReferencesJson)).Id);
+        var storedException = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == exceptionId);
+        Assert.True(storedException.IsMuted);
+        Assert.Equal(exceptionFileId.ToString("D"), Assert.Single(
+            EventFieldCodec.DeserializeAttachments(storedException.AttachmentReferencesJson)).Id);
+    }
+
+    [Fact]
     public async Task Update_SeriesOccurrence_IfMatchUsesLatestGraphMasterEtagWhenNoExplicitEtag()
     {
         await using var db = CreateDb();

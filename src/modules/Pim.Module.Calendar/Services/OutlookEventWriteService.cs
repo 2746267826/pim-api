@@ -1074,6 +1074,9 @@ public sealed class OutlookEventWriteService
                 remoteWriteAttempted: false);
         }
         var localEvent = target.LocalEvent;
+        var updateValidationEntity = request.Scope == "series" && target.Master is not null
+            ? target.Master
+            : target.ValidationEntity;
         PatchEventRequest? sparsePatch = null;
         var draft = request.Draft;
         if (request.SparseBodyJson is not null)
@@ -1090,8 +1093,8 @@ public sealed class OutlookEventWriteService
                     userId, connection, binding, target, request, operation);
             }
 
-            draft = sparsePatch.Merge(OutlookEventDraftFactory.FromEntity(target.ValidationEntity))
-                with { CalendarId = target.ValidationEntity.CalendarId };
+            draft = sparsePatch.Merge(OutlookEventDraftFactory.FromEntity(updateValidationEntity))
+                with { CalendarId = updateValidationEntity.CalendarId };
             draft = EventFieldValidator.ValidateAndNormalize(draft, requireAllDayDates: false);
             request = request with { Draft = draft };
         }
@@ -1105,7 +1108,7 @@ public sealed class OutlookEventWriteService
             : target.ValidationEntity.AttachmentReferencesJson;
         var draftPimFileReferences = await ValidateDraftPimFileReferencesAsync(
             userId, draft.AttachmentReferences, originalAttachmentReferences, ct);
-        ValidateUpdateAllDayDates(target.ValidationEntity, draft);
+        ValidateUpdateAllDayDates(updateValidationEntity, draft);
 
         operation.EventId = localEvent.Id;
         operation.Scope = request.Scope;
