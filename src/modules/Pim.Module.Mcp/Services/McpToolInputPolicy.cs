@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Pim.Module.Calendar.DTOs;
 
 namespace Pim.Module.Mcp.Services;
 
@@ -8,6 +7,15 @@ public static class McpToolInputPolicy
 {
     private static readonly string[] TaskStatuses = ["NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED"];
     private static readonly string[] UnsupportedEventTimezoneArgs = ["timezone", "timeZone", "timeZoneId"];
+    private static readonly HashSet<string> UpdateEventFields = new(StringComparer.Ordinal)
+    {
+        "calendarId", "title", "description", "location", "dtStart", "dtEnd",
+        "rRule", "uid", "isAllDay", "timeZoneId", "descriptionFormat",
+        "showAs", "importance", "sensitivity", "categories", "isReminderOn",
+        "reminderMinutesBeforeStart", "organizer", "attendees", "isOnlineMeeting",
+        "onlineMeetingProvider", "onlineMeetingUrl", "externalLink",
+        "attachmentReferences", "isMuted", "allDayStartDate", "allDayEndDateExclusive"
+    };
     /// <summary>
     /// R01 removed snake_case aliases. They have no compatibility window: any call
     /// that still uses one is rejected before path/query/JSON/multipart mapping and
@@ -163,7 +171,7 @@ public static class McpToolInputPolicy
             && NormalizeSearchEventWindow(args, DateTimeOffset.UtcNow) is { } searchWindowError)
             return searchWindowError;
 
-        if (toolName == "update_event" && !args.Any(pair => PatchEventRequest.IsUpdateableField(pair.Key)))
+        if (toolName == "update_event" && !args.Any(pair => UpdateEventFields.Contains(pair.Key)))
             return Error("update_event requires at least one event field to update");
 
         if (toolName is "create_event" or "update_event"
