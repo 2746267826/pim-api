@@ -962,7 +962,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
             using var wire = new AiTextWireCapture(audio: audio,
                 beforeProviderDispatch: guardedBeforeProviderDispatch,
                 maxRequestBytes: requestBodyCeiling,
-                useProfileScopedRequestBodyBudget: visionInputCapabilities is not null);
+                useExplicitRequestBodyBudget: visionInputCapabilities is not null);
             if (visionInputCapabilities is not null)
                 wire.SetProviderRequestBodyLimit(visionInputCapabilities.ProviderRequestBodyMaxBytes);
             AiResponseContentAudit.Configure(wire, responseContentStore, owner, row.Id, key);

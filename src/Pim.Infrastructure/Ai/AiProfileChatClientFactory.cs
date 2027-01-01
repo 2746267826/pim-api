@@ -79,7 +79,7 @@ public sealed class AiTextWireCapture : IDisposable
     private IReadOnlyList<AiResponseRedactionRule> _responseRedactions = [];
     private long _requestLimitBytes = 8 * 1024 * 1024;
     private readonly long? _configuredRequestLimitBytes;
-    public bool UsesProfileScopedRequestBodyBudget { get; }
+    public bool UsesExplicitRequestBodyBudget { get; private set; }
     public long MaxRequestBytes => _requestAudit is not null
         ? Math.Min(_requestLimitBytes, AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes)
         : Math.Min(_configuredRequestLimitBytes ?? (_audio is not null
@@ -90,12 +90,12 @@ public sealed class AiTextWireCapture : IDisposable
         IReadOnlyList<AiAudioContextInput>? audio = null,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
             beforeProviderDispatch = null, long? maxRequestBytes = null,
-        bool useProfileScopedRequestBodyBudget = false)
+        bool useExplicitRequestBodyBudget = false)
     {
         if (maxRequestBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(maxRequestBytes));
         _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch;
         _configuredRequestLimitBytes = maxRequestBytes;
-        UsesProfileScopedRequestBodyBudget = useProfileScopedRequestBodyBudget;
+        UsesExplicitRequestBodyBudget = useExplicitRequestBodyBudget;
         Slot.Value = this;
     }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
@@ -174,6 +174,7 @@ public sealed class AiTextWireCapture : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRequestBytes);
         _requestAudit = audit;
         _requestLimitBytes = maxRequestBytes;
+        UsesExplicitRequestBodyBudget = true;
     }
     public void Request(byte[] bytes)
     {
@@ -487,8 +488,10 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             }
             capture?.Request(bytes);
             capture?.ValidateProviderRequestBodyLimit(bytes.LongLength);
+            // H04 profile calls and audited ASR calls supply their own measured request budget.
+            // The 12 MiB ceiling is the fallback for calls without an explicit input budget.
             if (bytes.LongLength > MaxRequestBodyBytes &&
-                capture?.UsesProfileScopedRequestBodyBudget != true)
+                capture?.UsesExplicitRequestBodyBudget != true)
             {
                 const string message =
                     "实际 SDK 请求正文超过默认 12 MiB 发送前上限；请求已核验，未发送模型";
