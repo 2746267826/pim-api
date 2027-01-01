@@ -67,10 +67,10 @@ public sealed record NoteDerivedLimitsDto(
     int MaxVisionCallBytes,
     int MaxVisionCalls,
     int MaxEvidenceCharsPerStep,
-    long ApplicationRequestBodyCeilingBytes,
     int MaxEvidenceSteps,
     int MaxSynthesisInputChars,
     int MaxDerivedContentCharacters,
+    long ApplicationRequestBodyCeilingBytes,
     bool VisionBudgetsAreModelSpecific,
     bool RequiresCalibratedTextTokenEstimator);
 

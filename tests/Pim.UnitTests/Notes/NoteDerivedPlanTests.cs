@@ -16,8 +16,8 @@ public sealed class NoteDerivedPlanTests
             AiModelInputCapabilityCatalog.MimoEndpoint, "mimo-v2.6-pro");
 
         Assert.Equal("documented", capabilities.Status);
-        Assert.Equal(1_000_000, capabilities.ContextWindowTokens);
-        Assert.Equal(128_000, capabilities.ProviderMaxOutputTokens);
+        Assert.Equal<long?>(1_000_000L, capabilities.ContextWindowTokens);
+        Assert.Equal<long?>(128_000L, capabilities.ProviderMaxOutputTokens);
         Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
         Assert.Null(capabilities.TextTokenEstimatorId);
         Assert.Equal(AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,

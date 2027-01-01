@@ -26,8 +26,8 @@ internal static class NoteDerivedLimits
     internal static NoteDerivedLimitsDto Describe() => new(
         LegacyMaxImages, LegacyMaxImagesPerVisionCall, LegacyMaxImageBytes,
         LegacyMaxVisionCallBytes, LegacyMaxVisionCalls, MaxEvidenceCharsPerStep,
-        ApplicationRequestBodyCeilingBytes, MaxEvidenceSteps, MaxSynthesisInputChars,
-        MaxDerivedContentCharacters, VisionBudgetsAreModelSpecific: true,
+        MaxEvidenceSteps, MaxSynthesisInputChars, MaxDerivedContentCharacters,
+        ApplicationRequestBodyCeilingBytes, VisionBudgetsAreModelSpecific: true,
         RequiresCalibratedTextTokenEstimator: true);
 }
 

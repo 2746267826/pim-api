@@ -56,6 +56,7 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.Equal(8, limits.MaxVisionCalls);
         Assert.Equal(50_000, limits.MaxEvidenceCharsPerStep);
         Assert.Equal(64L * 1024 * 1024, limits.ApplicationRequestBodyCeilingBytes);
+        Assert.Equal(80, limits.MaxEvidenceSteps);
         Assert.True(limits.VisionBudgetsAreModelSpecific);
         Assert.True(limits.RequiresCalibratedTextTokenEstimator);
         Assert.Equal(200_000, limits.MaxSynthesisInputChars);

@@ -227,6 +227,26 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
+    public async Task UnknownProviderBodyLimitBlocksCapabilityAwareVisionCallBeforeTransport()
+    {
+        var request = await Request();
+        await EnsureOwnerAsync();
+        var capabilities = new AiModelInputCapabilityDto("documented", ["image/png"],
+            50_000_000, [], null, null, 64L * 1024 * 1024, 120_000, 8_192,
+            "max_completion_tokens", "synthetic-test-utf8-byte-count-v1", [],
+            MaxImagePixels: 8_388_608,
+            ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId);
+
+        var result = await Caller().CallVisionForOwnerAsync(_user.UserId!.Value, request,
+            "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
+            inputCapabilities: capabilities);
+
+        Assert.Equal(AiRequestStatus.Blocked, result.Status);
+        Assert.Equal(0, _wire.Calls);
+        Assert.Equal(0, _files.Writes);
+    }
+
+    [Fact]
     public async Task RealSdkVisionBodyAboveDeclaredProviderWireBudgetIsRejectedBeforeTransport()
     {
         var imageBytes = CreatePaddedPng(5 * 1024 * 1024);
