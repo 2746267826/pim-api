@@ -1,14 +1,10 @@
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Pim.Infrastructure.Data;
 
 #nullable disable
 
 namespace Pim.Infrastructure.Data.Migrations;
 
-[DbContext(typeof(PimDbContext))]
-[Migration("20261231110000_HardenOutlookWritebackReplay")]
 public partial class HardenOutlookWritebackReplay : Migration
 {
     protected override void Up(MigrationBuilder migrationBuilder)
