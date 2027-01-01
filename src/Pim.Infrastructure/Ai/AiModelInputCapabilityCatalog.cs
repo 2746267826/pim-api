@@ -47,6 +47,10 @@ public static class AiModelInputCapabilityCatalog
             MimoDocumentationRevision,
             "a6a3d27878b87dcd28b9ae45a9393a425ce4da1883b4f59dca8398f63fdc15d0"),
         new(
+            "https://mimo.mi.com/docs/en-US/quick-start/usage-guide/text-generation/deep-thinking.md",
+            MimoDocumentationRevision,
+            "0a50f53693c105ff2e3d6e80f5016df36e50f9c4c10e89affcfac44ca600791a"),
+        new(
             "https://mimo.mi.com/docs/en-US/updates/model",
             MimoDocumentationRevision,
             "139cae29da365dbafe8bc035bcfaa797b2f62a9b26b05a995877a370de83c70a")

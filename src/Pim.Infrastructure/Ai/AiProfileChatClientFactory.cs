@@ -79,6 +79,7 @@ public sealed class AiTextWireCapture : IDisposable
     private IReadOnlyList<AiResponseRedactionRule> _responseRedactions = [];
     private long _requestLimitBytes = 8 * 1024 * 1024;
     private readonly long? _configuredRequestLimitBytes;
+    public bool UsesProfileScopedRequestBodyBudget { get; }
     public long MaxRequestBytes => _requestAudit is not null
         ? Math.Min(_requestLimitBytes, AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes)
         : Math.Min(_configuredRequestLimitBytes ?? (_audio is not null
@@ -88,11 +89,13 @@ public sealed class AiTextWireCapture : IDisposable
     public AiTextWireCapture(IReadOnlyList<AiVisionAuditImage>? images = null,
         IReadOnlyList<AiAudioContextInput>? audio = null,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null, long? maxRequestBytes = null)
+            beforeProviderDispatch = null, long? maxRequestBytes = null,
+        bool useProfileScopedRequestBodyBudget = false)
     {
         if (maxRequestBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(maxRequestBytes));
         _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch;
         _configuredRequestLimitBytes = maxRequestBytes;
+        UsesProfileScopedRequestBodyBudget = useProfileScopedRequestBodyBudget;
         Slot.Value = this;
     }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
@@ -315,11 +318,12 @@ public sealed class AiTextWireCapture : IDisposable
         RequestRejectionMessage = "实际 SDK 图片输入超过所选模型的格式或Base64预算，本次未发送";
         throw new InvalidDataException(RequestRejectionMessage);
     }
-    internal void RejectRequestBodyTooLarge()
+    internal void RejectRequestBodyTooLarge(string message =
+        "实际 SDK 请求正文超过当前应用请求体预算；请求未发送")
     {
         RequestRejected = true;
         RequestRejectionCode = "request_body_too_large";
-        RequestRejectionMessage = "实际 SDK 请求正文超过所选 profile 与 PIM 资源上限；请求正文已捕获并核验，未发送模型";
+        RequestRejectionMessage = message;
         RequestBodyTooLarge = true;
     }
     public void Attempt() => ProviderAttempted = true;
@@ -483,6 +487,15 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
             }
             capture?.Request(bytes);
             capture?.ValidateProviderRequestBodyLimit(bytes.LongLength);
+            if (bytes.LongLength > MaxRequestBodyBytes &&
+                capture?.UsesProfileScopedRequestBodyBudget != true)
+            {
+                const string message =
+                    "实际 SDK 请求正文超过默认 12 MiB 发送前上限；请求已核验，未发送模型";
+                capture?.RejectRequestBodyTooLarge(message);
+                throw new InvalidDataException(
+                    message);
+            }
             var replacement = new ByteArrayContent(bytes);
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();

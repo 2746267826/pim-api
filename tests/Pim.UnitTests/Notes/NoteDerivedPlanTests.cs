@@ -9,11 +9,15 @@ namespace Pim.UnitTests.Notes;
 
 public sealed class NoteDerivedPlanTests
 {
-    [Fact]
-    public void MimoCatalogDocumentsContextAndImageEstimatorWithoutClaimingHostedTextTokenizer()
+    [Theory]
+    [InlineData("mimo-v2.6-flash")]
+    [InlineData("mimo-v2.6-pro")]
+    [InlineData("mimo-v2.6-pro-ultraspeed")]
+    public void MimoCatalogDocumentsContextAndImageEstimatorWithoutClaimingHostedTextTokenizer(
+        string model)
     {
         var capabilities = AiModelInputCapabilityCatalog.Describe(
-            AiModelInputCapabilityCatalog.MimoEndpoint, "mimo-v2.6-pro");
+            AiModelInputCapabilityCatalog.MimoEndpoint, model);
 
         Assert.Equal("documented", capabilities.Status);
         Assert.Equal<long?>(1_000_000L, capabilities.ContextWindowTokens);
@@ -27,13 +31,16 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains(capabilities.Evidence,
             evidence => evidence.Uri.Contains("multimodal-understanding/image-understanding",
                 StringComparison.Ordinal));
+        Assert.Contains(capabilities.Evidence,
+            evidence => evidence.Uri.Contains("text-generation/deep-thinking",
+                StringComparison.Ordinal));
 
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(
             NoteDerivedFixture.CreateMaterial(withAudio: false)) with { InputCapabilities = capabilities });
 
         Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_text_token_estimator_unknown");
-        Assert.DoesNotContain(plan.InitialCoverage.Issues,
+        Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_request_body_budget_unknown");
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "application_request_body_budget_unknown");
@@ -148,6 +155,8 @@ public sealed class NoteDerivedPlanTests
             NoteDerivedFixture.Digest([1]), 9 * 1024 * 1024);
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, [image]));
 
+        Assert.True(AiVisionMaterialService.Base64PayloadByteCount(image.SizeBytes) >
+            AiTextResponseLimitHandler.MaxRequestBodyBytes);
         Assert.Single(plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence));
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "vision_request_body_budget");

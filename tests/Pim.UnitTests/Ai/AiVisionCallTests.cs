@@ -195,7 +195,7 @@ public sealed class AiVisionCallTests : IDisposable
         };
         await EnsureOwnerAsync();
         var capabilities = new AiModelInputCapabilityDto("documented", ["image/png"],
-            50_000_000, [], null, null,
+            50_000_000, [], null, 20L * 1024 * 1024,
             AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes, 120_000, 8_192,
             "max_completion_tokens", "synthetic-test-utf8-byte-count-v1", [],
             MaxImagePixels: 8_388_608,
@@ -215,7 +215,7 @@ public sealed class AiVisionCallTests : IDisposable
         using var metadata = JsonDocument.Parse(log.MetadataJson);
         var bodyBytes = metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64();
         Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
-        Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
+        Assert.True(bodyBytes <= capabilities.ProviderRequestBodyMaxBytes!.Value);
         Assert.True(bodyBytes <= capabilities.ApplicationRequestBodyCeilingBytes);
         Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
         var bodySha256 = metadata.RootElement.GetProperty("providerRequestBodySha256").GetString();
@@ -223,17 +223,20 @@ public sealed class AiVisionCallTests : IDisposable
         Assert.Equal(64, bodySha256.Length);
         var sentBody = _wire.Bodies.Single();
         Assert.Equal(bodyBytes, Encoding.UTF8.GetByteCount(sentBody));
-        Assert.Equal(bodySha256, Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes(sentBody))).ToLowerInvariant());
+        var sentBodyBytes = Encoding.UTF8.GetBytes(sentBody);
+        Assert.Equal(bodySha256, Convert.ToHexString(SHA256.HashData(sentBodyBytes)).ToLowerInvariant());
         using var sent = JsonDocument.Parse(sentBody);
         Assert.Equal(123, sent.RootElement.GetProperty("max_completion_tokens").GetInt32());
         Assert.True(metadata.RootElement.GetProperty("requestBodyCaptured").GetBoolean());
+        Assert.Equal(bodyBytes, sentBodyBytes.LongLength);
+        Assert.True(metadata.RootElement.GetProperty("responseBodyComplete").GetBoolean());
+        Assert.True(metadata.RootElement.GetProperty("imageInputsStored").GetBoolean());
         Assert.Equal(metadata.RootElement.GetProperty("visionMaterialManifestHash").GetString(),
             metadata.RootElement.GetProperty("providerRequestImageManifestSha256").GetString());
     }
 
     [Fact]
-    public async Task UnknownProviderBodyLimitUsesIndependentApplicationCeiling()
+    public async Task UnknownProviderBodyLimitBlocksCapabilityAwareVisionCallBeforeTransport()
     {
         var request = await Request();
         await EnsureOwnerAsync();
@@ -247,8 +250,9 @@ public sealed class AiVisionCallTests : IDisposable
             "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
             inputCapabilities: capabilities);
 
-        Assert.Equal(AiRequestStatus.Succeeded, result.Status);
-        Assert.Equal(1, _wire.Calls);
+        Assert.Equal(AiRequestStatus.Blocked, result.Status);
+        Assert.Equal(0, _wire.Calls);
+        Assert.Equal(0, _files.Writes);
     }
 
     [Fact]
@@ -287,6 +291,27 @@ public sealed class AiVisionCallTests : IDisposable
         Assert.NotNull(capture.ProviderRequestBodySha256);
         Assert.Equal(64, capture.ProviderRequestBodySha256.Length);
         Assert.Equal(imageManifestHash, capture.ImageMaterialManifestSha256);
+    }
+
+    [Fact]
+    public async Task LegacyCallWithoutProfileBodyBudgetKeepsTheDefaultTwelveMiBLimit()
+    {
+        using var capture = new AiTextWireCapture(maxRequestBytes: 16L * 1024 * 1024);
+        using var client = new AiProfileChatClientFactory(_wire).Create(new(
+            "https://synthetic-provider.invalid/v1/", "fixture-text", "synthetic-key", 60, 64));
+        var message = new ChatMessage(ChatRole.User, new string('x', 13 * 1024 * 1024));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.Client.GetResponseAsync(
+            [message], new ChatOptions { MaxOutputTokens = 64 }, default));
+
+        Assert.Equal(0, _wire.Calls);
+        Assert.True(capture.RequestRejected);
+        Assert.True(capture.RequestBodyTooLarge);
+        Assert.Equal("request_body_too_large", capture.RequestRejectionCode);
+        Assert.True(capture.ProviderRequestBodyBytes.HasValue);
+        Assert.True(capture.ProviderRequestBodyBytes.GetValueOrDefault() >
+            AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        Assert.False(capture.ProviderAttempted);
     }
 
     [Fact]
