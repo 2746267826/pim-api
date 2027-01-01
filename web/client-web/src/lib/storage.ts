@@ -75,6 +75,8 @@ export const STORAGE_KEYS = {
   diagnosticDevicePrefix: 'pim.diagnostics.device.v1.',
   /** 本机渲染错误详情，按 API 服务与账号隔离。 */
   localRenderDiagnosticsPrefix: 'pim.diagnostics.render.v1.',
+  /** Web 临时缓存清理错误详情，按 API 服务与账号隔离。 */
+  localCleanupDiagnosticsPrefix: 'pim.diagnostics.cleanup.v1.',
   clientDiagnosticLog: 'pim.clientDiagnostics.v1',
 } as const
 

@@ -35,6 +35,7 @@ vi.mock('../local-export', () => ({
     'browser-environment.json',
     'render-errors.json',
     'failed-requests.json',
+    'cleanup-errors.json',
   ],
 }))
 
