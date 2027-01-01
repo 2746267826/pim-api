@@ -683,8 +683,11 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
             $"/api/v1/calendar/events/{exceptionId:D}?{scopeQuery}originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}&expectedUpdatedAt={Uri.EscapeDataString(currentVersion.AddSeconds(-1).ToString("O"))}",
             new StringContent("{\"title\":\"Must not apply\"}", System.Text.Encoding.UTF8, "application/json"));
 
-        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
-        using var responseJson = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var responseBody = await response.Content.ReadAsStringAsync();
+        Assert.True(
+            response.StatusCode == HttpStatusCode.Conflict,
+            $"Expected a conflict response, got {(int)response.StatusCode}. Body: {responseBody}");
+        using var responseJson = JsonDocument.Parse(responseBody);
         var receipt = responseJson.RootElement.GetProperty("data");
         var latestEvent = receipt.GetProperty("latestEvent");
         Assert.Equal("Moved occurrence", latestEvent.GetProperty("title").GetString());

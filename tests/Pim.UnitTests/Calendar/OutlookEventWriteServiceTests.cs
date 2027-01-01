@@ -323,7 +323,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var undo = await service.UndoAsync(UserId, OpId, default);
 
-        Assert.Equal("deleted", undo.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, undo, "deleted");
         Assert.False(undo.UndoAvailable);
         Assert.Equal(3, handler.Requests.Count);
         Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
@@ -1547,7 +1547,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("updated", result.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
         Assert.Equal("Graph title", result.Event?.Title);
         Assert.Equal(2, handler.Requests.Count);
         Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
@@ -1836,7 +1836,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("updated", result.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
         Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
         Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
@@ -2072,7 +2072,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("updated", result.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "updated");
         Assert.Equal(3, handler.Requests.Count);
         Assert.Contains("/graph-series-1/instances", handler.Requests[0].RequestUri!.AbsoluteUri);
         Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
@@ -2135,7 +2135,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("deleted", result.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "deleted");
         Assert.False(result.UndoAvailable);
         Assert.Equal(3, handler.Requests.Count);
         Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
@@ -3908,6 +3908,7 @@ public sealed class OutlookEventWriteServiceTests
         var (_, bindingId, calendarId) = await SetupStandardAsync(setupDb, UserId);
         var options = new DbContextOptionsBuilder<PimDbContext>()
             .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
         await using var db = new ThrowAfterCompletedWritebackSaveDbContext(options);
         var handler = new ScriptedHttpMessageHandler();
@@ -3934,6 +3935,7 @@ public sealed class OutlookEventWriteServiceTests
         var (_, bindingId, _, eventId) = await SetupUpdateAsync(setupDb, UserId);
         var options = new DbContextOptionsBuilder<PimDbContext>()
             .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
         await using var db = new ThrowAfterCompletedWritebackSaveDbContext(options);
         var handler = new ScriptedHttpMessageHandler();
@@ -3945,7 +3947,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var result = await service.ExecuteAsync(UserId, request, default);
 
-        Assert.Equal("deleted", result.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, result, "deleted");
         Assert.Equal(2, handler.Requests.Count);
         Assert.Equal(HttpMethod.Get, handler.Requests[0].Method);
         Assert.Equal(HttpMethod.Delete, handler.Requests[1].Method);
@@ -4078,7 +4080,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var undo = await service.UndoAsync(UserId, OpId, default);
 
-        Assert.Equal("deleted", undo.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, undo, "deleted");
         Assert.False(undo.UndoAvailable);
         Assert.Equal(3, handler.Requests.Count);
         Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
@@ -4258,7 +4260,7 @@ public sealed class OutlookEventWriteServiceTests
 
         var recovered = await service.UndoAsync(UserId, OpId, default);
 
-        Assert.Equal("deleted", recovered.Status);
+        await AssertWriteStatusWithDiagnosticsAsync(db, recovered, "deleted");
         Assert.Equal(5, handler.Requests.Count);
         Assert.Equal(HttpMethod.Get, handler.Requests[1].Method);
         Assert.Equal(HttpMethod.Delete, handler.Requests[2].Method);
@@ -6164,6 +6166,35 @@ public sealed class OutlookEventWriteServiceTests
             .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
         return new WritebackTestDbContext(options);
+    }
+
+    private static async Task AssertWriteStatusWithDiagnosticsAsync(
+        PimDbContext db, OutlookWriteResult result, string expectedStatus)
+    {
+        if (string.Equals(result.Status, expectedStatus, StringComparison.Ordinal))
+            return;
+
+        db.ChangeTracker.Clear();
+        var operation = result.ClientOperationId is { } operationId
+            ? await db.Set<OutlookWritebackOperationEntity>()
+                .IgnoreQueryFilters()
+                .FirstOrDefaultAsync(item => item.UserId == UserId
+                    && item.ClientOperationId == operationId)
+            : null;
+        var batch = result.OutlookSyncBatchId is { } batchId
+            ? await db.Set<OutlookSyncBatchEntity>()
+                .IgnoreQueryFilters()
+                .FirstOrDefaultAsync(item => item.Id == batchId)
+            : null;
+
+        Assert.True(
+            string.Equals(result.Status, expectedStatus, StringComparison.Ordinal),
+            $"Expected write status '{expectedStatus}', got '{result.Status}'. "
+            + $"resultErrorCode={result.ErrorCode ?? "<none>"}; "
+            + $"operationState={operation?.State ?? "<missing>"}; "
+            + $"operationErrorCode={operation?.ErrorCode ?? "<none>"}; "
+            + $"batchStatus={batch?.Status ?? "<missing>"}; "
+            + $"batchErrors={batch?.ErrorsJson ?? "<missing>"}");
     }
 
     private static ClaimBarrierDbContext CreateClaimBarrierDb(
