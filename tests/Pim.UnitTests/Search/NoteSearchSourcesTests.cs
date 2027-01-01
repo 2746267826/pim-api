@@ -9,11 +9,13 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
 using Pim.Module.Calendar.Entities;
 using Pim.UnitTests.Api;
+using Pim.UnitTests.Notes;
 using Xunit;
 
 namespace Pim.UnitTests.Search;
@@ -24,8 +26,8 @@ public sealed class NoteSearchSourcesTests : IDisposable
         "pim-note-search-sources", Guid.NewGuid().ToString("N"));
     private static readonly byte[] PhotoPng = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGP8oKHBwMDAxMDAwMDAAAAP8gFEwVJxKAAAAABJRU5ErkJggg==");
-    private static readonly byte[] InkPng = Convert.FromBase64String(
-        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPUCPjAwMDAxMDAwMDAAAAQQgFsd1MS4gAAAABJRU5ErkJggg==");
+    private static readonly byte[] InkPng = NoteDerivedFixture.CreateRgbaPng(
+        320, 200, 255, 255, 255, 255);
 
     [Fact]
     public async Task NoteFieldsScopeAppliesBeforeMatchingAndKeepsTheRealDisplayTitle()
@@ -856,15 +858,29 @@ public sealed class NoteSearchSourcesTests : IDisposable
             var contentType = path.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase)
                 ? "image/jpeg"
                 : "image/png";
-            images.Add(new NoteDerivedImageInput(images.Count, file.Index, path,
-                kind == "photo" ? "Photo" : "InkPreview", file.Sha256, file.SizeBytes,
-                contentType, blockId));
+            var sourceKind = kind == "photo" ? "Photo" : "InkPreview";
+            var bytes = await materials.ReadImageBytesAsync(owner, versionId, file.Index, default);
+            var inkJson = kind == "ink" ? block.GetProperty("ink").GetRawText() : null;
+            var adaptation = NoteDerivedImageAdapter.Build(sourceKind, contentType, bytes,
+                inkJson, NoteDerivedFixture.SyntheticCapabilities);
+            var views = adaptation.Views.Select(view => view.View).ToArray();
+            images.Add(new NoteDerivedImageInput(images.Count, file.Index, path, sourceKind,
+                file.Sha256, file.SizeBytes, contentType, blockId,
+                InkRevisionSha256: inkJson is null ? null : Hash(Encoding.UTF8.GetBytes(inkJson)))
+            {
+                WidthPixels = adaptation.WidthPixels,
+                HeightPixels = adaptation.HeightPixels,
+                EncodedOrigin = adaptation.EncodedOrigin,
+                Views = views,
+                View = views.Single()
+            });
         }
         var inputSha = Hash(version.InputJson);
         var manifestSha = Hash(version.ManifestJson);
         var snapshot = new NoteDerivedInputSnapshot(owner, noteId, versionId, null, null,
             inputSha, manifestSha, note.GetProperty("title").GetString() ?? "未命名笔记", "",
-            [], [], images, []);
+            [], [], images, [])
+        { InputCapabilities = NoteDerivedFixture.SyntheticCapabilities };
         var coverage = new NoteDerivedCoverageDto(0, 0, 0,
             images.Count(image => image.Kind == "Photo"), 0,
             images.Count(image => image.Kind == "InkPreview"), 0, 1, 0, false, []);
@@ -896,6 +912,30 @@ public sealed class NoteSearchSourcesTests : IDisposable
         }
         var text = response.ToString();
         var logId = Guid.NewGuid();
+        var imageRows = images.Select((image, index) => new AiCallImageEntity
+        {
+            Id = Guid.NewGuid(),
+            LogId = logId,
+            Index = index,
+            Name = NoteDerivedPrompts.ImageName(image),
+            ContentType = image.View!.ContentType,
+            SizeBytes = image.View.SizeBytes,
+            Sha256 = image.View.Sha256,
+            ObjectKey = "test-object",
+            ProviderKey = "test-provider"
+        }).ToList();
+        var manifestHash = AiVisionMaterialService.MaterialBindingHash(inputSha, imageRows);
+        var providerRequestBody = JsonSerializer.Serialize(new
+        {
+            prompt = NoteDerivedPrompts.ImageEvidence("image-batch:0001", images),
+            images = imageRows.Select(image => new
+            {
+                image.Name,
+                image.ContentType,
+                image.SizeBytes,
+                image.Sha256
+            })
+        });
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -911,30 +951,21 @@ public sealed class NoteSearchSourcesTests : IDisposable
                 Status = "succeeded",
                 ResponseText = text,
                 OutputHash = Hash(text),
-                InputHash = new string('a', 64),
+                InputHash = inputSha,
                 MetadataJson = JsonSerializer.Serialize(new
                 {
                     providerAttempted = true,
                     requestBodyCaptured = true,
                     responseBodyComplete = true,
-                    imageInputsStored = true
+                    imageInputsStored = true,
+                    providerRequestBodyBytes = Encoding.UTF8.GetByteCount(providerRequestBody),
+                    providerRequestBodySha256 = Hash(providerRequestBody),
+                    providerRequestImageManifestSha256 = manifestHash,
+                    visionMaterialManifestHash = manifestHash
                 }),
                 Provider = "local"
             });
-            foreach (var image in images.OrderBy(image => image.Ordinal))
-            {
-                db.AiCallImages.Add(new AiCallImageEntity
-                {
-                    LogId = logId,
-                    Index = image.Ordinal,
-                    Name = NoteDerivedPrompts.ImageName(image),
-                    ContentType = image.ContentType,
-                    SizeBytes = image.SizeBytes,
-                    Sha256 = image.Sha256,
-                    ObjectKey = "test-object",
-                    ProviderKey = "test-provider"
-                });
-            }
+            db.AiCallImages.AddRange(imageRows);
             await db.SaveChangesAsync();
         }
         await derived.UpdateTaskAsync(owner, taskId, current =>
