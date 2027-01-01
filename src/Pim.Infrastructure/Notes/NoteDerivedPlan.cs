@@ -270,7 +270,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     {
         if (string.IsNullOrWhiteSpace(input.NoteMarkdown) ||
             !IsLowerSha256(input.DocumentSha256 ?? string.Empty) ||
-            Digest(input.NoteMarkdown) != input.DocumentSha256)
+            NoteMaterialManifestValidator.Hash(input.NoteMarkdown) != input.DocumentSha256)
         {
             issues.Add(new("text_source_manifest_invalid",
                 "固定 document.md 缺少有效文件摘要，无法建立正文分批来源回执；未截断、未发送",
@@ -342,7 +342,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     private static NoteDerivedTextRange TextRange(string text, int start, int length)
     {
         var content = text.Substring(start, length);
-        return new(0, Guid.Empty, start, length, Digest(content));
+        return new(0, Guid.Empty, start, length, NoteMaterialManifestValidator.Hash(content));
     }
 
     private static bool SplitsSurrogatePair(string text, int start, int length)

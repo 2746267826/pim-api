@@ -893,7 +893,7 @@ public sealed class NoteDerivedJob(
                     Convert.ToBase64String(actualView.Bytes)));
             }
             if (step.Kind == NoteDerivedStepKind.ImageEvidence ||
-                step.Kind == NoteDerivedStepKind.RecordSynthesis && prepared.Images.Count > 0)
+                step.Kind == NoteDerivedStepKind.RecordSynthesis && images.Count > 0)
             {
                 var prompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
                 if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
@@ -950,7 +950,6 @@ public sealed class NoteDerivedJob(
         var evidence = await LoadEvidenceAsync(state, ct);
         if (evidence.Issue is not null) return PreparedCall.Failed(evidence.Issue);
         var audioBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.AudioBatchEvidence);
-        var textBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.TextEvidence);
         if (step.Kind == NoteDerivedStepKind.RecordSynthesis && directImages is null)
         {
             var coverage = await BuildCoverageAsync(state, ct, subjectStepKey: step.Key);
@@ -1012,11 +1011,11 @@ public sealed class NoteDerivedJob(
         IReadOnlyList<NoteDerivedEvidence> evidence, CancellationToken ct)
     {
         var audioBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+        var textBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.TextEvidence);
         if (step.Kind == NoteDerivedStepKind.RecordSynthesis)
         {
             var directMultimodal = NoteDerivedReceipts.IsSingleCall(
                 state.Plan.PlanVersion, step);
-            var textBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.TextEvidence);
             var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
                 directMultimodal, textBatched);
             return prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars
@@ -1247,12 +1246,12 @@ public sealed class NoteDerivedJob(
                 ModelId: consent.ModelId);
             if (step.Kind == NoteDerivedStepKind.ImageEvidence)
             {
-                var inputFingerprint = NoteDerivedReceipts.VisionFingerprint(state, step,
+                var visionFingerprint = NoteDerivedReceipts.VisionFingerprint(state, step,
                     prepared.Prompt!);
                 return await calls.CallVisionForOwnerAsync(owner, request,
                     NoteDerivedPrompts.SourceObjectType,
                     state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct,
-                    CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities, inputFingerprint);
+                    CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities, visionFingerprint);
             }
 
             var synthesisFingerprint = NoteDerivedReceipts.SynthesisInputFingerprint(

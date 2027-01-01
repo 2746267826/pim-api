@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Pim.Core.Ai;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Ai.Asr;
 using Pim.Infrastructure.Data.Entities;
 
@@ -1355,7 +1356,7 @@ internal static class NoteDerivedReceipts
                 AddIssue(local, "analysis_record_binding_mismatch",
                     "独立分析结果没有绑定已核验的完整记录固定版本", step.Key);
             if (string.IsNullOrWhiteSpace(log.ResponseText) ||
-                !StoredSynthesisMatchesResponse(step, version, log.ResponseText))
+                !StoredSynthesisMatchesResponse(state, step, version, log.ResponseText))
                 AddIssue(local, "synthesis_result_mismatch",
                     "固定结果正文与实际成功回执正文不一致", step.Key);
             if (structuredOutput && version.ContentSha256 != Digest(version.ContentMarkdown))
@@ -1401,7 +1402,8 @@ internal static class NoteDerivedReceipts
         return new(step, binding, local, verified);
     }
 
-    private static bool StoredSynthesisMatchesResponse(NoteDerivedStepState step,
+    private static bool StoredSynthesisMatchesResponse(NoteDerivedTaskState state,
+        NoteDerivedStepState step,
         NoteDerivedVersionDto version, string response)
     {
         if (!IsStructuredVersion(step, version))
