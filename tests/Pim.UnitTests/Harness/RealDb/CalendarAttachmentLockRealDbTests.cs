@@ -27,7 +27,7 @@ public sealed class CalendarAttachmentLockRealDbTests
     private static readonly DateTimeOffset Start = new(2026, 11, 25, 10, 0, 0, TimeSpan.Zero);
     private const string Rule = "FREQ=DAILY;COUNT=3";
     private const string GraphEvent = """
-        {"id":"remote","subject":"服务端变更","type":"singleInstance","iCalUId":"remote@outlook",
+        {"@odata.etag":"after","id":"remote","subject":"服务端变更","type":"singleInstance","iCalUId":"remote@outlook",
          "start":{"dateTime":"2026-11-25T10:00:00Z","timeZone":"UTC"},
          "end":{"dateTime":"2026-11-25T11:00:00Z","timeZone":"UTC"},
          "changeKey":"after","hasAttachments":true}

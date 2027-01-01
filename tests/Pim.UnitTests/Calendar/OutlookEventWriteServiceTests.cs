@@ -29,6 +29,8 @@ public sealed class OutlookEventWriteServiceTests
     private static readonly InMemoryDatabaseRoot SharedDatabaseRoot = new();
     private static readonly ServiceProvider SharedEfServiceProvider = new ServiceCollection()
         .AddEntityFrameworkInMemoryDatabase()
+        // PimDbContext normally replaces this service in EF's internal provider.
+        .AddSingleton<IModelCacheKeyFactory, PimDbContextModelCacheKeyFactory>()
         .BuildServiceProvider();
     private static readonly Guid UserId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static readonly Guid OtherUserId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
@@ -6140,7 +6142,7 @@ public sealed class OutlookEventWriteServiceTests
             .UseInMemoryDatabase(databaseName, root)
             .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
-        return new PimDbContext(options);
+        return new WritebackTestDbContext(options);
     }
 
     private static ClaimBarrierDbContext CreateClaimBarrierDb(
@@ -6505,7 +6507,15 @@ public sealed class OutlookEventWriteServiceTests
             e.DeletedAt, e.DeletedByOperationId, e.DeletedByOperationKind);
     }
 
-    private sealed class SaveCountingDbContext : PimDbContext
+    private class WritebackTestDbContext : PimDbContext
+    {
+        public WritebackTestDbContext(DbContextOptions<PimDbContext> options) : base(options) { }
+
+        // The shared test provider registers the model-cache factory directly.
+        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) { }
+    }
+
+    private sealed class SaveCountingDbContext : WritebackTestDbContext
     {
         public int SaveCallCount { get; private set; }
         public int? ThrowOnCallNumber { get; set; }
@@ -6563,7 +6573,7 @@ public sealed class OutlookEventWriteServiceTests
         }
     }
 
-    private sealed class ClaimBarrierDbContext : PimDbContext
+    private sealed class ClaimBarrierDbContext : WritebackTestDbContext
     {
         private readonly ClaimSaveBarrier _barrier;
         private int _barrierUsed;
@@ -6592,7 +6602,7 @@ public sealed class OutlookEventWriteServiceTests
         }
     }
 
-    private sealed class ThrowAfterCompletedWritebackSaveDbContext : PimDbContext
+    private sealed class ThrowAfterCompletedWritebackSaveDbContext : WritebackTestDbContext
     {
         private int _thrown;
 
