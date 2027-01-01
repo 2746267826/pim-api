@@ -154,6 +154,20 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void ImageBatchCountFollowsProfileBudgetsInsteadOfLegacyFourImageLimit()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var images = Enumerable.Range(0, 5).Select(index => NoteDerivedFixture.Image(
+            index, index + 2, "Photo", NoteDerivedFixture.Digest([(byte)index]), 128)).ToArray();
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, images));
+
+        var batch = Assert.Single(plan.Steps.Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence));
+        Assert.Equal(5, batch.Images.Count);
+        Assert.Empty(plan.InitialCoverage.Issues);
+    }
+
+    [Fact]
     public void ImageBatchAboveTwelveMiBRemainsPlannableWithinDeclaredProfileAndPimBudgets()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
