@@ -1683,6 +1683,7 @@ public sealed class AiTextCallService(PimDbContext db, ISecretProtector secrets,
                     : vision ? JsonSerializer.Serialize(new { kind = "vision", request.ModelId, request.SystemPrompt, request.Prompt,
                         consent, images = images!.Select(x => new { x.Name, x.ContentType, x.Sha256, size = x.Bytes.Length }) }, Json)
                     : JsonSerializer.Serialize(new { request.ModelId, request.SystemPrompt, request.Prompt }, Json));
+            }
             return Hash(JsonSerializer.Serialize(new { kind = "purpose", purpose, request.ModelId,
                 request.SystemPrompt, request.Prompt }, Json));
         }
