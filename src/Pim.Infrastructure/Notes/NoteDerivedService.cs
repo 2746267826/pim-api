@@ -284,9 +284,17 @@ public sealed class NoteDerivedService(
             throw Conflict("派生任务正在执行，请先核对当前回执状态");
         var observed = await store.ReadTaskAsync(owner, taskId, ct);
         await materials.EnsureNoteActiveAsync(owner, observed.NoteId, ct);
+        var observedRevision = observed.Revision;
         await job.ReconcileLockedAsync(owner, taskId, ct);
 
         var before = await store.ReadTaskAsync(owner, taskId, ct);
+        // A caller can submit the revision returned by a read before this retry performs its
+        // own durable receipt/coverage reconciliation. Accept that observed revision only when
+        // it matched the task under the lease before reconciliation. The update below still
+        // fences every change that occurs after this internal reconciliation.
+        var expectedRevision = request.ExpectedRevision == observedRevision
+            ? before.Revision
+            : request.ExpectedRevision;
         var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
         if (before.Retries.TryGetValue(request.RetryId, out var previous))
         {
@@ -308,7 +316,7 @@ public sealed class NoteDerivedService(
                 if (already != fingerprint) throw Conflict("恢复标识已经绑定另一组步骤，原恢复记录保留");
                 return;
             }
-            if (state.Revision != request.ExpectedRevision)
+            if (state.Revision != expectedRevision)
                 throw Conflict("任务进度已变化，请刷新后核对");
             if (state.StopRequested && state.Steps.Any(step => step.Current.Status == "Running"))
                 throw Conflict("派生任务仍在执行，请等待原请求核对完成后再继续");

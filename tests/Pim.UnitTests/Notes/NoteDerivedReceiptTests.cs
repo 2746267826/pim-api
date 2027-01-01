@@ -575,7 +575,13 @@ public sealed class NoteDerivedReceiptTests
                 NoteDerivedFixture.Digest(NoteDerivedFixture.InkBytes),
                 NoteDerivedFixture.InkBytes.Length)
         };
-        var snapshot = NoteDerivedFixture.Snapshot(material, images);
+        var snapshot = NoteDerivedFixture.Snapshot(material, images) with
+        {
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes = 10_000
+            }
+        };
         var plan = new NoteDerivedPlanner().Build(snapshot);
         var taskId = Guid.NewGuid();
         var owner = Guid.NewGuid();
@@ -604,6 +610,7 @@ public sealed class NoteDerivedReceiptTests
             DependsOn = step.DependsOn,
             Images = step.Images,
             InputCharacters = step.InputCharacters,
+            SingleCall = step.SingleCall,
             Attempts = [new NoteDerivedAttemptState { Status = "Queued" }]
         }).ToList();
 

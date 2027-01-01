@@ -190,7 +190,7 @@ public sealed class NoteDerivedPlanTests
         Assert.Single(record.Images);
         Assert.Single(record.Audio!);
         Assert.Empty(record.DependsOn);
-        Assert.Equal(0, plan.InitialCoverage.VisionBatches);
+        Assert.Equal(1, plan.InitialCoverage.VisionBatches);
         Assert.Empty(plan.InitialCoverage.Issues);
     }
 
@@ -669,7 +669,7 @@ public sealed class NoteDerivedPlanTests
             DocumentSha256 = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(markdown)),
             InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
             {
-                ContextWindowTokens = 1_024,
+                ContextWindowTokens = 4_096,
                 EffectiveOutputTokens = 128
             }
         };
@@ -840,7 +840,14 @@ public sealed class NoteDerivedPlanTests
             $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
             NoteDerivedFixture.Digest([4, 5, 6]), 0, NoteDerivedAudioContext.MaxRawBatchBytes / 2,
             NoteDerivedAudioContext.ByteSize(NoteDerivedAudioContext.MaxRawBatchBytes / 2), "recording-over-limit.wav");
-        var snapshot = NoteDerivedFixture.Snapshot(material) with { Audio = [audio] };
+        var snapshot = NoteDerivedFixture.Snapshot(material) with
+        {
+            Audio = [audio],
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                MaxBase64AudioPayloadBytes = 64L * 1024 * 1024
+            }
+        };
 
         var plan = new NoteDerivedPlanner(new NoteDerivedAudioContextOptions
         {
@@ -1109,7 +1116,14 @@ public sealed class NoteDerivedPlanTests
             "recording-0.wav");
 
         var plan = new NoteDerivedPlanner().Build(
-            NoteDerivedFixture.Snapshot(material) with { Audio = [audio] });
+            NoteDerivedFixture.Snapshot(material) with
+            {
+                Audio = [audio],
+                InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+                {
+                    MaxBase64AudioPayloadBytes = 64L * 1024 * 1024
+                }
+            });
 
         Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "audio_slice_too_large");
@@ -1136,8 +1150,13 @@ public sealed class NoteDerivedPlanTests
             7 * samples + samples / 2, samples * 2, "Transcript spanning the batch boundary",
             Guid.NewGuid());
 
-        var plan = new NoteDerivedPlanner().Build(
-            NoteDerivedFixture.Snapshot(material, [], [spanning]) with { Audio = audio });
+        var plan = new NoteDerivedPlanner(new NoteDerivedAudioContextOptions
+        {
+            MaxBatchBytes = 8 * 1024 * 1024
+        }).Build(NoteDerivedFixture.Snapshot(material, [], [spanning]) with
+        {
+            Audio = audio
+        });
 
         Assert.Empty(plan.InitialCoverage.Issues);
         var batches = plan.Steps.Where(step =>

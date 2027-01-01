@@ -19,6 +19,7 @@ public sealed class NoteDerivedCoverageTests
         };
         var snapshot = NoteDerivedFixture.Snapshot(material, images);
         var plan = new NoteDerivedPlanner().Build(snapshot);
+        var imageStep = Assert.Single(plan.Steps.Where(step => step.Images.Count > 0));
         var logId = Guid.NewGuid();
         var states = plan.Steps.ToDictionary(x => x.Key, x => new NoteDerivedStepState
         {
@@ -26,8 +27,11 @@ public sealed class NoteDerivedCoverageTests
             Kind = x.Kind,
             DependsOn = x.DependsOn,
             Images = x.Images,
-            Attempts = [new NoteDerivedAttemptState { Status = x.Key == "image-batch:0001" ? "Succeeded" : "Queued",
-                LogId = x.Key == "image-batch:0001" ? logId : null }]
+            Attempts = [new NoteDerivedAttemptState
+            {
+                Status = x.Key == imageStep.Key ? "Succeeded" : "Queued",
+                LogId = x.Key == imageStep.Key ? logId : null
+            }]
         }, StringComparer.Ordinal);
 
         var onlyPhoto = NoteDerivedCoverage.Reconcile(snapshot,

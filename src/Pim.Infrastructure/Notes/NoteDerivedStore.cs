@@ -97,6 +97,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 Audio = step.Audio ?? [],
                 TranscriptOrdinals = step.TranscriptOrdinals ?? [],
                 MaxOutputCharacters = step.MaxOutputCharacters,
+                SingleCall = step.SingleCall,
                 Attempts = [new()]
             }).ToList(),
             CompleteRecordArtifactId = record.ArtifactId,

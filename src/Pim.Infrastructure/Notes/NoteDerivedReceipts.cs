@@ -978,7 +978,8 @@ internal static class NoteDerivedReceipts
 
     internal static string AudioBatchInputFingerprint(NoteDerivedTaskState state,
         NoteDerivedStepState step, string prompt) =>
-        TextFingerprint(state, NoteDerivedPrompts.AudioBatchPurpose, prompt, step.Audio);
+        TextFingerprint(state, NoteDerivedPrompts.AudioBatchPurpose, prompt,
+            step.Audio);
 
     internal static string TextBatchInputFingerprint(NoteDerivedTaskState state,
         NoteDerivedStepState step, string prompt) =>

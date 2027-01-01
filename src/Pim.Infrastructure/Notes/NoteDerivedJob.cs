@@ -892,8 +892,7 @@ public sealed class NoteDerivedJob(
                 images.Add(new(NoteDerivedPrompts.ImageName(image), image.View.ContentType,
                     Convert.ToBase64String(actualView.Bytes)));
             }
-            if (step.Kind == NoteDerivedStepKind.ImageEvidence ||
-                step.Kind == NoteDerivedStepKind.RecordSynthesis && images.Count > 0)
+            if (step.Kind == NoteDerivedStepKind.ImageEvidence)
             {
                 var prompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
                 if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
@@ -1283,7 +1282,7 @@ public sealed class NoteDerivedJob(
             NoteDerivedStepKind.TextEvidence =>
                 NoteDerivedReceipts.TextBatchInputFingerprint(state, step, prepared.Prompt!),
             NoteDerivedStepKind.RecordSynthesis or NoteDerivedStepKind.AnalysisSynthesis =>
-                    NoteDerivedReceipts.SynthesisInputFingerprint(state, step, prepared.Prompt!),
+                NoteDerivedReceipts.SynthesisInputFingerprint(state, step, prepared.Prompt!),
             _ => null
         };
         return prepared.Audio.Count > 0
@@ -1697,6 +1696,16 @@ public sealed class NoteDerivedJob(
         var wireIssues = NoteDerivedReceipts.ValidateSynthesisAudioWire(
             state, step, synthesisReceipt);
         if (wireIssues.Count > 0) return PublishEvidenceCheck.Failed(wireIssues[0]);
+        if (step.Kind == NoteDerivedStepKind.RecordSynthesis && step.Images.Count > 0)
+        {
+            var actualImages = await ReadActualImagesAsync(state, ct, synthesisLogId);
+            if (actualImages.Issues.Count > 0)
+                return PublishEvidenceCheck.Failed(actualImages.Issues[0]);
+            var imageIssues = NoteDerivedReceipts.ValidateSynthesisImageReceipt(
+                state, step, synthesisReceipt, actualImages.Images, synthesisLogId);
+            if (imageIssues.Count > 0)
+                return PublishEvidenceCheck.Failed(imageIssues[0]);
+        }
         keyed.Add((step.Key, synthesisReceipt));
         return new(PublishFingerprint(keyed, resultText, expected.InputSha256!),
             synthesisReceipt, null);

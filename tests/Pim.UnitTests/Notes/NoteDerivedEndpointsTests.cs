@@ -539,7 +539,7 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         Assert.Equal(taskId, started.TaskId);
         Assert.Null(started.AsrTaskId);
         Assert.Equal("Queued", started.Phase);
-        Assert.Equal(3, started.Steps.Count);
+        Assert.Single(started.Steps);
         Assert.DoesNotContain(started.Issues, issue => issue.Code == "asr_required");
 
         var recordArtifact = started.Artifacts.Single(x =>

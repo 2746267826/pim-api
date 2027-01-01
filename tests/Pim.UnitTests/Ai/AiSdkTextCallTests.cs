@@ -444,10 +444,10 @@ public sealed class AiSdkTextCallTests : IDisposable
             AiModelCapability.AudioUnderstanding], withProviderConnection: true);
         await Enable(model);
         await EnsureOwnerAsync();
-        var bytes = Wave(4_500_000);
+        var bytes = Wave(7_000_000);
         var audio = new AiAudioContextInput("recording-fixture.wav", "audio/wav",
             Digest([1, 2, 3]), Digest(bytes), bytes.Length, _owner.UserId!.Value,
-            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, 1, 0, 0, 4_500_000,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, 1, 0, 0, 7_000_000,
             "recordings/fixture.wav", bytes);
         var request = new AiTextCallRequest(Guid.NewGuid(), _owner.UserId!.Value,
             "Read the complete recording", ModelId: model.Id);
@@ -584,7 +584,7 @@ public sealed class AiSdkTextCallTests : IDisposable
         const string inputHash = "fixed-note-audio-input";
         var audio = new AiAudioContextInput("recording-fixture.wav", "audio/wav",
             Digest([4, 2, 1]), Digest(bytes), bytes.Length, _owner.UserId!.Value,
-            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 0, 1, 5, 0, 160,
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, 1, 5, 0, 160,
             "recordings/recording-fixture.wav", bytes);
         var capabilities = new AiModelInputCapabilityDto("documented", [], null,
             ["audio/wav"], 50_000_000, null, 64L * 1024 * 1024,

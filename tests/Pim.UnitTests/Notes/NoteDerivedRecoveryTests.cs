@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -127,10 +128,19 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
 
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("derived-recovery"))
             .WithSyntheticAiInputCapabilities()
-            .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
-                .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
-                .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
-                .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys")));
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Test")
+                    .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
+                    .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
+                    .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"));
+                builder.ConfigureServices(services =>
+                {
+                    services.RemoveAll<IAiModelInputCapabilityResolver>();
+                    services.AddSingleton<IAiModelInputCapabilityResolver>(
+                        new RecoveryImageEvidenceCapabilityResolver());
+                });
+            });
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
             "derived-recovery-owner", "admin");
         _owner = session.UserId;
@@ -899,6 +909,16 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             Options.Create(new NoteDerivedAudioContextOptions()),
             logger ?? NullLogger<NoteDerivedJob>.Instance);
         await job.RunAsync(_owner, taskId, default);
+    }
+
+    private sealed class RecoveryImageEvidenceCapabilityResolver
+        : IAiModelInputCapabilityResolver
+    {
+        public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) =>
+            NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes = 10_000
+            };
     }
 
     private async Task AssertNoVersionsAsync(NoteDerivedTaskDto task)
