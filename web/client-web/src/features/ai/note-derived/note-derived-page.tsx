@@ -672,7 +672,7 @@ function StartTaskCard({ ownerId, serverBinding, role, source, destinations, def
     {destination && <details className="text-xs text-text-3"><summary className="cursor-pointer">诊断与高级限制</summary><div className="mt-2 space-y-2 rounded-ctl bg-surface p-3">
       <p>目标能力：{destination.capabilities.join(' / ') || '由服务端判定'}</p>
       {canViewVersions && <p className="break-all font-mono">服务地址：{destination.endpoint}</p>}
-      {limits && <p>单步证据最多 {limits.maxEvidenceCharsPerStep.toLocaleString()} 字符 · 最多 {limits.maxVisionCalls} 次图片调用</p>}
+      {limits && <p>最多 {limits.maxEvidenceSteps.toLocaleString()} 个证据步骤 · 图片预算{limits.visionBudgetsAreModelSpecific ? '按模型分别核对' : '按统一规则核对'}</p>}
     </div></details>}
     <label className="flex items-start gap-2 rounded-ctl border border-border p-3 text-xs leading-5 text-text-2">
       <input type="checkbox" className="mt-0.5 size-4 shrink-0 accent-primary" checked={consentedTo === approvalWithSelection && approvedKey(source.versionId, destinationId, completedAsr?.taskId ?? '', needsAsr) === approval} disabled={!ready || busy}

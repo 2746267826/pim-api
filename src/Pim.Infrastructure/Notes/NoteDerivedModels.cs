@@ -10,6 +10,13 @@ internal static class NoteDerivedLimits
     internal const long ApplicationRequestBodyCeilingBytes = 64L * 1024 * 1024;
     // Server-side decode allocation ceiling. This is independent of provider/model pixel limits.
     internal const long MaxDecodedImagePixels = 24_000_000;
+    // Keep the legacy limits response fields available to released native-note clients.
+    // H04 task planning uses profile capabilities and the application ceiling below.
+    internal const int LegacyMaxImages = 32;
+    internal const int LegacyMaxImagesPerVisionCall = 4;
+    internal const int LegacyMaxImageBytes = 4 * 1024 * 1024;
+    internal const int LegacyMaxVisionCallBytes = 8 * 1024 * 1024;
+    internal const int LegacyMaxVisionCalls = 8;
     internal const int MaxEvidenceCharsPerStep = 50_000;
     // 64 audio batches + 8 vision batches + record/analysis must stay admissible.
     internal const int MaxEvidenceSteps = 80;
@@ -18,8 +25,10 @@ internal static class NoteDerivedLimits
     internal const int MaxDerivedContentCharacters = 1_000_000;
 
     internal static NoteDerivedLimitsDto Describe() => new(
-        ApplicationRequestBodyCeilingBytes, MaxEvidenceSteps, MaxSynthesisInputChars,
-        MaxDerivedContentCharacters, VisionBudgetsAreModelSpecific: true,
+        LegacyMaxImages, LegacyMaxImagesPerVisionCall, LegacyMaxImageBytes,
+        LegacyMaxVisionCallBytes, LegacyMaxVisionCalls, MaxEvidenceCharsPerStep,
+        MaxEvidenceSteps, MaxSynthesisInputChars, MaxDerivedContentCharacters,
+        ApplicationRequestBodyCeilingBytes, VisionBudgetsAreModelSpecific: true,
         RequiresCalibratedTextTokenEstimator: true);
 }
 

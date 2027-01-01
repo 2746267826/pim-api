@@ -49,7 +49,14 @@ public sealed class NoteDerivedEndpointsTests : IDisposable
         var owner = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory, "derived-owner-" + Guid.NewGuid().ToString("N"));
         using var client = AuthRegistrationTestHost.Authed(_factory, owner.AccessToken);
         var limits = await Data<NoteDerivedLimitsDto>(await client.GetAsync(Tasks + "/limits"));
+        Assert.Equal(32, limits.MaxImages);
+        Assert.Equal(4, limits.MaxImagesPerVisionCall);
+        Assert.Equal(4 * 1024 * 1024, limits.MaxImageBytes);
+        Assert.Equal(8 * 1024 * 1024, limits.MaxVisionCallBytes);
+        Assert.Equal(8, limits.MaxVisionCalls);
+        Assert.Equal(50_000, limits.MaxEvidenceCharsPerStep);
         Assert.Equal(64L * 1024 * 1024, limits.ApplicationRequestBodyCeilingBytes);
+        Assert.Equal(80, limits.MaxEvidenceSteps);
         Assert.True(limits.VisionBudgetsAreModelSpecific);
         Assert.True(limits.RequiresCalibratedTextTokenEstimator);
         Assert.Equal(200_000, limits.MaxSynthesisInputChars);
