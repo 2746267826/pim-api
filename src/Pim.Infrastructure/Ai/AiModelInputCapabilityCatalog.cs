@@ -70,7 +70,7 @@ public static class AiModelInputCapabilityCatalog
             ["audio/mpeg", "audio/wav", "audio/flac", "audio/mp4", "audio/ogg"],
             MimoBase64AudioPayloadMaxBytes,
             ProviderRequestBodyMaxBytes: null,
-            ApplicationRequestBodyCeilingBytes: AiTextResponseLimitHandler.HardMaxBytes,
+            ApplicationRequestBodyCeilingBytes: AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes,
             ContextWindowTokens: MimoContextWindowTokens,
             ProviderMaxOutputTokens: MimoMaxOutputTokens,
             DocumentedOutputLimitParameter: "max_completion_tokens",
@@ -87,7 +87,7 @@ public static class AiModelInputCapabilityCatalog
 
     private static AiModelInputCapabilityDto Unknown(string reason) => new(
         "unknown", [], null, [], null, null,
-        AiTextResponseLimitHandler.HardMaxBytes, null, null, null, null, [], reason);
+        AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes, null, null, null, null, [], reason);
 
     private static bool IsCanonicalMimoEndpoint(string endpoint) =>
         Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) &&

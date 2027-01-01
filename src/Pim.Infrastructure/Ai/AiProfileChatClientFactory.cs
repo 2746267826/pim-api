@@ -69,6 +69,7 @@ public sealed class AiTextWireCapture : IDisposable
     private long? _maxImageBase64PayloadBytes;
     private IReadOnlySet<string>? _acceptedAudioMediaTypes;
     private long? _maxAudioBase64PayloadBytes;
+    private long? _providerRequestBodyLimitBytes;
     private string? _documentedOutputLimitParameter;
     private int? _documentedOutputLimitTokens;
     private IReadOnlyList<AiAudioContextInput>? _audio;
@@ -78,11 +79,12 @@ public sealed class AiTextWireCapture : IDisposable
     private IReadOnlyList<AiResponseRedactionRule> _responseRedactions = [];
     private long _requestLimitBytes = 8 * 1024 * 1024;
     private readonly long? _configuredRequestLimitBytes;
-    public long MaxRequestBytes => _requestAudit is not null ? _requestLimitBytes
+    public long MaxRequestBytes => _requestAudit is not null
+        ? Math.Min(_requestLimitBytes, AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes)
         : Math.Min(_configuredRequestLimitBytes ?? (_audio is not null
             ? 16 * 1024 * 1024
-            : _images is null ? 2 * 1024 * 1024 : AiTextResponseLimitHandler.HardMaxBytes),
-            AiTextResponseLimitHandler.HardMaxBytes);
+            : _images is null ? 2 * 1024 * 1024 : AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes),
+            AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes);
     public AiTextWireCapture(IReadOnlyList<AiVisionAuditImage>? images = null,
         IReadOnlyList<AiAudioContextInput>? audio = null,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
@@ -99,6 +101,11 @@ public sealed class AiTextWireCapture : IDisposable
     {
         _acceptedImageMediaTypes = mediaTypes.ToHashSet(StringComparer.Ordinal);
         _maxImageBase64PayloadBytes = maxBase64PayloadBytes;
+    }
+    public void SetProviderRequestBodyLimit(long? maxBytes)
+    {
+        if (maxBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        _providerRequestBodyLimitBytes = maxBytes;
     }
     public void SetAudioInputCapabilities(IReadOnlyList<string> mediaTypes,
         long? maxBase64PayloadBytes)
@@ -234,6 +241,18 @@ public sealed class AiTextWireCapture : IDisposable
         ProviderRequestBodyBytes = bytes.LongLength;
         ProviderRequestBodySha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     }
+    internal void ValidateProviderRequestBodyLimit(long requestBodyBytes)
+    {
+        if (_providerRequestBodyLimitBytes is not { } maxBytes || requestBodyBytes <= maxBytes)
+            return;
+
+        RequestRejected = true;
+        RequestBodyTooLarge = true;
+        RequestRejectionCode = "provider_request_body_too_large";
+        RequestRejectionMessage =
+            "实际 SDK 请求正文超过所选 profile 声明的 provider 上限；请求摘要已记录，未发送模型";
+        throw new InvalidDataException(RequestRejectionMessage);
+    }
     private void ValidateDocumentedOutputLimit(byte[] bytes)
     {
         using var document = System.Text.Json.JsonDocument.Parse(bytes);
@@ -300,7 +319,7 @@ public sealed class AiTextWireCapture : IDisposable
     {
         RequestRejected = true;
         RequestRejectionCode = "request_body_too_large";
-        RequestRejectionMessage = "实际 SDK 请求正文超过独立的 12 MiB 发送前上限；未发送模型";
+        RequestRejectionMessage = "实际 SDK 请求正文超过 PIM 传输资源上限，未发送模型";
         RequestBodyTooLarge = true;
     }
     public void Attempt() => ProviderAttempted = true;
@@ -442,7 +461,8 @@ public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiPro
 public sealed class AiTextResponseLimitHandler : DelegatingHandler
 {
     public const int MaxBytes = 4 * 1024 * 1024;
-    public const long MaxRequestBodyBytes = 12L * 1024 * 1024;
+    public const long DefaultMaxRequestBodyBytes = 12L * 1024 * 1024;
+    public const long PimRequestBodyResourceLimitBytes = 64L * 1024 * 1024;
     public const long HardMaxBytes = 64L * 1024 * 1024;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
@@ -461,11 +481,7 @@ public sealed class AiTextResponseLimitHandler : DelegatingHandler
                     "实际 SDK 请求正文超过所选 provider 或服务端资源上限，未发送模型");
             }
             capture?.Request(bytes);
-            if (bytes.LongLength > MaxRequestBodyBytes)
-            {
-                capture?.RejectRequestBodyTooLarge();
-                throw new InvalidDataException("实际 SDK 请求正文超过独立的 12 MiB 发送前上限；请求正文已捕获并核验，未发送模型");
-            }
+            capture?.ValidateProviderRequestBodyLimit(bytes.LongLength);
             var replacement = new ByteArrayContent(bytes);
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();

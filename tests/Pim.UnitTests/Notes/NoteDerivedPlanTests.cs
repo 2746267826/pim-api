@@ -18,6 +18,7 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal("documented", capabilities.Status);
         Assert.Equal(1_000_000, capabilities.ContextWindowTokens);
         Assert.Equal(128_000, capabilities.ProviderMaxOutputTokens);
+        Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
         Assert.Null(capabilities.TextTokenEstimatorId);
         Assert.Equal(AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
             capabilities.ImageTokenEstimatorId);
@@ -31,9 +32,9 @@ public sealed class NoteDerivedPlanTests
             NoteDerivedFixture.CreateMaterial(withAudio: false)) with { InputCapabilities = capabilities });
 
         Assert.Contains(plan.InitialCoverage.Issues,
-            issue => issue.Code == "model_request_body_budget_unknown");
-        Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_text_token_estimator_unknown");
+        Assert.DoesNotContain(plan.InitialCoverage.Issues,
+            issue => issue.Code == "application_request_body_budget_unknown");
         Assert.DoesNotContain(plan.Steps,
             step => step.Kind is NoteDerivedStepKind.ImageEvidence or
                 NoteDerivedStepKind.RecordSynthesis or NoteDerivedStepKind.AnalysisSynthesis);
@@ -407,6 +408,31 @@ public sealed class NoteDerivedPlanTests
     {
         Assert.False(Pim.Infrastructure.Ai.AiModelAudioTokenEstimator.TryEstimate(
             "provider-claims-an-unknown-audio-estimator", [128, 256], out _));
+    }
+
+    [Fact]
+    public void AudioCallWithoutExecutableTokenEstimatorIsNotPlanned()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1, 0,
+            $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
+            NoteDerivedFixture.Digest([4, 5, 6]), 0, 160, 364,
+            "recording-audio-budget.wav");
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            AudioTokenEstimatorId = null
+        };
+
+        var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material) with
+        {
+            Audio = [audio],
+            InputCapabilities = capabilities
+        });
+
+        Assert.Contains(plan.InitialCoverage.Issues,
+            issue => issue.Code == "audio_batch_input_budget");
+        Assert.DoesNotContain(plan.Steps,
+            step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
     }
 
     private static NoteDerivedImageView View(NoteDerivedImageInput image, string id,
@@ -851,10 +877,10 @@ public sealed class NoteDerivedPlanTests
     public void ImageEvidenceIsReservedBeforeAudioBatchProviderCalls()
     {
         var material = NoteDerivedFixture.CreateMaterial();
-        var images = Enumerable.Range(0, 24)
+        var images = Enumerable.Range(0, 16)
             .Select(index => NoteDerivedFixture.Image(index, index + 2,
                 index % 2 == 0 ? "Photo" : "InkPreview",
-                NoteDerivedFixture.Digest([(byte)index]), 2L * 1024 * 1024)).ToArray();
+                NoteDerivedFixture.Digest([(byte)index]), 8_000_000)).ToArray();
         var audio = Enumerable.Range(0, 2).Select(index => new NoteDerivedAudioInput(
             index, Guid.NewGuid(), 1, 1, index, $"recordings/recording-{index:D}.wav",
             NoteDerivedFixture.Digest([(byte)(index + 10)]), 0, 200_000,

@@ -764,9 +764,9 @@ public sealed class NoteDerivedJob(
                     "视觉批次没有固定的派生图片视图", step.Key));
             var capabilities = state.Plan.Input.InputCapabilities;
             if (capabilities?.MaxBase64ImagePayloadBytes is not > 0 ||
-                capabilities.ProviderRequestBodyMaxBytes is not > 0)
+                capabilities.ApplicationRequestBodyCeilingBytes is not > 0)
                 return PreparedCall.Failed(Issue("model_image_budget_unknown",
-                    "所选模型的单图 Base64 或 provider 请求正文预算未知；保留旧整理结果", step.Key));
+                    "所选模型的单图 Base64 或 PIM 请求资源预算未知；保留旧整理结果", step.Key));
 
             NoteMaterialVersionDto version;
             try { version = await materials.GetAsync(state.Owner, state.Request.VersionId, ct); }

@@ -124,11 +124,10 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             issues.Add(new("model_text_token_estimator_unknown",
                 "所选 hosted API 没有可执行且经校准的正文 token estimator；context window 已记录，但提交前 token 预算未知，本次保留旧整理结果"));
         }
-        if (capabilities.ProviderRequestBodyMaxBytes is not > 0 ||
-            capabilities.ApplicationRequestBodyCeilingBytes is not > 0)
+        if (capabilities.ApplicationRequestBodyCeilingBytes is not > 0)
         {
-            issues.Add(new("model_request_body_budget_unknown",
-                "所选模型的 provider 请求正文上限未知；不能用服务端资源上限代替 provider 限额，旧整理结果保持可读"));
+            issues.Add(new("application_request_body_budget_unknown",
+                "PIM 无法证明该请求的整体传输资源上限；旧整理结果保持可读"));
         }
         var effectiveOutputTokens = capabilities.EffectiveOutputTokens ??
             capabilities.ProviderMaxOutputTokens;
@@ -317,7 +316,6 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     {
         var capabilities = input.InputCapabilities;
         if (capabilities is null || capabilities.ContextWindowTokens is not > 0 ||
-            capabilities.ProviderRequestBodyMaxBytes is not > 0 ||
             capabilities.ApplicationRequestBodyCeilingBytes <= 0 ||
             capabilities.MaxBase64AudioPayloadBytes is not > 0 ||
             capabilities.EffectiveOutputTokens is not > 0 &&
@@ -342,10 +340,9 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             var outputTokens = capabilities.EffectiveOutputTokens ??
                 capabilities.ProviderMaxOutputTokens!.Value;
             var budgetedTokens = checked(textTokens + audioTokens + outputTokens);
-            var requestBodyCeiling = Math.Min(
-                AiTextResponseLimitHandler.MaxRequestBodyBytes,
-                Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
-                    capabilities.ProviderRequestBodyMaxBytes.Value));
+            var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
             return bodyBytes <= requestBodyCeiling &&
                 budgetedTokens <= capabilities.ContextWindowTokens.Value;
         }
@@ -497,7 +494,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         var current = new List<NoteDerivedImageInput>();
         var requestBodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
             Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
-                AiTextResponseLimitHandler.MaxRequestBodyBytes));
+                AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
         foreach (var image in valid)
         {
             current.Add(image);

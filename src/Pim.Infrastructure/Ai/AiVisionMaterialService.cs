@@ -41,13 +41,14 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
     {
         if (capabilities.Status != "documented")
             throw Invalid("所选模型的图片输入能力未知，本次保留旧整理结果");
-        if (capabilities.ImageMediaTypes.Count == 0 || capabilities.MaxBase64ImagePayloadBytes is not > 0)
-            throw Invalid("所选模型没有可核验的图片格式或Base64预算，本次保留旧整理结果");
-        if (capabilities.ProviderRequestBodyMaxBytes is not > 0)
-            throw Invalid("所选模型的 provider 请求正文上限未知，本次保留旧整理结果");
+        if (capabilities.ImageMediaTypes.Count == 0 ||
+            capabilities.MaxBase64ImagePayloadBytes is not > 0 ||
+            capabilities.ApplicationRequestBodyCeilingBytes is not > 0)
+            throw Invalid("所选模型的图片格式、Base64 或 PIM 请求资源预算未知，本次保留旧整理结果");
 
         var maxEncodedRequestBytes = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
-            capabilities.ProviderRequestBodyMaxBytes.Value);
+            Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
         return DecodeCore(request, capabilities.ImageMediaTypes,
             capabilities.MaxBase64ImagePayloadBytes.Value,
             maxEncodedRequestBytes, maxImages: null,
@@ -275,7 +276,6 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
     {
         if (capabilities is not null &&
             (capabilities.Status != "documented" ||
-             capabilities.ProviderRequestBodyMaxBytes is not > 0 ||
              capabilities.ApplicationRequestBodyCeilingBytes is not > 0 ||
              capabilities.MaxBase64ImagePayloadBytes is not > 0 ||
              capabilities.ImageMediaTypes.Count == 0))
@@ -290,9 +290,12 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
                 Base64PayloadByteCount(row.SizeBytes) > max || !IsSha256(row.Sha256)))
             throw Changed();
         if (rows.Sum(row => Base64PayloadByteCount(row.SizeBytes)) >
-            (capabilities is null ? AiTextResponseLimitHandler.HardMaxBytes :
+            (capabilities is null
+                ? AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes
+                :
                 Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
-                    capabilities.ProviderRequestBodyMaxBytes!.Value)))
+                    Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                        AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes))))
             throw Changed();
 
         foreach (var row in rows)
@@ -469,11 +472,11 @@ public sealed class AiVisionMaterialService(PimDbContext db, IFileAttachmentStor
                 throw Invalid("图片材料清单与实际内容不一致");
             encodedTotal = checked(encodedTotal + Base64PayloadByteCount(row.SizeBytes));
         }
-        var requestBodyCeiling = capabilities is null ? AiTextResponseLimitHandler.HardMaxBytes :
-            Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
-                capabilities.ProviderRequestBodyMaxBytes ?? 0);
-        if (capabilities is not null && capabilities.ProviderRequestBodyMaxBytes is not > 0)
-            throw Invalid("所选模型的 provider 请求正文上限未知，本次保留旧整理结果");
+        var requestBodyCeiling = capabilities is null
+            ? AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes
+            : Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
         if (encodedTotal > requestBodyCeiling)
             throw Invalid("图片Base64总量超过请求资源预算");
     }
