@@ -236,9 +236,17 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task UnknownProviderBodyLimitBlocksCapabilityAwareVisionCallBeforeTransport()
+    public async Task UnknownProviderBodyLimitUsesBoundedApplicationCeilingAndCapturesTheActualBody()
     {
         var request = await Request();
+        var imageBytes = CreatePaddedPng(9 * 1024 * 1024);
+        request = request with
+        {
+            ClientRequestId = Guid.NewGuid(),
+            Prompt = "Use the application resource ceiling for this request",
+            ImageCount = 1,
+            Images = [new("large-photo.png", "image/png", Convert.ToBase64String(imageBytes))]
+        };
         await EnsureOwnerAsync();
         var capabilities = new AiModelInputCapabilityDto("documented", ["image/png"],
             50_000_000, [], null, null, 64L * 1024 * 1024, 120_000, 8_192,
@@ -250,9 +258,20 @@ public sealed class AiVisionCallTests : IDisposable
             "h04-test", Guid.NewGuid().ToString("D"), "ai.h04-test", default,
             inputCapabilities: capabilities);
 
-        Assert.Equal(AiRequestStatus.Blocked, result.Status);
-        Assert.Equal(0, _wire.Calls);
-        Assert.Equal(0, _files.Writes);
+        Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+        Assert.Equal(1, _wire.Calls);
+        var log = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        Assert.Null(metadata.RootElement.GetProperty("inputCapabilities")
+            .GetProperty("providerRequestBodyMaxBytes").GetString());
+        var bodyBytes = metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64();
+        Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        Assert.True(bodyBytes <= capabilities.ApplicationRequestBodyCeilingBytes);
+        var sentBodyBytes = Encoding.UTF8.GetBytes(_wire.Bodies.Single());
+        Assert.Equal(bodyBytes, sentBodyBytes.LongLength);
+        Assert.Equal(metadata.RootElement.GetProperty("providerRequestBodySha256").GetString(),
+            Convert.ToHexString(SHA256.HashData(sentBodyBytes)).ToLowerInvariant());
+        Assert.Equal(1, _files.Writes);
     }
 
     [Fact]

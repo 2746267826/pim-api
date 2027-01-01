@@ -24,12 +24,16 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal<long?>(128_000L, capabilities.ProviderMaxOutputTokens);
         Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
         Assert.Null(capabilities.TextTokenEstimatorId);
+        Assert.False(string.IsNullOrWhiteSpace(capabilities.AudioTokenEstimatorId));
         Assert.Equal(AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
             capabilities.ImageTokenEstimatorId);
         Assert.Contains(capabilities.Evidence,
             evidence => evidence.Uri.Contains("summary/model", StringComparison.Ordinal));
         Assert.Contains(capabilities.Evidence,
             evidence => evidence.Uri.Contains("multimodal-understanding/image-understanding",
+                StringComparison.Ordinal));
+        Assert.Contains(capabilities.Evidence,
+            evidence => evidence.Uri.Contains("multimodal-understanding/audio-understanding",
                 StringComparison.Ordinal));
         Assert.Contains(capabilities.Evidence,
             evidence => evidence.Uri.Contains("text-generation/deep-thinking",
@@ -40,7 +44,7 @@ public sealed class NoteDerivedPlanTests
 
         Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_text_token_estimator_unknown");
-        Assert.Contains(plan.InitialCoverage.Issues,
+        Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "model_request_body_budget_unknown");
         Assert.DoesNotContain(plan.InitialCoverage.Issues,
             issue => issue.Code == "application_request_body_budget_unknown");
@@ -52,6 +56,8 @@ public sealed class NoteDerivedPlanTests
     [Theory]
     [InlineData(2048, 4096, 8192)]
     [InlineData(4096, 4096, 8100)]
+    [InlineData(32, 256, 8)]
+    [InlineData(31, 264, 9)]
     [InlineData(1, 1, 9)]
     public void MimoImageTokenEstimatorReproducesPublishedAlgorithm(int width, int height,
         long expectedTokens)
