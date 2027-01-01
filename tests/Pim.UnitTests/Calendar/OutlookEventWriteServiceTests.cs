@@ -4238,7 +4238,9 @@ public sealed class OutlookEventWriteServiceTests
                 "create", bindingId, null, MakeDraft(calendarId), "instance", OpId),
             default);
         var failedUndo = await service.UndoAsync(UserId, OpId, default);
-        Assert.Equal("error", failedUndo.Status);
+        Assert.Equal("unknown", failedUndo.Status);
+        Assert.Equal("OPERATION_OUTCOME_UNKNOWN", failedUndo.ErrorCode);
+        Assert.False(failedUndo.NoChangesApplied);
 
         var original = await db.Set<OutlookWritebackOperationEntity>()
             .SingleAsync(o => o.ClientOperationId == OpId);
