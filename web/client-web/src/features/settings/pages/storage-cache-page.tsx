@@ -32,9 +32,12 @@ import { formatTime } from '@/lib/datetime'
 import { notifyError, notifySuccess } from '@/lib/notify'
 import { useObjectUrlCacheEpoch } from '@/lib/object-url-cache'
 import { useUnsavedDrafts } from '@/lib/unsaved-drafts'
+import { captureClientDiagnosticScope } from '@/lib/client-diagnostics'
 import {
   clearTemporaryWebCache,
+  recordTemporaryCacheClearFailure,
   snapshotTemporaryCache,
+  temporaryCacheClearFailureMessage,
   type TemporaryCacheClearResult,
 } from '../storage-cache/cache-cleanup'
 import { belongsToOtherServer, ordinaryDraftProcessingHref, serverLabel } from '../storage-cache/display'
@@ -105,6 +108,8 @@ export function StorageCachePage() {
   async function clear() {
     setBusy(true)
     setError('')
+    setResult(null)
+    const diagnosticScope = captureClientDiagnosticScope()
     try {
       const cleared = await clearTemporaryWebCache(queryClient, ownerId)
       setResult(cleared)
@@ -112,7 +117,8 @@ export function StorageCachePage() {
       setRefreshToken((value) => value + 1)
       notifySuccess('临时缓存已清理', `查询 ${cleared.queryEntries} 条 · 缩略图 ${cleared.thumbnailEntries} 项 · 播放器 ${cleared.playerEntries} 项 · 传输历史 ${cleared.transferHistoryEntries} 条`)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : '清理临时缓存失败，请稍后重试')
+      recordTemporaryCacheClearFailure(failure, { scope: diagnosticScope })
+      setError(temporaryCacheClearFailureMessage(failure))
       notifyError('清理临时缓存失败')
     } finally {
       setBusy(false)

@@ -12,8 +12,12 @@ import {
   type NoteDerivedDraftScope,
 } from '@/features/ai/note-derived/draft-storage'
 import { clearObjectUrlCache, putCachedObjectUrl } from '@/lib/object-url-cache'
+import { clientDiagnosticStorageKey, listClientDiagnostics } from '@/lib/client-diagnostics'
+import { notifySuccess } from '@/lib/notify'
+import { listLocalCleanupDiagnostics } from '@/features/diagnostics/local-errors'
 import { registerUnsavedDraft, resetUnsavedDraftsForTests } from '@/lib/unsaved-drafts'
 import { StorageCachePage } from './storage-cache-page'
+import * as cacheCleanup from '../storage-cache/cache-cleanup'
 
 vi.mock('@/lib/notify', () => ({ notifySuccess: vi.fn(), notifyError: vi.fn() }))
 
@@ -136,6 +140,74 @@ describe('存储与缓存页面', () => {
     expect(localStorage.getItem('pim.apiBase')).toBe('https://pim-a.example')
     expect(localStorage.getItem(draftKey)).not.toBeNull()
   }, 30_000)
+
+  it('页面入口清理失败显示具体错误并写入不含内容、凭据或 URL 的本机诊断', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem('pim.apiBase', 'https://pim-a.example')
+    localStorage.setItem('pim.accessToken', 'secret-access-token')
+    localStorage.setItem('pim.nativeNoteDraft.v1.sentinel', 'Q07-PRIVATE-NOTE-CONTENT')
+    const failure = Object.assign(new Error(
+      'QuotaExceededError while clearing https://pim-a.example?access_token=secret-access-token note=Q07-PRIVATE-NOTE-CONTENT',
+    ), { name: 'QuotaExceededError' })
+    vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(
+      failure,
+    )
+    renderPage()
+
+    await user.click(screen.getByRole('button', { name: '清理本机缓存' }))
+    await user.click(await screen.findByRole('button', { name: '只清理临时缓存' }))
+
+    expect(await screen.findByText('浏览器存储空间不足，清理操作失败（QuotaExceededError）')).toBeTruthy()
+    expect(screen.queryByText('上次清理回执')).toBeNull()
+    expect(notifySuccess).not.toHaveBeenCalled()
+    expect(listClientDiagnostics()).toHaveLength(1)
+    expect(listClientDiagnostics()[0]).toMatchObject({
+      method: 'LOCAL',
+      path: '/client/storage-cache/clear/quota-exceeded',
+      resolved: false,
+      attempts: [{ outcome: 'failed', kind: 'storage' }],
+    })
+    expect(listLocalCleanupDiagnostics()).toMatchObject([{
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+    }])
+    const diagnosticLog = localStorage.getItem(clientDiagnosticStorageKey()) ?? ''
+    expect(diagnosticLog).not.toContain('secret-access-token')
+    expect(diagnosticLog).not.toContain('Q07-PRIVATE-NOTE-CONTENT')
+    expect(diagnosticLog).not.toContain('access_token=')
+    expect(diagnosticLog).not.toContain('https://pim-a.example/')
+    expect(diagnosticLog).toContain('/client/storage-cache/clear/quota-exceeded')
+  })
+
+  it('首次清理成功后再次失败时撤销旧清理回执', async () => {
+    const user = userEvent.setup()
+    const cleanupSpy = vi.spyOn(cacheCleanup, 'clearTemporaryWebCache')
+      .mockResolvedValueOnce({
+        serverBinding: 'https://pim-a.example',
+        queryEntries: 1,
+        thumbnailEntries: 1,
+        playerEntries: 1,
+        transferHistoryEntries: 1,
+        preservedUnsavedDrafts: 0,
+        preservedAiDrafts: 0,
+        clearedAt: '2027-01-01T00:00:00Z',
+      })
+      .mockRejectedValueOnce(Object.assign(new Error('private detail'), { name: 'SecurityError' }))
+    renderPage()
+
+    await user.click(screen.getByRole('button', { name: '清理本机缓存' }))
+    await user.click(await screen.findByRole('button', { name: '只清理临时缓存' }))
+    expect(await screen.findByText('上次清理回执')).toBeTruthy()
+
+    await user.click(screen.getByRole('button', { name: '清理本机缓存' }))
+    const secondClearButton = await screen.findByRole('button', { name: '只清理临时缓存' }) as HTMLButtonElement
+    await waitFor(() => expect(secondClearButton.disabled).toBe(false))
+    await user.click(secondClearButton)
+
+    expect(await screen.findByText('浏览器拒绝访问本机缓存（SecurityError）')).toBeTruthy()
+    expect(screen.queryByText('上次清理回执')).toBeNull()
+    expect(cleanupSpy).toHaveBeenCalledTimes(2)
+  })
 
   it('跨服务器 AI 草稿标记为其他服务器且不提供错误的保存入口', () => {
     localStorage.setItem('pim.apiBase', 'https://pim-a.example')

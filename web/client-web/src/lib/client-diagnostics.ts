@@ -6,6 +6,7 @@ export type ClientDiagnosticKind =
   | 'timeout'
   | 'parse'
   | 'http'
+  | 'storage'
   | 'unknown'
 
 export interface ClientDiagnosticAttempt {
@@ -65,9 +66,18 @@ function jwtSubject(token: string): string | null {
  * configured service binding and the JWT subject so switching either can never reveal the
  * previous scope's failures. The token itself is never persisted.
  */
-export function clientDiagnosticScope(): string {
-  const binding = getApiBase() ||
+function diagnosticServerBinding(): string {
+  return getApiBase() ||
     (typeof window !== 'undefined' ? window.location.origin : 'local')
+}
+
+/** Anonymous diagnostics remain isolated to the configured server binding. */
+export function anonymousClientDiagnosticScope(): string {
+  return `${diagnosticServerBinding()}|anonymous`
+}
+
+export function clientDiagnosticScope(): string {
+  const binding = diagnosticServerBinding()
   const token = getString(STORAGE_KEYS.accessToken) ?? ''
   const owner = jwtSubject(token) ?? (token ? `token-${fnv(token)}` : 'anonymous')
   return `${binding}|${owner}`

@@ -43,17 +43,128 @@ afterEach(() => {
 })
 
 async function loadModules() {
-  const [cleanup, objectUrls, drafts, unsaved, upload] = await Promise.all([
+  const [cleanup, objectUrls, drafts, unsaved, upload, diagnostics, localErrors] = await Promise.all([
     import('./cache-cleanup'),
     import('@/lib/object-url-cache'),
     import('@/features/ai/note-derived/draft-storage'),
     import('@/lib/unsaved-drafts'),
     import('@/features/files/upload-engine'),
+    import('@/lib/client-diagnostics'),
+    import('@/features/diagnostics/local-errors'),
   ])
-  return { ...cleanup, objectUrls, drafts, unsaved, uploadEngine: upload.uploadEngine }
+  return {
+    ...cleanup,
+    objectUrls,
+    drafts,
+    unsaved,
+    uploadEngine: upload.uploadEngine,
+    diagnostics,
+    localErrors,
+  }
 }
 
 describe('Web 临时缓存清理', () => {
+  it('注入诊断 writer 时只传入脱敏后的失败类别与清理阶段', async () => {
+    const modules = await loadModules()
+    const writeDiagnostic = vi.fn()
+    const failure = Object.assign(new Error(
+      'https://pim-a.example?access_token=secret-token note=PRIVATE-NOTE',
+    ), { name: 'QuotaExceededError' })
+    const scope = 'test-client-scope'
+
+    modules.recordTemporaryCacheClearFailure(failure, { scope, writeDiagnostic })
+
+    expect(writeDiagnostic).toHaveBeenCalledTimes(1)
+    expect(writeDiagnostic).toHaveBeenCalledWith({
+      method: 'LOCAL',
+      path: '/client/storage-cache/clear/quota-exceeded',
+      kind: 'storage',
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+      scope,
+    })
+    const diagnostic = JSON.stringify(writeDiagnostic.mock.calls)
+    expect(diagnostic).not.toContain('secret-token')
+    expect(diagnostic).not.toContain('PRIVATE-NOTE')
+    expect(diagnostic).not.toContain('https://pim-a.example')
+  })
+
+  it('默认诊断 writer 按当前 client scope 持久化类型与固定上下文', async () => {
+    localStorage.setItem('pim.apiBase', 'https://pim-a.example')
+    localStorage.setItem('pim.accessToken', 'secret-access-token')
+    const modules = await loadModules()
+    const failure = Object.assign(new Error(
+      'QuotaExceededError file=/home/alice/private-note.txt https://pim-a.example?access_token=secret-access-token note=PRIVATE-NOTE',
+    ), { name: 'QuotaExceededError' })
+
+    modules.recordTemporaryCacheClearFailure(failure)
+
+    expect(modules.localErrors.listLocalCleanupDiagnostics()).toMatchObject([{
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+    }])
+    const diagnosticLog = localStorage.getItem(modules.localErrors.localCleanupDiagnosticsStorageKey()) ?? ''
+    expect(diagnosticLog).toContain('QuotaExceededError')
+    expect(diagnosticLog).toContain('浏览器存储空间不足，清理操作失败')
+    expect(diagnosticLog).not.toContain('secret-access-token')
+    expect(diagnosticLog).not.toContain('private-note.txt')
+    expect(diagnosticLog).not.toContain('https://pim-a.example')
+    expect(diagnosticLog).not.toContain('PRIVATE-NOTE')
+  })
+
+  it('清理开始时捕获的诊断 scope 在账号或服务器变更后仍被使用', async () => {
+    const modules = await loadModules()
+    localStorage.setItem('pim.apiBase', 'https://pim-a.example')
+    localStorage.setItem('pim.accessToken', 'old-scope-token')
+    const capturedScope = modules.diagnostics.captureClientDiagnosticScope()
+    localStorage.setItem('pim.apiBase', 'https://pim-b.example')
+    localStorage.removeItem('pim.accessToken')
+    const failure = Object.assign(new Error('private URL and note details'), { name: 'AbortError' })
+
+    modules.recordTemporaryCacheClearFailure(failure, { scope: capturedScope })
+
+    expect(modules.localErrors.listLocalCleanupDiagnostics(capturedScope)).toMatchObject([{
+      errorType: 'AbortError',
+      context: '浏览器中止了缓存清理（AbortError）',
+    }])
+    expect(modules.localErrors.listLocalCleanupDiagnostics()).toEqual([])
+    expect(modules.diagnostics.listClientDiagnostics(capturedScope)).toMatchObject([{
+      path: '/client/storage-cache/clear/aborted',
+    }])
+    expect(modules.diagnostics.listClientDiagnostics()).toEqual([])
+  })
+
+  it('原型链上的异常名称按未知错误分类并且不写入异常原文', async () => {
+    const modules = await loadModules()
+    for (const name of ['toString', 'constructor'] as const) {
+      const failure = Object.assign(
+        new Error('https://private.example/?access_token=secret-access-token note=PRIVATE-NOTE'),
+        { name },
+      )
+      expect(modules.temporaryCacheClearFailureMessage(failure)).toBe(
+        '清理临时缓存失败（未知本机错误）',
+      )
+      modules.recordTemporaryCacheClearFailure(failure)
+    }
+
+    const records = modules.diagnostics.listClientDiagnostics()
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({
+      method: 'LOCAL',
+      path: '/client/storage-cache/clear/unknown',
+      attempts: [
+        { outcome: 'failed', kind: 'storage' },
+        { outcome: 'failed', kind: 'storage' },
+      ],
+    })
+    const diagnosticLog = localStorage.getItem(modules.diagnostics.clientDiagnosticStorageKey()) ?? ''
+    expect(diagnosticLog).not.toContain('toString')
+    expect(diagnosticLog).not.toContain('constructor')
+    expect(diagnosticLog).not.toContain('private.example')
+    expect(diagnosticLog).not.toContain('secret-access-token')
+    expect(diagnosticLog).not.toContain('PRIVATE-NOTE')
+  })
+
   it('只清理查询、缩略图、播放器和传输历史，保留草稿、令牌与服务器配置', async () => {
     localStorage.setItem('pim.apiBase', 'https://pim-a.example')
     localStorage.setItem('pim.accessToken', 'secret-token')
@@ -76,7 +187,9 @@ describe('Web 临时缓存清理', () => {
     expect(otherOwnerDraft.ok).toBe(true)
     if (otherOwnerDraft.ok) expect(modules.drafts.persistStoredDraft(otherOwnerDraft.value).ok).toBe(true)
     const draftKey = modules.drafts.noteDerivedDraftStorageKey(scope)
+    const otherOwnerDraftKey = modules.drafts.noteDerivedDraftStorageKey(otherOwnerScope)
     expect(draftKey).not.toBeNull()
+    expect(otherOwnerDraftKey).not.toBeNull()
 
     modules.unsaved.registerUnsavedDraft({
       id: 'quick-note:draft',
@@ -123,6 +236,7 @@ describe('Web 临时缓存清理', () => {
     expect(localStorage.getItem('pim.refreshToken')).toBe('secret-refresh')
     expect(localStorage.getItem('pim.apiBase')).toBe('https://pim-a.example')
     expect(draftKey ? localStorage.getItem(draftKey) : null).not.toBeNull()
+    expect(otherOwnerDraftKey ? localStorage.getItem(otherOwnerDraftKey) : null).not.toBeNull()
 
     const after = modules.snapshotTemporaryCache(queryClient, scope.ownerId)
     expect(after.unsavedDrafts).toHaveLength(1)

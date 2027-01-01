@@ -11,8 +11,13 @@ import {
   setApiBase,
   validateApiBaseInput,
 } from '@/lib/apiBase'
-import { notifySuccess } from '@/lib/notify'
-import { clearTemporaryWebCache } from '@/features/settings/storage-cache/cache-cleanup'
+import { notifyError, notifySuccess } from '@/lib/notify'
+import { captureClientDiagnosticScope } from '@/lib/client-diagnostics'
+import {
+  clearTemporaryWebCache,
+  recordTemporaryCacheClearFailure,
+  temporaryCacheClearFailureMessage,
+} from '@/features/settings/storage-cache/cache-cleanup'
 
 type TestResult =
   | { ok: true; version: string; capabilities: string[] }
@@ -122,9 +127,18 @@ export function ServerForm({ mode }: { mode: 'setup' | 'settings' }) {
       return
     }
     clearTokens()
-    await clearTemporaryWebCache(queryClient).catch(() => undefined)
+    const diagnosticScope = captureClientDiagnosticScope()
+    let cleanupFailureMessage: string | null = null
+    await clearTemporaryWebCache(queryClient).catch((failure: unknown) => {
+      recordTemporaryCacheClearFailure(failure, { scope: diagnosticScope })
+      cleanupFailureMessage = temporaryCacheClearFailureMessage(failure)
+    })
     queryClient.clear()
-    notifySuccess('服务器地址已保存')
+    if (cleanupFailureMessage) {
+      notifyError('服务器地址已保存，但临时缓存清理失败', { description: cleanupFailureMessage })
+    } else {
+      notifySuccess('服务器地址已保存')
+    }
     if (redirect) navigate(redirect, { replace: true })
     else navigate('/settings', { replace: true })
   }
