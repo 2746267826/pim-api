@@ -354,6 +354,7 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
             Title = "Outlook event",
             DtStart = new DateTimeOffset(2026, 9, 1, 9, 0, 0, TimeSpan.Zero),
             DtEnd = new DateTimeOffset(2026, 9, 1, 10, 0, 0, TimeSpan.Zero),
+            IsMuted = true,
             Source = "outlook",
             Status = "CONFIRMED"
         });
@@ -365,7 +366,7 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         var isMutedOnly = await _client.PatchAsync(
             $"/api/v1/calendar/events/{eventId:D}?clientOperationId={isMutedOnlyOperationId:D}",
             new StringContent(
-                """{"isMuted":true}""",
+                """{"isMuted":false}""",
                 System.Text.Encoding.UTF8,
                 "application/json"));
 
@@ -374,10 +375,10 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         Assert.Equal(
             calendarId.ToString(),
             isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
-        Assert.True(isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
+        Assert.False(isMutedOnlyJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
         Assert.Equal(requestsBefore, graphHandler.Requests.Count);
         _db.ChangeTracker.Clear();
-        Assert.True((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
+        Assert.False((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
         Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
             .SingleAsync(item => item.ClientOperationId == isMutedOnlyOperationId)).State);
 
@@ -385,7 +386,7 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         var sameCalendar = await _client.PatchAsync(
             $"/api/v1/calendar/events/{eventId:D}?clientOperationId={operationId:D}",
             new StringContent(
-                JsonSerializer.Serialize(new { calendarId, isMuted = false }),
+                JsonSerializer.Serialize(new { calendarId, isMuted = true }),
                 System.Text.Encoding.UTF8,
                 "application/json"));
 
@@ -394,10 +395,10 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         Assert.Equal(
             calendarId.ToString(),
             sameCalendarJson.RootElement.GetProperty("data").GetProperty("calendarId").GetString());
-        Assert.False(sameCalendarJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
+        Assert.True(sameCalendarJson.RootElement.GetProperty("data").GetProperty("isMuted").GetBoolean());
         Assert.Equal(requestsBefore, graphHandler.Requests.Count);
         _db.ChangeTracker.Clear();
-        Assert.False((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
+        Assert.True((await _db.Set<EventEntity>().SingleAsync(item => item.Id == eventId)).IsMuted);
         Assert.Equal("completed", (await _db.Set<OutlookWritebackOperationEntity>()
             .SingleAsync(item => item.ClientOperationId == operationId)).State);
 
