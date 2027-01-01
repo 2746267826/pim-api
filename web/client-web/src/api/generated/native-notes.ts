@@ -13240,7 +13240,7 @@ export interface components {
             textSha256?: string | null;
         };
         /** @enum {string} */
-        NoteDerivedStepDisplayKind: "ImageEvidence" | "TextEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
+        NoteDerivedStepDisplayKind: "ImageEvidence" | "RecordSynthesis" | "AnalysisSynthesis";
         NoteDerivedStepDto: {
             attempts: components["schemas"]["NoteDerivedAttemptDto"][];
             dependsOn: string[];

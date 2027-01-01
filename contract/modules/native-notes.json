@@ -7442,7 +7442,6 @@
       "NoteDerivedStepDisplayKind": {
         "enum": [
           "ImageEvidence",
-          "TextEvidence",
           "RecordSynthesis",
           "AnalysisSynthesis"
         ],
