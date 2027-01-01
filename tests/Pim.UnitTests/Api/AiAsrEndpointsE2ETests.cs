@@ -126,7 +126,8 @@ public sealed class AiAsrEndpointsE2ETests(AiAsrEndpointFixture host) : IClassFi
         var runtime = await Data<AiModelSettingsDto>(await client.GetAsync("/api/v1/ai/model-settings"));
         await Data<AiModelSettingsDto>(await client.PutAsJsonAsync("/api/v1/ai/model-settings",
             new SaveAiModelSettingsRequest(runtime.Revision, true, null, null, model.Id)));
-        var audio = BuildWave(50 * 1024 * 1024);
+        // The preset caps the complete decoded WAV, including its 44-byte RIFF header.
+        var audio = BuildWave(50 * 1024 * 1024 - 44);
         var request = new AiAsrCallRequest(Guid.NewGuid(), owner.UserId,
             new AiAsrAudioRequest("large.wav", "wav", Convert.ToBase64String(audio)),
             new AiAsrDestinationConsent(model.Id, model.Revision,
