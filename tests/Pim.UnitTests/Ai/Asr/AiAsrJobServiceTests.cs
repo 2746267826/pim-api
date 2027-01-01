@@ -30,7 +30,7 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
     {
         for (var i = 0; i < 24; i++)
         {
-            await using var fixture = await InMemoryFixture.CreateAsync();
+            await using var fixture = await InMemoryFixture.CreateAsync("asr-job-provider-reuse");
             Assert.NotNull(fixture.Db.Model);
         }
 
@@ -1178,13 +1178,14 @@ public sealed class AiAsrJobServiceTests(ITestOutputHelper output)
         public AiModelProfileEntity Profile { get; }
         public RecordingDispatcher Dispatcher { get; }
 
-        public static async Task<InMemoryFixture> CreateAsync()
+        public static async Task<InMemoryFixture> CreateAsync(string? databaseName = null)
         {
-            var name = "asr-job-" + Guid.NewGuid().ToString("N");
+            var name = databaseName ?? "asr-job-" + Guid.NewGuid().ToString("N");
             var options = new DbContextOptionsBuilder<PimDbContext>()
                 .UseInMemoryDatabase(name, SharedRoot)
                 .Options;
             var db = new PimDbContext(options);
+            await db.Database.EnsureDeletedAsync();
             var owner = new Owner();
             var files = new MemoryFiles();
             ISecretProtector secrets =

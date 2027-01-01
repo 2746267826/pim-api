@@ -249,7 +249,7 @@ public static class McpToolTable
 
             // ===================== Calendar writes (30) =====================
             W("create_event", "POST", "/api/v1/calendar/events", query: Q("clientOperationId"), req: R("calendarId", "title", "dtStart", "dtEnd")),
-            W("update_event", "PUT", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag", "expectedUpdatedAt"), req: R("eventId")),
+            W("update_event", "PATCH", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag", "expectedUpdatedAt"), req: R("eventId")),
             W("delete_event", "DELETE", "/api/v1/calendar/events/{eventId}", query: Q("scope", "recurrenceId", "originalEventId", "clientOperationId", "expectedEtag"), req: R("eventId")),
             W("restore_event", "POST", "/api/v1/calendar/events/{eventId}/restore", req: R("eventId")),
             W("batch_delete_events", "POST", "/api/v1/calendar/events/batch-delete", req: R("ids")),
@@ -383,7 +383,7 @@ public static class McpToolTable
             Method = method,
             Route = route,
             QueryParams = query ?? Array.Empty<string>(),
-            HasBody = !multipart && !noBody && method is "POST" or "PUT",
+            HasBody = !multipart && !noBody && method is "POST" or "PUT" or "PATCH",
             Required = req ?? Array.Empty<string>(),
             Multipart = multipart,
             FileName = fileName,

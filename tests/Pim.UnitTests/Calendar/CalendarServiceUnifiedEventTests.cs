@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Core.Exceptions;
@@ -359,6 +360,225 @@ public sealed class CalendarServiceUnifiedEventTests
         Assert.Null(entity.Importance);
         Assert.Null(entity.Sensitivity);
         Assert.Null(entity.OnlineMeetingProvider);
+    }
+
+    [Fact]
+    public async Task PatchEventWithOperationAsync_SeriesPimPatchOnStoredExceptionUpdatesMasterOnly()
+    {
+        await using var db = CreateDb();
+        var calendar = SeedCalendar(db, "Outlook calendar", "calendar");
+        var connectionId = Guid.NewGuid();
+        var bindingId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        var recurrenceId = new DateTimeOffset(2026, 7, 21, 9, 0, 0, TimeSpan.Zero).ToString("O");
+        var masterFileId = Guid.NewGuid();
+        var exceptionFileId = Guid.NewGuid();
+
+        db.Set<OutlookConnectionEntity>().Add(new OutlookConnectionEntity
+        {
+            Id = connectionId,
+            UserId = UserId,
+            Status = "connected"
+        });
+        db.Set<OutlookCalendarBindingEntity>().Add(new OutlookCalendarBindingEntity
+        {
+            Id = bindingId,
+            ConnectionId = connectionId,
+            PimCalendarId = calendar.Id,
+            GraphCalendarId = "graph-calendar-1",
+            Name = "Outlook calendar",
+            CanEdit = true
+        });
+        var master = new EventEntity
+        {
+            Id = masterId,
+            Calendar = calendar,
+            CalendarId = calendar.Id,
+            Uid = "series-uid",
+            Title = "Series master",
+            DtStart = new DateTimeOffset(2026, 7, 20, 9, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            IsSeriesMaster = true,
+            RRule = "FREQ=DAILY;COUNT=3",
+            IsMuted = false,
+            AttachmentReferencesJson = EventFieldCodec.SerializeAttachments(
+                [new EventAttachmentReferenceDto("pimFile", masterFileId.ToString("D"), "Master.pdf")]),
+            OutlookEventId = "graph-series-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "seriesMaster"
+        };
+        var exception = new EventEntity
+        {
+            Id = exceptionId,
+            Calendar = calendar,
+            CalendarId = calendar.Id,
+            Uid = "series-uid",
+            Title = "Occurrence exception",
+            DtStart = new DateTimeOffset(2026, 7, 21, 11, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 21, 12, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            IsException = true,
+            SeriesMasterId = masterId,
+            RecurrenceId = recurrenceId,
+            IsMuted = true,
+            AttachmentReferencesJson = EventFieldCodec.SerializeAttachments(
+                [new EventAttachmentReferenceDto("pimFile", exceptionFileId.ToString("D"), "Occurrence.pdf")]),
+            OutlookEventId = "graph-occurrence-1",
+            OutlookSeriesMasterId = "graph-series-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "exception"
+        };
+        db.Set<EventEntity>().AddRange(master, exception);
+        await db.SaveChangesAsync();
+        var service = CreateService(db);
+
+        async Task<OutlookWriteResult> ApplyPatchAsync(string json, Guid operationId)
+        {
+            using var body = JsonDocument.Parse(json);
+            var patch = PatchEventRequest.Parse(body.RootElement);
+            var requestHash = OutlookCalendarWritebackGateway.ComputePatchRequestHash(
+                UserId, exceptionId, "series", null, null, null, null, patch);
+            return await service.PatchEventWithOperationAsync(
+                exceptionId, patch, "series", null, null, null, operationId, requestHash, default);
+        }
+
+        var setMuted = await ApplyPatchAsync("{\"isMuted\":true}", Guid.NewGuid());
+        Assert.Equal("updated", setMuted.Status);
+        Assert.Equal(masterId, setMuted.Event?.Id);
+        Assert.True(master.IsMuted);
+        Assert.Equal(masterFileId.ToString("D"), Assert.Single(
+            EventFieldCodec.DeserializeAttachments(master.AttachmentReferencesJson)).Id);
+
+        var clearAttachments = await ApplyPatchAsync("{\"attachmentReferences\":null}", Guid.NewGuid());
+        Assert.Equal("updated", clearAttachments.Status);
+        Assert.Equal(masterId, clearAttachments.Event?.Id);
+        Assert.True(master.IsMuted);
+        Assert.Empty(EventFieldCodec.DeserializeAttachments(master.AttachmentReferencesJson));
+
+        var clearMute = await ApplyPatchAsync("{\"isMuted\":null}", Guid.NewGuid());
+        Assert.Equal("updated", clearMute.Status);
+        Assert.Equal(masterId, clearMute.Event?.Id);
+        Assert.Null(master.IsMuted);
+        Assert.Empty(EventFieldCodec.DeserializeAttachments(master.AttachmentReferencesJson));
+
+        var storedException = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == exceptionId);
+        Assert.True(storedException.IsMuted);
+        Assert.Equal(exceptionFileId.ToString("D"), Assert.Single(
+            EventFieldCodec.DeserializeAttachments(storedException.AttachmentReferencesJson)).Id);
+    }
+
+    [Fact]
+    public async Task Patch_SeriesStaleExpectedUpdatedAtOnStoredExceptionReturnsMasterSnapshot()
+    {
+        await using var db = CreateDb();
+        var calendar = SeedCalendar(db, "Outlook calendar", "calendar");
+        var connectionId = Guid.NewGuid();
+        var bindingId = Guid.NewGuid();
+        var masterId = Guid.NewGuid();
+        var exceptionId = Guid.NewGuid();
+        var masterUpdatedAt = new DateTimeOffset(2026, 7, 20, 8, 0, 0, TimeSpan.Zero);
+        var exceptionUpdatedAt = masterUpdatedAt.AddHours(2);
+        var recurrenceId = new DateTimeOffset(2026, 7, 21, 9, 0, 0, TimeSpan.Zero).ToString("O");
+
+        db.Set<OutlookConnectionEntity>().Add(new OutlookConnectionEntity
+        {
+            Id = connectionId,
+            UserId = UserId,
+            Status = "connected"
+        });
+        db.Set<OutlookCalendarBindingEntity>().Add(new OutlookCalendarBindingEntity
+        {
+            Id = bindingId,
+            ConnectionId = connectionId,
+            PimCalendarId = calendar.Id,
+            GraphCalendarId = "graph-calendar-1",
+            Name = "Outlook calendar",
+            CanEdit = true
+        });
+        var master = new EventEntity
+        {
+            Id = masterId,
+            Calendar = calendar,
+            CalendarId = calendar.Id,
+            Uid = "series-uid",
+            Title = "Series master snapshot",
+            DtStart = new DateTimeOffset(2026, 7, 20, 9, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            IsSeriesMaster = true,
+            RRule = "FREQ=DAILY;COUNT=3",
+            IsMuted = true,
+            UpdatedAt = masterUpdatedAt,
+            OutlookEventId = "graph-series-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "seriesMaster",
+            OutlookEtag = "W/\"master-etag\""
+        };
+        var exception = new EventEntity
+        {
+            Id = exceptionId,
+            Calendar = calendar,
+            CalendarId = calendar.Id,
+            Uid = "series-uid",
+            Title = "Exception snapshot",
+            DtStart = new DateTimeOffset(2026, 7, 21, 11, 0, 0, TimeSpan.Zero),
+            DtEnd = new DateTimeOffset(2026, 7, 21, 12, 0, 0, TimeSpan.Zero),
+            Source = "outlook",
+            IsException = true,
+            SeriesMasterId = masterId,
+            RecurrenceId = recurrenceId,
+            IsMuted = false,
+            UpdatedAt = exceptionUpdatedAt,
+            OutlookEventId = "graph-occurrence-1",
+            OutlookSeriesMasterId = "graph-series-1",
+            OutlookCalendarBindingId = bindingId,
+            OutlookConnectionId = connectionId,
+            OutlookEventType = "exception",
+            OutlookEtag = "W/\"exception-etag\""
+        };
+        db.Set<EventEntity>().AddRange(master, exception);
+        await db.SaveChangesAsync();
+        var service = CreateService(db);
+        using var body = JsonDocument.Parse("{\"isMuted\":false}");
+        var patch = PatchEventRequest.Parse(body.RootElement);
+        var expectedUpdatedAt = masterUpdatedAt.AddTicks(-1);
+        var clientOperationId = Guid.NewGuid();
+        var requestHash = OutlookCalendarWritebackGateway.ComputePatchRequestHash(
+            UserId, exceptionId, "series", null, null, null, expectedUpdatedAt, patch);
+
+        var result = await service.PatchEventWithOperationAsync(
+            exceptionId, patch, "series", null, null, expectedUpdatedAt,
+            clientOperationId, requestHash, default);
+
+        Assert.Equal("conflict", result.Status);
+        Assert.True(result.NoChangesApplied);
+        Assert.Equal(clientOperationId, result.ClientOperationId);
+        var latestEvent = Assert.IsType<EventResponse>(result.LatestEvent);
+        Assert.Equal(masterId, latestEvent.Id);
+        Assert.Equal("Series master snapshot", latestEvent.Title);
+        Assert.Equal(masterUpdatedAt, latestEvent.UpdatedAt);
+        Assert.True(latestEvent.IsSeriesMaster);
+        Assert.False(latestEvent.IsException);
+        Assert.True(latestEvent.IsMuted);
+
+        db.ChangeTracker.Clear();
+        var storedMaster = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == masterId);
+        var storedException = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == exceptionId);
+        Assert.Equal("Series master snapshot", storedMaster.Title);
+        Assert.True(storedMaster.IsMuted);
+        Assert.Equal(masterUpdatedAt, storedMaster.UpdatedAt);
+        Assert.Equal("Exception snapshot", storedException.Title);
+        Assert.False(storedException.IsMuted);
+        Assert.Equal(exceptionUpdatedAt, storedException.UpdatedAt);
+
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("conflict", operation.State);
+        Assert.Equal(masterId, operation.ResultEventId);
     }
 
     // --- Helpers ---

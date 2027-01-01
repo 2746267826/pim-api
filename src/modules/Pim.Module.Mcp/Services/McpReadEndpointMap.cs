@@ -4,8 +4,7 @@ namespace Pim.Module.Mcp.Services;
 
 /// <summary>
 /// Exact GET routes that a scoped token may use as read dependencies. Native-note GET routes
-/// belong to their matching read tools, while write tools may declare a narrowly scoped GET
-/// preflight such as the current event read used to preserve omitted update fields.
+/// belong to their matching read tools.
 /// </summary>
 public static class McpReadEndpointMap
 {
@@ -37,10 +36,6 @@ public static class McpReadEndpointMap
         Add(map, "get_native_note_suggestions",
             "/api/v1/native-notes/mcp/notes/{id}/suggestions");
 
-        // update_event reads the addressed event before a full PUT. Synthetic recurrence ids
-        // use a one-instant events query so omitted fields come from the expanded occurrence.
-        Add(map, "update_event", "/api/v1/calendar/events/{id}");
-        Add(map, "update_event", "/api/v1/calendar/events");
         return map;
     }
 

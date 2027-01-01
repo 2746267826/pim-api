@@ -68,7 +68,8 @@ public sealed class McpToolExecutor
 
     public async ValueTask<CallToolResult> ExecuteAsync(
         CallToolRequestParams requestParams,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? mcpRequestId = null)
     {
         var startedAt = Stopwatch.GetTimestamp();
         var toolName = requestParams.Name;
@@ -80,6 +81,10 @@ public sealed class McpToolExecutor
             throw new McpException($"Unknown tool: {toolName}");
         }
 
+        var operationId = CalendarWritebackTools.Contains(toolName)
+            ? EnsureClientOperationId(toolName, args, mcpRequestId)
+            : null;
+
         JsonNode? result;
         try
         {
@@ -87,6 +92,8 @@ public sealed class McpToolExecutor
             {
                 var requestId = Guid.NewGuid().ToString("N");
                 aliasError["requestId"] = requestId;
+                if (operationId is not null)
+                    aliasError["clientOperationId"] = operationId;
                 await _verifyService.LogParameterRejectionAsync(ExtractBearerToken(), toolName,
                     (string)aliasError["parameter"]!, (string)aliasError["replacement"]!, requestId, ct);
                 RecordActivity(startedAt, toolName, 400, null);
@@ -106,10 +113,47 @@ public sealed class McpToolExecutor
         }
         catch (Exception ex)
         {
-            result = new JsonObject { ["error"] = $"request failed: {ex.Message}", ["code"] = 500 };
-            RecordActivity(startedAt, toolName, 500, args);
+            result = CalendarWritebackTools.Contains(toolName)
+                && GetString(args, "clientOperationId") is { Length: > 0 } receiptOperationId
+                    ? UnknownCalendarWriteResult(receiptOperationId)
+                    : new JsonObject { ["error"] = $"request failed: {ex.Message}", ["code"] = 500 };
+            RecordActivity(startedAt, toolName, GetInt(result as JsonObject, "code") ?? 500, args);
         }
+
+        if (operationId is not null && result is JsonObject writeReceipt)
+            writeReceipt["clientOperationId"] ??= operationId;
         return ToToolResult(result);
+    }
+
+    private static string EnsureClientOperationId(string toolName, JsonObject args, string? mcpRequestId)
+    {
+        var operationId = GetString(args, "clientOperationId");
+        if (!string.IsNullOrWhiteSpace(operationId))
+            return operationId;
+
+        operationId = string.IsNullOrWhiteSpace(mcpRequestId)
+            ? Guid.NewGuid().ToString("D")
+            : CreateStableOperationId(toolName, mcpRequestId);
+        args["clientOperationId"] = operationId;
+        return operationId;
+    }
+
+    private static string CreateStableOperationId(string toolName, string mcpRequestId)
+    {
+        // JSON-RPC request IDs are the caller's stable intent key for a protocol retry.
+        // A different request ID remains a new intentional operation, even for the same body.
+        var namespaceBytes = Convert.FromHexString("44ef79a53ba44feaa56df5b67ac03013");
+        var nameBytes = Encoding.UTF8.GetBytes($"pim-mcp-write:{toolName}:{mcpRequestId}");
+        var input = new byte[namespaceBytes.Length + nameBytes.Length];
+        namespaceBytes.CopyTo(input, 0);
+        nameBytes.CopyTo(input, namespaceBytes.Length);
+        var digest = SHA1.HashData(input);
+        digest[6] = (byte)((digest[6] & 0x0f) | 0x50);
+        digest[8] = (byte)((digest[8] & 0x3f) | 0x80);
+        var hex = Convert.ToHexString(digest.AsSpan(0, 16)).ToLowerInvariant();
+        return Guid.ParseExact(
+            $"{hex[..8]}-{hex[8..12]}-{hex[12..16]}-{hex[16..20]}-{hex[20..32]}",
+            "D").ToString("D");
     }
 
     private void RecordActivity(long startedAt, string toolName, int statusCode, JsonObject? args)
@@ -305,7 +349,24 @@ public sealed class McpToolExecutor
     private async Task<string?> ResolveAccessTokenAsync(string toolName, JsonObject args, CancellationToken ct)
     {
         if (_httpContext is null)
+        {
+            if (toolName == "update_event")
+            {
+                var mcpClientToken = _stdioTokenSource.GetMcpClientToken();
+                if (string.IsNullOrWhiteSpace(mcpClientToken))
+                    throw new McpToolAuthException(401, "update_event in stdio requires PIM_MCP_TOKEN so the API can issue an update_event-scoped token.");
+
+                var scopedOutcome = await _verifyService.VerifyAsync(
+                    mcpClientToken, toolName, SummarizeParams(args), ct);
+                if (scopedOutcome.HttpStatus != 0)
+                    throw new McpToolAuthException(
+                        scopedOutcome.HttpStatus, scopedOutcome.Error ?? "unauthorized");
+                _lastClientName = scopedOutcome.Result?.ClientName;
+                _lastOwnerUserId = scopedOutcome.Result?.UserId;
+                return scopedOutcome.Result?.AccessToken;
+            }
             return _stdioTokenSource.GetAccessToken();
+        }
 
         var rawToken = ExtractBearerToken();
         if (string.IsNullOrWhiteSpace(rawToken))
@@ -351,6 +412,9 @@ public sealed class McpToolExecutor
 
     private static JsonNode? SanitizeAuditValue(string key, JsonNode? value)
     {
+        if (key.Equals("expectedEtag", StringComparison.OrdinalIgnoreCase))
+            return value is null ? null : JsonValue.Create("[redacted ETag]");
+
         if (key.EndsWith("Base64", StringComparison.OrdinalIgnoreCase))
         {
             var length = value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var encoded)
@@ -421,7 +485,8 @@ public sealed class McpToolExecutor
     private static bool IsRedacted(JsonNode? value)
         => value is JsonValue jsonValue && jsonValue.TryGetValue<string>(out var text) &&
            (text.StartsWith("[redacted base64", StringComparison.Ordinal)
-               || string.Equals(text, "[redacted URL]", StringComparison.Ordinal));
+               || string.Equals(text, "[redacted URL]", StringComparison.Ordinal)
+               || string.Equals(text, "[redacted ETag]", StringComparison.Ordinal));
 
     // ===================== dispatch =====================
 
@@ -454,6 +519,8 @@ public sealed class McpToolExecutor
                 return await SearchAsync(spec, args, accessToken, ct);
             case McpToolKind.SchedulePreview:
                 return await CallAsync(spec, args, accessToken, redact: false, ct);
+            case McpToolKind.None when spec.Name is "create_event" or "delete_event":
+                return await CalendarWriteAsync(spec, args, accessToken, ct);
             case McpToolKind.None when spec.Name == "update_event":
                 return await UpdateEventAsync(spec, args, accessToken, ct);
             case McpToolKind.ExportIcs:
@@ -475,142 +542,52 @@ public sealed class McpToolExecutor
         var eventId = GetString(args, "eventId");
         if (string.IsNullOrWhiteSpace(eventId))
             return Error("eventId is required", 400);
-
-        var readSpec = new McpToolSpec
-        {
-            Name = "get_event_for_update",
-            Method = "GET",
-            Route = "/api/v1/calendar/events/{eventId}",
-        };
-        var scope = GetString(args, "scope");
-        var originalEventId = GetString(args, "originalEventId");
-        var readEventId = string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(originalEventId)
-            ? originalEventId
-            : eventId;
-        var currentResponse = await CallAsync(
-            readSpec,
-            new JsonObject { ["eventId"] = readEventId },
-            accessToken,
-            redact: false,
-            ct);
-        if (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(originalEventId)
-            && IsNotFoundResponse(currentResponse))
-        {
-            currentResponse = await CallAsync(
-                readSpec,
-                new JsonObject { ["eventId"] = originalEventId },
-                accessToken,
-                redact: false,
-                ct);
-
-            if (currentResponse is JsonObject masterEnvelope
-                && masterEnvelope["code"] is JsonValue masterCodeValue
-                && masterCodeValue.TryGetValue<int>(out var masterCode)
-                && masterCode == 0
-                && masterEnvelope["data"] is JsonObject master
-                && DateTimeOffset.TryParse(
-                    GetString(args, "recurrenceId"),
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AllowWhiteSpaces
-                    | DateTimeStyles.AssumeUniversal
-                    | DateTimeStyles.AdjustToUniversal,
-                    out var occurrenceStart)
-                && occurrenceStart < DateTimeOffset.MaxValue)
-            {
-                var occurrenceReadSpec = new McpToolSpec
-                {
-                    Name = "get_event_occurrence_for_update",
-                    Method = "GET",
-                    Route = "/api/v1/calendar/events",
-                    QueryParams = ["start", "end", "calendarId", "page", "pageSize"],
-                };
-                var occurrenceResponse = await CallAsync(
-                    occurrenceReadSpec,
-                    new JsonObject
-                    {
-                        ["start"] = occurrenceStart.ToString("O", CultureInfo.InvariantCulture),
-                        ["end"] = occurrenceStart.AddTicks(1).ToString("O", CultureInfo.InvariantCulture),
-                        ["calendarId"] = GetString(master, "calendarId"),
-                        ["page"] = 1,
-                        ["pageSize"] = 100,
-                    },
-                    accessToken,
-                    redact: false,
-                    ct);
-                if (FindById(occurrenceResponse, eventId) is { } occurrence)
-                    currentResponse = new JsonObject { ["code"] = 0, ["data"] = occurrence };
-            }
-        }
-        if (currentResponse is not JsonObject envelope
-            || envelope["code"] is not JsonValue codeValue
-            || !codeValue.TryGetValue<int>(out var code)
-            || code != 0
-            || envelope["data"] is not JsonObject current)
-        {
-            return currentResponse;
-        }
-
-        var mergedArgs = args.DeepClone().AsObject();
-        if (string.Equals(scope, "series", StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(originalEventId))
-        {
-            mergedArgs["eventId"] = originalEventId;
-        }
-        string[] bodyFields =
-        [
-            "calendarId", "title", "description", "location", "dtStart", "dtEnd",
-            "rRule", "uid", "isAllDay", "timeZoneId", "descriptionFormat",
-            "showAs", "importance", "sensitivity", "categories", "isReminderOn",
-            "reminderMinutesBeforeStart", "organizer", "attendees", "isOnlineMeeting",
-            "onlineMeetingProvider", "onlineMeetingUrl", "externalLink",
-            "attachmentReferences", "isSeriesMaster", "isException", "seriesMasterId",
-            "recurrenceId", "isMuted", "allDayStartDate", "allDayEndDateExclusive",
-        ];
-        foreach (var field in bodyFields)
-        {
-            if (!mergedArgs.ContainsKey(field) && current.TryGetPropertyValue(field, out var value))
-                mergedArgs[field] = value?.DeepClone();
-        }
-        if (string.Equals(scope, "this", StringComparison.OrdinalIgnoreCase)
-            && current["isException"] is JsonValue exceptionValue
-            && exceptionValue.TryGetValue<bool>(out var isException)
-            && isException
-            && current.TryGetPropertyValue("recurrenceId", out var currentRecurrenceId)
-            && mergedArgs.TryGetPropertyValue("recurrenceId", out var providedRecurrenceId)
-            && providedRecurrenceId is null)
-        {
-            mergedArgs["recurrenceId"] = currentRecurrenceId?.DeepClone();
-        }
-        if (!args.ContainsKey("timeZoneId"))
-            mergedArgs.Remove("timeZoneId");
-
-        if ((!mergedArgs.TryGetPropertyValue("expectedEtag", out var expectedEtag) || expectedEtag is null)
-            && current["outlookEtag"] is JsonValue etagValue
-            && etagValue.TryGetValue<string>(out var currentEtag)
-            && !string.IsNullOrWhiteSpace(currentEtag))
-        {
-            mergedArgs["expectedEtag"] = currentEtag;
-        }
-
-        if ((!mergedArgs.TryGetPropertyValue("expectedUpdatedAt", out var expectedUpdatedAt)
-                || expectedUpdatedAt is null)
-            && current["updatedAt"] is JsonValue updatedAtValue
-            && updatedAtValue.TryGetValue<string>(out var currentUpdatedAt)
-            && !string.IsNullOrWhiteSpace(currentUpdatedAt))
-        {
-            mergedArgs["expectedUpdatedAt"] = currentUpdatedAt;
-        }
-
-        return await CallAsync(spec, mergedArgs, accessToken, redact: false, ct);
+        return await CalendarWriteAsync(spec, args, accessToken, ct);
     }
 
-    private static bool IsNotFoundResponse(JsonNode? response) =>
-        response is JsonObject envelope
-        && envelope["code"] is JsonValue codeValue
-        && codeValue.TryGetValue<int>(out var code)
-        && code == 404;
+    private async Task<JsonNode?> CalendarWriteAsync(
+        McpToolSpec spec,
+        JsonObject args,
+        string accessToken,
+        CancellationToken ct)
+    {
+        var writeArgs = args.DeepClone().AsObject();
+        var operationId = GetString(writeArgs, "clientOperationId");
+        if (string.IsNullOrWhiteSpace(operationId))
+        {
+            operationId = Guid.NewGuid().ToString("D");
+            writeArgs["clientOperationId"] = operationId;
+            args["clientOperationId"] = operationId;
+        }
+
+        JsonNode? result;
+        try
+        {
+            result = await CallAsync(spec, writeArgs, accessToken, redact: false, ct);
+        }
+        catch (HttpRequestException)
+        {
+            result = UnknownCalendarWriteResult(operationId);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            result = UnknownCalendarWriteResult(operationId);
+        }
+
+        if (result is JsonObject envelope)
+            envelope["clientOperationId"] = operationId;
+        return result;
+    }
+
+    private static JsonObject UnknownCalendarWriteResult(string operationId)
+        => new()
+        {
+            ["error"] = "The calendar write outcome is unknown. Retry with the same clientOperationId.",
+            ["code"] = 502,
+            ["status"] = "unknown",
+            ["noChangesApplied"] = false,
+            ["clientOperationId"] = operationId,
+        };
 
     private async Task<JsonNode?> CallAsync(
         McpToolSpec spec,
@@ -634,7 +611,18 @@ public sealed class McpToolExecutor
 
         var shaped = ExposeCalendarWritebackError(
             spec.Name,
-            ShapeResponse(raw.Status, raw.Text, raw.ContentType, raw.Data, addAuthHint: _httpContext is null));
+            ShapeResponse(raw.Status, raw.Text, raw.ContentType, raw.Data, addAuthHint: _httpContext is null),
+            raw.Status);
+        if (CalendarWritebackTools.Contains(spec.Name)
+            && Guid.TryParse(raw.OutlookSyncBatchId, out var batchId)
+            && batchId != Guid.Empty
+            && shaped is JsonObject writeResult)
+        {
+            if (writeResult["data"] is JsonObject data)
+                data["outlookSyncBatchId"] ??= batchId.ToString("D");
+            else
+                writeResult["outlookSyncBatchId"] ??= batchId.ToString("D");
+        }
         if (shaped is JsonObject shapedObject && redact)
         {
             if (shapedObject.TryGetPropertyValue("data", out var dataNode) && dataNode is not null)
@@ -660,6 +648,7 @@ public sealed class McpToolExecutor
         "noChangesApplied",
         "errorCode",
         "errorMessage",
+        "outlookSyncBatchId",
         "clientOperationId",
         "requiresConfirmation",
         "undoAvailable",
@@ -668,28 +657,75 @@ public sealed class McpToolExecutor
     ];
 
     /// <summary>
-    /// The REST API returns 409/502 with an ApiResponse envelope whose actionable writeback
-    /// receipt lives under <c>data</c>. MCP keeps the full envelope in <c>details</c> for
-    /// compatibility, but calendar write tools must also expose the receipt fields directly:
-    /// clients need latestEvent/latestEtag/noChangesApplied without unwrapping a second layer.
+    /// Calendar write errors carry actionable receipt fields under <c>data</c>. MCP exposes
+    /// those fields directly, preserves the HTTP status, and discards raw response details.
     /// </summary>
-    private static JsonNode? ExposeCalendarWritebackError(string toolName, JsonNode? shaped)
+    private static JsonNode? ExposeCalendarWritebackError(string toolName, JsonNode? shaped, int httpStatus)
     {
         if (!CalendarWritebackTools.Contains(toolName)
-            || shaped is not JsonObject envelope
-            || !envelope.TryGetPropertyValue("details", out var detailsNode)
-            || detailsNode is not JsonObject details
-            || !details.TryGetPropertyValue("data", out var dataNode)
-            || dataNode is not JsonObject data)
+            || shaped is not JsonObject envelope)
         {
             return shaped;
         }
 
-        foreach (var field in CalendarWritebackErrorFields)
+        if (envelope.TryGetPropertyValue("error", out var errorNode)
+            && errorNode is JsonValue)
         {
-            if (data.TryGetPropertyValue(field, out var value) && value is not null)
-                envelope[field] = value.DeepClone();
+            if (httpStatus is >= 400 and <= 599)
+            {
+                envelope["code"] = httpStatus;
+                envelope["error"] = $"Calendar write failed with HTTP {httpStatus}.";
+            }
+            else
+            {
+                envelope["error"] = "Calendar write failed.";
+            }
         }
+
+        JsonObject? data = null;
+        if (envelope.TryGetPropertyValue("details", out var detailsNode)
+            && detailsNode is JsonObject details
+            && details.TryGetPropertyValue("data", out var detailsDataNode)
+            && detailsDataNode is JsonObject detailsData)
+        {
+            data = detailsData;
+        }
+        else if (envelope.TryGetPropertyValue("data", out var dataNode)
+            && dataNode is JsonObject topLevelData)
+        {
+            data = topLevelData;
+        }
+
+        if (httpStatus is StatusCodes.Status502BadGateway
+                or StatusCodes.Status503ServiceUnavailable
+                or StatusCodes.Status504GatewayTimeout
+            && !CalendarWritebackErrorFields.Any(field => envelope.ContainsKey(field)
+                || data?.ContainsKey(field) == true))
+        {
+            return new JsonObject
+            {
+                ["error"] = "Calendar write outcome is unknown.",
+                ["code"] = httpStatus,
+                ["status"] = "unknown",
+                ["errorCode"] = "OPERATION_OUTCOME_UNKNOWN",
+                ["noChangesApplied"] = false,
+                ["userMessage"] = "日历写入结果未知，请先核对日历，并使用相同 clientOperationId 重试。"
+            };
+        }
+
+        if (data is not null)
+        {
+            foreach (var field in CalendarWritebackErrorFields)
+            {
+                if (data.TryGetPropertyValue(field, out var value) && value is not null)
+                    envelope[field] = value.DeepClone();
+            }
+        }
+
+        // Keep only the explicit receipt projection. API details can contain raw provider
+        // response text, including URLs, credentials, or identifiers that are not MCP fields.
+        envelope.Remove("details");
+        envelope.Remove("raw");
         return envelope;
     }
 
@@ -811,7 +847,7 @@ public sealed class McpToolExecutor
         return result;
     }
 
-    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data)> SendAsync(
+    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data, string? OutlookSyncBatchId)> SendAsync(
         McpToolSpec spec, JsonObject args, string query, JsonNode? body, string accessToken, CancellationToken ct)
     {
         var request = new HttpRequestMessage(new HttpMethod(spec.Method), $"{BuildPath(spec.Route, args)}{(query.Length > 0 ? "?" + query : string.Empty)}");
@@ -823,7 +859,10 @@ public sealed class McpToolExecutor
         var response = await _client.SendAsync(request, ct);
         var text = await response.Content.ReadAsStringAsync(ct);
         var contentType = response.Content.Headers.ContentType?.ToString();
-        return ((int)response.StatusCode, text, contentType, TryParseJson(text));
+        var batchId = response.Headers.TryGetValues("X-Pim-Outlook-Sync-Batch-Id", out var batchValues)
+            ? batchValues.FirstOrDefault()
+            : null;
+        return ((int)response.StatusCode, text, contentType, TryParseJson(text), batchId);
     }
 
     private async Task<JsonNode?> CallMultipartAsync(McpToolSpec spec, JsonObject args, string accessToken, CancellationToken ct)
@@ -1505,7 +1544,7 @@ public sealed class McpToolExecutor
 
     // ---- stdio 401 refresh (Python _refresh_access_token parity) ----
 
-    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data)?> TryRefreshAndRetryAsync(
+    private async Task<(int Status, string Text, string? ContentType, JsonNode? Data, string? OutlookSyncBatchId)?> TryRefreshAndRetryAsync(
         McpToolSpec spec, JsonObject args, string query, JsonNode? body, string oldToken, CancellationToken ct)
     {
         var refreshToken = _stdioTokenSource.GetRefreshToken();

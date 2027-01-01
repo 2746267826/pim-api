@@ -16,6 +16,7 @@ public sealed class McpStdioTokenSource
     private const long MaxTokenFileBytes = 32 * 1024;
 
     private readonly List<string> _fileCandidates;
+    private readonly Func<string?>? _mcpClientTokenResolver;
     private readonly object _cacheLock = new();
     private string? _cachedPath;
     private long _cachedMtime;
@@ -23,8 +24,11 @@ public sealed class McpStdioTokenSource
     private string? _cachedAccess;
     private string? _cachedRefresh;
 
-    public McpStdioTokenSource(string? appBaseDirectory = null)
+    public McpStdioTokenSource(
+        string? appBaseDirectory = null,
+        Func<string?>? mcpClientTokenResolver = null)
     {
+        _mcpClientTokenResolver = mcpClientTokenResolver;
         _fileCandidates = new List<string>();
         foreach (var envName in new[] { "PIM_TOKEN_FILE", "PIM_TOKEN_PATH" })
         {
@@ -72,6 +76,15 @@ public sealed class McpStdioTokenSource
             }
         }
         return fileRefresh;
+    }
+
+    /// <summary>Returns the MCP client credential used to mint a tool-scoped token in stdio mode.</summary>
+    public string? GetMcpClientToken()
+    {
+        var configured = _mcpClientTokenResolver is null
+            ? Environment.GetEnvironmentVariable("PIM_MCP_TOKEN")
+            : _mcpClientTokenResolver();
+        return string.IsNullOrWhiteSpace(configured) ? null : StripBearer(configured);
     }
 
     private static string? FirstNonEmpty(string[] names)

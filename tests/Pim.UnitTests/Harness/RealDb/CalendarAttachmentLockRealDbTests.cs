@@ -27,7 +27,7 @@ public sealed class CalendarAttachmentLockRealDbTests
     private static readonly DateTimeOffset Start = new(2026, 11, 25, 10, 0, 0, TimeSpan.Zero);
     private const string Rule = "FREQ=DAILY;COUNT=3";
     private const string GraphEvent = """
-        {"id":"remote","subject":"服务端变更","type":"singleInstance","iCalUId":"remote@outlook",
+        {"@odata.etag":"after","id":"remote","subject":"服务端变更","type":"singleInstance","iCalUId":"remote@outlook",
          "start":{"dateTime":"2026-11-25T10:00:00Z","timeZone":"UTC"},
          "end":{"dateTime":"2026-11-25T11:00:00Z","timeZone":"UTC"},
          "changeKey":"after","hasAttachments":true}
@@ -319,6 +319,14 @@ public sealed class CalendarAttachmentLockRealDbTests
             await using var writer = new PimDbContext(WriterOptions(temp).Options);
             using var handler = new ScriptedHttpMessageHandler();
             var removed = 0;
+            if (operation == "update")
+            {
+                handler.Enqueue(request =>
+                {
+                    Assert.Equal(HttpMethod.Get, request.Method);
+                    return JsonResponse(GraphEvent);
+                });
+            }
             handler.Enqueue(_ =>
             {
                 removed = db.Set<FileItemEntity>().Where(row => row.Id == file.Id).ExecuteDelete();
@@ -339,8 +347,14 @@ public sealed class CalendarAttachmentLockRealDbTests
             var events = await db.Set<EventEntity>().AsNoTracking().Where(e => e.CalendarId == binding.PimCalendarId).ToListAsync();
             if (target is null) Assert.Empty(events);
             else Assert.Equal("[]", Assert.Single(events).AttachmentReferencesJson);
+            if (operation == "update")
+                handler.Enqueue(HttpStatusCode.ServiceUnavailable);
             Assert.Equal("unknown", (await service.ExecuteAsync(owner, request, default)).Status);
-            Assert.Single(handler.Requests);
+            Assert.Equal(operation == "update" ? 3 : 1, handler.Requests.Count);
+            Assert.Equal(operation == "update"
+                ? new[] { HttpMethod.Get, HttpMethod.Patch, HttpMethod.Get }
+                : new[] { HttpMethod.Post },
+                handler.Requests.Select(item => item.Method));
         }
     }
 
