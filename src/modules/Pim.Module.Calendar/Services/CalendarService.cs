@@ -882,13 +882,6 @@ public class CalendarService
             && !OutlookCalendarWritebackGateway.HasGraphPatchFields(patch)
             && request.CalendarId == entity.CalendarId
             && (entity.OutlookCalendarBindingId is not null || sourceCalendarHasBinding);
-        if (boundCalendarPimPatchCanBeSavedLocally
-            && patch?.ProvidedFields.Count == 1
-            && patch.ProvidedFields.Contains("calendarId"))
-        {
-            return await SaveEventAsync(entity, ct, patchOperation);
-        }
-
         if (entity.OutlookCalendarBindingId != null && !boundCalendarPimPatchCanBeSavedLocally)
             throw new DomainException(02009, "Microsoft 日程必须通过确认写回流程修改。");
 
