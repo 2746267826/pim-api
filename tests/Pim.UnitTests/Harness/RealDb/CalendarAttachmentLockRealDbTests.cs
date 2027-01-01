@@ -319,6 +319,14 @@ public sealed class CalendarAttachmentLockRealDbTests
             await using var writer = new PimDbContext(WriterOptions(temp).Options);
             using var handler = new ScriptedHttpMessageHandler();
             var removed = 0;
+            if (operation == "update")
+            {
+                handler.Enqueue(request =>
+                {
+                    Assert.Equal(HttpMethod.Get, request.Method);
+                    return JsonResponse(GraphEvent);
+                });
+            }
             handler.Enqueue(_ =>
             {
                 removed = db.Set<FileItemEntity>().Where(row => row.Id == file.Id).ExecuteDelete();
@@ -340,7 +348,9 @@ public sealed class CalendarAttachmentLockRealDbTests
             if (target is null) Assert.Empty(events);
             else Assert.Equal("[]", Assert.Single(events).AttachmentReferencesJson);
             Assert.Equal("unknown", (await service.ExecuteAsync(owner, request, default)).Status);
-            Assert.Single(handler.Requests);
+            Assert.Equal(operation == "update" ? 2 : 1, handler.Requests.Count);
+            Assert.Equal(operation == "update" ? HttpMethod.Patch : HttpMethod.Post,
+                handler.Requests[^1].Method);
         }
     }
 

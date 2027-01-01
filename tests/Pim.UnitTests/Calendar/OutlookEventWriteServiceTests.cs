@@ -6,6 +6,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Pim.Core.Exceptions;
@@ -23,9 +24,12 @@ namespace Pim.UnitTests.Calendar;
 
 public sealed class OutlookEventWriteServiceTests
 {
-    // A stable database name and shared root keep each isolated fixture on one EF provider.
+    // Unique database names isolate test state while a shared internal provider avoids
+    // creating a new EF provider for each context.
     private static readonly InMemoryDatabaseRoot SharedDatabaseRoot = new();
-    private const string SharedDatabaseName = "outlook-event-write-service-tests";
+    private static readonly ServiceProvider SharedEfServiceProvider = new ServiceCollection()
+        .AddEntityFrameworkInMemoryDatabase()
+        .BuildServiceProvider();
     private static readonly Guid UserId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static readonly Guid OtherUserId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     private static readonly Guid OpId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
@@ -51,12 +55,6 @@ public sealed class OutlookEventWriteServiceTests
         "originalEndTimeZone": "UTC"
     }
     """;
-
-    public OutlookEventWriteServiceTests()
-    {
-        using var db = CreateDb();
-        db.Database.EnsureDeleted();
-    }
 
     private const string LatestGraphEventJson = """
     {
@@ -6132,7 +6130,7 @@ public sealed class OutlookEventWriteServiceTests
 
     private static PimDbContext CreateDb()
     {
-        return CreateDb(SharedDatabaseName, SharedDatabaseRoot);
+        return CreateDb($"writeback-{Guid.NewGuid():N}", SharedDatabaseRoot);
     }
 
     private static PimDbContext CreateDb(string databaseName, InMemoryDatabaseRoot root)
@@ -6140,6 +6138,7 @@ public sealed class OutlookEventWriteServiceTests
         PimDbContext.RegisterModuleAssembly(typeof(EventEntity).Assembly);
         var options = new DbContextOptionsBuilder<PimDbContext>()
             .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
         return new PimDbContext(options);
     }
@@ -6150,6 +6149,7 @@ public sealed class OutlookEventWriteServiceTests
         PimDbContext.RegisterModuleAssembly(typeof(EventEntity).Assembly);
         var options = new DbContextOptionsBuilder<PimDbContext>()
             .UseInMemoryDatabase(databaseName, root)
+            .UseInternalServiceProvider(SharedEfServiceProvider)
             .Options;
         return new ClaimBarrierDbContext(options, barrier);
     }
