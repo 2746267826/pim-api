@@ -1944,7 +1944,43 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": unknown;
+                    "application/json": {
+                        /** Format: date */
+                        allDayEndDateExclusive?: string | null;
+                        /** Format: date */
+                        allDayStartDate?: string | null;
+                        attachmentReferences?: components["schemas"]["EventAttachmentReferenceDto"][] | null;
+                        attendees?: components["schemas"]["EventAttendeeDto"][] | null;
+                        /** Format: uuid */
+                        calendarId?: string;
+                        categories?: string[] | null;
+                        description?: string | null;
+                        descriptionFormat?: string | null;
+                        /** Format: date-time */
+                        dtEnd?: string;
+                        /** Format: date-time */
+                        dtStart?: string;
+                        externalLink?: string | null;
+                        importance?: string | null;
+                        isAllDay?: boolean;
+                        isMuted?: boolean | null;
+                        isOnlineMeeting?: boolean | null;
+                        isReminderOn?: boolean | null;
+                        location?: string | null;
+                        onlineMeetingProvider?: string | null;
+                        onlineMeetingUrl?: string | null;
+                        organizer?: components["schemas"]["EventPersonDto"] | null;
+                        rRule?: string | null;
+                        /** Format: date-time */
+                        recurrenceId?: string | null;
+                        /** Format: int32 */
+                        reminderMinutesBeforeStart?: number | null;
+                        sensitivity?: string | null;
+                        showAs?: string | null;
+                        timeZoneId?: string | null;
+                        title?: string;
+                        uid?: string | null;
+                    };
                 };
             };
             responses: {

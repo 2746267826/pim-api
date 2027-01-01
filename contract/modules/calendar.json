@@ -6721,7 +6721,147 @@
         "requestBody": {
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "description": "稀疏事件 PATCH。未提交字段保持原值，至少需要一个事件字段。 / Sparse event PATCH. Omitted fields are preserved. At least one event field is required.",
+                "properties": {
+                  "allDayEndDateExclusive": {
+                    "format": "date",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "allDayStartDate": {
+                    "format": "date",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "attachmentReferences": {
+                    "items": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/EventAttachmentReferenceDto"
+                        }
+                      ]
+                    },
+                    "nullable": true,
+                    "type": "array"
+                  },
+                  "attendees": {
+                    "items": {
+                      "allOf": [
+                        {
+                          "$ref": "#/components/schemas/EventAttendeeDto"
+                        }
+                      ]
+                    },
+                    "nullable": true,
+                    "type": "array"
+                  },
+                  "calendarId": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "categories": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "nullable": true,
+                    "type": "array"
+                  },
+                  "description": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "descriptionFormat": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "dtEnd": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "dtStart": {
+                    "format": "date-time",
+                    "type": "string"
+                  },
+                  "externalLink": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "importance": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "isAllDay": {
+                    "type": "boolean"
+                  },
+                  "isMuted": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "isOnlineMeeting": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "isReminderOn": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "location": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "onlineMeetingProvider": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "onlineMeetingUrl": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "organizer": {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/EventPersonDto"
+                      }
+                    ],
+                    "nullable": true
+                  },
+                  "rRule": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "recurrenceId": {
+                    "format": "date-time",
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "reminderMinutesBeforeStart": {
+                    "format": "int32",
+                    "nullable": true,
+                    "type": "integer"
+                  },
+                  "sensitivity": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "showAs": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "timeZoneId": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "uid": {
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
             }
           },
           "required": true
