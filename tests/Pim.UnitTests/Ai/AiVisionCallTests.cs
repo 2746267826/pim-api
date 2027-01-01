@@ -232,7 +232,7 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
-    public async Task RealSdkVisionBodyAboveSelectedProfileBudgetIsRejectedBeforeTransport()
+    public async Task RealSdkVisionBodyAboveHardTwelveMiBLimitIsRejectedBeforeTransport()
     {
         var imageBytes = new byte[9 * 1024 * 1024];
         FirstPng.CopyTo(imageBytes, 0);
