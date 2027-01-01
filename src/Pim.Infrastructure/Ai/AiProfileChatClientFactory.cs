@@ -7,6 +7,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Security.Cryptography;
 using Pim.Core.Ai;
 
 namespace Pim.Infrastructure.Ai;
@@ -53,6 +54,9 @@ public sealed class AiTextWireCapture : IDisposable
         : AiTextResponseLimitHandler.MaxBytes;
     public bool RequestRejected { get; private set; }
     public bool ProviderAttempted { get; private set; }
+    public long? ProviderRequestBodyBytes { get; private set; }
+    public string? ProviderRequestBodySha256 { get; private set; }
+    public string? ImageMaterialManifestSha256 { get; private set; }
     // A durable worker commits its send marker and starts HTTP dispatch under one owner lease.
     internal Func<Task>? BeforeFirstSend { private get; set; }
     internal Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
@@ -64,15 +68,28 @@ public sealed class AiTextWireCapture : IDisposable
     private string? _responseCredential;
     private IReadOnlyList<AiResponseRedactionRule> _responseRedactions = [];
     private long _requestLimitBytes = 8 * 1024 * 1024;
+    private readonly long? _configuredRequestLimitBytes;
     public long MaxRequestBytes => _requestAudit is not null ? _requestLimitBytes
-        : _audio is not null ? 16 * 1024 * 1024
-        : _images is null ? 2 * 1024 * 1024 : 12 * 1024 * 1024;
+        : Math.Min(_configuredRequestLimitBytes ?? (_audio is not null
+            ? 16 * 1024 * 1024
+            : _images is null ? 2 * 1024 * 1024 : AiTextResponseLimitHandler.HardMaxBytes),
+            AiTextResponseLimitHandler.HardMaxBytes);
     public AiTextWireCapture(IReadOnlyList<AiVisionAuditImage>? images = null,
         IReadOnlyList<AiAudioContextInput>? audio = null,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
-    { _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch; Slot.Value = this; }
+            beforeProviderDispatch = null, long? maxRequestBytes = null)
+    {
+        if (maxRequestBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(maxRequestBytes));
+        _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch;
+        _configuredRequestLimitBytes = maxRequestBytes;
+        Slot.Value = this;
+    }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
+    public void SetImageMaterialManifestHash(string sha256)
+    {
+        if (!IsSha256(sha256)) throw new ArgumentException("Image manifest hash is invalid", nameof(sha256));
+        ImageMaterialManifestSha256 = sha256;
+    }
     public void SetAudio(IReadOnlyList<AiAudioContextInput> audio) => _audio = audio;
     internal void SetResponseContentStore(string? credential,
         IReadOnlyList<AiResponseRedactionRule> redactions,
@@ -124,7 +141,11 @@ public sealed class AiTextWireCapture : IDisposable
     {
         if (_requestAudit is not null)
         {
-            try { RequestBody = _requestAudit(bytes); }
+            try
+            {
+                RequestBody = _requestAudit(bytes);
+                RecordProviderRequestBody(bytes);
+            }
             catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
             { RequestRejected = true; throw new InvalidDataException("ASR请求与固定输入不一致，本次未发送", error); }
             return;
@@ -147,9 +168,15 @@ public sealed class AiTextWireCapture : IDisposable
                 input!["data"] = $"pim-ai-audio:{index + 1:D5}";
             }
             RequestBody = audioBody.ToJsonString();
+            RecordProviderRequestBody(bytes);
             return;
         }
-        if (_images is null) { RequestBody = System.Text.Encoding.UTF8.GetString(bytes); return; }
+        if (_images is null)
+        {
+            RequestBody = System.Text.Encoding.UTF8.GetString(bytes);
+            RecordProviderRequestBody(bytes);
+            return;
+        }
         // Normalize only the SDK's binary image parts for audit storage. Sent bytes remain untouched.
         // All referenced bytes are separately stored and hashed; text is never summarized/replaced.
         var body = JsonNode.Parse(bytes)!;
@@ -163,6 +190,18 @@ public sealed class AiTextWireCapture : IDisposable
             parts[index]["image_url"]!["url"] = $"pim-ai-image:{_images[index].Id:D}";
         }
         RequestBody = body.ToJsonString();
+        RecordProviderRequestBody(bytes);
+    }
+    private void RecordProviderRequestBody(byte[] bytes)
+    {
+        ProviderRequestBodyBytes = bytes.LongLength;
+        ProviderRequestBodySha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+    private static bool IsSha256(string value)
+    {
+        if (value.Length != 64) return false;
+        try { _ = Convert.FromHexString(value); return true; }
+        catch (FormatException) { return false; }
     }
     private void Reject() { RequestRejected = true; throw new InvalidDataException("SDK图片清单与固定材料不一致，本次未发送模型"); }
     private void RejectAudio()

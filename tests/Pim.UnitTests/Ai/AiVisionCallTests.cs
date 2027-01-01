@@ -179,6 +179,44 @@ public sealed class AiVisionCallTests : IDisposable
         Assert.Equal(1, _wire.Calls);
     }
 
+    [Fact]
+    public async Task RealSdkVisionBodyAboveLegacyTwelveMibReachesTransportAndCaptureBindsImageIdentity()
+    {
+        // A single image expands past the old aggregate transport cap after Base64 encoding.
+        // The fake provider exercises the real SDK serializer and HTTP pipeline.
+        var imageBytes = new byte[9 * 1024 * 1024];
+        FirstPng.CopyTo(imageBytes, 0);
+        var imageId = Guid.NewGuid();
+        var dataUrl = "data:image/png;base64," + Convert.ToBase64String(imageBytes);
+        using var capture = new AiTextWireCapture([new(imageId, dataUrl)]);
+        const string imageManifestSha256 = "53b074eb2187e6cb9570c40ee00fb33b16a2586e42ff2440a7f9414eb24a5c64";
+        capture.SetImageMaterialManifestHash(imageManifestSha256);
+        using var client = new AiProfileChatClientFactory(_wire).Create(new(
+            "https://synthetic-provider.invalid/v1/", "fixture-vision", "synthetic-key", 60, 64));
+        var message = new ChatMessage(ChatRole.User, "Inspect the full image");
+        message.Contents.Add(new DataContent(imageBytes, "image/png"));
+
+        var response = await client.Client.GetResponseAsync([message],
+            new ChatOptions { MaxOutputTokens = 64 }, default);
+
+        Assert.Equal("完整视觉回执", response.Text);
+        Assert.Equal(1, _wire.Calls);
+        Assert.True(capture.ProviderAttempted);
+        Assert.Contains("pim-ai-image:" + imageId.ToString("D"), capture.RequestBody,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("data:image", capture.RequestBody, StringComparison.Ordinal);
+        var actualBodyBytes = Encoding.UTF8.GetBytes(_wire.Bodies.Single());
+        Assert.Equal<long?>(actualBodyBytes.LongLength, capture.ProviderRequestBodyBytes);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(actualBodyBytes)).ToLowerInvariant(),
+            capture.ProviderRequestBodySha256);
+        Assert.Equal(imageManifestSha256, capture.ImageMaterialManifestSha256);
+        using var actualBody = JsonDocument.Parse(_wire.Bodies.Single());
+        var sentDataUrl = actualBody.RootElement.GetProperty("messages")[0]
+            .GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString();
+        Assert.Equal(dataUrl, sentDataUrl);
+        Assert.True(Encoding.UTF8.GetByteCount(_wire.Bodies.Single()) > 12 * 1024 * 1024);
+    }
+
     [Theory]
     [InlineData("confirmation")]
     [InlineData("endpoint")]

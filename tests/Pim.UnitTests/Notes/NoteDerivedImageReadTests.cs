@@ -1,11 +1,13 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Options;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Notes;
+using SkiaSharp;
 using Xunit;
 
 namespace Pim.UnitTests.Notes;
@@ -39,7 +41,7 @@ public sealed class NoteDerivedImageReadTests : IDisposable
     }
 
     [Fact]
-    public async Task PendingNonImageAndWebpMaterialsAreRejected()
+    public async Task PendingAndNonImageMaterialsAreRejectedButWebpSourceBytesRemainReadable()
     {
         var pending = Fixture.Create();
         var store = Store();
@@ -53,21 +55,19 @@ public sealed class NoteDerivedImageReadTests : IDisposable
             Store().ReadImageBytesAsync(_owner, committed.Request.VersionId, 1, default))).ErrorCode);
 
         var webp = await Commit(Fixture.Create(photoExtension: "webp", photoBytes: Webp));
-        Assert.Equal(40001, (await Assert.ThrowsAsync<DomainException>(() =>
-            Store().ReadImageBytesAsync(_owner, webp.Request.VersionId, webp.PhotoIndex, default))).ErrorCode);
+        Assert.Equal(Webp, await Store().ReadImageBytesAsync(_owner, webp.Request.VersionId,
+            webp.PhotoIndex, default));
     }
 
     [Fact]
-    public async Task OversizedUploadRemainsCommittedButCannotEnterVisionCall()
+    public async Task PhotoAboveLegacyVisionByteLimitRemainsReadableForCapabilityBasedAdaptation()
     {
-        var photo = new byte[4 * 1024 * 1024 + 1];
-        Png.CopyTo(photo, 0);
-        var fixture = await Commit(Fixture.Create(photoBytes: photo));
+        var photo = CreateLargeJpeg();
+        Assert.True(photo.Length > 4 * 1024 * 1024);
+        var fixture = await Commit(Fixture.Create(photoExtension: "jpg", photoBytes: photo));
 
-        var error = await Assert.ThrowsAsync<DomainException>(() =>
-            Store().ReadImageBytesAsync(_owner, fixture.Request.VersionId, fixture.PhotoIndex, default));
-
-        Assert.Equal(41301, error.ErrorCode);
+        Assert.Equal(photo, await Store().ReadImageBytesAsync(_owner, fixture.Request.VersionId,
+            fixture.PhotoIndex, default));
         Assert.Equal("Uploaded", (await Store().GetAsync(_owner, fixture.Request.VersionId)).Upload.Phase);
     }
 
@@ -138,10 +138,25 @@ public sealed class NoteDerivedImageReadTests : IDisposable
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     private static byte[] CreateWebp()
     {
-        var bytes = new byte[13];
-        "RIFF"u8.CopyTo(bytes); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 4);
-        "WEBP"u8.CopyTo(bytes.AsSpan(8));
-        return bytes;
+        using var bitmap = new SKBitmap(2, 2);
+        bitmap.Erase(new SKColor(41, 127, 209));
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Webp, 100);
+        return encoded.ToArray();
+    }
+
+    private static byte[] CreateLargeJpeg()
+    {
+        const int width = 1800;
+        const int height = 1800;
+        using var bitmap = new SKBitmap(new SKImageInfo(width, height,
+            SKColorType.Rgba8888, SKAlphaType.Opaque));
+        var pixels = new byte[bitmap.ByteCount];
+        new Random(0x48404).NextBytes(pixels);
+        Marshal.Copy(pixels, 0, bitmap.GetPixels(), pixels.Length);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Jpeg, 100);
+        return encoded.ToArray();
     }
     public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true); }
 
@@ -152,7 +167,12 @@ public sealed class NoteDerivedImageReadTests : IDisposable
             var version = Guid.NewGuid(); var note = Guid.NewGuid(); var recording = Guid.NewGuid();
             var photoBlock = Guid.NewGuid(); var photo = Guid.NewGuid(); var inkBlock = Guid.NewGuid();
             var photoContent = photoBytes ?? Png;
-            var photoMime = photoExtension == "webp" ? "image/webp" : "image/png";
+            var photoMime = photoExtension switch
+            {
+                "webp" => "image/webp",
+                "jpg" => "image/jpeg",
+                _ => "image/png"
+            };
             var text = "Derived material fixture";
             var ink = new { width = 320.0, height = 180.0, strokes = Array.Empty<object>() };
             var inkJson = JsonSerializer.Serialize(ink); var inkPath = $"assets/{inkBlock:D}-{Digest(Encoding.UTF8.GetBytes(inkJson))}.png";
