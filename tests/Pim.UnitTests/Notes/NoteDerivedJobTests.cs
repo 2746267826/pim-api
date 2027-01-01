@@ -387,6 +387,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 services.GetRequiredService<ISecretProtector>(),
                 services.GetRequiredService<IConfiguration>(),
                 Options.Create(new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] }),
+                services.GetRequiredService<IAiModelInputCapabilityResolver>(),
                 services.GetRequiredService<ILogger<NoteDerivedService>>());
             var version = await materials.GetAsync(_owner, material.VersionId, default);
 
@@ -437,6 +438,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 services.GetRequiredService<ISecretProtector>(),
                 services.GetRequiredService<IConfiguration>(),
                 Options.Create(new NoteDerivedAudioContextOptions()),
+                services.GetRequiredService<IAiModelInputCapabilityResolver>(),
                 services.GetRequiredService<ILogger<NoteDerivedService>>());
             var version = await materials.GetAsync(_owner, material.VersionId, default);
 
@@ -1201,7 +1203,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ICurrentUserService>(),
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
-            Options.Create(new NoteDerivedAudioContextOptions()), logger);
+            Options.Create(new NoteDerivedAudioContextOptions()),
+            scope.ServiceProvider.GetRequiredService<IAiModelInputCapabilityResolver>(), logger);
         var task = await service.StartForOwnerAsync(_owner,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),
             waitForAsr: false, allowIncompleteAsr: false, default);
@@ -1956,6 +1959,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
             Options.Create(audioContext),
+            scope.ServiceProvider.GetRequiredService<IAiModelInputCapabilityResolver>(),
             scope.ServiceProvider.GetRequiredService<ILogger<NoteDerivedService>>());
         return await service.StartForOwnerAsync(_owner,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),

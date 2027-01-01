@@ -10954,6 +10954,8 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         AiAsrDestinationConsent: SharedComponents["schemas"]["AiAsrDestinationConsent"];
+        AiModelCapabilityEvidenceDto: SharedComponents["schemas"]["AiModelCapabilityEvidenceDto"];
+        AiModelInputCapabilityDto: SharedComponents["schemas"]["AiModelInputCapabilityDto"];
         /** @enum {string} */
         AiPurpose: "NoteOrganization" | "NoteTodo" | "CalendarPlanning";
         ApplyNoteTitleSuggestionRequest: {
@@ -13024,9 +13026,21 @@ export interface components {
             /** Format: int32 */
             actualImages: number;
             binding?: components["schemas"]["NoteDerivedReceiptBindingDto"];
+            /** Format: int64 */
+            estimatedImageTokens?: number | null;
+            imageTokenEstimatorId?: string | null;
             issues: components["schemas"]["NoteDerivedIssueDto"][];
             /** Format: int32 */
             plannedImages: number;
+            /** Format: int32 */
+            providerCompletionTokens?: number | null;
+            /** Format: int32 */
+            providerPromptTokens?: number | null;
+            /** Format: int64 */
+            providerRequestBodyBytes?: number | null;
+            providerRequestBodySha256?: string | null;
+            /** Format: int32 */
+            providerTotalTokens?: number | null;
             sourceIds: string[];
             status: string;
             stepKey: string;
@@ -13058,6 +13072,7 @@ export interface components {
             capabilities: string[];
             displayName: string;
             endpoint: string;
+            inputCapabilities?: components["schemas"]["AiModelInputCapabilityDto"];
             model: string;
             /** Format: uuid */
             modelId: string;
@@ -13088,6 +13103,32 @@ export interface components {
             /** Format: uuid */
             modelRevision: string;
         };
+        NoteDerivedImageViewReceiptDto: {
+            adapterPolicyRevision?: string;
+            contentType: string;
+            /** Format: int64 */
+            estimatedImageTokens: number;
+            /** Format: int32 */
+            heightPixels: number;
+            imageTokenEstimatorId: string;
+            inkRevisionSha256?: string | null;
+            kind: string;
+            /** Format: int32 */
+            regionHeight: number;
+            /** Format: int32 */
+            regionWidth: number;
+            /** Format: int32 */
+            regionX: number;
+            /** Format: int32 */
+            regionY: number;
+            sha256: string;
+            /** Format: int64 */
+            sizeBytes: number;
+            sourceSha256?: string;
+            viewId: string;
+            /** Format: int32 */
+            widthPixels: number;
+        };
         NoteDerivedIssueDto: {
             blockId?: string | null;
             code: string;
@@ -13096,24 +13137,16 @@ export interface components {
             stepKey?: string | null;
         };
         NoteDerivedLimitsDto: {
+            /** Format: int64 */
+            applicationRequestBodyCeilingBytes: number;
             /** Format: int32 */
             maxDerivedContentCharacters: number;
             /** Format: int32 */
-            maxEvidenceCharsPerStep: number;
-            /** Format: int32 */
             maxEvidenceSteps: number;
             /** Format: int32 */
-            maxImageBytes: number;
-            /** Format: int32 */
-            maxImages: number;
-            /** Format: int32 */
-            maxImagesPerVisionCall: number;
-            /** Format: int32 */
             maxSynthesisInputChars: number;
-            /** Format: int32 */
-            maxVisionCallBytes: number;
-            /** Format: int32 */
-            maxVisionCalls: number;
+            requiresCalibratedTextTokenEstimator: boolean;
+            visionBudgetsAreModelSpecific: boolean;
         };
         NoteDerivedLimitsDtoApiResponse: {
             /** Format: int32 */
@@ -13171,10 +13204,15 @@ export interface components {
         /** @enum {string} */
         NoteDerivedSourceKind: "TextBlock" | "TranscriptSegment" | "Photo" | "InkPreview" | "AudioSegment";
         NoteDerivedSourceReceiptDto: {
+            afterText?: string | null;
             asrReceiptKind?: string | null;
+            beforeText?: string | null;
             bindings: components["schemas"]["NoteDerivedReceiptBindingDto"][];
             /** Format: uuid */
             blockId?: string | null;
+            contentType?: string | null;
+            encodedOrigin?: string | null;
+            imageViews?: components["schemas"]["NoteDerivedImageViewReceiptDto"][] | null;
             issues: components["schemas"]["NoteDerivedIssueDto"][];
             kind: components["schemas"]["NoteDerivedSourceKind"];
             /** Format: int32 */

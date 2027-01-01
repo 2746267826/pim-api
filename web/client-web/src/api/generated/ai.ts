@@ -3182,6 +3182,7 @@ export interface components {
         };
         /** @enum {string} */
         AiModelCapability: "Text" | "Vision" | "Transcription" | "AudioUnderstanding";
+        AiModelCapabilityEvidenceDto: SharedComponents["schemas"]["AiModelCapabilityEvidenceDto"];
         AiModelDto: {
             asrBatchBaseUrl?: string | null;
             asrPresetId?: string | null;
@@ -3195,6 +3196,7 @@ export interface components {
             hasApiKey: boolean;
             /** Format: uuid */
             id: string;
+            inputCapabilities?: components["schemas"]["AiModelInputCapabilityDto"];
             /** Format: int32 */
             maxOutputTokens: number;
             model: string;
@@ -3224,6 +3226,7 @@ export interface components {
             /** Format: date-time */
             timestamp: string;
         };
+        AiModelInputCapabilityDto: SharedComponents["schemas"]["AiModelInputCapabilityDto"];
         AiModelPricingDto: {
             batch?: components["schemas"]["AiPriceRateDto"];
             /** Format: uuid */

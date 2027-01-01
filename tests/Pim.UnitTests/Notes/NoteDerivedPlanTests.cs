@@ -851,10 +851,10 @@ public sealed class NoteDerivedPlanTests
     public void ImageEvidenceIsReservedBeforeAudioBatchProviderCalls()
     {
         var material = NoteDerivedFixture.CreateMaterial();
-        var images = Enumerable.Range(0, NoteDerivedLimits.MaxImages)
+        var images = Enumerable.Range(0, 24)
             .Select(index => NoteDerivedFixture.Image(index, index + 2,
                 index % 2 == 0 ? "Photo" : "InkPreview",
-                NoteDerivedFixture.Digest([(byte)index]), 2)).ToArray();
+                NoteDerivedFixture.Digest([(byte)index]), 2L * 1024 * 1024)).ToArray();
         var audio = Enumerable.Range(0, 2).Select(index => new NoteDerivedAudioInput(
             index, Guid.NewGuid(), 1, 1, index, $"recordings/recording-{index:D}.wav",
             NoteDerivedFixture.Digest([(byte)(index + 10)]), 0, 200_000,
