@@ -26,6 +26,9 @@ public sealed class PatchEventRequest
         "allDayEndDateExclusive", "recurrenceId"
     };
 
+    public static bool IsUpdateableField(string name)
+        => name != "recurrenceId" && AllowedFields.Contains(name);
+
     private IReadOnlySet<string> _providedFields = new HashSet<string>(StringComparer.Ordinal);
 
     public JsonElement CalendarId { get; init; }

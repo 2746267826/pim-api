@@ -313,6 +313,7 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
             $"/api/v1/calendar/events/{exceptionId:D}?scope=series&clientOperationId={seriesOperationId:D}",
             new StringContent("{\"title\":\"Series after\"}", System.Text.Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, seriesUpdated.StatusCode);
+        _db.ChangeTracker.Clear();
         var updatedMaster = await _db.Set<EventEntity>().SingleAsync(item => item.Id == masterId);
         Assert.Equal("Series after", updatedMaster.Title);
         Assert.True(updatedMaster.IsSeriesMaster);
@@ -598,11 +599,13 @@ public sealed class OutlookCalendarApiContractTests : IAsyncLifetime
         var deleted = await _client.DeleteAsync(
             $"/api/v1/calendar/events/{exceptionId:D}?scope=this&originalEventId={masterId:D}&recurrenceId={Uri.EscapeDataString(recurrenceId)}&clientOperationId={Guid.NewGuid():D}");
         Assert.Equal(HttpStatusCode.OK, deleted.StatusCode);
+        _db.ChangeTracker.Clear();
         Assert.Equal("CANCELLED", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Status);
 
         var mismatch = await _client.DeleteAsync(
             $"/api/v1/calendar/events/{exceptionId:D}?scope=this&originalEventId={masterId:D}&recurrenceId=2026-09-15T09%3A00%3A00Z&clientOperationId={Guid.NewGuid():D}");
         Assert.Equal(HttpStatusCode.BadRequest, mismatch.StatusCode);
+        _db.ChangeTracker.Clear();
         Assert.Equal("CANCELLED", (await _db.Set<EventEntity>().SingleAsync(item => item.Id == exceptionId)).Status);
     }
 

@@ -778,6 +778,7 @@ public class CalendarService
             .FirstOrDefaultAsync(e => e.Id == id && e.Calendar.UserId == UserId, ct)
             ?? throw new DomainException(02001, "日程不存在");
 
+        var requestedRecurrenceId = request.RecurrenceId;
         EventEntity? patchSeriesMaster = null;
         if (patch is not null)
         {
@@ -809,7 +810,7 @@ public class CalendarService
             request = ToUpdateEventRequest(mergedDraft, patch.ProvidedFields.Contains("timeZoneId"));
             request = request with
             {
-                RecurrenceId = patch.GetRecurrenceId() ?? request.RecurrenceId
+                RecurrenceId = patch.GetRecurrenceId() ?? requestedRecurrenceId ?? request.RecurrenceId
             };
             request = EventFieldValidator.ValidateAndNormalize(request);
         }

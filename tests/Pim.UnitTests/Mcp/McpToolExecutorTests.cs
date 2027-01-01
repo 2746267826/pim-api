@@ -1576,7 +1576,7 @@ public sealed class McpToolExecutorTests : IDisposable
 
         var request = Assert.Single(_requests);
         Assert.Equal(502, result!["code"]!.GetValue<int>());
-        Assert.Equal("Calendar write failed.", result["error"]!.GetValue<string>());
+        Assert.Equal("Calendar write failed with HTTP 502.", result["error"]!.GetValue<string>());
         Assert.Equal("PROVIDER_UNAVAILABLE", result["errorCode"]!.GetValue<string>());
         Assert.Equal("batch-20260901-0002", result["outlookSyncBatchId"]!.GetValue<string>());
         Assert.Equal(ParseQuery(request.Query)["clientOperationId"],

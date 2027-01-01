@@ -194,6 +194,19 @@ public sealed class McpBugBoundaryTests
     }
 
     [Theory]
+    [InlineData("isMuted", "true")]
+    [InlineData("organizer", "{\"name\":\"Alex\",\"email\":\"alex@example.test\"}")]
+    [InlineData("onlineMeetingUrl", "\"https://meet.example.test/room\"")]
+    [InlineData("externalLink", "\"https://files.example.test/item\"")]
+    [InlineData("uid", "\"event-uid\"")]
+    public void UpdateEvent_AllowsEverySupportedPimOnlyPatchField(string field, string valueJson)
+    {
+        var args = JsonNode.Parse($"{{\"{field}\":{valueJson}}}")!.AsObject();
+
+        Assert.Null(McpToolInputPolicy.Apply("update_event", args));
+    }
+
+    [Theory]
     [InlineData("{}")]
     [InlineData("{\"clientOperationId\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\"}")]
     [InlineData("{\"scope\":\"Series\",\"expectedEtag\":\"etag\"}")]

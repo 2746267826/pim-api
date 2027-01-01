@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -22,6 +23,8 @@ namespace Pim.UnitTests.Calendar;
 
 public sealed class OutlookEventWriteServiceTests
 {
+    // Reusing the root lets unique database names share EF's internal provider.
+    private static readonly InMemoryDatabaseRoot SharedDatabaseRoot = new();
     private static readonly Guid UserId = Guid.Parse("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static readonly Guid OtherUserId = Guid.Parse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     private static readonly Guid OpId = Guid.Parse("cccccccc-cccc-cccc-cccc-cccccccccccc");
@@ -1510,6 +1513,48 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Update_SparsePatchPersistsPimOnlyFieldsAfterGraphResponseMapping()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var service = CreateService(db, handler);
+        using var patchJson = JsonDocument.Parse("""
+            {
+                "title":"Graph title",
+                "uid":"pim-event-uid",
+                "organizer":{"name":"PIM organizer","email":"organizer@example.test"},
+                "onlineMeetingUrl":"https://meet.example.test/pim-room",
+                "externalLink":"https://files.example.test/pim-item",
+                "isMuted":true
+            }
+            """);
+        var patch = PatchEventRequest.Parse(patchJson.RootElement);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, null, "instance", OpId,
+            SparseBodyJson: patch.CanonicalJson);
+
+        var result = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("updated", result.Status);
+        Assert.Equal("Graph title", result.Event?.Title);
+        Assert.Single(handler.Requests);
+        using var graphPayload = JsonDocument.Parse(await handler.Requests[0].Content!.ReadAsStringAsync());
+        Assert.Equal(new[] { "subject" }, graphPayload.RootElement.EnumerateObject()
+            .Select(property => property.Name).ToArray());
+
+        db.ChangeTracker.Clear();
+        var stored = await db.Set<EventEntity>().SingleAsync(entity => entity.Id == eventId);
+        Assert.Equal("pim-event-uid", stored.Uid);
+        Assert.Equal(new EventPersonDto("PIM organizer", "organizer@example.test"),
+            EventFieldCodec.DeserializePerson(stored.OrganizerJson, stored.Organizer));
+        Assert.Equal("https://meet.example.test/pim-room", stored.OnlineMeetingUrl);
+        Assert.Equal("https://files.example.test/pim-item", stored.ExternalLink);
+        Assert.True(stored.IsMuted);
+    }
+
+    [Fact]
     public async Task Update_SparseExplicitNullAttendeesSendsEmptyGraphList()
     {
         await using var db = CreateDb();
@@ -2170,9 +2215,23 @@ public sealed class OutlookEventWriteServiceTests
         Assert.True(master.UpdatedAt > expectedMasterUpdatedAt);
 
         var staleRetry = request with { ClientOperationId = Guid.Parse("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee") };
-        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(
-            () => service.ExecuteAsync(UserId, staleRetry, default));
+        var staleConflict = await service.ExecuteAsync(UserId, staleRetry, default);
+        Assert.Equal("conflict", staleConflict.Status);
+        Assert.Equal("CONFLICT", staleConflict.ErrorCode);
+        Assert.True(staleConflict.NoChangesApplied);
+        Assert.Equal(exceptionId, staleConflict.LatestEvent?.Id);
+        Assert.Equal("Changed occurrence", staleConflict.LatestEvent?.Title);
+        Assert.NotNull(staleConflict.OutlookSyncBatchId);
         Assert.Equal(2, handler.Requests.Count);
+        var batches = await db.Set<OutlookSyncBatchEntity>().ToListAsync();
+        Assert.Equal(2, batches.Count);
+        var conflictBatch = batches.Single(batch => batch.Id == staleConflict.OutlookSyncBatchId);
+        Assert.Equal("failed", conflictBatch.Status);
+        Assert.Equal(1, conflictBatch.ConflictCount);
+        var conflictOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.ClientOperationId == staleRetry.ClientOperationId);
+        Assert.Equal("conflict", conflictOperation.State);
+        Assert.Equal(conflictBatch.Id, conflictOperation.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -3289,9 +3348,9 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("completed", batch.Status);
         Assert.Equal(1, batch.CreatedCount);
 
-        // Save 1 reserves the idempotency ledger; save 2 commits event + batch
-        // together; save 3 persists the audit row.
-        Assert.Equal(3, db.SaveCallCount);
+        // Save 1 reserves the idempotency operation; save 2 starts the batch;
+        // save 3 commits event + completed batch together; save 4 persists the audit row.
+        Assert.Equal(4, db.SaveCallCount);
         Assert.Single(await db.AuditLogs.ToListAsync());
     }
 
@@ -3741,6 +3800,45 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Equal("completed", operation.State);
         Assert.Equal(2, operation.AttemptCount);
         Assert.Equal(2, (await db.Set<OutlookSyncBatchEntity>().ToListAsync()).Count);
+    }
+
+    [Fact]
+    public async Task Create_UnknownReplayWithDeletedPimFile_RemainsUnknownWithoutAnotherGraphRequest()
+    {
+        await using var db = CreateDb();
+        PimDbContext.RegisterModuleAssembly(typeof(FileItemEntity).Assembly);
+        var (_, item) = SeedFileItem(db, UserId);
+        await db.SaveChangesAsync();
+        var (_, bindingId, calendarId) = await SetupStandardAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.InternalServerError);
+        var service = CreateService(db, handler);
+        var request = new OutlookWriteRequest(
+            "create", bindingId, null,
+            MakeDraft(calendarId) with
+            {
+                AttachmentReferences = new[]
+                {
+                    new EventAttachmentReferenceDto("pimFile", item.Id.ToString(), item.Name)
+                }
+            },
+            "instance", OpId);
+
+        var first = await service.ExecuteAsync(UserId, request, default);
+        Assert.Equal("unknown", first.Status);
+        Assert.NotNull(first.OutlookSyncBatchId);
+
+        item.IsDeleted = true;
+        await db.SaveChangesAsync();
+        var replay = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("unknown", replay.Status);
+        Assert.Equal("OPERATION_OUTCOME_UNKNOWN", replay.ErrorCode);
+        Assert.Equal(first.OutlookSyncBatchId, replay.OutlookSyncBatchId);
+        Assert.Single(handler.Requests);
+        var operation = await db.Set<OutlookWritebackOperationEntity>().SingleAsync();
+        Assert.Equal("unknown", operation.State);
+        Assert.Equal(first.OutlookSyncBatchId, operation.OutlookSyncBatchId);
     }
 
     [Fact]
@@ -4492,6 +4590,18 @@ public sealed class OutlookEventWriteServiceTests
         Assert.Contains("\"requiresConfirmation\":\"false\"", audit.MetadataJson);
         Assert.DoesNotContain(DescriptionSecret, audit.MetadataJson);
         Assert.DoesNotContain("test-access-token", audit.MetadataJson);
+    }
+
+    [Fact]
+    public void CreateDb_ReusesEfServiceProviderAcrossUniqueDatabaseNames()
+    {
+        using var first = CreateDb();
+        using var second = CreateDb();
+
+        var firstProvider = ((IInfrastructure<IServiceProvider>)first).Instance;
+        var secondProvider = ((IInfrastructure<IServiceProvider>)second).Instance;
+
+        Assert.Same(firstProvider, secondProvider);
     }
 
     // ---------- Helpers ----------
@@ -5415,6 +5525,90 @@ public sealed class OutlookEventWriteServiceTests
     }
 
     [Fact]
+    public async Task Update_AuditFailsOnce_BackgroundRecoveryPersistsPendingSuccessAudit()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, calendarId, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.OK, UpdatedEventJson());
+        var auditLog = new OneShotFailingAuditLogService(new AuditLogService(db));
+        var service = CreateService(db, handler, auditLogService: auditLog);
+        var request = new OutlookWriteRequest(
+            "update", bindingId, eventId, MakeDraft(calendarId), "instance", OpId,
+            ExpectedEtag: "W/\"expected-etag\"");
+
+        var firstResult = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("updated", firstResult.Status);
+        Assert.False(firstResult.Replayed);
+        Assert.Equal(1, auditLog.EnqueueCallCount);
+        db.ChangeTracker.Clear();
+        var pendingOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.Equal("completed", pendingOperation.State);
+        Assert.True(pendingOperation.SuccessAuditPending);
+        Assert.False(await db.AuditLogs.AnyAsync());
+
+        var repairedCount = await service.RepairPendingSuccessAuditsAsync(default);
+
+        Assert.Equal(1, repairedCount);
+        Assert.Equal(2, auditLog.EnqueueCallCount);
+        Assert.Single(handler.Requests);
+        db.ChangeTracker.Clear();
+        var completedOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.False(completedOperation.SuccessAuditPending);
+        Assert.Null(completedOperation.SuccessAuditClaimedAt);
+        var audit = await db.AuditLogs.SingleAsync();
+        Assert.Equal(completedOperation.Id.ToString("D"), audit.CorrelationId);
+        Assert.Equal("outlook.event.update", audit.Action);
+    }
+
+    [Fact]
+    public async Task Delete_AuditFailsOnce_BackgroundRecoveryPersistsPendingSuccessAudit()
+    {
+        await using var db = CreateDb();
+        var (_, bindingId, _, eventId) = await SetupUpdateAsync(db, UserId);
+        var handler = new ScriptedHttpMessageHandler();
+        handler.Enqueue(HttpStatusCode.NoContent);
+        var auditLog = new OneShotFailingAuditLogService(new AuditLogService(db));
+        var service = CreateService(db, handler, auditLogService: auditLog);
+        var request = new OutlookWriteRequest(
+            "delete", bindingId, eventId, null, "instance", OpId,
+            ExpectedEtag: "W/\"etag\"");
+
+        var firstResult = await service.ExecuteAsync(UserId, request, default);
+
+        Assert.Equal("deleted", firstResult.Status);
+        Assert.False(firstResult.Replayed);
+        Assert.Equal(1, auditLog.EnqueueCallCount);
+        db.ChangeTracker.Clear();
+        var pendingOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.Equal("completed", pendingOperation.State);
+        Assert.True(pendingOperation.SuccessAuditPending);
+        Assert.False(await db.AuditLogs.AnyAsync());
+
+        var repairedCount = await service.RepairPendingSuccessAuditsAsync(default);
+
+        Assert.Equal(1, repairedCount);
+        Assert.Equal(2, auditLog.EnqueueCallCount);
+        Assert.Single(handler.Requests);
+        db.ChangeTracker.Clear();
+        var completedOperation = await db.Set<OutlookWritebackOperationEntity>()
+            .SingleAsync(operation => operation.UserId == UserId
+                && operation.ClientOperationId == OpId);
+        Assert.False(completedOperation.SuccessAuditPending);
+        Assert.Null(completedOperation.SuccessAuditClaimedAt);
+        var audit = await db.AuditLogs.SingleAsync();
+        Assert.Equal(completedOperation.Id.ToString("D"), audit.CorrelationId);
+        Assert.Equal("outlook.event.delete", audit.Action);
+    }
+
+    [Fact]
     public async Task Update_AuditThrows_ReturnsSuccess_BatchCompleted_NoAuditRow_OneAttempt()
     {
         await using var db = CreateDb();
@@ -5925,8 +6119,7 @@ public sealed class OutlookEventWriteServiceTests
 
     private static PimDbContext CreateDb()
     {
-        var root = new InMemoryDatabaseRoot();
-        return CreateDb($"writeback-{Guid.NewGuid()}", root);
+        return CreateDb($"writeback-{Guid.NewGuid()}", SharedDatabaseRoot);
     }
 
     private static PimDbContext CreateDb(string databaseName, InMemoryDatabaseRoot root)

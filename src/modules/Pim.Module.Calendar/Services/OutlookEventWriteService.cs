@@ -618,7 +618,18 @@ public sealed class OutlookEventWriteService
             // Graph's transactionId is the provider's duplicate-suppression key.
             // Replaying the stored request with this same value is safe after an
             // ambiguous create response.
-            return await CreateAsync(operation.UserId, connection, binding, request, operation, ct);
+            try
+            {
+                return await CreateAsync(operation.UserId, connection, binding, request, operation, ct);
+            }
+            catch (DomainException)
+            {
+                // The original create may already exist remotely. If its previously
+                // accepted PIM file reference became invalid while the outcome was
+                // unknown, keep the operation unknown instead of leaking a new
+                // preflight rejection from an idempotent replay.
+                return await ReleaseUnknownClaimAsync();
+            }
         }
 
         if (string.IsNullOrWhiteSpace(operation.RemoteEventId))
@@ -1074,7 +1085,10 @@ public sealed class OutlookEventWriteService
             if (request.ExpectedUpdatedAt is { } expectedUpdatedAt
                 && (snapshotVersion is null
                     || snapshotVersion.Value.ToUniversalTime() != expectedUpdatedAt.ToUniversalTime()))
-                throw new DbUpdateConcurrencyException();
+            {
+                return await HandleExpectedUpdatedAtConflictAsync(
+                    userId, connection, binding, target, request, operation);
+            }
 
             draft = sparsePatch.Merge(OutlookEventDraftFactory.FromEntity(target.ValidationEntity))
                 with { CalendarId = target.ValidationEntity.CalendarId };
@@ -1305,6 +1319,15 @@ public sealed class OutlookEventWriteService
                 targetEntity.OriginalStartTimeZone = null;
                 targetEntity.OriginalEndTimeZone = null;
             }
+
+            if (sparsePatch?.ProvidedFields.Contains("uid") == true)
+                targetEntity.Uid = draft.Uid;
+            if (sparsePatch?.ProvidedFields.Contains("organizer") == true)
+                targetEntity.OrganizerJson = EventFieldCodec.SerializePerson(draft.Organizer);
+            if (sparsePatch?.ProvidedFields.Contains("onlineMeetingUrl") == true)
+                targetEntity.OnlineMeetingUrl = draft.OnlineMeetingUrl;
+            if (sparsePatch?.ProvidedFields.Contains("externalLink") == true)
+                targetEntity.ExternalLink = draft.ExternalLink;
 
             // Outlook/Graph attachments stay provider-read-only: persist the
             // validated native pimFile references from the draft plus the
@@ -2626,6 +2649,80 @@ public sealed class OutlookEventWriteService
         await _db.SaveChangesAsync(CancellationToken.None);
 
         return conflictResult;
+    }
+
+    private async Task<OutlookWriteResult> HandleExpectedUpdatedAtConflictAsync(
+        Guid userId,
+        OutlookConnectionEntity connection,
+        OutlookCalendarBindingEntity binding,
+        WriteTarget target,
+        OutlookWriteRequest request,
+        OutlookWritebackOperationEntity operationRecord)
+    {
+        var latestEntity = request.Scope == "series"
+            ? target.Master ?? target.ValidationEntity
+            : target.ValidationEntity;
+        var latestEvent = EventResponseMapper.Map(latestEntity);
+        if (target.IsSyntheticOccurrence && target.Master is { } master
+            && request.EventId is { } requestedEventId)
+        {
+            latestEvent = latestEvent with
+            {
+                Id = requestedEventId,
+                OriginalEventId = master.Id,
+                IsSeriesMaster = false,
+                IsException = true,
+                SeriesMasterId = master.Id,
+                UpdatedAt = master.UpdatedAt
+            };
+        }
+        else if (target.IsOccurrenceWrite && target.Master is { } occurrenceMaster)
+        {
+            latestEvent = latestEvent with { UpdatedAt = occurrenceMaster.UpdatedAt };
+        }
+
+        var now = _timeProvider.GetUtcNow();
+        var batch = NewBatch(
+            userId, connection.Id, binding.Id, binding.Name,
+            "update", latestEvent.Id, latestEvent.Title);
+        batch.Status = "failed";
+        batch.ConflictCount = 1;
+        batch.FinishedAt = now;
+        batch.UpdatedAt = now;
+        batch.ConfirmationCount = 0;
+        SetBatchError(batch, "expected-updated-at-conflict", "Event changed after the supplied snapshot.");
+        PopulateBatchHistory(
+            batch, binding.Name, "update", "failed", latestEvent.Id, latestEvent.Title,
+            0, 0, 0, 1, 0, binding.Id);
+        batch.StepsJson = JsonSerializer.Serialize(new[]
+        {
+            new { step = "expected-updated-at", status = "conflict", timestamp = now }
+        });
+
+        var result = new OutlookWriteResult(
+            "conflict",
+            LatestEvent: latestEvent,
+            LatestEtag: latestEvent.OutlookEtag,
+            ErrorCode: "CONFLICT",
+            ErrorMessage: "The event changed after it was read. Refresh and retry the update.",
+            ClientOperationId: operationRecord.ClientOperationId,
+            UserMessage: "日程已在读取后发生变化，请刷新后重试。",
+            NoChangesApplied: true,
+            OutlookSyncBatchId: batch.Id);
+
+        _db.Set<OutlookSyncBatchEntity>().Add(batch);
+        operationRecord.OutlookSyncBatchId = batch.Id;
+        operationRecord.State = "conflict";
+        operationRecord.ConcurrencyVersion++;
+        operationRecord.ErrorCode = result.ErrorCode;
+        operationRecord.ErrorMessage = result.ErrorMessage;
+        operationRecord.ResultEventId = latestEvent.Id;
+        operationRecord.ResultStatus = result.Status;
+        operationRecord.ResultJson = SerializeResult(result);
+        operationRecord.CompletedAt = now;
+        operationRecord.UpdatedAt = now;
+        await _db.SaveChangesAsync(CancellationToken.None);
+        return result;
     }
 
     private async Task<OutlookWriteResult> HandleReauthAsync(
