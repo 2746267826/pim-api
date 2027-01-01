@@ -1,7 +1,7 @@
 import { strToU8, zip } from 'fflate'
 import { APP_VERSION } from '@/api/version'
 import { getApiBase } from '@/lib/apiBase'
-import { clientDiagnosticScope, listClientDiagnostics } from '@/lib/client-diagnostics'
+import { anonymousClientDiagnosticScope, clientDiagnosticScope, listClientDiagnostics } from '@/lib/client-diagnostics'
 import { STORAGE_KEYS } from '@/lib/storage'
 import { redactDiagnosticText } from './redaction'
 import { diagnosticQueue } from './queue'
@@ -75,7 +75,8 @@ export async function buildLocalDiagnosticZip(
     ...queuedErrors,
     ...localRenderErrors.filter((event) => Date.parse(event.occurredAtUtc) >= cutoff),
   ]
-  const cleanupErrors = listLocalCleanupDiagnostics()
+  const cleanupScopes = new Set([clientDiagnosticScope(), anonymousClientDiagnosticScope()])
+  const cleanupErrors = [...cleanupScopes].flatMap((scope) => listLocalCleanupDiagnostics(scope))
     .filter((event) => Date.parse(event.occurredAtUtc) >= cutoff)
     .map((event) => ({
       occurredAtUtc: event.occurredAtUtc,

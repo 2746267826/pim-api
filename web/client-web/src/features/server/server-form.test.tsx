@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { strFromU8, unzipSync } from 'fflate'
 import {
   createStoredDraft,
   editStoredDraft,
@@ -20,10 +21,12 @@ import {
   listClientDiagnostics,
 } from '@/lib/client-diagnostics'
 import { listLocalCleanupDiagnostics, localCleanupDiagnosticsStorageKey } from '@/features/diagnostics/local-errors'
+import { buildLocalDiagnosticZip } from '@/features/diagnostics/local-export'
 import { ServerForm } from './server-form'
 import * as cacheCleanup from '@/features/settings/storage-cache/cache-cleanup'
+import { notifyError, notifySuccess } from '@/lib/notify'
 
-vi.mock('@/lib/notify', () => ({ notifySuccess: vi.fn() }))
+vi.mock('@/lib/notify', () => ({ notifyError: vi.fn(), notifySuccess: vi.fn() }))
 
 const scope: NoteDerivedDraftScope = {
   ownerId: '11111111-1111-4111-8111-111111111111',
@@ -211,6 +214,48 @@ describe('服务器切换', () => {
       expect(stored).not.toContain('PRIVATE-NOTE')
       expect(stored).not.toContain('https://pim-a.example/private')
     }
+  }, 30_000)
+
+  it('服务器切换清理失败显示具体错误，重新登录后仍可从本机诊断导出', async () => {
+    const user = userEvent.setup()
+    localStorage.setItem(STORAGE_KEYS.apiBase, 'https://pim-a.example')
+    localStorage.setItem(STORAGE_KEYS.accessToken, 'old-access-secret')
+    const failure = Object.assign(new Error(
+      'https://pim-a.example/private?access_token=old-access-secret file=/private/note.txt body=PRIVATE-NOTE',
+    ), { name: 'SecurityError' })
+    vi.spyOn(cacheCleanup, 'clearTemporaryWebCache').mockRejectedValue(failure)
+    renderForm()
+
+    const input = screen.getByLabelText('API 地址')
+    await user.clear(input)
+    await user.type(input, 'https://pim-b.example')
+    await user.click(screen.getByRole('button', { name: '保存并重新登录' }))
+
+    await waitFor(() => expect(notifyError).toHaveBeenCalledWith(
+      '服务器地址已保存，但临时缓存清理失败',
+      { description: '浏览器拒绝访问本机缓存（SecurityError）' },
+    ))
+    expect(notifySuccess).not.toHaveBeenCalledWith('服务器地址已保存')
+    expect(localStorage.getItem(STORAGE_KEYS.apiBase)).toBe('https://pim-b.example')
+
+    const anonymousScope = clientDiagnosticScope()
+    expect(anonymousScope).toBe('https://pim-b.example|anonymous')
+    expect(listLocalCleanupDiagnostics(anonymousScope)).toMatchObject([{
+      errorType: 'SecurityError',
+      context: '浏览器拒绝访问本机缓存（SecurityError）',
+    }])
+
+    localStorage.setItem(STORAGE_KEYS.accessToken, 'new-account-token')
+    expect(clientDiagnosticScope()).not.toBe(anonymousScope)
+    const blob = await buildLocalDiagnosticZip()
+    const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()))
+    const cleanupErrors = strFromU8(archive['cleanup-errors.json']!)
+    expect(cleanupErrors).toContain('SecurityError')
+    expect(cleanupErrors).toContain('浏览器拒绝访问本机缓存（SecurityError）')
+    expect(cleanupErrors).not.toContain('old-access-secret')
+    expect(cleanupErrors).not.toContain('/private/note.txt')
+    expect(cleanupErrors).not.toContain('PRIVATE-NOTE')
+    expect(cleanupErrors).not.toContain('https://pim-a.example/private')
   }, 30_000)
 })
 

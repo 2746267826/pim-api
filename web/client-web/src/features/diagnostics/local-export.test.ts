@@ -4,6 +4,7 @@ import { strFromU8, unzipSync } from 'fflate'
 import { clearTokens } from '@/api/client'
 import { setApiBase } from '@/lib/apiBase'
 import {
+  anonymousClientDiagnosticScope,
   captureClientDiagnosticScope,
   clientDiagnosticStorageKey,
   listClientDiagnostics,
@@ -53,6 +54,35 @@ describe('local diagnostic ZIP', () => {
       context: string
     }>
     expect(cleanupErrors).toMatchObject([{ errorType: 'QuotaExceededError', context }])
+  })
+
+  it('after login exports same-server anonymous cleanup errors and excludes other servers', async () => {
+    setApiBase('https://pim-b.example')
+    const anonymousScope = anonymousClientDiagnosticScope()
+    recordLocalCleanupError(
+      'QuotaExceededError',
+      '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+      anonymousScope,
+    )
+    recordLocalCleanupError(
+      'AbortError',
+      '浏览器中止了缓存清理（AbortError）',
+      'https://pim-c.example|anonymous',
+    )
+    localStorage.setItem('pim.accessToken', 'new-account-token')
+
+    const blob = await buildLocalDiagnosticZip()
+    const archive = unzipSync(new Uint8Array(await blob.arrayBuffer()))
+    const cleanupErrors = JSON.parse(strFromU8(archive['cleanup-errors.json']!)) as Array<{
+      errorType: string
+      context: string
+    }>
+
+    expect(cleanupErrors).toMatchObject([{
+      errorType: 'QuotaExceededError',
+      context: '浏览器存储空间不足，清理操作失败（QuotaExceededError）',
+    }])
+    expect(cleanupErrors).toHaveLength(1)
   })
 
   it('rejects cleanup context outside the fixed user-facing allowlist', () => {
