@@ -21,7 +21,7 @@ public sealed class NoteDerivedReceiptTests
         var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
             new HashSet<Guid>(), fixture.Context, []);
 
-        Assert.True(receipt.Complete);
+        Assert.True(receipt.Complete, JsonSerializer.Serialize(receipt.Issues));
         Assert.Equal(3, receipt.Sources.Count);
         Assert.All(receipt.Sources, source => Assert.Equal("Consumed", source.Status));
         Assert.Single(receipt.Batches);
@@ -834,9 +834,10 @@ public sealed class NoteDerivedReceiptTests
             images = step.Images.OrderBy(x => x.Ordinal).Select(x => new
             {
                 Name = NoteDerivedPrompts.ImageName(x),
-                x.ContentType,
-                x.Sha256,
-                size = x.SizeBytes
+                x.Ordinal,
+                x.BlockId,
+                source = new { x.Path, x.ContentType, x.Sha256, size = x.SizeBytes },
+                view = x.View
             })
         }, Json));
     }

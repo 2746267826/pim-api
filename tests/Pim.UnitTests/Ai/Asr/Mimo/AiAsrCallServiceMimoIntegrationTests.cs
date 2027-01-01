@@ -193,6 +193,7 @@ public sealed class AiAsrCallServiceMimoIntegrationTests
         var result = await service.CallAsync(request, CancellationToken.None);
 
         Assert.Equal(AiRequestStatus.Succeeded, result.Status);
+        Assert.True(handler.RequestBodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
         Assert.Equal(1, handler.Calls);
         var row = await _db.AiRequestLogs.AsNoTracking().SingleAsync();
         using var metadata = JsonDocument.Parse(row.MetadataJson);
@@ -349,10 +350,14 @@ public sealed class AiAsrCallServiceMimoIntegrationTests
     private sealed class StubHandler(Func<HttpResponseMessage> response) : HttpMessageHandler
     {
         public int Calls { get; private set; }
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        public long? RequestBodyBytes { get; private set; }
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             Calls++;
-            return Task.FromResult(response());
+            RequestBodyBytes = request.Content is null
+                ? 0
+                : (await request.Content.ReadAsByteArrayAsync(ct)).LongLength;
+            return response();
         }
     }
 

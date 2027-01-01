@@ -36,6 +36,7 @@ public sealed class NoteProcessingFixture : IDisposable
     public NoteProcessingFixture() =>
         Factory = AuthRegistrationTestHost.Create(
                 AuthRegistrationTestHost.NewDbName("note-processing"))
+            .WithSyntheticAiInputCapabilities()
             .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "managed"))

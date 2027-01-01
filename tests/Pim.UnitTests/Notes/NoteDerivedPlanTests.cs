@@ -158,7 +158,7 @@ public sealed class NoteDerivedPlanTests
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         var image = NoteDerivedFixture.Image(0, 2, "Photo",
-            NoteDerivedFixture.Digest([1]), 9 * 1024 * 1024);
+            NoteDerivedFixture.Digest([1]), 9 * 1024 * 1024 + 1);
         var plan = new NoteDerivedPlanner().Build(NoteDerivedFixture.Snapshot(material, [image]));
 
         Assert.True(AiVisionMaterialService.Base64PayloadByteCount(image.SizeBytes) >

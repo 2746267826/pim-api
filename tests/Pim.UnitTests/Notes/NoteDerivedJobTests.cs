@@ -257,7 +257,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RealLoopbackReceivesExactPhotoAndInkBytesAndPublishesTwoIndependentCandidates()
+    public async Task RealLoopbackReceivesExactPhotoAndDerivedInkViewAndPublishesTwoIndependentCandidates()
     {
         var material = NoteDerivedFixture.CreateMaterial();
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
@@ -298,7 +298,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var sentPhoto = Convert.FromBase64String(DataUrlPayload(imageUrls[0]));
         var sentInk = Convert.FromBase64String(DataUrlPayload(imageUrls[1]));
         Assert.Equal(NoteDerivedFixture.PhotoBytes, sentPhoto);
-        Assert.Equal(NoteDerivedFixture.InkBytes, sentInk);
+        Assert.False(NoteDerivedFixture.InkBytes.SequenceEqual(sentInk));
+        Assert.Equal(640, BinaryPrimitives.ReadInt32BigEndian(sentInk.AsSpan(16, 4)));
+        Assert.Equal(360, BinaryPrimitives.ReadInt32BigEndian(sentInk.AsSpan(20, 4)));
         Assert.False(sentPhoto.SequenceEqual(sentInk));
 
         Assert.NotNull(_recordRecordingPrompt);

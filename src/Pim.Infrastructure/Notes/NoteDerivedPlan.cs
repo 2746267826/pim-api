@@ -677,7 +677,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             imageTokens = checked(imageTokens + image.View!.EstimatedImageTokens);
         estimatedTokens = checked(promptTokens + imageTokens +
             (capabilities.EffectiveOutputTokens ?? capabilities.ProviderMaxOutputTokens ?? 0));
-        return EstimatedSdkBodyBytes(input, images) <= requestBodyCeiling &&
+        return images.Count <= AiVisionMaterialService.MaxImages &&
+            EstimatedSdkBodyBytes(input, images) <= requestBodyCeiling &&
             capabilities.ContextWindowTokens is { } context && estimatedTokens <= context;
     }
 

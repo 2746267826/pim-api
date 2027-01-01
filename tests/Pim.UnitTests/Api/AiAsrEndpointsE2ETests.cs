@@ -90,9 +90,14 @@ public sealed class AiAsrEndpointsE2ETests(AiAsrEndpointFixture host) : IClassFi
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 80L * 1024 * 1024);
         await using var provider = builder.Build();
+        long providerRequestBodyBytes = 0;
         provider.MapPost("/v1/chat/completions", async (Microsoft.AspNetCore.Http.HttpRequest incoming) =>
         {
-            using var json = await JsonDocument.ParseAsync(incoming.Body);
+            using var requestBody = new MemoryStream();
+            await incoming.Body.CopyToAsync(requestBody);
+            providerRequestBodyBytes = requestBody.Length;
+            requestBody.Position = 0;
+            using var json = await JsonDocument.ParseAsync(requestBody);
             var root = json.RootElement;
             Assert.Equal("mimo-v2.6-flash", root.GetProperty("model").GetString());
             var content = root.GetProperty("messages")[0].GetProperty("content");
@@ -131,6 +136,7 @@ public sealed class AiAsrEndpointsE2ETests(AiAsrEndpointFixture host) : IClassFi
 
         Assert.True(result.Status == AiRequestStatus.Succeeded,
             $"Large MiMo call failed: {result.ErrorMessage}");
+        Assert.True(providerRequestBodyBytes > 12L * 1024 * 1024);
         var bytes = await client.GetAsync($"/api/v1/ai/requests/{result.LogId}/audio/content");
         Assert.Equal(HttpStatusCode.OK, bytes.StatusCode);
         Assert.Equal(audio, await bytes.Content.ReadAsByteArrayAsync());
