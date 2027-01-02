@@ -1096,6 +1096,7 @@ public sealed class NoteDerivedJob(
             return new([], Issue("audio_context_manifest_mismatch",
                 "完整记录步骤的录音清单与冻结来源不一致，未发送音频上下文",
                 step.Key));
+        if (stepAudio.Length == 0) return new([], null);
 
         var denied = await AudioContextDeniedAsync(state, step.Key, ct);
         if (denied is not null) return new([], denied);
