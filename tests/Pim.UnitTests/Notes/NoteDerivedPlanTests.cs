@@ -344,6 +344,11 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains(replanned.Steps, step =>
             step.Kind == NoteDerivedStepKind.RecordSynthesis && !step.SingleCall);
         Assert.DoesNotContain(replanned.Steps, step => step.SingleCall);
+        var replannedImages = replanned.Steps.SelectMany(step => step.Images).ToArray();
+        Assert.Equal(direct.Images.Select(image =>
+                (image.Ordinal, image.BlockId, image.View!.ViewId)),
+            replannedImages.Select(image =>
+                (image.Ordinal, image.BlockId, image.View!.ViewId)));
         Assert.Empty(replanned.InitialCoverage.Issues);
     }
 
