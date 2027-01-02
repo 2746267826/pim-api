@@ -61,8 +61,14 @@ public sealed class NoteDerivedImageAdapterTests
         var view = Assert.Single(adaptation.Views);
         Assert.Equal(32, view.View.WidthPixels);
         Assert.Equal(24, view.View.HeightPixels);
+        Assert.Equal(0, view.View.RegionX);
+        Assert.Equal(0, view.View.RegionY);
+        Assert.Equal(32, view.View.RegionWidth);
+        Assert.Equal(24, view.View.RegionHeight);
         Assert.Equal(preview, view.Bytes);
         Assert.Equal(NoteDerivedFixture.Digest(preview), view.View.Sha256);
+        Assert.Equal(NoteMaterialManifestValidator.Hash(frozenInk),
+            view.View.InkRevisionSha256);
     }
 
     [Fact]
