@@ -376,6 +376,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 x.Purpose == NoteDerivedPrompts.RecordPurpose &&
                 x.SourceObjectId == task.TaskId.ToString("D"));
             Assert.Equal("succeeded", multimodalLog.Status);
+            var recordStep = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.True(recordStep.SingleCall);
+            Assert.Equal(NoteDerivedReceipts.SynthesisInputFingerprint(state, recordStep,
+                _recordRecordingPrompt!), multimodalLog.InputHash);
             var images = await db.AiCallImages.Where(x => x.LogId == multimodalLog.Id)
                 .OrderBy(x => x.Index).ToListAsync();
             Assert.Equal(2, images.Count);
@@ -445,6 +449,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             receipt.GetProperty("providerRequestBodySha256").GetString());
         Assert.Equal(receipt.GetProperty("visionMaterialManifestHash").GetString(),
             receipt.GetProperty("providerRequestImageManifestSha256").GetString());
+        Assert.Equal(NoteDerivedReceipts.SynthesisInputFingerprint(state, step,
+            _recordRecordingPrompt!), log.InputHash);
         Assert.True(wireBytes.LongLength <=
             NoteDerivedFixture.SyntheticCapabilities.ProviderRequestBodyMaxBytes!.Value);
         Assert.True(wireBytes.LongLength <=
@@ -2178,7 +2184,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private static AiModelInputCapabilityDto ImageEvidenceCapabilities =>
         NoteDerivedFixture.SyntheticCapabilities with
         {
-            ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes
+            ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes,
+            ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
         };
 
     private sealed class FixedInputCapabilityResolver(AiModelInputCapabilityDto capabilities)

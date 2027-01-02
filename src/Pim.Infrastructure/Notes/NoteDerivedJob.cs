@@ -369,12 +369,19 @@ public sealed class NoteDerivedJob(
                 await afterSendClaimProbe(step.Key, ct);
             ct.ThrowIfCancellationRequested();
             var afterClaim = await tasks.ReadTaskAsync(owner, taskId, ct);
-            if (afterClaim.StopRequested ||
-                await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+            var claimedStep = afterClaim.Steps.Single(x => x.Key == stepKey);
+            if (afterClaim.StopRequested || claimedStep.Current.RequestId != requestId ||
+                claimedStep.Current.Status != "Running" ||
+                await materials.GetMcpNoteStatusAsync(owner, afterClaim.NoteId, ct) != "Active")
             {
                 await tasks.StopTaskAsync(owner, taskId, ct, requestId);
                 return StepOutcome.Deferred;
             }
+            // Persisted audio digests are part of the receipt identity. Use the claimed
+            // checkpoint for both dispatch and later verification so the provider log and
+            // recovered task bind the same exact audio bytes.
+            state = afterClaim;
+            step = claimedStep;
             var result = await SendAsync(owner, state, step, prepared, requestId, ct);
             // A sibling can stop the wave after this request has already succeeded.
             // Finish the receipt checkpoint before observing cancellation at the next step.

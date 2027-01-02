@@ -806,6 +806,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                 Id = Guid.NewGuid(),
                 UserId = _owner,
                 ClientRequestId = requestId,
+                InputHash = NoteDerivedReceipts.VisionFingerprint(state, vision,
+                    NoteDerivedPrompts.ImageEvidence(vision.Key, expected))!,
                 Module = "notes",
                 Purpose = NoteDerivedPrompts.VisionPurpose,
                 SourceObjectType = NoteDerivedPrompts.SourceObjectType,
@@ -952,7 +954,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) =>
             NoteDerivedFixture.SyntheticCapabilities with
             {
-                ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes
+                ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes,
+                ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
             };
     }
 
