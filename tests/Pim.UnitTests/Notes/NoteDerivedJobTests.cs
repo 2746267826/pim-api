@@ -309,7 +309,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         await Run(task.TaskId, allowlist);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
+        Assert.Equal("Succeeded", task.Phase);
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         Assert.Equal(1, task.Coverage.TranscriptSegments);
         Assert.Equal(1, task.Coverage.CompletedTranscriptSegments);
@@ -420,7 +420,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync(
             $"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
+        Assert.Equal("Succeeded", task.Phase);
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         var wireBody = Assert.Single(_recordBodies);
         var wireBytes = Encoding.UTF8.GetBytes(wireBody);
