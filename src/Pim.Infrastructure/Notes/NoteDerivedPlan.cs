@@ -79,9 +79,14 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 steps.Add(batch);
             }
         }
-        var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatchMode);
+        var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatchMode,
+            compactImageInventory: true);
+        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [],
+            audioBatched: audioBatchMode, compactImageInventory: true);
         var textBatchMode = recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
-            !FitsTextRequest(input, recordPrompt);
+            !FitsTextRequest(input, recordPrompt) ||
+            analysisPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            !FitsTextRequest(input, analysisPrompt);
         var textKeys = new List<string>();
         if (textBatchMode)
         {
@@ -120,7 +125,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         }
         var usesTextEvidence = textKeys.Count > 0;
         recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatchMode,
-            textBatched: usesTextEvidence);
+            textBatched: usesTextEvidence, compactImageInventory: true);
         if (recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
             !FitsTextRequest(input, recordPrompt))
             issues.Add(new("record_input_too_large",
@@ -130,8 +135,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             imageKeys.Concat(audioKeys).Concat(textKeys).ToArray(), [], recordPrompt.Length,
             audioBatchMode ? [] : input.Audio, SingleCall: false));
 
-        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [], audioBatchMode,
-            textBatched: usesTextEvidence);
+        analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [], audioBatchMode,
+            textBatched: usesTextEvidence, compactImageInventory: true);
         if (analysisPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
             !FitsTextRequest(input, analysisPrompt))
             issues.Add(new("analysis_input_too_large",
@@ -356,7 +361,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         IReadOnlyList<NoteDerivedPlanStep> steps, int textBatchCount, bool audioBatched)
     {
         if (textBatchCount <= 0) return 0;
-        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched, textBatched: true).Length;
+        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched, textBatched: true,
+            compactImageInventory: true).Length;
         var otherEvidence = steps.Count(step =>
             step.Kind is NoteDerivedStepKind.ImageEvidence or
                 NoteDerivedStepKind.AudioBatchEvidence) *
@@ -451,9 +457,10 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             total += item.SizeBytes;
             if (total > MaxBatchBytes) return false;
         }
-        var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatched: false);
+        var recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatched: false,
+            compactImageInventory: true);
         var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [],
-            audioBatched: false);
+            audioBatched: false, compactImageInventory: true);
         return FitsAudioCall(input, audio, recordPrompt) &&
             FitsAudioCall(input, audio, analysisPrompt);
     }
@@ -538,7 +545,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             return [];
         }
 
-        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched: true).Length;
+        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched: true,
+            compactImageInventory: true).Length;
         // Reserve the maximum image evidence the record prompt can accept. Otherwise a plan can
         // pass here, send every audio batch, and only then fail the record input limit.
         var imageReserve = imageBatchCount *
@@ -1077,7 +1085,7 @@ internal static class NoteDerivedPrompts
     internal const string TextBatchPurpose = "note.derived.text-batch";
     internal const string RecordPurpose = "note.derived.record-synthesis";
     internal const string AnalysisPurpose = "note.derived.analysis-synthesis";
-    internal const string PromptVersion = "note-derived-prompts-v8";
+    internal const string PromptVersion = "note-derived-prompts-v9";
 
     internal static string PromptVersionForPlan(string planVersion) =>
         planVersion switch
@@ -1087,8 +1095,12 @@ internal static class NoteDerivedPrompts
             "note-derived-v4" => "note-derived-prompts-v5",
             "note-derived-v5" => "note-derived-prompts-v6",
             "note-derived-v9" => "note-derived-prompts-v7",
+            "note-derived-v10" => "note-derived-prompts-v8",
             _ => PromptVersion
         };
+
+    internal static bool UsesCompactImageInventory(string planVersion) =>
+        string.Equals(planVersion, "note-derived-v11", StringComparison.Ordinal);
 
     internal static bool IncludesRecommendations(string planVersion) =>
         planVersion is not ("note-derived-v2" or "note-derived-v3" or "note-derived-v4");
@@ -1173,14 +1185,16 @@ internal static class NoteDerivedPrompts
     }
 
     internal static string Record(NoteDerivedInputSnapshot input, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false, bool directMultimodal = false, bool textBatched = false)
+        bool audioBatched = false, bool directMultimodal = false, bool textBatched = false,
+        bool compactImageInventory = false)
     {
         var text = new StringBuilder();
         text.AppendLine(input.StructuredOutput ? StructuredRecordSystem : RecordSystem);
         AppendOrganizationGuidance(text, input);
         text.AppendLine();
         AppendSourceMaterial(text, input, evidence, !audioBatched, !audioBatched, audioBatched,
-            directMultimodal, includeMarkdown: !textBatched);
+            directMultimodal, includeMarkdown: !textBatched,
+            compactImageInventory: compactImageInventory);
         text.AppendLine();
         if (input.StructuredOutput)
         {
@@ -1201,7 +1215,8 @@ internal static class NoteDerivedPrompts
 
     internal static string Analysis(NoteDerivedInputSnapshot input, Guid completeRecordVersionId,
         string completeRecordMarkdown, IReadOnlyList<NoteDerivedEvidence> evidence,
-        bool audioBatched = false, bool includeRecommendations = true, bool textBatched = false)
+        bool audioBatched = false, bool includeRecommendations = true, bool textBatched = false,
+        bool compactImageInventory = false)
     {
         ArgumentNullException.ThrowIfNull(completeRecordMarkdown);
         var text = new StringBuilder();
@@ -1221,7 +1236,8 @@ internal static class NoteDerivedPrompts
         }
         else
         {
-            AppendSourceMaterial(text, input, evidence, true, true, false);
+            AppendSourceMaterial(text, input, evidence, true, true, false,
+                compactImageInventory: compactImageInventory);
         }
         text.AppendLine();
         if (input.StructuredOutput && includeRecommendations)
@@ -1387,7 +1403,7 @@ internal static class NoteDerivedPrompts
     private static void AppendSourceMaterial(StringBuilder text, NoteDerivedInputSnapshot input,
         IReadOnlyList<NoteDerivedEvidence> evidence, bool includeTranscripts,
         bool includeAudioContext, bool audioBatched, bool directMultimodal = false,
-        bool includeMarkdown = true)
+        bool includeMarkdown = true, bool compactImageInventory = false)
     {
         text.AppendLine($"# 固定材料：{input.NoteTitle}");
         text.AppendLine($"笔记：{input.NoteId:D}");
@@ -1440,19 +1456,29 @@ internal static class NoteDerivedPrompts
         }
         else
         {
-            foreach (var image in input.Images.OrderBy(x => x.Ordinal))
+            if (compactImageInventory && !directMultimodal)
             {
-                text.AppendLine($"- occurrence={image.Ordinal} | blockId={image.BlockId} | " +
-                    $"source={image.Path} | kind={image.Kind} | sha256={image.Sha256}");
-                if (!string.IsNullOrWhiteSpace(image.BeforeText))
-                    text.AppendLine($"  正文前文：{image.BeforeText}");
-                if (!string.IsNullOrWhiteSpace(image.AfterText))
-                    text.AppendLine($"  正文后文：{image.AfterText}");
-                if (directMultimodal)
-                    foreach (var view in image.Views)
-                        text.AppendLine($"  view={view.ViewId} | kind={view.Kind} | " +
-                            $"region={view.RegionX},{view.RegionY},{view.RegionWidth},{view.RegionHeight} | " +
-                            $"size={view.SizeBytes} | contentType={view.ContentType} | sha256={view.Sha256}");
+                text.AppendLine($"（固定材料包含 {input.Images.Count} 个按原顺序编号的图片 occurrence；" +
+                    "来源、正文邻接上下文、方向归一化视图、区域和摘要由下方视觉批次证据及回执绑定。）");
+            }
+            else
+            {
+                foreach (var image in input.Images.OrderBy(x => x.Ordinal))
+                {
+                    text.AppendLine($"- occurrence={image.Ordinal} | blockId={image.BlockId} | " +
+                        $"source={image.Path} | kind={image.Kind} | sha256={image.Sha256}");
+                    if (!string.IsNullOrWhiteSpace(image.BeforeText))
+                        text.AppendLine($"  正文前文：{image.BeforeText}");
+                    if (!string.IsNullOrWhiteSpace(image.AfterText))
+                        text.AppendLine($"  正文后文：{image.AfterText}");
+                    if (directMultimodal)
+                    {
+                        foreach (var view in image.Views)
+                            text.AppendLine($"  view={view.ViewId} | kind={view.Kind} | " +
+                                $"region={view.RegionX},{view.RegionY},{view.RegionWidth},{view.RegionHeight} | " +
+                                $"size={view.SizeBytes} | contentType={view.ContentType} | sha256={view.Sha256}");
+                    }
+                }
             }
         }
         text.AppendLine();

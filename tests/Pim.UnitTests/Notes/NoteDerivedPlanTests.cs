@@ -720,8 +720,56 @@ public sealed class NoteDerivedPlanTests
             NoteDerivedPrompts.PromptVersionForPlan("note-derived-v4"));
         Assert.Equal("note-derived-prompts-v6",
             NoteDerivedPrompts.PromptVersionForPlan("note-derived-v5"));
+        Assert.Equal("note-derived-prompts-v8",
+            NoteDerivedPrompts.PromptVersionForPlan("note-derived-v10"));
+        Assert.False(NoteDerivedPrompts.UsesCompactImageInventory("note-derived-v10"));
+        Assert.True(NoteDerivedPrompts.UsesCompactImageInventory(NoteDerivedLimits.PlanVersion));
         Assert.Equal(NoteDerivedPrompts.PromptVersion,
             NoteDerivedPrompts.PromptVersionForPlan(NoteDerivedLimits.PlanVersion));
+    }
+
+    [Fact]
+    public void CompactImageInventoryKeepsVisionEvidenceAndLegacyPromptRetainsOccurrenceDetails()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, material.PhotoIndex, "Photo",
+            NoteDerivedFixture.Digest(NoteDerivedFixture.PhotoBytes),
+            NoteDerivedFixture.PhotoBytes.LongLength, "assets/fixture-photo.png") with
+        {
+            BeforeText = "Text before the source image",
+            AfterText = "Text after the source image"
+        };
+        var snapshot = NoteDerivedFixture.Snapshot(material, [image]);
+        var evidenceText = $"视觉证据保留 occurrence={image.Ordinal} | " +
+            $"blockId={image.BlockId} | source={image.Path} | " +
+            $"derivedSha256={image.View?.Sha256} | " +
+            "正文前文：Text before the source image | 正文后文：Text after the source image";
+        var evidence = new[]
+        {
+            new NoteDerivedEvidence("image-batch:0001", Guid.NewGuid(), evidenceText, [image])
+        };
+
+        var legacyPrompt = NoteDerivedPrompts.Record(snapshot, evidence);
+        var compactPrompt = NoteDerivedPrompts.Record(snapshot, evidence,
+            compactImageInventory: true);
+        var imageSectionStart = compactPrompt.IndexOf("## 全部图片视觉证据",
+            StringComparison.Ordinal);
+        var evidenceSectionStart = compactPrompt.IndexOf("### image-batch:0001",
+            StringComparison.Ordinal);
+        Assert.True(imageSectionStart >= 0 && evidenceSectionStart > imageSectionStart);
+        var compactInventory = compactPrompt[imageSectionStart..evidenceSectionStart];
+
+        Assert.Contains("occurrence=0", legacyPrompt, StringComparison.Ordinal);
+        Assert.Contains("Text before the source image", legacyPrompt, StringComparison.Ordinal);
+        Assert.Contains("Text after the source image", legacyPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("source=assets/fixture-photo.png", compactInventory,
+            StringComparison.Ordinal);
+        Assert.Contains("按原顺序编号的图片 occurrence", compactPrompt, StringComparison.Ordinal);
+        Assert.Contains(evidenceText, compactPrompt, StringComparison.Ordinal);
+        Assert.Contains("source=assets/fixture-photo.png", compactPrompt,
+            StringComparison.Ordinal);
+        Assert.Contains("Text before the source image", compactPrompt, StringComparison.Ordinal);
+        Assert.Contains("Text after the source image", compactPrompt, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -363,7 +363,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 analysisVersion.VersionId, default);
             Assert.Equal(recordVersion.VersionId, analysis.SourceCompleteRecordVersionId);
             Assert.Equal(task.TaskId, analysis.GenerationTaskId);
-            Assert.Equal("Schedule follow-up",
+            Assert.Equal("Review the source",
                 Assert.Single(analysis.Recommendations!).Title);
 
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -2184,7 +2184,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private static AiModelInputCapabilityDto ImageEvidenceCapabilities =>
         NoteDerivedFixture.SyntheticCapabilities with
         {
-            ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes,
+            ProviderRequestBodyMaxBytes =
+                NoteDerivedFixture.SyntheticImageEvidenceProviderRequestBodyBudgetBytes,
             ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
         };
 
@@ -2264,6 +2265,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var receipts = await db.AiRequestLogs.AsNoTracking()
             .Where(x => x.UserId == _owner && receiptIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id);
+        var dispatchedRecord = await db.AiRequestLogs.AsNoTracking()
+            .Where(x => x.UserId == _owner &&
+                x.SourceObjectId == taskId.ToString("D") &&
+                x.Purpose == NoteDerivedPrompts.RecordPurpose)
+            .OrderByDescending(x => x.StartedAt)
+            .FirstAsync();
         var evidence = vision.Select(step =>
             {
                 var receipt = receipts[step.Current.LogId!.Value];
@@ -2276,7 +2283,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 return new NoteDerivedEvidence(step.Key, receipt.Id, receipt.ResponseText!, []);
             }))
             .ToArray();
-        var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched: true);
+        var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched: true,
+            compactImageInventory: NoteDerivedPrompts.UsesCompactImageInventory(
+                state.Plan.PlanVersion));
         var inputHash = NoteDerivedReceipts.SynthesisInputFingerprint(state, record, prompt);
         var receipt = new AiRequestLogEntity
         {
@@ -2303,11 +2312,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             ResponseText = recoveredRecord,
             OutputHash = Hash(recoveredRecord),
             InputHash = inputHash,
-            MetadataJson = """
-                {"providerAttempted":true,"requestBodyCaptured":true,"responseBodyComplete":true,
-                 "audioInputsReferenced":0,"audioInputsSha256":[],"audioEncoding":null}
-                """,
-            RequestMessagesJson = "[]"
+            MetadataJson = dispatchedRecord.MetadataJson,
+            RequestMessagesJson = dispatchedRecord.RequestMessagesJson
         };
         switch (synthesisCorruption)
         {

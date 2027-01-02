@@ -1025,7 +1025,8 @@ public sealed class NoteDerivedJob(
             var directMultimodal = NoteDerivedReceipts.IsSingleCall(
                 state.Plan.PlanVersion, step);
             var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
-                directMultimodal, textBatched);
+                directMultimodal, textBatched,
+                NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
             return prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars
                 ? new(null, Issue("record_input_too_large",
                     $"完整记录输入 {prompt.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
@@ -1061,7 +1062,8 @@ public sealed class NoteDerivedJob(
                 "完整记录具体版本的身份、来源或正文校验失败，独立分析未发送", step.Key));
         var analysis = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersionId,
             recordVersion.ContentMarkdown, evidence, audioBatched,
-            NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched);
+            NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched,
+            NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
         return analysis.Length > NoteDerivedLimits.MaxSynthesisInputChars
             ? new(null, Issue("analysis_input_too_large",
                 $"独立分析输入 {analysis.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",

@@ -6,7 +6,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v10";
+    internal const string PlanVersion = "note-derived-v11";
     internal const long ApplicationRequestBodyCeilingBytes = 64L * 1024 * 1024;
     // Retained in /limits for older clients while the adaptive planner no longer uses them.
     internal const int LegacyMaxImages = 32;

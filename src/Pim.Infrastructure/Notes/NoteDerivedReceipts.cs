@@ -104,7 +104,8 @@ internal static class NoteDerivedReceipts
         {
             var directMultimodal = IsSingleCall(state.Plan.PlanVersion, record);
             var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
-                directMultimodal, textBatched);
+                directMultimodal, textBatched,
+                NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
             verifications[record.Key] = VerifyTextStep(state, record, context, allIssues, prompt, null,
                 actualImages);
         }
@@ -121,7 +122,8 @@ internal static class NoteDerivedReceipts
             else
                 prompt = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersion.VersionId,
                     recordVersion.ContentMarkdown, evidence, audioBatched,
-                    NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched);
+                    NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched,
+                    NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
             verifications[analysis.Key] = VerifyTextStep(state, analysis, context, allIssues, prompt,
                 recordVersion?.VersionId, actualImages);
         }
