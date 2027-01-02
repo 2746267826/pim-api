@@ -58,7 +58,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         var audioKeys = new List<string>();
         if (audioBatchMode)
         {
-            var audioBatches = BuildAudioBatches(input, issues, batches.Count);
+            var audioBatches = BuildAudioBatches(input, issues);
             var coveredTranscripts = audioBatches
                 .SelectMany(x => x.TranscriptOrdinals ?? [])
                 .ToHashSet();
@@ -84,9 +84,11 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [],
             audioBatched: audioBatchMode, compactImageInventory: true);
         var textBatchMode = recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
-            !FitsTextRequest(input, recordPrompt) ||
+            !FitsSynthesisRequest(input, recordPrompt,
+                audioBatchMode ? [] : input.Audio) ||
             analysisPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
-            !FitsTextRequest(input, analysisPrompt);
+            !FitsSynthesisRequest(input, analysisPrompt,
+                audioBatchMode ? [] : input.Audio);
         var textKeys = new List<string>();
         if (textBatchMode)
         {
@@ -97,54 +99,52 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 textKeys.Add(batch.Key);
                 steps.Add(batch);
             }
-
-            if (textBatches.Count > 0)
-            {
-                var textOutputLimit = TextEvidenceOutputLimit(input, steps, textBatches.Count,
-                    audioBatchMode);
-                if (textOutputLimit < 1_000)
-                {
-                    issues.Add(new("text_evidence_output_budget_insufficient",
-                        $"固定正文需要 {textBatches.Count} 个原文批次，但完整记录输入无法为每批保留至少 1000 字符的详细中间证据；未截断、未发送"));
-                    steps.RemoveAll(step => textKeys.Contains(step.Key, StringComparer.Ordinal));
-                    textKeys.Clear();
-                }
-                else
-                {
-                    for (var index = 0; index < textKeys.Count; index++)
-                    {
-                        var key = textKeys[index];
-                        var stepIndex = steps.FindIndex(step => step.Key == key);
-                        steps[stepIndex] = steps[stepIndex] with
-                        {
-                            MaxOutputCharacters = textOutputLimit
-                        };
-                    }
-                }
-            }
         }
         var usesTextEvidence = textKeys.Count > 0;
+        if (!TryAllocateSynthesisOutputBudgets(input, steps, audioBatchMode,
+                usesTextEvidence, out var synthesisOutputLimit))
+        {
+            var budgetIssueCode = steps.Any(step =>
+                step.Kind == NoteDerivedStepKind.AudioBatchEvidence)
+                ? "audio_evidence_budget_insufficient"
+                : usesTextEvidence ? "text_evidence_output_budget_insufficient"
+                : steps.Any(step => step.Kind == NoteDerivedStepKind.ImageEvidence)
+                    ? "vision_evidence_output_budget_insufficient"
+                    : "synthesis_output_budget_insufficient";
+            issues.Add(new(budgetIssueCode,
+                "固定材料批次无法为完整记录、独立分析及每个证据批次各保留至少 1000 字符的输出预算，未截断、未派发"));
+            var blockedCoverage = new NoteDerivedCoverageDto(
+                input.TextBlocks.Count, input.Transcripts.Count, 0,
+                input.Images.Count(x => x.Kind == "Photo"), 0,
+                input.Images.Count(x => x.Kind == "InkPreview"), 0,
+                0, 0, false, NoteDerivedCoverage.DistinctIssues(issues));
+            return new(NoteDerivedLimits.PlanVersion, input, [], blockedCoverage);
+        }
+
         recordPrompt = NoteDerivedPrompts.Record(input, [], audioBatchMode,
             textBatched: usesTextEvidence, compactImageInventory: true);
         if (recordPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
-            !FitsTextRequest(input, recordPrompt))
+            !FitsSynthesisRequest(input, recordPrompt,
+                audioBatchMode ? [] : input.Audio))
             issues.Add(new("record_input_too_large",
                 $"完整记录基础输入为 {recordPrompt.Length} 字符，超过实际 SDK 或所选模型预算；未截断且不会发送",
                 StepKey: NoteDerivedPrompts.RecordKey));
         steps.Add(new(NoteDerivedPrompts.RecordKey, NoteDerivedStepKind.RecordSynthesis,
             imageKeys.Concat(audioKeys).Concat(textKeys).ToArray(), [], recordPrompt.Length,
-            audioBatchMode ? [] : input.Audio, SingleCall: false));
+            audioBatchMode ? [] : input.Audio, MaxOutputCharacters: synthesisOutputLimit,
+            SingleCall: false));
 
         analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, "", [], audioBatchMode,
             textBatched: usesTextEvidence, compactImageInventory: true);
         if (analysisPrompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
-            !FitsTextRequest(input, analysisPrompt))
+            !FitsSynthesisRequest(input, analysisPrompt,
+                audioBatchMode ? [] : input.Audio))
             issues.Add(new("analysis_input_too_large",
                 $"独立分析基础输入为 {analysisPrompt.Length} 字符，超过实际 SDK 或所选模型预算；未截断且不会发送",
                 StepKey: NoteDerivedPrompts.AnalysisKey));
         steps.Add(new(NoteDerivedPrompts.AnalysisKey, NoteDerivedStepKind.AnalysisSynthesis,
             [NoteDerivedPrompts.RecordKey], [], analysisPrompt.Length,
-            audioBatchMode ? [] : input.Audio));
+            audioBatchMode ? [] : input.Audio, MaxOutputCharacters: synthesisOutputLimit));
 
         if (steps.Count > NoteDerivedLimits.MaxEvidenceSteps)
             issues.Add(new("evidence_step_limit",
@@ -170,76 +170,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     private bool FitsCompleteRecordCall(NoteDerivedInputSnapshot input,
         IReadOnlyList<NoteDerivedImageInput> images)
     {
-        var capabilities = input.InputCapabilities;
-        if (capabilities is null || capabilities.ApplicationRequestBodyCeilingBytes <= 0 ||
-            capabilities.ContextWindowTokens is not > 0 ||
-            capabilities.EffectiveOutputTokens is not > 0 &&
-                capabilities.ProviderMaxOutputTokens is not > 0)
-            return false;
-
         var prompt = NoteDerivedPrompts.Record(input, [], directMultimodal: true);
-        if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
-            !AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
-                prompt, out var textTokens))
-            return false;
-
-        try
-        {
-            long imageTokens = 0;
-            long bodyBytes = 4096L + Encoding.UTF8.GetByteCount(
-                JsonSerializer.Serialize(prompt));
-            foreach (var image in images)
-            {
-                var view = image.View;
-                if (view is null || view.SizeBytes < 1 ||
-                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) >
-                        capabilities.MaxBase64ImagePayloadBytes ||
-                    !capabilities.ImageMediaTypes.Contains(view.ContentType, StringComparer.Ordinal))
-                    return false;
-                imageTokens = checked(imageTokens + view.EstimatedImageTokens);
-                bodyBytes = checked(bodyBytes +
-                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) +
-                    Encoding.UTF8.GetByteCount($"data:{view.ContentType};base64,") + 1024L);
-            }
-
-            var audioTokens = 0L;
-            long audioBytes = 0;
-            if (input.Audio.Count > 0)
-            {
-                if (capabilities.AudioInputTransport != "base64" ||
-                    !capabilities.AudioMediaTypes.Contains("audio/wav", StringComparer.Ordinal) ||
-                    capabilities.MaxBase64AudioPayloadBytes is not > 0 ||
-                    input.Audio.Count > NoteDerivedAudioContext.MaxSlices ||
-                    input.Audio.Any(item => item.SizeBytes < 1 ||
-                        AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) >
-                            capabilities.MaxBase64AudioPayloadBytes.Value) ||
-                    !AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
-                        AudioTokenInputs(input.Audio), out audioTokens))
-                    return false;
-
-                foreach (var item in input.Audio)
-                {
-                    audioBytes = checked(audioBytes + item.SizeBytes);
-                    bodyBytes = checked(bodyBytes +
-                        AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) + 1024L);
-                }
-                if (audioBytes > MaxBatchBytes)
-                    return false;
-            }
-
-            var outputTokens = capabilities.EffectiveOutputTokens ??
-                capabilities.ProviderMaxOutputTokens!.Value;
-            var contextTokens = checked(textTokens + imageTokens + audioTokens + outputTokens);
-            var bodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
-                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
-                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
-            return bodyBytes <= bodyCeiling &&
-                contextTokens <= capabilities.ContextWindowTokens.Value;
-        }
-        catch (OverflowException)
-        {
-            return false;
-        }
+        return FitsSynthesisRequest(input, prompt, input.Audio, images, MaxBatchBytes);
     }
 
     internal static bool FitsTextRequest(NoteDerivedInputSnapshot input, string prompt)
@@ -357,21 +289,167 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             char.IsHighSurrogate(text[end - 1]) && char.IsLowSurrogate(text[end]);
     }
 
-    private static int TextEvidenceOutputLimit(NoteDerivedInputSnapshot input,
-        IReadOnlyList<NoteDerivedPlanStep> steps, int textBatchCount, bool audioBatched)
+    private static bool TryAllocateSynthesisOutputBudgets(NoteDerivedInputSnapshot input,
+        List<NoteDerivedPlanStep> steps, bool audioBatched, bool textBatched,
+        out int recordOutputLimit)
     {
-        if (textBatchCount <= 0) return 0;
-        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched, textBatched: true,
-            compactImageInventory: true).Length;
-        var otherEvidence = steps.Count(step =>
-            step.Kind is NoteDerivedStepKind.ImageEvidence or
-                NoteDerivedStepKind.AudioBatchEvidence) *
-            (long)NoteDerivedLimits.MaxEvidenceCharsPerStep;
-        var fixedReserve = 512L + textBatchCount * 128L;
-        var available = NoteDerivedLimits.MaxSynthesisInputChars - skeleton -
-            otherEvidence - fixedReserve;
-        return available <= 0 ? 0 :
-            (int)Math.Min(NoteDerivedLimits.MaxEvidenceCharsPerStep, available / textBatchCount);
+        var evidenceSteps = steps.Where(step => step.Kind is
+            NoteDerivedStepKind.ImageEvidence or NoteDerivedStepKind.AudioBatchEvidence or
+            NoteDerivedStepKind.TextEvidence).ToArray();
+        var upperBound = evidenceSteps.Length == 0
+            ? Math.Min(NoteDerivedLimits.MaxDerivedContentCharacters,
+                NoteDerivedLimits.MaxSynthesisInputChars)
+            : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+        const int minimumOutputCharacters = 1_000;
+        recordOutputLimit = 0;
+        if (!SynthesisOutputBudgetFits(input, evidenceSteps, audioBatched, textBatched,
+                minimumOutputCharacters))
+            return false;
+
+        var low = minimumOutputCharacters;
+        var high = upperBound;
+        while (low < high)
+        {
+            var candidate = low + (high - low + 1) / 2;
+            if (SynthesisOutputBudgetFits(input, evidenceSteps, audioBatched, textBatched,
+                    candidate))
+                low = candidate;
+            else
+                high = candidate - 1;
+        }
+
+        recordOutputLimit = low;
+        for (var index = 0; index < steps.Count; index++)
+        {
+            if (steps[index].Kind is not (NoteDerivedStepKind.ImageEvidence or
+                    NoteDerivedStepKind.AudioBatchEvidence or NoteDerivedStepKind.TextEvidence))
+                continue;
+            steps[index] = steps[index] with { MaxOutputCharacters = low };
+        }
+        return true;
+    }
+
+    private static bool SynthesisOutputBudgetFits(NoteDerivedInputSnapshot input,
+        IReadOnlyList<NoteDerivedPlanStep> evidenceSteps, bool audioBatched, bool textBatched,
+        int outputCharacters)
+    {
+        var output = new string('\uFFFF', outputCharacters);
+        var evidence = evidenceSteps.Select(step => new NoteDerivedEvidence(step.Key,
+            Guid.Empty, output, step.Images)).ToArray();
+        var recordPrompt = NoteDerivedPrompts.Record(input, evidence,
+            audioBatched: audioBatched, textBatched: textBatched,
+            compactImageInventory: true);
+        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty, output, evidence,
+            audioBatched: audioBatched, textBatched: textBatched,
+            compactImageInventory: true);
+        IReadOnlyList<NoteDerivedAudioInput> audio = audioBatched ? [] : input.Audio;
+        return FitsSynthesisRequest(input, recordPrompt, audio) &&
+            FitsSynthesisRequest(input, analysisPrompt, audio);
+    }
+
+    internal static bool FitsSynthesisRequest(NoteDerivedInputSnapshot input, string prompt,
+        IReadOnlyList<NoteDerivedAudioInput> audio,
+        IReadOnlyList<NoteDerivedImageInput>? images = null,
+        int maxAudioBatchBytes = NoteDerivedAudioContextOptions.MaxRawBatchBytes)
+    {
+        if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars) return false;
+        if (images is { Count: > 0 })
+            return FitsMultimodalRequest(input, prompt, images, audio, maxAudioBatchBytes);
+
+        if (audio.Count > 0)
+        {
+            try
+            {
+                if (audio.Count > NoteDerivedAudioContext.MaxSlices ||
+                    audio.Sum(item => item.SizeBytes) > maxAudioBatchBytes)
+                    return false;
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+        }
+        return audio.Count > 0
+            ? FitsAudioCall(input, audio, prompt)
+            : FitsTextRequest(input, prompt);
+    }
+
+    private static bool FitsMultimodalRequest(NoteDerivedInputSnapshot input, string prompt,
+        IReadOnlyList<NoteDerivedImageInput> images,
+        IReadOnlyList<NoteDerivedAudioInput> audio, int maxAudioBatchBytes)
+    {
+        var capabilities = input.InputCapabilities;
+        if (capabilities is null || capabilities.ApplicationRequestBodyCeilingBytes <= 0 ||
+            capabilities.ContextWindowTokens is not > 0 ||
+            capabilities.EffectiveOutputTokens is not > 0 &&
+                capabilities.ProviderMaxOutputTokens is not > 0 ||
+            capabilities.MaxBase64ImagePayloadBytes is not > 0 ||
+            capabilities.MaxImagePixels is not > 0 ||
+            string.IsNullOrWhiteSpace(capabilities.ImageTokenEstimatorId) ||
+            !AiModelTextTokenEstimator.TryEstimate(capabilities.TextTokenEstimatorId,
+                prompt, out var textTokens))
+            return false;
+
+        try
+        {
+            long imageTokens = 0;
+            long bodyBytes = 4096L + Encoding.UTF8.GetByteCount(
+                JsonSerializer.Serialize(prompt));
+            foreach (var image in images)
+            {
+                var view = image.View;
+                if (view is null || view.SizeBytes < 1 || view.WidthPixels <= 0 ||
+                    view.HeightPixels <= 0 ||
+                    (long)view.WidthPixels * view.HeightPixels > capabilities.MaxImagePixels ||
+                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) >
+                        capabilities.MaxBase64ImagePayloadBytes ||
+                    !capabilities.ImageMediaTypes.Contains(view.ContentType, StringComparer.Ordinal) ||
+                    view.ImageTokenEstimatorId != capabilities.ImageTokenEstimatorId ||
+                    !ImageTokenEstimateMatches(view, capabilities.ImageTokenEstimatorId))
+                    return false;
+                imageTokens = checked(imageTokens + view.EstimatedImageTokens);
+                bodyBytes = checked(bodyBytes +
+                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) +
+                    Encoding.UTF8.GetByteCount($"data:{view.ContentType};base64,") + 1024L);
+            }
+
+            long audioTokens = 0;
+            long audioBytes = 0;
+            if (audio.Count > 0)
+            {
+                if (capabilities.AudioInputTransport != "base64" ||
+                    !capabilities.AudioMediaTypes.Contains("audio/wav", StringComparer.Ordinal) ||
+                    capabilities.MaxBase64AudioPayloadBytes is not > 0 ||
+                    audio.Count > NoteDerivedAudioContext.MaxSlices ||
+                    !AiModelAudioTokenEstimator.TryEstimate(capabilities.AudioTokenEstimatorId,
+                        AudioTokenInputs(audio), out audioTokens))
+                    return false;
+
+                foreach (var item in audio)
+                {
+                    var encodedBytes = AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes);
+                    if (item.SizeBytes < 1 ||
+                        encodedBytes > capabilities.MaxBase64AudioPayloadBytes.Value)
+                        return false;
+                    audioBytes = checked(audioBytes + item.SizeBytes);
+                    bodyBytes = checked(bodyBytes + encodedBytes + 1024L);
+                }
+                if (audioBytes > maxAudioBatchBytes) return false;
+            }
+
+            var outputTokens = capabilities.EffectiveOutputTokens ??
+                capabilities.ProviderMaxOutputTokens!.Value;
+            var contextTokens = checked(textTokens + imageTokens + audioTokens + outputTokens);
+            var bodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                    AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+            return bodyBytes <= bodyCeiling &&
+                contextTokens <= capabilities.ContextWindowTokens.Value;
+        }
+        catch (OverflowException)
+        {
+            return false;
+        }
     }
 
     private static bool HasComposedInputBudget(NoteDerivedInputSnapshot input,
@@ -473,7 +551,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         NoteDerivedAudioContextOptions.HardMaxTotalBytes);
 
     private List<NoteDerivedPlanStep> BuildAudioBatches(NoteDerivedInputSnapshot input,
-        List<NoteDerivedIssueDto> issues, int imageBatchCount)
+        List<NoteDerivedIssueDto> issues)
     {
         var ordered = input.Audio.OrderBy(x => x.Ordinal).ToArray();
         var batches = new List<(List<NoteDerivedAudioInput> Audio, int[] TranscriptOrdinals)>();
@@ -545,24 +623,6 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             return [];
         }
 
-        var skeleton = NoteDerivedPrompts.Record(input, [], audioBatched: true,
-            compactImageInventory: true).Length;
-        // Reserve the maximum image evidence the record prompt can accept. Otherwise a plan can
-        // pass here, send every audio batch, and only then fail the record input limit.
-        var imageReserve = imageBatchCount *
-            (long)(NoteDerivedLimits.MaxEvidenceCharsPerStep + 128);
-        var reserve = 512L + batches.Count * 128L;
-        var available = NoteDerivedLimits.MaxSynthesisInputChars - skeleton - reserve - imageReserve;
-        var perBatchLimit = available <= 0 ? 0 :
-            (int)Math.Min(NoteDerivedLimits.MaxEvidenceCharsPerStep, available / batches.Count);
-        if (perBatchLimit < 1000)
-        {
-            issues.Add(new("audio_evidence_budget_insufficient",
-                $"完整记录基础输入已占用 {skeleton} 字符，图片证据预留 {imageReserve} 字符，" +
-                $"无法为 {batches.Count} 个录音批次各保留至少 1000 字符的整理证据；未截断、未发送"));
-            return [];
-        }
-
         var result = new List<NoteDerivedPlanStep>(batches.Count);
         for (var index = 0; index < batches.Count; index++)
         {
@@ -579,8 +639,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                 continue;
             }
             result.Add(new(key, NoteDerivedStepKind.AudioBatchEvidence, [], [], prompt.Length,
-                Audio: audio, TranscriptOrdinals: transcriptOrdinals,
-                MaxOutputCharacters: perBatchLimit));
+                Audio: audio, TranscriptOrdinals: transcriptOrdinals));
         }
         return result;
     }
@@ -595,7 +654,8 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         IReadOnlyList<NoteDerivedAudioInput> audio, string prompt)
     {
         var capabilities = input.InputCapabilities;
-        if (capabilities is null || capabilities.ContextWindowTokens is not > 0 ||
+        if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars ||
+            capabilities is null || capabilities.ContextWindowTokens is not > 0 ||
             capabilities.ApplicationRequestBodyCeilingBytes <= 0 ||
             capabilities.MaxBase64AudioPayloadBytes is not > 0 ||
             capabilities.EffectiveOutputTokens is not > 0 &&

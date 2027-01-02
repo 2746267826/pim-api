@@ -233,8 +233,11 @@ public sealed class NoteDerivedPlanTests
         Assert.Equal(5, imageSteps.Length);
         var recordStep = plan.Steps.Single(step =>
             step.Kind == NoteDerivedStepKind.RecordSynthesis);
+        var analysisStep = plan.Steps.Single(step =>
+            step.Kind == NoteDerivedStepKind.AnalysisSynthesis);
         Assert.InRange(recordStep.MaxOutputCharacters, 1_000,
             NoteDerivedLimits.MaxDerivedContentCharacters);
+        Assert.Equal(recordStep.MaxOutputCharacters, analysisStep.MaxOutputCharacters);
         Assert.All(imageSteps, step =>
             Assert.InRange(step.MaxOutputCharacters, 1_000, NoteDerivedLimits.MaxEvidenceCharsPerStep));
 
@@ -246,8 +249,32 @@ public sealed class NoteDerivedPlanTests
             new string('\uFFFF', recordStep.MaxOutputCharacters), evidence,
             compactImageInventory: true);
 
-        Assert.True(NoteDerivedPlanner.FitsTextRequest(input, recordPrompt));
-        Assert.True(NoteDerivedPlanner.FitsTextRequest(input, analysisPrompt));
+        Assert.True(NoteDerivedPlanner.FitsSynthesisRequest(input, recordPrompt, []));
+        Assert.True(NoteDerivedPlanner.FitsSynthesisRequest(input, analysisPrompt, []));
+    }
+
+    [Fact]
+    public void FinalSynthesisPromptChecksProfileAndApplicationWireBudgetsBeforeDispatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var input = NoteDerivedFixture.Snapshot(material);
+        var prompt = new string('x', 16_384);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ContextWindowTokens = 1_000_000,
+            ProviderRequestBodyMaxBytes = 8_192
+        };
+
+        Assert.False(NoteDerivedPlanner.FitsSynthesisRequest(
+            input with { InputCapabilities = capabilities }, prompt, []));
+
+        capabilities = capabilities with
+        {
+            ProviderRequestBodyMaxBytes = null,
+            ApplicationRequestBodyCeilingBytes = 8_192
+        };
+        Assert.False(NoteDerivedPlanner.FitsSynthesisRequest(
+            input with { InputCapabilities = capabilities }, prompt, []));
     }
 
     [Fact]

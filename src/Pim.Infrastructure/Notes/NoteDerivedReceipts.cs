@@ -462,6 +462,11 @@ internal static class NoteDerivedReceipts
             if (expectedOutput != responseHash)
                 AddIssue(local, "vision_result_mismatch",
                     "视觉步骤保存的结果摘要与实际回执正文不一致", stepKey: step.Key);
+            var limit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+            if (log.ResponseText.Length > limit)
+                AddIssue(local, "vision_output_too_large",
+                    "视觉证据超过本批字符预算；未截断", stepKey: step.Key);
         }
         if (!BatchMatchesExactly(step, log.Id, actualImages))
             AddIssue(local, "vision_batch_mismatch",
@@ -664,6 +669,11 @@ internal static class NoteDerivedReceipts
                 step.Current.ResultSha256 is { } checkpoint && checkpoint != responseHash)
                 AddIssue(issues, "vision_result_mismatch",
                     "视觉步骤保存的结果摘要与实际回执正文不一致", stepKey: step.Key);
+            var limit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+            if (log.ResponseText.Length > limit)
+                AddIssue(issues, "vision_output_too_large",
+                    "视觉证据超过本批字符预算；未截断", stepKey: step.Key);
         }
         return issues;
     }
@@ -872,6 +882,13 @@ internal static class NoteDerivedReceipts
                 "合成成功回执没有可核验正文", stepKey: step.Key);
             return issues;
         }
+
+        var outputLimit = step.MaxOutputCharacters > 0
+            ? Math.Min(step.MaxOutputCharacters, NoteDerivedLimits.MaxDerivedContentCharacters)
+            : NoteDerivedLimits.MaxDerivedContentCharacters;
+        if (log.ResponseText.Length > outputLimit || resultText.Length > outputLimit)
+            AddIssue(issues, "derived_content_too_large",
+                $"合成输出超过本步骤 {outputLimit} 字符预算；未截断", stepKey: step.Key);
 
         var responseHash = Digest(log.ResponseText);
         if (log.OutputHash != responseHash)

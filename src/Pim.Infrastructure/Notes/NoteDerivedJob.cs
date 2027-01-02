@@ -1027,9 +1027,14 @@ public sealed class NoteDerivedJob(
             var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
                 directMultimodal, textBatched,
                 NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
-            return prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars
+            IReadOnlyList<NoteDerivedAudioInput> audio = audioBatched ? [] :
+                state.Plan.Input.Audio;
+            var maxAudioBatchBytes = Math.Clamp(audioContext.Value.MaxBatchBytes, 1024,
+                NoteDerivedAudioContextOptions.MaxRawBatchBytes);
+            return !NoteDerivedPlanner.FitsSynthesisRequest(state.Plan.Input, prompt, audio,
+                    step.Images, maxAudioBatchBytes)
                 ? new(null, Issue("record_input_too_large",
-                    $"完整记录输入 {prompt.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
+                    $"完整记录输入 {prompt.Length} 字符，超过所选模型 context/output、实际 SDK 请求或 PIM 资源预算；未截断且不会发送",
                     step.Key))
                 : new(prompt, null);
         }
@@ -1064,9 +1069,14 @@ public sealed class NoteDerivedJob(
             recordVersion.ContentMarkdown, evidence, audioBatched,
             NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched,
             NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
-        return analysis.Length > NoteDerivedLimits.MaxSynthesisInputChars
+        IReadOnlyList<NoteDerivedAudioInput> analysisAudio = audioBatched ? [] :
+            state.Plan.Input.Audio;
+        var analysisMaxAudioBatchBytes = Math.Clamp(audioContext.Value.MaxBatchBytes, 1024,
+            NoteDerivedAudioContextOptions.MaxRawBatchBytes);
+        return !NoteDerivedPlanner.FitsSynthesisRequest(state.Plan.Input, analysis,
+                analysisAudio, step.Images, analysisMaxAudioBatchBytes)
             ? new(null, Issue("analysis_input_too_large",
-                $"独立分析输入 {analysis.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
+                $"独立分析输入 {analysis.Length} 字符，超过所选模型 context/output、实际 SDK 请求或 PIM 资源预算；未截断且不会发送",
                 step.Key))
             : new(analysis, null);
     }
@@ -1425,20 +1435,25 @@ public sealed class NoteDerivedJob(
                     return StepOutcome.Continue;
                 }
             }
+            var evidenceOutputLimit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
             if (step.Kind == NoteDerivedStepKind.ImageEvidence &&
-                result.ResponseText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+                result.ResponseText.Length > evidenceOutputLimit)
             {
                 await StopWithIssueAsync(owner, taskId, stepKey, "vision_evidence_too_large",
-                    $"视觉证据 {result.ResponseText.Length} 字符，超过单步上限 {NoteDerivedLimits.MaxEvidenceCharsPerStep}；未截断",
+                    $"视觉证据 {result.ResponseText.Length} 字符，超过本批预算 {evidenceOutputLimit}；未截断",
                     "Blocked", ct);
                 return StepOutcome.Stop;
             }
+            var synthesisOutputLimit = step.MaxOutputCharacters > 0
+                ? Math.Min(step.MaxOutputCharacters, NoteDerivedLimits.MaxDerivedContentCharacters)
+                : NoteDerivedLimits.MaxDerivedContentCharacters;
             if (step.Kind is not (NoteDerivedStepKind.ImageEvidence or
                     NoteDerivedStepKind.AudioBatchEvidence) &&
-                result.ResponseText.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
+                result.ResponseText.Length > synthesisOutputLimit)
             {
                 await StopWithIssueAsync(owner, taskId, stepKey, "derived_content_too_large",
-                    $"模型输出 {result.ResponseText.Length} 字符，超过派生产物上限 {NoteDerivedLimits.MaxDerivedContentCharacters}；未截断",
+                    $"模型输出 {result.ResponseText.Length} 字符，超过本步骤预算 {synthesisOutputLimit}；未截断",
                     "Blocked", ct);
                 return StepOutcome.Stop;
             }
@@ -1680,9 +1695,11 @@ public sealed class NoteDerivedJob(
                     state, batch, imageReceipt);
                 if (visionIssues.Count > 0) return PublishEvidenceCheck.Failed(visionIssues[0]);
                 var imageText = imageReceipt.ResponseText ?? string.Empty;
-                if (imageText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+                var imageOutputLimit = batch.MaxOutputCharacters > 0
+                    ? batch.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+                if (imageText.Length > imageOutputLimit)
                     return PublishEvidenceCheck.Failed(Issue("vision_output_too_large",
-                        "图片证据超过单步字符预算；不生成候选版本", step.Key));
+                        "图片证据超过本批字符预算；不生成候选版本", step.Key));
                 keyed.Add((batch.Key, imageReceipt));
                 continue;
             }
@@ -2317,10 +2334,12 @@ public sealed class NoteDerivedJob(
                 issues.Add(Issue("vision_evidence_missing", "图片批次缺少成功回执正文", stepKey: step.Key));
                 continue;
             }
-            if (receipt.ResponseText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+            var limit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+            if (receipt.ResponseText.Length > limit)
             {
                 issues.Add(Issue("vision_evidence_too_large",
-                    "图片证据超过单步字符上限；未截断", stepKey: step.Key));
+                    "图片证据超过本批字符预算；未截断", stepKey: step.Key));
                 continue;
             }
             items.Add(new(step.Key, receipt.Id, receipt.ResponseText, step.Images));
