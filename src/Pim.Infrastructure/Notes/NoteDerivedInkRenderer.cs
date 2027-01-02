@@ -75,6 +75,8 @@ internal static class NoteDerivedInkRenderer
         var format = contentType switch
         {
             "image/png" => SKEncodedImageFormat.Png,
+            "image/jpeg" => SKEncodedImageFormat.Jpeg,
+            "image/webp" => SKEncodedImageFormat.Webp,
             "image/bmp" => SKEncodedImageFormat.Bmp,
             _ => throw new NoteDerivedImageAdaptationException("image_transcode_unsupported",
                 $"服务器无法编码所需的模型图片格式 {contentType}")

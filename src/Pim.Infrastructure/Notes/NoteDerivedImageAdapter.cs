@@ -117,7 +117,7 @@ internal static class NoteDerivedImageAdapter
                 [new(whole, sourceBytes)]);
         }
 
-        var outputContentType = SelectLosslessOutputContentType(sourceContentType,
+        var outputContentType = SelectOutputContentType(sourceContentType,
             capabilities.ImageMediaTypes);
         if ((long)sourceWidth * sourceHeight <= maxPixels)
         {
@@ -216,17 +216,20 @@ internal static class NoteDerivedImageAdapter
         Persp2 = 1
     };
 
-    private static string SelectLosslessOutputContentType(string source,
+    private static string SelectOutputContentType(string source,
         IReadOnlyList<string> accepted)
     {
-        if (accepted.Contains(source, StringComparer.Ordinal) &&
-            source is "image/png" or "image/bmp")
+        if (accepted.Contains(source, StringComparer.Ordinal) && IsEncodable(source))
             return source;
-        foreach (var mediaType in new[] { "image/png", "image/bmp" })
+        foreach (var mediaType in new[]
+                 { "image/png", "image/jpeg", "image/webp", "image/bmp" })
             if (accepted.Contains(mediaType, StringComparer.Ordinal)) return mediaType;
-        throw new NoteDerivedImageAdaptationException("image_lossless_transcode_unsupported",
-            $"来源格式 {source} 超出所选模型单图预算，且没有可用的无损派生格式；保留原件并阻断本次图片输入");
+        throw new NoteDerivedImageAdaptationException("image_transcode_unsupported",
+            $"来源格式 {source} 超出所选模型单图预算，且没有可编码的模型兼容派生格式；保留原件并阻断本次图片输入");
     }
+
+    private static bool IsEncodable(string contentType) => contentType is
+        "image/png" or "image/jpeg" or "image/webp" or "image/bmp";
 
     private static (int Width, int Height, byte[] Bytes) RenderOverviewWithinBudget(
         SKBitmap source, JsonElement? ink, int sourceWidth, int sourceHeight,
@@ -480,6 +483,8 @@ internal static class NoteDerivedImageAdapter
         var format = contentType switch
         {
             "image/png" => SKEncodedImageFormat.Png,
+            "image/jpeg" => SKEncodedImageFormat.Jpeg,
+            "image/webp" => SKEncodedImageFormat.Webp,
             "image/bmp" => SKEncodedImageFormat.Bmp,
             _ => throw new NoteDerivedImageAdaptationException("image_transcode_unsupported",
                 $"服务器无法编码所需的模型图片格式 {contentType}")

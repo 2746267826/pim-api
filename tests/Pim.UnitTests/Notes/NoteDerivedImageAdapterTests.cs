@@ -153,7 +153,7 @@ public sealed class NoteDerivedImageAdapterTests
     }
 
     [Fact]
-    public void PixelAdaptationUsesAnAcceptedLosslessDerivedFormat()
+    public void PixelAdaptationKeepsAnAcceptedWebpFormatForOverviewAndTiles()
     {
         var source = CreateWebp(1500, 1000);
         var capabilities = NoteDerivedFixture.SyntheticCapabilities with
@@ -167,7 +167,56 @@ public sealed class NoteDerivedImageAdapterTests
 
         Assert.Equal(new[] { "overview", "tile", "tile" },
             adaptation.Views.Select(view => view.View.Kind));
-        Assert.All(adaptation.Views, view => Assert.Equal("image/png",
+        Assert.All(adaptation.Views, view => Assert.Equal("image/webp",
+            view.View.ContentType));
+    }
+
+    [Fact]
+    public void OrientedPhotoCanBeAdaptedWhenTheModelOnlyAcceptsJpeg()
+    {
+        var source = CreateJpegWithRightTopOrientation();
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/jpeg"],
+            MaxImagePixels = 5_000
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/jpeg",
+            source, null, capabilities);
+
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "overview");
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "tile");
+        Assert.All(adaptation.Views, view =>
+        {
+            Assert.Equal("image/jpeg", view.View.ContentType);
+            Assert.True(Base64PayloadByteCount(view.Bytes.LongLength) <=
+                capabilities.MaxBase64ImagePayloadBytes!.Value);
+            using var decoded = SKBitmap.Decode(view.Bytes) ??
+                throw new InvalidDataException("The JPEG-derived image did not decode");
+            Assert.Equal(view.View.WidthPixels, decoded.Width);
+            Assert.Equal(view.View.HeightPixels, decoded.Height);
+        });
+    }
+
+    [Fact]
+    public void InkCanBeRerenderedWhenTheModelOnlyAcceptsJpeg()
+    {
+        const string frozenInk = """
+            {"width":64,"height":32,"strokes":[{"color":"#202020","width":2,"pressureEnabled":false,"points":[{"x":4,"y":12,"pressure":1},{"x":60,"y":12,"pressure":1}]}]}
+            """;
+        using var document = JsonDocument.Parse(frozenInk);
+        var preview = NoteDerivedInkRenderer.Render(document.RootElement,
+            0, 0, 64, 32, 64, 32, "image/png");
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/jpeg"],
+            MaxImagePixels = 1_000
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("InkPreview", "image/png",
+            preview, frozenInk, capabilities);
+
+        Assert.All(adaptation.Views, view => Assert.Equal("image/jpeg",
             view.View.ContentType));
     }
 
