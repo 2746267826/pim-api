@@ -21,7 +21,7 @@ public sealed class NoteDerivedPlanTests
 
         Assert.Equal("documented", capabilities.Status);
         Assert.Equal<long?>(1_000_000L, capabilities.ContextWindowTokens);
-        Assert.Equal<long?>(128_000L, capabilities.ProviderMaxOutputTokens);
+        Assert.Equal<long?>(131_072L, capabilities.ProviderMaxOutputTokens);
         Assert.Null(capabilities.ProviderRequestBodyMaxBytes);
         Assert.Null(capabilities.TextTokenEstimatorId);
         Assert.Equal("remote-url-only", capabilities.AudioInputTransport);
@@ -33,6 +33,9 @@ public sealed class NoteDerivedPlanTests
             capabilities.ImageTokenEstimatorId);
         Assert.Contains(capabilities.Evidence,
             evidence => evidence.Uri.Contains("summary/model", StringComparison.Ordinal));
+        Assert.Contains(capabilities.Evidence,
+            evidence => evidence.Uri.Contains("api/chat/openai-api-post",
+                StringComparison.Ordinal));
         Assert.Contains(capabilities.Evidence,
             evidence => evidence.Uri.Contains("multimodal-understanding/image-understanding",
                 StringComparison.Ordinal));
@@ -315,9 +318,35 @@ public sealed class NoteDerivedPlanTests
     public void RejectedUnsentCompleteCallLargerThanEstimateReplansIntoBudgetedSteps()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
-        var image = NoteDerivedFixture.Image(0, 2, "Photo",
-            NoteDerivedFixture.Digest([1, 2, 3]), 1_024 * 1_024);
-        var input = NoteDerivedFixture.Snapshot(material, [image]);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxImagePixels = 4_000
+        };
+        var sourceBytes = NoteDerivedFixture.CreateRgbaPng(120, 80, 90, 120, 150, 255);
+        var sourceSha256 = NoteDerivedFixture.Digest(sourceBytes);
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/png",
+            sourceBytes, null, capabilities);
+        var adaptedViews = adaptation.Views.Select(item => item.View).ToArray();
+        Assert.Contains(adaptedViews, view => view.Kind == "overview");
+        Assert.Contains(adaptedViews, view => view.Kind == "tile");
+        var firstOccurrence = NoteDerivedFixture.Image(0, 2, "Photo", sourceSha256,
+            sourceBytes.LongLength) with
+        {
+            WidthPixels = adaptation.WidthPixels,
+            HeightPixels = adaptation.HeightPixels,
+            Views = adaptedViews,
+            View = adaptedViews[0]
+        };
+        var copiedOccurrence = firstOccurrence with
+        {
+            Ordinal = 1,
+            BlockId = Guid.NewGuid().ToString("D")
+        };
+        var input = NoteDerivedFixture.Snapshot(material,
+            [firstOccurrence, copiedOccurrence]) with
+        {
+            InputCapabilities = capabilities
+        };
         var planner = new NoteDerivedPlanner();
         var original = planner.Build(input);
 
@@ -344,11 +373,28 @@ public sealed class NoteDerivedPlanTests
         Assert.Contains(replanned.Steps, step =>
             step.Kind == NoteDerivedStepKind.RecordSynthesis && !step.SingleCall);
         Assert.DoesNotContain(replanned.Steps, step => step.SingleCall);
-        var replannedImages = replanned.Steps.SelectMany(step => step.Images).ToArray();
-        Assert.Equal(direct.Images.Select(image =>
-                (image.Ordinal, image.BlockId, image.View!.ViewId)),
-            replannedImages.Select(image =>
-                (image.Ordinal, image.BlockId, image.View!.ViewId)));
+        var expectedViews = direct.Images.Select(image =>
+        {
+            var view = image.View!;
+            return (image.Ordinal, image.BlockId, image.Path, image.Sha256,
+                image.InkRevisionSha256, view.ViewId, view.Kind, view.RegionX, view.RegionY,
+                view.RegionWidth, view.RegionHeight, view.Sha256, view.SourceSha256,
+                view.InkRevisionSha256, view.AdapterPolicyRevision);
+        }).ToArray();
+        var replannedImages = replanned.Steps
+            .Where(step => step.Kind == NoteDerivedStepKind.ImageEvidence)
+            .SelectMany(step => step.Images).ToArray();
+        var actualViews = replannedImages.Select(image =>
+        {
+            var view = image.View!;
+            return (image.Ordinal, image.BlockId, image.Path, image.Sha256,
+                image.InkRevisionSha256, view.ViewId, view.Kind, view.RegionX, view.RegionY,
+                view.RegionWidth, view.RegionHeight, view.Sha256, view.SourceSha256,
+                view.InkRevisionSha256, view.AdapterPolicyRevision);
+        }).ToArray();
+        Assert.Equal(expectedViews, actualViews);
+        Assert.Equal(2, replannedImages.Select(image => image.BlockId).Distinct().Count());
+        Assert.Equal(adaptedViews.Length * 2, replannedImages.Length);
         Assert.Empty(replanned.InitialCoverage.Issues);
     }
 

@@ -16,7 +16,7 @@ public static class AiModelInputCapabilityCatalog
         "mimo-audio-duration-six-point-two-five-tokens-per-second-v1";
     public const long MimoBase64ImagePayloadMaxBytes = 50_000_000;
     public const long MimoContextWindowTokens = 1_000_000;
-    public const long MimoMaxOutputTokens = 128_000;
+    public const long MimoMaxOutputTokens = 131_072;
     public const int MimoImagePatchSizePixels = 16;
     public const int MimoImageSpatialMergeSize = 2;
     public const long MimoImageMinPixels = 8_192;
@@ -35,6 +35,10 @@ public static class AiModelInputCapabilityCatalog
             "https://mimo.mi.com/docs/zh-CN/quick-start/summary/model?lang=zh-CN",
             MimoDocumentationRevision,
             "fdebdb1265c30917aeb8497bc8e63fc1b3aa54602f7c5c6c6661da930ca3b77e"),
+        new(
+            "https://mimo.mi.com/docs/en-US/api/chat/openai-api-post",
+            MimoDocumentationRevision,
+            "5945fa048e715c6db151b5d8da716573bb374cd80d48dad92c828a411f3211ab"),
         new(
             "https://mimo.mi.com/docs/zh-CN/quick-start/usage-guide/multimodal-understanding/image-understanding",
             MimoDocumentationRevision,
