@@ -27,10 +27,8 @@ internal sealed class NoteDerivedImageAdaptationException(string code, string me
 /// </summary>
 internal static class NoteDerivedImageAdapter
 {
-    internal const string PolicyRevision = "note-image-adaptation-v3";
+    internal const string PolicyRevision = "note-image-adaptation-v4";
     private const int TileOverlapDenominator = 5;
-    private const int InkRenderScale = 2;
-    private const int JpegQuality = 95;
 
     internal static NoteDerivedImageAdaptation Build(
         string sourceKind,
@@ -40,126 +38,115 @@ internal static class NoteDerivedImageAdapter
         AiModelInputCapabilityDto capabilities)
     {
         if (capabilities.Status != "documented" ||
+            capabilities.MaxBase64ImagePayloadBytes is not > 0 ||
             capabilities.MaxImagePixels is not > 0 ||
             capabilities.ImageMediaTypes.Count == 0 ||
             string.IsNullOrWhiteSpace(capabilities.ImageTokenEstimatorId))
             throw new NoteDerivedImageAdaptationException("model_image_budget_unknown",
                 "所选模型没有可执行且可核验的图片格式、像素或 token 估值能力");
 
-        if (sourceKind == "InkPreview")
-        {
-            var ink = ParseInk(inkJson);
-            if (ink is null)
-                throw new NoteDerivedImageAdaptationException("ink_vector_missing",
-                    "手写预览没有绑定到固定 note.json 中的同一笔迹修订");
-            var width = PixelDimension(ink.Value.GetProperty("width").GetDouble());
-            var height = PixelDimension(ink.Value.GetProperty("height").GetDouble());
-            try
-            {
-                using var preview = Decode(sourceBytes, out var previewOrigin);
-                if (preview.Width != width || preview.Height != height ||
-                    previewOrigin is not (SKEncodedOrigin.TopLeft or SKEncodedOrigin.Default))
-                    throw new NoteDerivedImageAdaptationException("ink_preview_vector_mismatch",
-                        $"手写预览为 {preview.Width}×{preview.Height} 像素，固定笔迹修订画布为 {width}×{height}，无法核对画布身份");
-                return BuildViews(sourceKind, sourceContentType, sourceBytes, inkJson, ink, null,
-                    width, height, SKEncodedOrigin.TopLeft, capabilities);
-            }
-            catch (NoteDerivedImageAdaptationException) { throw; }
-            catch (Exception error) when (error is JsonException or KeyNotFoundException or
-                InvalidOperationException or ArgumentException or FormatException or
-                OverflowException or IndexOutOfRangeException)
-            {
-                throw new NoteDerivedImageAdaptationException("ink_render_failed",
-                    "固定笔迹修订无法生成模型图片：" + error.Message);
-            }
-        }
-
-        if (sourceKind != "Photo")
+        if (sourceKind is not ("Photo" or "InkPreview"))
             throw new NoteDerivedImageAdaptationException("image_kind_invalid",
                 $"无法适配图片材料类型 {sourceKind}");
 
         try
         {
+            var ink = sourceKind == "InkPreview" ? ParseInk(inkJson) : null;
+            if (sourceKind == "InkPreview" && ink is null)
+                throw new NoteDerivedImageAdaptationException("ink_vector_missing",
+                    "手写预览没有绑定到固定 note.json 中的同一笔迹修订");
+
             using var decoded = Decode(sourceBytes, out var origin);
+            if (ink is { } vector)
+            {
+                var width = PixelDimension(vector.GetProperty("width").GetDouble());
+                var height = PixelDimension(vector.GetProperty("height").GetDouble());
+                if (origin is not (SKEncodedOrigin.TopLeft or SKEncodedOrigin.Default) ||
+                    !MatchesUniformPreviewScale(decoded.Width, decoded.Height, width, height))
+                    throw new NoteDerivedImageAdaptationException("ink_preview_vector_mismatch",
+                        $"手写预览为 {decoded.Width}×{decoded.Height} 像素，无法与固定笔迹修订画布 {width}×{height} 建立统一比例");
+                if ((long)width * height > NoteDerivedLimits.MaxImageProcessingPixels)
+                    throw new NoteDerivedImageAdaptationException("ink_render_resource_limit",
+                        $"固定笔迹画布为 {width}×{height} 像素，超过服务端渲染资源 ceiling " +
+                        $"{NoteDerivedLimits.MaxImageProcessingPixels} 像素");
+                return BuildViews(sourceContentType, sourceBytes, inkJson,
+                    decoded, width, height, SKEncodedOrigin.TopLeft, ink, capabilities);
+            }
+
             using var oriented = NormalizeOrientation(decoded, origin);
             if ((long)oriented.Width * oriented.Height >
-                NoteDerivedLimits.MaxDecodedImagePixels)
+                NoteDerivedLimits.MaxImageProcessingPixels)
                 throw new NoteDerivedImageAdaptationException("image_decode_resource_limit",
                     $"来源图片为 {oriented.Width}×{oriented.Height} 像素，超过服务端解码资源 ceiling " +
-                    $"{NoteDerivedLimits.MaxDecodedImagePixels} 像素");
-            return BuildViews(sourceKind, sourceContentType, sourceBytes, null, null,
-                oriented, oriented.Width, oriented.Height, origin, capabilities);
+                    $"{NoteDerivedLimits.MaxImageProcessingPixels} 像素");
+            return BuildViews(sourceContentType, sourceBytes, null,
+                oriented, oriented.Width, oriented.Height, origin, null, capabilities);
         }
         catch (NoteDerivedImageAdaptationException) { throw; }
-        catch (Exception error) when (error is IOException or InvalidOperationException or
-            ArgumentException or OverflowException)
+        catch (Exception error) when (error is IOException or JsonException or
+            KeyNotFoundException or InvalidOperationException or ArgumentException or
+            FormatException or OverflowException or IndexOutOfRangeException)
         {
             throw new NoteDerivedImageAdaptationException("image_processing_failed",
-                "照片解码或适配失败：" + error.Message);
+                "图片解码或适配失败：" + error.Message);
         }
     }
 
-    private static NoteDerivedImageAdaptation BuildViews(string sourceKind,
-        string sourceContentType, byte[] sourceBytes, string? inkJson, JsonElement? ink,
-        SKBitmap? oriented, int sourceWidth, int sourceHeight, SKEncodedOrigin origin,
-        AiModelInputCapabilityDto capabilities)
+    private static NoteDerivedImageAdaptation BuildViews(string sourceContentType,
+        byte[] sourceBytes, string? inkJson,
+        SKBitmap oriented, int sourceWidth, int sourceHeight, SKEncodedOrigin origin,
+        JsonElement? ink, AiModelInputCapabilityDto capabilities)
     {
         var maxPixels = capabilities.MaxImagePixels!.Value;
-        var inkSource = inkJson is not null;
-        var isOversized = (long)sourceWidth * sourceHeight > maxPixels;
-        var needsDerivedPixels = inkSource || origin != SKEncodedOrigin.TopLeft || isOversized;
-        var outputContentType = SelectOutputContentType(sourceContentType,
-            capabilities.ImageMediaTypes, allowSource: !needsDerivedPixels);
+        var maxBase64PayloadBytes = capabilities.MaxBase64ImagePayloadBytes!.Value;
         var sourceSha256 = Digest(sourceBytes);
         var inkRevisionSha256 = inkJson is null ? null :
             Digest(Encoding.UTF8.GetBytes(inkJson));
-        var views = new List<NoteDerivedAdaptedImageView>();
-
-        if (!isOversized)
+        var sourceFitsModel = ink is null &&
+            capabilities.ImageMediaTypes.Contains(sourceContentType,
+                StringComparer.Ordinal) && origin == SKEncodedOrigin.TopLeft &&
+            (long)sourceWidth * sourceHeight <= maxPixels &&
+            AiVisionMaterialService.Base64PayloadByteCount(sourceBytes.LongLength) <=
+                maxBase64PayloadBytes;
+        if (sourceFitsModel)
         {
-            var scale = inkSource
-                ? Math.Min(InkRenderScale, Math.Sqrt(maxPixels /
-                    ((double)sourceWidth * sourceHeight)))
-                : 1d;
-            var outputWidth = Math.Max(1, (int)Math.Floor(sourceWidth * scale));
-            var outputHeight = Math.Max(1, (int)Math.Floor(sourceHeight * scale));
-            var viewBytes = !inkSource && sourceContentType == outputContentType &&
-                origin == SKEncodedOrigin.TopLeft
-                ? sourceBytes
-                : RenderView(oriented, inkJson, ink, 0, 0, sourceWidth, sourceHeight,
-                    outputWidth, outputHeight, outputContentType);
-            views.Add(new(CreateView("whole", "whole", 0, 0, sourceWidth, sourceHeight,
-                outputWidth, outputHeight, outputContentType, viewBytes, capabilities,
-                sourceSha256, inkRevisionSha256), viewBytes));
+            var whole = CreateView("whole", "whole", 0, 0, sourceWidth, sourceHeight,
+                sourceWidth, sourceHeight, sourceContentType, sourceBytes, capabilities,
+                sourceSha256, inkRevisionSha256);
+            return new(sourceWidth, sourceHeight, origin.ToString(),
+                [new(whole, sourceBytes)]);
         }
-        else
-        {
-            var overviewSize = FitWithinPixels(sourceWidth, sourceHeight, maxPixels);
-            var overviewBytes = RenderView(oriented, inkJson, ink, 0, 0, sourceWidth,
-                sourceHeight, overviewSize.Width, overviewSize.Height, outputContentType);
-            views.Add(new(CreateView("overview", "overview", 0, 0, sourceWidth,
-                sourceHeight, overviewSize.Width, overviewSize.Height, outputContentType,
-                overviewBytes, capabilities, sourceSha256, inkRevisionSha256), overviewBytes));
 
-            var tileSize = TileSize(sourceWidth, sourceHeight, maxPixels);
-            var overlapX = Math.Max(1, tileSize.Width / TileOverlapDenominator);
-            var overlapY = Math.Max(1, tileSize.Height / TileOverlapDenominator);
-            var xStarts = TileStarts(sourceWidth, tileSize.Width, overlapX);
-            var yStarts = TileStarts(sourceHeight, tileSize.Height, overlapY);
-            var tileIndex = 0;
-            foreach (var y in yStarts)
-            foreach (var x in xStarts)
+        var outputContentType = SelectLosslessOutputContentType(sourceContentType,
+            capabilities.ImageMediaTypes);
+        if ((long)sourceWidth * sourceHeight <= maxPixels)
+        {
+            var wholeBytes = RenderView(oriented, ink, 0, 0, sourceWidth,
+                sourceHeight, sourceWidth, sourceHeight, outputContentType);
+            if (AiVisionMaterialService.Base64PayloadByteCount(wholeBytes.LongLength) <=
+                maxBase64PayloadBytes)
             {
-                var width = Math.Min(tileSize.Width, sourceWidth - x);
-                var height = Math.Min(tileSize.Height, sourceHeight - y);
-                var tileBytes = RenderView(oriented, inkJson, ink, x, y, width,
-                    height, width, height, outputContentType);
-                views.Add(new(CreateView($"tile-{++tileIndex:D4}", "tile", x, y, width,
-                    height, width, height, outputContentType, tileBytes, capabilities,
-                    sourceSha256, inkRevisionSha256), tileBytes));
+                var whole = CreateView("whole", "whole", 0, 0, sourceWidth,
+                    sourceHeight, sourceWidth, sourceHeight, outputContentType,
+                    wholeBytes, capabilities, sourceSha256, inkRevisionSha256);
+                return new(sourceWidth, sourceHeight, origin.ToString(),
+                    [new(whole, wholeBytes)]);
             }
         }
 
+        var overviewSize = FitWithinPixels(sourceWidth, sourceHeight, maxPixels);
+        var (overviewWidth, overviewHeight, overviewBytes) = RenderOverviewWithinBudget(
+            oriented, ink, sourceWidth, sourceHeight, overviewSize.Width,
+            overviewSize.Height, outputContentType, maxBase64PayloadBytes);
+        var views = new List<NoteDerivedAdaptedImageView>
+        {
+            new(CreateView("overview", "overview", 0, 0, sourceWidth, sourceHeight,
+                overviewWidth, overviewHeight, outputContentType, overviewBytes,
+                capabilities, sourceSha256, inkRevisionSha256), overviewBytes)
+        };
+        views.AddRange(BuildTilesWithinBudget(oriented, sourceWidth, sourceHeight,
+            ink, outputContentType, maxPixels, maxBase64PayloadBytes,
+            capabilities, sourceSha256, inkRevisionSha256));
         return new(sourceWidth, sourceHeight, origin.ToString(), views);
     }
 
@@ -173,10 +160,10 @@ internal static class NoteDerivedImageAdapter
         var width = codec.Info.Width;
         var height = codec.Info.Height;
         if (width <= 0 || height <= 0 ||
-            (long)width * height > NoteDerivedLimits.MaxDecodedImagePixels)
+            (long)width * height > NoteDerivedLimits.MaxImageProcessingPixels)
             throw new NoteDerivedImageAdaptationException("image_decode_resource_limit",
                 $"编码图片尺寸 {width}×{height} 超过服务端解码资源 ceiling " +
-                $"{NoteDerivedLimits.MaxDecodedImagePixels} 像素");
+                $"{NoteDerivedLimits.MaxImageProcessingPixels} 像素");
         var bitmap = SKBitmap.Decode(codec);
         if (bitmap is null)
             throw new NoteDerivedImageAdaptationException("image_decode_failed",
@@ -229,21 +216,130 @@ internal static class NoteDerivedImageAdapter
         Persp2 = 1
     };
 
-    private static string SelectOutputContentType(string source,
-        IReadOnlyList<string> accepted, bool allowSource)
+    private static string SelectLosslessOutputContentType(string source,
+        IReadOnlyList<string> accepted)
     {
         if (accepted.Contains(source, StringComparer.Ordinal) &&
-            (allowSource || source is "image/png" or "image/jpeg" or "image/webp" or "image/bmp"))
+            source is "image/png" or "image/bmp")
             return source;
-        foreach (var mediaType in new[] { "image/png", "image/jpeg", "image/webp", "image/bmp" })
+        foreach (var mediaType in new[] { "image/png", "image/bmp" })
             if (accepted.Contains(mediaType, StringComparer.Ordinal)) return mediaType;
-        throw new NoteDerivedImageAdaptationException("image_transcode_unsupported",
-            $"所选模型没有服务器可生成的兼容图片格式，来源格式为 {source}");
+        throw new NoteDerivedImageAdaptationException("image_lossless_transcode_unsupported",
+            $"来源格式 {source} 超出所选模型单图预算，且没有可用的无损派生格式；保留原件并阻断本次图片输入");
+    }
+
+    private static (int Width, int Height, byte[] Bytes) RenderOverviewWithinBudget(
+        SKBitmap source, JsonElement? ink, int sourceWidth, int sourceHeight,
+        int width, int height, string contentType,
+        long maxBase64PayloadBytes)
+    {
+        while (true)
+        {
+            var bytes = RenderView(source, ink, 0, 0, sourceWidth,
+                sourceHeight, width, height, contentType);
+            var base64Bytes = AiVisionMaterialService.Base64PayloadByteCount(bytes.LongLength);
+            if (base64Bytes <= maxBase64PayloadBytes)
+                return (width, height, bytes);
+            if (width == 1 && height == 1)
+                throw new NoteDerivedImageAdaptationException("image_base64_budget_unreachable",
+                    "单图 Base64 cap 小于模型可用的最小整图总览编码尺寸");
+
+            var scale = Math.Sqrt(maxBase64PayloadBytes / (double)base64Bytes);
+            var nextWidth = Math.Max(1, (int)Math.Floor(width * scale));
+            var nextHeight = Math.Max(1, (int)Math.Floor(height * scale));
+            if (nextWidth == width && nextHeight == height)
+            {
+                if (width >= height && width > 1) nextWidth--;
+                else if (height > 1) nextHeight--;
+            }
+            width = nextWidth;
+            height = nextHeight;
+        }
+    }
+
+    private static IReadOnlyList<NoteDerivedAdaptedImageView> BuildTilesWithinBudget(
+        SKBitmap source, int sourceWidth, int sourceHeight, JsonElement? ink,
+        string contentType, long maxPixels, long maxBase64PayloadBytes,
+        AiModelInputCapabilityDto capabilities, string sourceSha256,
+        string? inkRevisionSha256)
+    {
+        var tileSize = TileSize(sourceWidth, sourceHeight, maxPixels);
+        if (tileSize.Width >= sourceWidth && tileSize.Height >= sourceHeight)
+        {
+            if (sourceWidth >= sourceHeight && sourceWidth > 1)
+                tileSize.Width = Math.Max(1, sourceWidth / 2);
+            else if (sourceHeight > 1)
+                tileSize.Height = Math.Max(1, sourceHeight / 2);
+            else
+                throw new NoteDerivedImageAdaptationException("image_base64_budget_unreachable",
+                    "单图 Base64 cap 小于覆盖源图片所需的最小裁片编码尺寸");
+        }
+
+        while (true)
+        {
+            var candidates = new List<(int X, int Y, int Width, int Height, byte[] Bytes)>();
+            var overlapX = tileSize.Width > 1
+                ? Math.Max(1, tileSize.Width / TileOverlapDenominator)
+                : 0;
+            var overlapY = tileSize.Height > 1
+                ? Math.Max(1, tileSize.Height / TileOverlapDenominator)
+                : 0;
+            var xTileCount = TileStartCount(sourceWidth, tileSize.Width, overlapX);
+            var yTileCount = TileStartCount(sourceHeight, tileSize.Height, overlapY);
+            var tileCount = checked(xTileCount * yTileCount);
+            if (tileCount + 1 > NoteDerivedLimits.MaxEvidenceSteps)
+                throw new NoteDerivedImageAdaptationException("image_adaptation_resource_limit",
+                    $"来源图片 {sourceWidth}×{sourceHeight} 需要 {tileCount} 张细节裁片及 1 张总览，" +
+                    $"超过 PIM 单次派生计划的 {NoteDerivedLimits.MaxEvidenceSteps} 个证据步骤资源 ceiling；未截断或派发图片");
+
+            var xStarts = TileStarts(sourceWidth, tileSize.Width, overlapX);
+            var yStarts = TileStarts(sourceHeight, tileSize.Height, overlapY);
+            foreach (var y in yStarts)
+            foreach (var x in xStarts)
+            {
+                var width = Math.Min(tileSize.Width, sourceWidth - x);
+                var height = Math.Min(tileSize.Height, sourceHeight - y);
+                var bytes = RenderView(source, ink, x, y, width, height,
+                    width, height, contentType);
+                candidates.Add((x, y, width, height, bytes));
+            }
+
+            var largestBase64Payload = candidates.Max(candidate =>
+                AiVisionMaterialService.Base64PayloadByteCount(candidate.Bytes.LongLength));
+            if (largestBase64Payload <= maxBase64PayloadBytes)
+            {
+                return candidates.Select((candidate, index) =>
+                {
+                    var view = CreateView($"tile-{index + 1:D4}", "tile",
+                        candidate.X, candidate.Y, candidate.Width, candidate.Height,
+                        candidate.Width, candidate.Height, contentType, candidate.Bytes,
+                        capabilities, sourceSha256, inkRevisionSha256);
+                    return new NoteDerivedAdaptedImageView(view, candidate.Bytes);
+                }).ToArray();
+            }
+
+            if (tileSize.Width == 1 && tileSize.Height == 1)
+                throw new NoteDerivedImageAdaptationException("image_base64_budget_unreachable",
+                    "单图 Base64 cap 小于模型可用的最小裁片编码尺寸");
+
+            var scale = Math.Sqrt(maxBase64PayloadBytes /
+                (double)largestBase64Payload);
+            var nextWidth = Math.Max(1, (int)Math.Floor(tileSize.Width * scale));
+            var nextHeight = Math.Max(1, (int)Math.Floor(tileSize.Height * scale));
+            if (nextWidth == tileSize.Width && nextHeight == tileSize.Height)
+            {
+                if (tileSize.Width >= tileSize.Height && tileSize.Width > 1)
+                    nextWidth--;
+                else if (tileSize.Height > 1)
+                    nextHeight--;
+            }
+            tileSize = (nextWidth, nextHeight);
+        }
     }
 
     private static (int Width, int Height) FitWithinPixels(int width, int height, long maxPixels)
     {
-        var scale = Math.Sqrt(maxPixels / ((double)width * height));
+        var scale = Math.Min(1d, Math.Sqrt(maxPixels / ((double)width * height)));
         var fittedWidth = Math.Max(1, (int)Math.Floor(width * scale));
         var fittedHeight = Math.Max(1, (int)Math.Floor(height * scale));
         while ((long)fittedWidth * fittedHeight > maxPixels)
@@ -278,16 +374,21 @@ internal static class NoteDerivedImageAdapter
         return starts;
     }
 
-    private static byte[] RenderView(SKBitmap? source, string? inkJson,
-        JsonElement? ink, int x, int y, int width, int height, int outputWidth,
+    private static long TileStartCount(int length, int tileLength, int overlap)
+    {
+        if (length <= tileLength) return 1;
+        var step = Math.Max(1, tileLength - overlap);
+        var remaining = length - tileLength;
+        return 1 + ((long)remaining + step - 1) / step;
+    }
+
+    private static byte[] RenderView(SKBitmap source, JsonElement? ink, int x, int y,
+        int width, int height, int outputWidth,
         int outputHeight, string contentType)
     {
-        if (inkJson is not null && ink is { } document)
+        if (ink is { } document)
             return NoteDerivedInkRenderer.Render(document, x, y, width, height,
                 outputWidth, outputHeight, contentType);
-        if (source is null)
-            throw new NoteDerivedImageAdaptationException("image_source_missing",
-                "照片解码后缺少方向归一化像素，无法生成模型视图");
 
         using var output = new SKBitmap(outputWidth, outputHeight,
             SKColorType.Rgba8888, SKAlphaType.Premul);
@@ -330,6 +431,16 @@ internal static class NoteDerivedImageAdapter
         }
     }
 
+    private static bool MatchesUniformPreviewScale(int previewWidth, int previewHeight,
+        int vectorWidth, int vectorHeight)
+    {
+        var smallestScale = Math.Max((previewWidth - 1d) / vectorWidth,
+            (previewHeight - 1d) / vectorHeight);
+        var largestScale = Math.Min((double)previewWidth / vectorWidth,
+            (double)previewHeight / vectorHeight);
+        return smallestScale <= largestScale;
+    }
+
     private static NoteDerivedImageView CreateView(string id, string kind, int x, int y,
         int regionWidth, int regionHeight, int outputWidth, int outputHeight,
         string contentType, byte[] bytes, AiModelInputCapabilityDto capabilities,
@@ -369,14 +480,12 @@ internal static class NoteDerivedImageAdapter
         var format = contentType switch
         {
             "image/png" => SKEncodedImageFormat.Png,
-            "image/jpeg" => SKEncodedImageFormat.Jpeg,
-            "image/webp" => SKEncodedImageFormat.Webp,
             "image/bmp" => SKEncodedImageFormat.Bmp,
             _ => throw new NoteDerivedImageAdaptationException("image_transcode_unsupported",
                 $"服务器无法编码所需的模型图片格式 {contentType}")
         };
         using var image = SKImage.FromBitmap(bitmap);
-        using var encoded = image.Encode(format, contentType == "image/jpeg" ? JpegQuality : 100);
+        using var encoded = image.Encode(format, 100);
         if (encoded is null)
             throw new NoteDerivedImageAdaptationException("image_transcode_failed",
                 $"无法将派生图片编码为 {contentType}");

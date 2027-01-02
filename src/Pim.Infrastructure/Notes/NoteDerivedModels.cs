@@ -6,7 +6,7 @@ namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v11";
+    internal const string PlanVersion = "note-derived-v12";
     internal const long ApplicationRequestBodyCeilingBytes = 64L * 1024 * 1024;
     // Retained in /limits for older clients while the adaptive planner no longer uses them.
     internal const int LegacyMaxImages = 32;
@@ -14,8 +14,8 @@ internal static class NoteDerivedLimits
     internal const int LegacyMaxImageBytes = 4 * 1024 * 1024;
     internal const int LegacyMaxVisionCallBytes = 8 * 1024 * 1024;
     internal const int LegacyMaxVisionCalls = 8;
-    // Server-side decode allocation ceiling. This is independent of provider/model pixel limits.
-    internal const long MaxDecodedImagePixels = 24_000_000;
+    // Server-side decode/render allocation ceiling, independent of provider/model pixel limits.
+    internal const long MaxImageProcessingPixels = 24_000_000;
     internal const int MaxEvidenceCharsPerStep = 50_000;
     // 64 audio batches + 8 vision batches + record/analysis must stay admissible.
     internal const int MaxEvidenceSteps = 80;

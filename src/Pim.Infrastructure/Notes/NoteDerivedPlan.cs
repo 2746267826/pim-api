@@ -1160,7 +1160,7 @@ internal static class NoteDerivedPrompts
         };
 
     internal static bool UsesCompactImageInventory(string planVersion) =>
-        string.Equals(planVersion, "note-derived-v11", StringComparison.Ordinal);
+        planVersion is "note-derived-v11" or "note-derived-v12";
 
     internal static bool IncludesRecommendations(string planVersion) =>
         planVersion is not ("note-derived-v2" or "note-derived-v3" or "note-derived-v4");

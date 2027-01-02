@@ -75,15 +75,12 @@ internal static class NoteDerivedInkRenderer
         var format = contentType switch
         {
             "image/png" => SKEncodedImageFormat.Png,
-            "image/jpeg" => SKEncodedImageFormat.Jpeg,
-            "image/webp" => SKEncodedImageFormat.Webp,
             "image/bmp" => SKEncodedImageFormat.Bmp,
             _ => throw new NoteDerivedImageAdaptationException("image_transcode_unsupported",
                 $"服务器无法编码所需的模型图片格式 {contentType}")
         };
         using var image = SKImage.FromBitmap(bitmap);
-        using var encoded = image.Encode(format,
-            contentType == "image/jpeg" ? 95 : 100);
+        using var encoded = image.Encode(format, 100);
         if (encoded is null)
             throw new NoteDerivedImageAdaptationException("image_transcode_failed",
                 $"无法从固定笔迹向量生成 {contentType} 图片");

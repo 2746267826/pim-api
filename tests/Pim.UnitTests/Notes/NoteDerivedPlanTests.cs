@@ -557,9 +557,9 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
-    public void InkPreviewCanvasMustMatchTheFrozenVectorCanvas()
+    public void InkPreviewAspectMustMatchTheFrozenVectorCanvas()
     {
-        var preview = NoteDerivedFixture.CreateRgbaPng(320, 180, 255, 255, 255, 255);
+        var preview = NoteDerivedFixture.CreateRgbaPng(320, 179, 255, 255, 255, 255);
         var error = Assert.Throws<NoteDerivedImageAdaptationException>(() =>
             NoteDerivedImageAdapter.Build("InkPreview", "image/png", preview,
                 "{\"width\":640,\"height\":360,\"strokes\":[]}",

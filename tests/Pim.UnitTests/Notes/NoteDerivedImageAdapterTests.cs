@@ -31,6 +31,9 @@ public sealed class NoteDerivedImageAdapterTests
         Assert.Equal("overview", adaptation.Views[0].View.Kind);
         var tiles = adaptation.Views.Where(view => view.View.Kind == "tile").ToArray();
         Assert.True(tiles.Length > 1);
+        Assert.Equal(Enumerable.Range(1, tiles.Length)
+            .Select(index => $"tile-{index:D4}"),
+            tiles.Select(tile => tile.View.ViewId));
         Assert.All(adaptation.Views, view =>
             Assert.True(Base64PayloadByteCount(view.Bytes.LongLength) <= maxBase64PayloadBytes));
 
@@ -48,27 +51,83 @@ public sealed class NoteDerivedImageAdapterTests
     }
 
     [Fact]
-    public void InkPreviewUsesTheFrozenRasterAtItsRecordedCanvasSize()
+    public void InkAdaptationRerendersFromTheFrozenVectorAndBindsPreviewIdentity()
     {
         const string frozenInk = """
-            {"width":32,"height":24,"strokes":[]}
+            {"width":32,"height":24,"strokes":[{"color":"#202020","width":2,"pressureEnabled":false,"points":[{"x":4,"y":12,"pressure":1},{"x":28,"y":12,"pressure":1}]}]}
             """;
-        var preview = CreateDetailedPng(32, 24);
+        using var document = JsonDocument.Parse(frozenInk);
+        var preview = NoteDerivedInkRenderer.Render(document.RootElement,
+            0, 0, 32, 24, 32, 24, "image/png");
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxImagePixels = 400
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("InkPreview", "image/png",
+            preview, frozenInk, capabilities);
+
+        Assert.Equal(32, adaptation.WidthPixels);
+        Assert.Equal(24, adaptation.HeightPixels);
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "overview");
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "tile");
+        Assert.All(adaptation.Views, view =>
+        {
+            Assert.True((long)view.View.WidthPixels * view.View.HeightPixels <=
+                capabilities.MaxImagePixels!.Value);
+            Assert.True(Base64PayloadByteCount(view.Bytes.LongLength) <=
+                capabilities.MaxBase64ImagePayloadBytes!.Value);
+            Assert.Equal(NoteDerivedFixture.Digest(preview), view.View.SourceSha256);
+            Assert.Equal(NoteMaterialManifestValidator.Hash(frozenInk),
+                view.View.InkRevisionSha256);
+            Assert.Equal(NoteDerivedImageAdapter.PolicyRevision,
+                view.View.AdapterPolicyRevision);
+            Assert.Equal(NoteDerivedInkRenderer.Render(document.RootElement,
+                view.View.RegionX, view.View.RegionY, view.View.RegionWidth,
+                view.View.RegionHeight, view.View.WidthPixels,
+                view.View.HeightPixels, view.View.ContentType), view.Bytes);
+        });
+    }
+
+    [Fact]
+    public void ScaledInkPreviewIsAcceptedAndTheFrozenVectorIsRerenderedAtCanvasSize()
+    {
+        const string frozenInk = """
+            {"width":640,"height":360,"strokes":[]}
+            """;
+        using var document = JsonDocument.Parse(frozenInk);
+        var preview = NoteDerivedInkRenderer.Render(document.RootElement,
+            0, 0, 640, 360, 320, 180, "image/png");
 
         var adaptation = NoteDerivedImageAdapter.Build("InkPreview", "image/png",
             preview, frozenInk, NoteDerivedFixture.SyntheticCapabilities);
 
         var view = Assert.Single(adaptation.Views);
-        Assert.Equal(32, view.View.WidthPixels);
-        Assert.Equal(24, view.View.HeightPixels);
-        Assert.Equal(0, view.View.RegionX);
-        Assert.Equal(0, view.View.RegionY);
-        Assert.Equal(32, view.View.RegionWidth);
-        Assert.Equal(24, view.View.RegionHeight);
-        Assert.Equal(preview, view.Bytes);
-        Assert.Equal(NoteDerivedFixture.Digest(preview), view.View.Sha256);
+        Assert.Equal(640, adaptation.WidthPixels);
+        Assert.Equal(360, adaptation.HeightPixels);
+        Assert.Equal(640, view.View.WidthPixels);
+        Assert.Equal(360, view.View.HeightPixels);
+        Assert.Equal(NoteDerivedFixture.Digest(preview), view.View.SourceSha256);
         Assert.Equal(NoteMaterialManifestValidator.Hash(frozenInk),
             view.View.InkRevisionSha256);
+        Assert.Equal(NoteDerivedInkRenderer.Render(document.RootElement,
+            0, 0, 640, 360, 640, 360, "image/png"), view.Bytes);
+        Assert.NotEqual(NoteDerivedFixture.Digest(preview), view.View.Sha256);
+    }
+
+    [Fact]
+    public void InkCanvasAboveTheServerRenderingCeilingIsReportedBeforeRendering()
+    {
+        const string frozenInk = """
+            {"width":5000,"height":5000,"strokes":[]}
+            """;
+        var preview = NoteDerivedFixture.CreateRgbaPng(5, 5, 255, 255, 255, 255);
+
+        var error = Assert.Throws<NoteDerivedImageAdaptationException>(() =>
+            NoteDerivedImageAdapter.Build("InkPreview", "image/png",
+                preview, frozenInk, NoteDerivedFixture.SyntheticCapabilities));
+
+        Assert.Equal("ink_render_resource_limit", error.Code);
     }
 
     [Fact]
@@ -94,7 +153,7 @@ public sealed class NoteDerivedImageAdapterTests
     }
 
     [Fact]
-    public void PixelAdaptationKeepsTheAcceptedAndEncodableSourceFormat()
+    public void PixelAdaptationUsesAnAcceptedLosslessDerivedFormat()
     {
         var source = CreateWebp(1500, 1000);
         var capabilities = NoteDerivedFixture.SyntheticCapabilities with
@@ -108,7 +167,7 @@ public sealed class NoteDerivedImageAdapterTests
 
         Assert.Equal(new[] { "overview", "tile", "tile" },
             adaptation.Views.Select(view => view.View.Kind));
-        Assert.All(adaptation.Views, view => Assert.Equal("image/webp",
+        Assert.All(adaptation.Views, view => Assert.Equal("image/png",
             view.View.ContentType));
     }
 
@@ -164,6 +223,23 @@ public sealed class NoteDerivedImageAdapterTests
             tiles[1].View.RegionX);
         Assert.All(adaptation.Views, view =>
             Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256));
+    }
+
+    [Fact]
+    public void TileGridAboveThePimEvidenceResourceCeilingIsRejectedBeforeRenderingAllTiles()
+    {
+        var source = NoteDerivedFixture.CreateRgbaPng(40, 40, 40, 80, 120, 255);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxImagePixels = 1
+        };
+
+        var error = Assert.Throws<NoteDerivedImageAdaptationException>(() =>
+            NoteDerivedImageAdapter.Build("Photo", "image/png",
+                source, null, capabilities));
+
+        Assert.Equal("image_adaptation_resource_limit", error.Code);
+        Assert.Contains("PIM 单次派生计划", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
