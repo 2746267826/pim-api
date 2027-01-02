@@ -698,7 +698,8 @@ internal static class NoteDerivedReceipts
         var expectedInput = TextFingerprint(state, NoteDerivedPrompts.AudioBatchPurpose,
             expectedPrompt, step.Audio);
         CheckCommonLog(issues, log, state, step.Current.RequestId,
-            NoteDerivedPrompts.AudioBatchPurpose, "audio_batch", step.Key);
+            NoteDerivedPrompts.AudioBatchPurpose, "audio_batch", step.Key,
+            checkRequestBodyBudget: false);
         if ((step.Current.LogId ?? pendingLogId) != log.Id)
             AddIssue(issues, "audio_batch_log_id_mismatch",
                 "录音批次保存的调用记录标识与实际回执不一致", stepKey: step.Key);
@@ -721,7 +722,8 @@ internal static class NoteDerivedReceipts
             step.TextRanges);
         var expectedInput = TextBatchInputFingerprint(state, step, expectedPrompt);
         CheckCommonLog(issues, log, state, step.Current.RequestId,
-            NoteDerivedPrompts.TextBatchPurpose, "text_batch", step.Key);
+            NoteDerivedPrompts.TextBatchPurpose, "text_batch", step.Key,
+            checkRequestBodyBudget: false);
         if ((step.Current.LogId ?? pendingLogId) != log.Id)
             AddIssue(issues, "text_batch_log_id_mismatch",
                 "正文批次保存的调用记录标识与实际回执不一致", stepKey: step.Key);
@@ -817,7 +819,8 @@ internal static class NoteDerivedReceipts
             var ceiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
                 Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
                     AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
-            if (body.Bytes is not { } bytes || bytes > ceiling || body.Sha256 is null)
+            if (body.Bytes is not { } bytes || bytes <= 0 || bytes > ceiling ||
+                body.Sha256 is null)
                 AddIssue(issues, "text_batch_wire_body_unverifiable",
                     "正文批次实际序列化 SDK 请求体缺少有效字节数/SHA-256，或超过 profile/PIM ceiling",
                     step.Key);
@@ -937,7 +940,8 @@ internal static class NoteDerivedReceipts
         }
 
         CheckCommonLog(issues, log, state, step.Current.RequestId,
-            NoteDerivedPrompts.RecordPurpose, "synthesis", step.Key);
+            NoteDerivedPrompts.RecordPurpose, "synthesis", step.Key,
+            checkRequestBodyBudget: false);
         if ((step.Current.LogId ?? pendingLogId) != log.Id)
             AddIssue(issues, "synthesis_image_log_mismatch",
                 "单次多模态图片日志与当前合成尝试不一致", step.Key);
@@ -949,6 +953,8 @@ internal static class NoteDerivedReceipts
             AddIssue(issues, "synthesis_image_wire_incomplete",
                 "单次多模态回执缺少真实 SDK body 长度、SHA-256 或图片 manifest 绑定证据",
                 step.Key);
+        else
+            CheckRequestBodyBudget(issues, log, state, "synthesis_image", step.Key);
 
         var rows = actualImages.Where(image => image.LogId == log.Id)
             .OrderBy(image => image.Index)
@@ -1055,6 +1061,26 @@ internal static class NoteDerivedReceipts
                 version != state.Request.VersionId)
                 AddIssue(issues, "audio_batch_wire_identity_mismatch",
                     "录音批次的音频上下文没有绑定当前账号、笔记和固定材料版本", stepKey);
+            var capabilities = state.Plan.Input.InputCapabilities;
+            if (capabilities is null || capabilities.ApplicationRequestBodyCeilingBytes <= 0)
+            {
+                AddIssue(issues, "audio_batch_wire_budget_unknown",
+                    "录音批次回执没有可用的 PIM 实际请求体 ceiling", stepKey);
+            }
+            else
+            {
+                var body = ReadVisionBodyReceipt(log.MetadataJson);
+                var ceiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
+                    Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
+                        AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
+                if (body.Bytes is not { } bytes || bytes <= 0 || body.Sha256 is null)
+                    AddIssue(issues, "audio_batch_wire_incomplete",
+                        "录音批次回执缺少实际 SDK 请求体长度或 SHA-256", stepKey);
+                else if (bytes > ceiling)
+                    AddIssue(issues, "audio_batch_request_body_budget_invalid",
+                        $"录音批次实际 SDK 请求体为 {bytes} 字节，超过 profile/PIM ceiling {ceiling}",
+                        stepKey);
+            }
             if (!AudioRequestSnapshotMatchesExactly(log.RequestMessagesJson, expected.Length))
                 AddIssue(issues, "audio_batch_wire_snapshot_mismatch",
                     "录音批次请求快照的 input_audio 数量、顺序或 data 引用与固定分片不一致", stepKey);
@@ -1340,7 +1366,8 @@ internal static class NoteDerivedReceipts
             return new(step, missing, local, false);
         }
 
-        CheckCommonLog(local, log, state, step.Current.RequestId, purpose, "synthesis", step.Key);
+        CheckCommonLog(local, log, state, step.Current.RequestId, purpose, "synthesis", step.Key,
+            checkRequestBodyBudget: step.Images.Count == 0);
         AddIssues(local, ValidateSynthesisAudioWire(state, step, log));
         if (step.Kind == NoteDerivedStepKind.RecordSynthesis && step.Images.Count > 0)
             AddIssues(local, ValidateSynthesisImageReceipt(state, step, log, actualImages));
@@ -1605,7 +1632,8 @@ internal static class NoteDerivedReceipts
         string purpose,
         string prefix,
         string stepKey,
-        bool checkStatus = true)
+        bool checkStatus = true,
+        bool checkRequestBodyBudget = true)
     {
         if (log.UserId != state.Owner)
             AddIssue(issues, $"{prefix}_owner_mismatch",
@@ -1628,7 +1656,7 @@ internal static class NoteDerivedReceipts
             !string.Equals(log.ModelEndpoint, state.Request.Consent.Endpoint, StringComparison.Ordinal))
             AddIssue(issues, $"{prefix}_model_mismatch",
                 "实际调用模型、revision 或目标地址与固定同意不一致", stepKey);
-        if (log.Status == "succeeded")
+        if (checkRequestBodyBudget && log.Status == "succeeded")
             CheckRequestBodyBudget(issues, log, state, prefix, stepKey);
     }
 

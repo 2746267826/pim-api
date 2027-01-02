@@ -1329,10 +1329,19 @@ public sealed class NoteDerivedPlanTests
             NoteDerivedFixture.Digest([(byte)(index + 10)]), 0, 200_000,
             NoteDerivedAudioContext.ByteSize(200_000), $"recording-{index:D}.wav")).ToArray();
 
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            EffectiveOutputTokens = 4_096,
+            ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
+        };
         var plan = new NoteDerivedPlanner(new NoteDerivedAudioContextOptions
         {
             MaxBatchBytes = 500_000
-        }).Build(NoteDerivedFixture.Snapshot(material, images) with { Audio = audio });
+        }).Build(NoteDerivedFixture.Snapshot(material, images) with
+        {
+            Audio = audio,
+            InputCapabilities = capabilities
+        });
 
         Assert.Contains(plan.InitialCoverage.Issues,
             issue => issue.Code == "audio_evidence_budget_insufficient");

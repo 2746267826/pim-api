@@ -579,7 +579,10 @@ public sealed class NoteDerivedReceiptTests
         {
             InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
             {
-                ProviderRequestBodyMaxBytes = 10_000
+                ProviderRequestBodyMaxBytes =
+                    NoteDerivedFixture.SyntheticImageEvidenceProviderRequestBodyBudgetBytes,
+                EffectiveOutputTokens = 4_096,
+                ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
             }
         };
         var plan = new NoteDerivedPlanner().Build(snapshot);

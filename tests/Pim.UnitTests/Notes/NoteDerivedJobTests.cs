@@ -617,7 +617,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var completed = NoteDerivedStore.DescribeTask(
             await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default));
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(new
+        {
+            completed.Coverage,
+            completed.Steps,
+            completed.Issues
+        }));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Equal(0, completed.Coverage.TranscriptSegments);
 
@@ -1394,7 +1399,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
             .ReadTaskAsync(_owner, task.TaskId, default);
         var completed = NoteDerivedStore.DescribeTask(state);
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(new
+        {
+            completed.Coverage,
+            completed.Steps,
+            completed.Issues
+        }));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Equal(3, state.Steps.Count(x =>
             x.Kind == NoteDerivedStepKind.AudioBatchEvidence &&
@@ -1658,7 +1668,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         {
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
-            Assert.Equal("Succeeded", NoteDerivedStore.DescribeTask(state).Phase);
+            var completed = NoteDerivedStore.DescribeTask(state);
+            Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(new
+            {
+                completed.Coverage,
+                completed.Steps,
+                completed.Issues
+            }));
             Assert.Single(_recordBodies);
             Assert.Single(_analysisBodies);
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -1734,6 +1750,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
             var record = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.True(record.SingleCall, JsonSerializer.Serialize(state.Plan.Steps));
             Assert.Equal("Blocked", record.Current.Status);
             Assert.Equal(expectedCode, record.Current.ErrorCode);
             Assert.Empty(_analysisBodies);
@@ -1754,7 +1771,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
-        var task = await StartWithAudioContextAsync(material, allowlist);
+        var task = await StartWithAudioContextAsync(material, allowlist,
+            NoteDerivedFixture.SyntheticCapabilities);
         var mutated = 0;
 
         await Run(task.TaskId, allowlist, publishProbe: async _ =>
@@ -1768,6 +1786,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
             var record = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.True(record.SingleCall, JsonSerializer.Serialize(state.Plan.Steps));
             Assert.Equal("Blocked", record.Current.Status);
             Assert.Equal(expectedCode, record.Current.ErrorCode);
             Assert.Empty(_analysisBodies);
@@ -1813,7 +1832,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var record = state.Steps.Single(x => x.Key == "record-synthesis").Current;
         Assert.Equal("Succeeded", record.Status);
         Assert.NotNull(record.LogId);
-        Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "analysis-synthesis").Current.Status);
+        Assert.DoesNotContain(state.Steps, x => x.Key == "analysis-synthesis");
+        Assert.True(state.Steps.Single(x => x.Key == NoteDerivedPrompts.RecordKey).SingleCall);
         var artifact = await store.DescribeArtifactAsync(_owner, state.CompleteRecordArtifactId, default);
         var candidate = Assert.Single(artifact.Versions);
         Assert.Equal(candidate.VersionId, artifact.HeadVersionId);
@@ -1828,11 +1848,11 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await Run(task.TaskId, allowlist);
         Assert.Equal(state.Revision, (await store.ReadTaskAsync(_owner, task.TaskId, default)).Revision);
         Assert.Single((await store.DescribeArtifactAsync(_owner, artifact.ArtifactId, default)).Versions);
-        Assert.Single(_visionBodies);
+        Assert.Empty(_visionBodies);
         var requestBody = Assert.Single(_recordBodies);
         if (!recycleAtPublication) Assert.Single(AudioPayloads(requestBody));
         Assert.Empty(_analysisBodies);
-        Assert.Equal(2, _calls);
+        Assert.Equal(1, _calls);
 
         using var scope = _factory.Services.CreateScope();
         var recycle = scope.ServiceProvider.GetRequiredService<NativeNoteRecycleService>();
@@ -2006,7 +2026,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         var record = state.Steps.Single(x => x.Key == "record-synthesis");
-        Assert.Equal("Succeeded", record.Current.Status);
+        Assert.Equal("Succeeded", record.Current.Status, JsonSerializer.Serialize(new
+        {
+            state.Coverage,
+            state.Steps,
+            state.Issues
+        }));
         Assert.Equal(calls, _recordBodies.Count);
 
         var artifact = await store.DescribeArtifactAsync(_owner,
@@ -2186,6 +2211,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         {
             ProviderRequestBodyMaxBytes =
                 NoteDerivedFixture.SyntheticImageEvidenceProviderRequestBodyBudgetBytes,
+            EffectiveOutputTokens = 4_096,
             ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
         };
 
