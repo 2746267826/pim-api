@@ -12,6 +12,7 @@ namespace Pim.UnitTests.Notes;
 
 internal static class NoteDerivedFixture
 {
+    internal const long SyntheticProviderRequestBodyBudgetBytes = 16L * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly string InkVectorJson = JsonSerializer.Serialize(new
     {

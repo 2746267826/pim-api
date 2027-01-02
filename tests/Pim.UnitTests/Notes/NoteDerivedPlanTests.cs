@@ -669,7 +669,7 @@ public sealed class NoteDerivedPlanTests
             DocumentSha256 = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(markdown)),
             InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
             {
-                ContextWindowTokens = 4_096,
+                ContextWindowTokens = 1_024,
                 EffectiveOutputTokens = 128
             }
         };
@@ -1132,6 +1132,34 @@ public sealed class NoteDerivedPlanTests
         Assert.DoesNotContain(plan.Steps,
             step => step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
         Assert.False(plan.InitialCoverage.Complete);
+    }
+
+    [Fact]
+    public void KnownProviderAudioPayloadLimitReportsOversizedSliceWithoutUnknownCapabilityIssue()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var audio = new NoteDerivedAudioInput(0, material.RecordingId, 1, 1, 5,
+            $"recordings/{material.RecordingId:D}/s0001-c000001.wav",
+            NoteDerivedFixture.Digest([4, 5, 6]), 0, 160,
+            NoteDerivedAudioContext.ByteSize(160), "recording-fixture.wav");
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxBase64AudioPayloadBytes = 100
+        };
+
+        var plan = new NoteDerivedPlanner().Build(
+            NoteDerivedFixture.Snapshot(material) with
+            {
+                Audio = [audio],
+                InputCapabilities = capabilities
+            });
+
+        Assert.Contains(plan.InitialCoverage.Issues, issue =>
+            issue.Code == "audio_slice_too_large");
+        Assert.DoesNotContain(plan.InitialCoverage.Issues, issue =>
+            issue.Code == "model_audio_budget_unknown");
+        Assert.DoesNotContain(plan.Steps, step =>
+            step.Kind == NoteDerivedStepKind.AudioBatchEvidence);
     }
 
     [Fact]

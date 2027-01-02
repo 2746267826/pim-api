@@ -647,6 +647,7 @@ public sealed class NoteDerivedReceiptTests
         var recordLog = Log(owner, taskId, recordStep.Current.RequestId,
             NoteDerivedPrompts.RecordPurpose, modelId, modelRevision, endpoint,
             TextFingerprint(state, NoteDerivedPrompts.RecordPurpose, recordPrompt), recordResponse);
+        AddSyntheticWireBodyReceipt(recordLog);
         recordStep.Current.Status = "Succeeded";
         recordStep.Current.LogId = recordLog.Id;
         recordStep.Current.ResultSha256 = Hash(recordResponse);
@@ -660,6 +661,7 @@ public sealed class NoteDerivedReceiptTests
             NoteDerivedPrompts.AnalysisPurpose, modelId, modelRevision, endpoint,
             TextFingerprint(state, NoteDerivedPrompts.AnalysisPurpose, analysisPrompt),
             analysisResponse);
+        AddSyntheticWireBodyReceipt(analysisLog);
         analysisStep.Current.Status = "Succeeded";
         analysisStep.Current.LogId = analysisLog.Id;
         analysisStep.Current.ResultSha256 = Hash(analysisResponse);
@@ -822,6 +824,17 @@ public sealed class NoteDerivedReceiptTests
         OutputHash = Hash(response),
         ResponseText = response
     };
+
+    private static void AddSyntheticWireBodyReceipt(AiRequestLogEntity log)
+    {
+        log.MetadataJson = JsonSerializer.Serialize(new
+        {
+            providerAttempted = true,
+            requestBodyCaptured = true,
+            providerRequestBodyBytes = 4096L,
+            providerRequestBodySha256 = Hash("synthetic actual SDK request body")
+        }, Json);
+    }
 
     private static string VisionFingerprint(NoteDerivedTaskState state,
         NoteDerivedStepState step, string prompt)

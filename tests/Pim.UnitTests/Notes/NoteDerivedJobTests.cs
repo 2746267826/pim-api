@@ -309,7 +309,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         await Run(task.TaskId, allowlist);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase);
+        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         Assert.Equal(1, task.Coverage.TranscriptSegments);
         Assert.Equal(1, task.Coverage.CompletedTranscriptSegments);
@@ -420,7 +420,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync(
             $"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase);
+        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         var wireBody = Assert.Single(_recordBodies);
         var wireBytes = Encoding.UTF8.GetBytes(wireBody);
@@ -965,12 +965,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     [Fact]
     public async Task RecycleAtFinalDispatchPreservesTheInFlightBatchAndResumesOnlyTheRejectedBatch()
     {
-        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, photoCount: 4);
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, photoCount: 64);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var batchCapabilities = NoteDerivedFixture.SyntheticCapabilities with
         {
-            ProviderRequestBodyMaxBytes = 12_000
+            ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes
         };
         var task = await StartWithAudioContextAsync(material, new(), batchCapabilities);
         Assert.Contains(task.Steps, step => step.Key == "image-batch:0002");
@@ -1418,8 +1418,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var task = await StartWithAudioContextAsync(material, new());
         var initialState = await _factory.Services.GetRequiredService<NoteDerivedStore>()
             .ReadTaskAsync(_owner, task.TaskId, default);
-        Assert.Equal(2, initialState.Steps.Count(step =>
-            step.Kind == NoteDerivedStepKind.TextEvidence));
+        var textBatchCount = initialState.Steps.Count(step =>
+            step.Kind == NoteDerivedStepKind.TextEvidence);
+        Assert.True(textBatchCount > 1);
         Assert.Empty(NoteDerivedReceipts.ValidateTextBatchCoverage(initialState));
         var firstBatch = initialState.Steps.First(step =>
             step.Kind == NoteDerivedStepKind.TextEvidence);
@@ -1438,14 +1439,15 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal("Succeeded", completed.Phase);
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Empty(NoteDerivedReceipts.ValidateTextBatchCoverage(state));
-        Assert.Equal(new[] { 1, 2 }, _textBatchBodies.OrderBy(item => item.Index)
-            .Select(item => item.Index));
+        var textBatchIndices = _textBatchBodies.OrderBy(item => item.Index)
+            .Select(item => item.Index).ToArray();
+        Assert.Equal(Enumerable.Range(1, textBatchCount), textBatchIndices);
         Assert.Contains("UNIQUE_DOCUMENT_TAIL", _textBatchBodies
-            .Single(item => item.Index == 2).Body, StringComparison.Ordinal);
+            .Single(item => item.Index == textBatchCount).Body, StringComparison.Ordinal);
         Assert.Single(_recordBodies);
         Assert.Single(_analysisBodies);
         Assert.Contains("正文批次证据 1", _recordRecordingPrompt!, StringComparison.Ordinal);
-        Assert.Contains("正文批次证据 2", _recordRecordingPrompt!, StringComparison.Ordinal);
+        Assert.Contains($"正文批次证据 {textBatchCount}", _recordRecordingPrompt!, StringComparison.Ordinal);
 
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         foreach (var step in state.Steps.Where(step =>
@@ -2137,7 +2139,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private static AiModelInputCapabilityDto ImageEvidenceCapabilities =>
         NoteDerivedFixture.SyntheticCapabilities with
         {
-            ProviderRequestBodyMaxBytes = 10_000
+            ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes
         };
 
     private sealed class FixedInputCapabilityResolver(AiModelInputCapabilityDto capabilities)

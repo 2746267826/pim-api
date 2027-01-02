@@ -30,7 +30,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         var issueCountBeforeMediaPlanning = issues.Count;
         var batches = BuildImageBatches(input, issues);
         ValidateTranscripts(input.Transcripts, issues);
-        ValidateAudio(input.Audio, issues);
+        ValidateAudio(input.Audio, input.InputCapabilities?.MaxBase64AudioPayloadBytes, issues);
         var imageInputs = batches.SelectMany(batch => batch).ToArray();
         if (issues.Count == issueCountBeforeMediaPlanning &&
             FitsCompleteRecordCall(input, imageInputs))
@@ -421,18 +421,20 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             var audioEstimatorAvailable = AiModelAudioTokenEstimator.TryEstimate(
                 capabilities.AudioTokenEstimatorId,
                 AudioTokenInputs(input.Audio), out _);
-            var audioPayloadFits = capabilities.AudioInputTransport == "base64" &&
+            var audioTransportKnown = capabilities.AudioInputTransport == "base64" &&
                 capabilities.AudioMediaTypes.Contains("audio/wav",
                     StringComparer.Ordinal) && capabilities.MaxBase64AudioPayloadBytes is > 0 &&
-                input.Audio.All(item => item.SizeBytes > 0 &&
-                    AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes) <=
-                        capabilities.MaxBase64AudioPayloadBytes.Value);
-            if (!audioEstimatorAvailable || !audioPayloadFits)
-                issues.Add(new(capabilities.AudioInputTransport == "remote-url-only"
-                        ? "model_audio_url_only" : "model_audio_budget_unknown",
-                    capabilities.AudioInputTransport == "remote-url-only"
-                        ? "所选模型只接受远程音频 URL；当前受控 SDK 路径只能发送本地 WAV/Base64，未实现安全短期 URL，因此原始录音未发送并保留旧整理结果"
-                        : "所选模型没有可执行的音频 token estimator，或本地 WAV/Base64 预算无法核对；本次不发送音频并保留旧整理结果"));
+                capabilities.AudioMediaTypes.Count > 0;
+            if (capabilities.AudioInputTransport == "remote-url-only")
+            {
+                issues.Add(new("model_audio_url_only",
+                    "所选模型只接受远程音频 URL；当前受控 SDK 路径只能发送本地 WAV/Base64，未实现安全短期 URL，因此原始录音未发送并保留旧整理结果"));
+            }
+            else if (!audioEstimatorAvailable || !audioTransportKnown)
+            {
+                issues.Add(new("model_audio_budget_unknown",
+                    "所选模型没有可执行的音频 token estimator，或本地 WAV/Base64 传输能力无法核对；本次不发送音频并保留旧整理结果"));
+            }
         }
         return issues.Count == initialIssueCount;
     }
@@ -992,7 +994,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
     }
 
     private void ValidateAudio(IReadOnlyList<NoteDerivedAudioInput> audio,
-        List<NoteDerivedIssueDto> issues)
+        long? maxBase64PayloadBytes, List<NoteDerivedIssueDto> issues)
     {
         if (audio.Count == 0) return;
         var maxSlices = NoteDerivedAudioContext.MaxSlices * MaxBatches;
@@ -1028,7 +1030,13 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             if (!identities.Add((item.RecordingId, offset, item.Samples, item.Path)))
                 issues.Add(new("audio_context_duplicate",
                     "原始录音上下文包含重复片段", item.Path));
-            if (item.SizeBytes > MaxBatchBytes)
+            var encodedBytes = AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes);
+            if (maxBase64PayloadBytes is { } maxPayloadBytes &&
+                encodedBytes > maxPayloadBytes)
+                issues.Add(new("audio_slice_too_large",
+                    $"单个原始录音片段的 Base64 载荷为 {encodedBytes} 字节，超过所选 profile 的单音频上限 {maxPayloadBytes} 字节；未截断、未发送",
+                    item.Path));
+            else if (item.SizeBytes > MaxBatchBytes)
                 issues.Add(new("audio_slice_too_large",
                     $"单个原始录音片段为 {item.SizeBytes} 字节，超过本任务单批 {MaxBatchBytes} 字节资源预算；未截断",
                     item.Path));

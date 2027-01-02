@@ -917,7 +917,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) =>
             NoteDerivedFixture.SyntheticCapabilities with
             {
-                ProviderRequestBodyMaxBytes = 10_000
+                ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes
             };
     }
 

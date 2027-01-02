@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -603,11 +604,26 @@ public sealed class AiSdkTextCallTests : IDisposable
 
         var log = await _db.AiRequestLogs.SingleAsync(x => x.Id == result.LogId);
         log.Status = "queued";
+        log.InitiatedAt = null;
         log.FinishedAt = null;
+        log.DurationMs = null;
         log.ErrorCode = null;
         log.ErrorMessage = null;
+        log.FinishReason = null;
+        log.PromptTokens = null;
+        log.CompletionTokens = null;
+        log.TotalTokens = null;
+        log.ResponseRawJson = "{}";
+        log.ResponseText = null;
+        log.ParsedOutputJson = null;
         log.ContentRedacted = true;
-        log.MetadataJson = AiCallRecovery.SetProviderAttemptedMetadata(log.MetadataJson, false);
+        var metadata = JsonNode.Parse(log.MetadataJson ?? "{}")?.AsObject() ?? new JsonObject();
+        metadata["providerAttempted"] = false;
+        metadata["requestBodyCaptured"] = false;
+        metadata.Remove("providerRequestBodyBytes");
+        metadata.Remove("providerRequestBodySha256");
+        metadata.Remove("providerRequestImageManifestSha256");
+        log.MetadataJson = metadata.ToJsonString();
         _db.AiProviderDispatchLeases.RemoveRange(await _db.AiProviderDispatchLeases
             .Where(x => x.RequestLogId == log.Id).ToArrayAsync());
         await _db.SaveChangesAsync();
