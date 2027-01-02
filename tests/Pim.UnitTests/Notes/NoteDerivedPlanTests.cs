@@ -239,11 +239,11 @@ public sealed class NoteDerivedPlanTests
             Assert.InRange(step.MaxOutputCharacters, 1_000, NoteDerivedLimits.MaxEvidenceCharsPerStep));
 
         var evidence = imageSteps.Select(step => new NoteDerivedEvidence(step.Key, Guid.Empty,
-            new string('\0', step.MaxOutputCharacters), step.Images)).ToArray();
+            new string('\uFFFF', step.MaxOutputCharacters), step.Images)).ToArray();
         var recordPrompt = NoteDerivedPrompts.Record(input, evidence,
             compactImageInventory: true);
         var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty,
-            new string('\0', recordStep.MaxOutputCharacters), evidence,
+            new string('\uFFFF', recordStep.MaxOutputCharacters), evidence,
             compactImageInventory: true);
 
         Assert.True(NoteDerivedPlanner.FitsTextRequest(input, recordPrompt));
