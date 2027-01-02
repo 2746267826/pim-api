@@ -309,7 +309,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         await Run(task.TaskId, allowlist);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
+        Assert.True(string.Equals("Succeeded", task.Phase, StringComparison.Ordinal),
+            JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         Assert.Equal(1, task.Coverage.TranscriptSegments);
         Assert.Equal(1, task.Coverage.CompletedTranscriptSegments);
@@ -420,7 +421,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync(
             $"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
+        Assert.True(string.Equals("Succeeded", task.Phase, StringComparison.Ordinal),
+            JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         var wireBody = Assert.Single(_recordBodies);
         var wireBytes = Encoding.UTF8.GetBytes(wireBody);
@@ -2216,8 +2218,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
-        Assert.Equal("Failed",
-            state.Steps.Single(x => x.Key == "record-synthesis").Current.Status,
+        Assert.True(string.Equals("Failed",
+                state.Steps.Single(x => x.Key == "record-synthesis").Current.Status,
+                StringComparison.Ordinal),
             JsonSerializer.Serialize(state));
         var retry = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(
             $"{DerivedRoute}/{task.TaskId}/retry",

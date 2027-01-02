@@ -261,7 +261,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
 
         await RunDerivedAsync(task.TaskId);
         var completed = await GetDerivedAsync(task.TaskId);
-        Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(completed));
+        Assert.True(string.Equals("Succeeded", completed.Phase, StringComparison.Ordinal),
+            JsonSerializer.Serialize(completed));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.All(completed.Steps, step => Assert.Equal("Succeeded", step.Status));
         Assert.Equal(1, _visionCalls);
