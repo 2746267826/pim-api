@@ -95,8 +95,10 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 Images = step.Images,
                 InputCharacters = step.InputCharacters,
                 Audio = step.Audio ?? [],
+                TextRanges = step.TextRanges ?? [],
                 TranscriptOrdinals = step.TranscriptOrdinals ?? [],
                 MaxOutputCharacters = step.MaxOutputCharacters,
+                SingleCall = step.SingleCall,
                 Attempts = [new()]
             }).ToList(),
             CompleteRecordArtifactId = record.ArtifactId,
@@ -940,6 +942,9 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
     internal static NoteDerivedStepDisplayKind DisplayKind(NoteDerivedStepKind kind) => kind switch
     {
         NoteDerivedStepKind.ImageEvidence => NoteDerivedStepDisplayKind.ImageEvidence,
+        // The public display enum is pinned by older native clients. Text batches are
+        // identified by their stable step key and rendered explicitly by newer clients.
+        NoteDerivedStepKind.TextEvidence => NoteDerivedStepDisplayKind.ImageEvidence,
         NoteDerivedStepKind.AnalysisSynthesis => NoteDerivedStepDisplayKind.AnalysisSynthesis,
         _ => NoteDerivedStepDisplayKind.RecordSynthesis
     };

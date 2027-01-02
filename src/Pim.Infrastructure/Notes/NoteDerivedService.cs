@@ -28,6 +28,7 @@ public sealed class NoteDerivedService(
     ISecretProtector secrets,
     IConfiguration configuration,
     IOptions<NoteDerivedAudioContextOptions> audioContext,
+    IAiModelInputCapabilityResolver inputCapabilities,
     ILogger<NoteDerivedService> logger)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -83,10 +84,11 @@ public sealed class NoteDerivedService(
         var hasRecordings = version.Upload.Files.Any(x => x.Kind == "AudioChunk");
         var allowAudioContext = hasRecordings &&
             await AudioContextAllowedAsync(request.Consent, ct);
-        await ValidateDestinationAsync(request.Consent, hasImages, allowAudioContext, ct);
+        var selectedProfile = await ValidateDestinationAsync(request.Consent, hasImages,
+            allowAudioContext, ct);
         var built = await snapshots.BuildAsync(owner, version, inputSha, manifestSha,
             request.AsrTaskId, waitForAsr, allowIncompleteAsr, ct, allowAudioContext,
-            request.Organization);
+            request.Organization, inputCapabilities.Describe(selectedProfile));
         var snapshot = built.Snapshot;
         var plan = new NoteDerivedPlanner(audioContext.Value).Build(snapshot);
         var state = await store.CreateTaskAsync(owner, request, plan, fingerprint, ct,
@@ -282,9 +284,17 @@ public sealed class NoteDerivedService(
             throw Conflict("派生任务正在执行，请先核对当前回执状态");
         var observed = await store.ReadTaskAsync(owner, taskId, ct);
         await materials.EnsureNoteActiveAsync(owner, observed.NoteId, ct);
+        var observedRevision = observed.Revision;
         await job.ReconcileLockedAsync(owner, taskId, ct);
 
         var before = await store.ReadTaskAsync(owner, taskId, ct);
+        // A caller can submit the revision returned by a read before this retry performs its
+        // own durable receipt/coverage reconciliation. Accept that observed revision only when
+        // it matched the task under the lease before reconciliation. The update below still
+        // fences every change that occurs after this internal reconciliation.
+        var expectedRevision = request.ExpectedRevision == observedRevision
+            ? before.Revision
+            : request.ExpectedRevision;
         var fingerprint = NoteMaterialManifestValidator.Hash(JsonSerializer.Serialize(request, Json));
         if (before.Retries.TryGetValue(request.RetryId, out var previous))
         {
@@ -306,7 +316,7 @@ public sealed class NoteDerivedService(
                 if (already != fingerprint) throw Conflict("恢复标识已经绑定另一组步骤，原恢复记录保留");
                 return;
             }
-            if (state.Revision != request.ExpectedRevision)
+            if (state.Revision != expectedRevision)
                 throw Conflict("任务进度已变化，请刷新后核对");
             if (state.StopRequested && state.Steps.Any(step => step.Current.Status == "Running"))
                 throw Conflict("派生任务仍在执行，请等待原请求核对完成后再继续");
@@ -832,7 +842,8 @@ public sealed class NoteDerivedService(
             images, issues);
     }
 
-    private async Task ValidateDestinationAsync(NoteDerivedGenerationConsent? consent, bool hasImages,
+    private async Task<Pim.Infrastructure.Data.Entities.AiModelProfileEntity> ValidateDestinationAsync(
+        NoteDerivedGenerationConsent? consent, bool hasImages,
         bool hasAudioContext,
         CancellationToken ct, bool requireConfirmed = true)
     {
@@ -850,6 +861,7 @@ public sealed class NoteDerivedService(
             throw Conflict("派生目标配置已变化，请刷新并重新确认");
         if (!CredentialAvailable(profile.ApiKeySecret))
             throw Conflict("派生模型凭据当前不可用，请管理员重新保存");
+        return profile;
     }
 
     private async Task<bool> AudioContextAllowedAsync(NoteDerivedGenerationConsent? consent,
@@ -875,7 +887,7 @@ public sealed class NoteDerivedService(
                 .Where(value => AiModelCapabilityFlags.Has(profile.Capabilities, value))
                 .Select(value => value.ToString()).ToArray();
             return new(profile.Id, profile.Revision, profile.Name, profile.Model, profile.BaseUrl,
-                capabilities, BackgroundProcessingAvailable);
+                capabilities, BackgroundProcessingAvailable, inputCapabilities.Describe(profile));
         }
         catch (Exception error) when (error is CryptographicException or FormatException)
         {

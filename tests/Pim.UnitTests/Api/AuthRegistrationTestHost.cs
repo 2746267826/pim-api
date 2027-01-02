@@ -7,6 +7,8 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Pim.Core.Operations;
+using Pim.Core.Ai;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
@@ -59,6 +61,13 @@ internal static class AuthRegistrationTestHost
     }
 
     public static string NewDbName(string prefix) => $"{prefix}-{Guid.NewGuid():N}";
+
+    public static WebApplicationFactory<Program> WithSyntheticAiInputCapabilities(
+        this WebApplicationFactory<Program> factory) => factory.WithWebHostBuilder(builder =>
+        builder.ConfigureServices(services =>
+        {
+            services.AddSingleton<IAiModelInputCapabilityResolver, SyntheticAiModelInputCapabilityResolver>();
+        }));
 
     // ===== HTTP =====
 
@@ -297,4 +306,25 @@ internal static class AuthRegistrationTestHost
                 data.GetProperty("refreshToken").GetString()!);
         }
     }
+}
+
+internal sealed class SyntheticAiModelInputCapabilityResolver : IAiModelInputCapabilityResolver
+{
+    public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) => new(
+        "documented",
+        ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"],
+        40_000_000,
+        ["audio/mpeg", "audio/wav", "audio/flac", "audio/mp4", "audio/ogg"],
+        40_000_000,
+        48L * 1024 * 1024,
+        64L * 1024 * 1024,
+        120_000,
+        8_192,
+        "max_completion_tokens",
+        "synthetic-test-utf8-byte-count-v1",
+        [],
+        MaxImagePixels: 8_388_608,
+        ImageTokenEstimatorId: AiModelInputCapabilityCatalog.MimoImageTokenEstimatorId,
+        AudioTokenEstimatorId: AiModelAudioTokenEstimator.SyntheticKilobyteCountVersion,
+        AudioInputTransport: "base64");
 }

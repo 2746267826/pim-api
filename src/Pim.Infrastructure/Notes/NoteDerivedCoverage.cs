@@ -9,7 +9,8 @@ internal sealed record NoteDerivedActualImage(
     string ContentType,
     long SizeBytes,
     string Sha256,
-    bool Stored);
+    bool Stored,
+    Guid ImageId = default);
 
 internal static class NoteDerivedCoverage
 {
@@ -19,18 +20,23 @@ internal static class NoteDerivedCoverage
         IReadOnlyDictionary<string, NoteDerivedStepState> stepStates,
         IReadOnlyList<NoteDerivedActualImage> actualImages,
         IReadOnlySet<Guid> completedTranscriptLogIds,
-        IReadOnlyList<NoteDerivedIssueDto> issues)
+        IReadOnlyList<NoteDerivedIssueDto> issues,
+        string? successfulStepKey = null, Guid? successfulLogId = null)
     {
         var batchKeys = plannedSteps.Values
-            .Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence)
+            .Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence ||
+                x.Kind == NoteDerivedStepKind.RecordSynthesis && x.Images.Count > 0)
             .Select(x => x.Key)
             .ToArray();
-        var completedImages = new List<NoteDerivedImageInput>();
+        var completedViewIds = new HashSet<(int Ordinal, string ViewId)>();
         var completedBatchKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var key in batchKeys)
         {
-            if (!stepStates.TryGetValue(key, out var step) || step.Current.Status != "Succeeded" ||
-                step.Current.LogId is not { } logId) continue;
+            if (!stepStates.TryGetValue(key, out var step) ||
+                step.Current.Status != "Succeeded" && key != successfulStepKey) continue;
+            var logId = step.Current.LogId ??
+                (key == successfulStepKey ? successfulLogId : null);
+            if (logId is null) continue;
             var planned = plannedSteps[key];
             var rows = actualImages.Where(image => image.LogId == logId)
                 .OrderBy(image => image.Index).ToArray();
@@ -43,21 +49,27 @@ internal static class NoteDerivedCoverage
             for (var index = 0; index < expected.Length; index++)
             {
                 var image = expected[index];
+                var view = image.View;
                 if (!rowsByIndex.TryGetValue(index, out var row) || !row.Stored ||
                     row.Name != NoteDerivedPrompts.ImageName(image) ||
-                    row.Sha256 != image.Sha256 || row.SizeBytes != image.SizeBytes ||
-                    row.ContentType != image.ContentType)
+                    row.Sha256 != (view?.Sha256 ?? image.Sha256) ||
+                    row.SizeBytes != (view?.SizeBytes ?? image.SizeBytes) ||
+                    row.ContentType != (view?.ContentType ?? image.ContentType))
                 {
                     exact = false;
                     continue;
                 }
-                completedImages.Add(image);
+                completedViewIds.Add((image.Ordinal, view?.ViewId ?? "source"));
             }
             if (exact) completedBatchKeys.Add(key);
         }
 
-        var completedPhotos = completedImages.Count(image => image.Kind == "Photo");
-        var completedInk = completedImages.Count(image => image.Kind == "InkPreview");
+        var completedSources = input.Images.Where(image => image.Views.Count == 0
+                ? completedViewIds.Contains((image.Ordinal, "source"))
+                : image.Views.All(view => completedViewIds.Contains((image.Ordinal, view.ViewId))))
+            .ToArray();
+        var completedPhotos = completedSources.Count(image => image.Kind == "Photo");
+        var completedInk = completedSources.Count(image => image.Kind == "InkPreview");
         var completedTranscripts = input.Transcripts.Count(x =>
             x.LogId is { } logId && completedTranscriptLogIds.Contains(logId) ||
             x.EvidenceId is { } evidenceId && completedTranscriptLogIds.Contains(evidenceId));

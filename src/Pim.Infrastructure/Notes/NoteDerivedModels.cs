@@ -1,16 +1,21 @@
 using System.Text.Json.Serialization;
+using Pim.Core.Ai;
 using Pim.Core.Notes;
 
 namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedLimits
 {
-    internal const string PlanVersion = "note-derived-v6";
-    internal const int MaxImages = 32;
-    internal const int MaxImagesPerVisionCall = 4;
-    internal const int MaxImageBytes = 4 * 1024 * 1024;
-    internal const int MaxVisionCallBytes = 8 * 1024 * 1024;
-    internal const int MaxVisionCalls = 8;
+    internal const string PlanVersion = "note-derived-v12";
+    internal const long ApplicationRequestBodyCeilingBytes = 64L * 1024 * 1024;
+    // Retained in /limits for older clients while the adaptive planner no longer uses them.
+    internal const int LegacyMaxImages = 32;
+    internal const int LegacyMaxImagesPerVisionCall = 4;
+    internal const int LegacyMaxImageBytes = 4 * 1024 * 1024;
+    internal const int LegacyMaxVisionCallBytes = 8 * 1024 * 1024;
+    internal const int LegacyMaxVisionCalls = 8;
+    // Server-side decode/render allocation ceiling, independent of provider/model pixel limits.
+    internal const long MaxImageProcessingPixels = 24_000_000;
     internal const int MaxEvidenceCharsPerStep = 50_000;
     // 64 audio batches + 8 vision batches + record/analysis must stay admissible.
     internal const int MaxEvidenceSteps = 80;
@@ -19,11 +24,17 @@ internal static class NoteDerivedLimits
     internal const int MaxDerivedContentCharacters = 1_000_000;
 
     internal static NoteDerivedLimitsDto Describe() => new(
-        MaxImages, MaxImagesPerVisionCall, MaxImageBytes, MaxVisionCallBytes, MaxVisionCalls,
-        MaxEvidenceCharsPerStep, MaxEvidenceSteps, MaxSynthesisInputChars, MaxDerivedContentCharacters);
+        LegacyMaxImages, LegacyMaxImagesPerVisionCall, LegacyMaxImageBytes,
+        LegacyMaxVisionCallBytes, LegacyMaxVisionCalls, MaxEvidenceCharsPerStep,
+        MaxEvidenceSteps, MaxSynthesisInputChars, MaxDerivedContentCharacters,
+        ApplicationRequestBodyCeilingBytes, VisionBudgetsAreModelSpecific: true,
+        RequiresCalibratedTextTokenEstimator: true);
 }
 
 internal sealed record NoteDerivedTextInput(int Ordinal, Guid BlockId, string Text);
+
+internal sealed record NoteDerivedTextRange(int BlockOrdinal, Guid BlockId, int Start, int Length,
+    string Sha256);
 
 internal sealed record NoteDerivedTranscriptSentenceInput(
     string Id, double StartSeconds, double EndSeconds, string Text,
@@ -59,7 +70,35 @@ internal sealed record NoteDerivedImageInput(
     string Sha256,
     long SizeBytes,
     string ContentType,
-    string? BlockId);
+    string? BlockId,
+    string? BeforeText = null,
+    string? AfterText = null,
+    string? InkRevisionSha256 = null)
+{
+    public int WidthPixels { get; init; }
+    public int HeightPixels { get; init; }
+    public string EncodedOrigin { get; init; } = "TopLeft";
+    public IReadOnlyList<NoteDerivedImageView> Views { get; init; } = [];
+    public NoteDerivedImageView? View { get; init; }
+}
+
+internal sealed record NoteDerivedImageView(
+    string ViewId,
+    string Kind,
+    int RegionX,
+    int RegionY,
+    int RegionWidth,
+    int RegionHeight,
+    int WidthPixels,
+    int HeightPixels,
+    string ContentType,
+    long SizeBytes,
+    string Sha256,
+    string ImageTokenEstimatorId,
+    long EstimatedImageTokens,
+    string SourceSha256 = "",
+    string? InkRevisionSha256 = null,
+    string AdapterPolicyRevision = "");
 
 internal sealed record NoteDerivedAudioInput(
     int Ordinal,
@@ -97,6 +136,9 @@ internal sealed record NoteDerivedInputSnapshot(
     public NoteOrganizationMode OrganizationMode { get; init; } = NoteOrganizationMode.Auto;
     public string OrganizationInstruction { get; init; } = string.Empty;
     public bool StructuredOutput { get; init; }
+    public AiModelInputCapabilityDto? InputCapabilities { get; init; }
+    public int? DocumentFileIndex { get; init; }
+    public string? DocumentSha256 { get; init; }
 }
 
 internal sealed record NoteDerivedPlanStep(
@@ -107,7 +149,9 @@ internal sealed record NoteDerivedPlanStep(
     int InputCharacters,
     IReadOnlyList<NoteDerivedAudioInput>? Audio = null,
     IReadOnlyList<int>? TranscriptOrdinals = null,
-    int MaxOutputCharacters = 0);
+    int MaxOutputCharacters = 0,
+    IReadOnlyList<NoteDerivedTextRange>? TextRanges = null,
+    bool SingleCall = false);
 
 internal sealed record NoteDerivedPlan(
     string PlanVersion,
@@ -154,8 +198,10 @@ internal sealed class NoteDerivedStepState
     public IReadOnlyList<string> DependsOn { get; set; } = [];
     public IReadOnlyList<NoteDerivedImageInput> Images { get; set; } = [];
     public IReadOnlyList<NoteDerivedAudioInput> Audio { get; set; } = [];
+    public IReadOnlyList<NoteDerivedTextRange> TextRanges { get; set; } = [];
     public IReadOnlyList<int> TranscriptOrdinals { get; set; } = [];
     public int MaxOutputCharacters { get; set; }
+    public bool SingleCall { get; set; }
     public int InputCharacters { get; set; }
     public List<NoteDerivedAttemptState> Attempts { get; set; } = [new()];
     [JsonIgnore]

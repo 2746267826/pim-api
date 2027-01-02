@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Hangfire;
 using Microsoft.EntityFrameworkCore;
@@ -234,6 +235,23 @@ public sealed class NoteDerivedJob(
             : await FindReceiptAsync(owner, requestId, ct);
         if (receipt is not null)
         {
+            if (!successOnly && receipt.Status == "queued" && step.Audio.Count > 0)
+            {
+                var prepared = await PrepareAsync(state, step, ct);
+                if (prepared.Issue is not null)
+                {
+                    await StopWithIssueAsync(owner, taskId, step.Key, prepared.Issue.Code,
+                        prepared.Issue.Message, "Blocked", ct, receipt.Id);
+                    return StepOutcome.Stop;
+                }
+                var expectedInputHash = step.Kind == NoteDerivedStepKind.AudioBatchEvidence
+                    ? NoteDerivedReceipts.AudioBatchInputFingerprint(state, step, prepared.Prompt!)
+                    : NoteDerivedReceipts.SynthesisInputFingerprint(state, step, prepared.Prompt!);
+                await calls.RecoverQueuedAsync(receipt.Id, ct, prepared.Audio,
+                    prepared.Prompt, expectedInputHash);
+                receipt = await FindReceiptByIdAsync(owner, receipt.Id, ct);
+                if (receipt is null || receipt.Status == "queued") return StepOutcome.Deferred;
+            }
             if (successOnly && receipt.Status != "succeeded") return StepOutcome.Deferred;
             if (boundLogId is not null && synthesis)
             {
@@ -351,12 +369,19 @@ public sealed class NoteDerivedJob(
                 await afterSendClaimProbe(step.Key, ct);
             ct.ThrowIfCancellationRequested();
             var afterClaim = await tasks.ReadTaskAsync(owner, taskId, ct);
-            if (afterClaim.StopRequested ||
-                await materials.GetMcpNoteStatusAsync(owner, state.NoteId, ct) != "Active")
+            var claimedStep = afterClaim.Steps.Single(x => x.Key == stepKey);
+            if (afterClaim.StopRequested || claimedStep.Current.RequestId != requestId ||
+                claimedStep.Current.Status != "Running" ||
+                await materials.GetMcpNoteStatusAsync(owner, afterClaim.NoteId, ct) != "Active")
             {
                 await tasks.StopTaskAsync(owner, taskId, ct, requestId);
                 return StepOutcome.Deferred;
             }
+            // Persisted audio digests are part of the receipt identity. Use the claimed
+            // checkpoint for both dispatch and later verification so the provider log and
+            // recovered task bind the same exact audio bytes.
+            state = afterClaim;
+            step = claimedStep;
             var result = await SendAsync(owner, state, step, prepared, requestId, ct);
             // A sibling can stop the wave after this request has already succeeded.
             // Finish the receipt checkpoint before observing cancellation at the next step.
@@ -432,7 +457,10 @@ public sealed class NoteDerivedJob(
             var version = await materials.GetAsync(owner, state.Request.VersionId, ct);
             var built = await snapshots.BuildAsync(owner, version, state.InputSha256,
                 state.ManifestSha256, state.Request.AsrTaskId,
-                waitForAsr: true, allowIncompleteAsr: false, ct);
+                waitForAsr: true, allowIncompleteAsr: false, ct,
+                allowAudioContext: state.Plan.Input.Audio.Count > 0,
+                organization: state.Request.Organization,
+                inputCapabilities: state.Plan.Input.InputCapabilities);
             var plan = new NoteDerivedPlanner(audioContext.Value).Build(built.Snapshot);
             if (built.AwaitingAsr)
             {
@@ -531,8 +559,10 @@ public sealed class NoteDerivedJob(
             Images = step.Images,
             InputCharacters = step.InputCharacters,
             Audio = step.Audio ?? [],
+            TextRanges = step.TextRanges ?? [],
             TranscriptOrdinals = step.TranscriptOrdinals ?? [],
             MaxOutputCharacters = step.MaxOutputCharacters,
+            SingleCall = step.SingleCall,
             Attempts = [new()]
         }).ToList();
         current.Blocked = !awaitingAsr &&
@@ -721,6 +751,24 @@ public sealed class NoteDerivedJob(
             catch (DomainException) { }
         }
 
+        var singleCallRecord = state.Steps.SingleOrDefault(x =>
+            x.Kind == NoteDerivedStepKind.RecordSynthesis &&
+            NoteDerivedReceipts.IsSingleCall(state.Plan.PlanVersion, x));
+        if (singleCallRecord is not null &&
+            !state.Steps.Any(x => x.Kind == NoteDerivedStepKind.AnalysisSynthesis) &&
+            singleCallRecord.Current.RequestId != Guid.Empty &&
+            state.IndependentAnalysisArtifactId != Guid.Empty)
+        {
+            var overviewVersionId = VersionId(state.Request.TaskId,
+                singleCallRecord.Current.RequestId, NoteDerivedArtifactKind.IndependentAnalysis);
+            try
+            {
+                versionsByStep[NoteDerivedPrompts.AnalysisKey] = await tasks.GetVersionAsync(
+                    state.Owner, state.IndependentAnalysisArtifactId, overviewVersionId, ct);
+            }
+            catch (DomainException) { }
+        }
+
         var attempt = asr?.AttemptId is { } attemptId
             ? await db.NoteAsrAttempts.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.Id == attemptId && x.OwnerId == state.Owner, ct)
@@ -753,38 +801,113 @@ public sealed class NoteDerivedJob(
         if (source.Issues.Count > 0)
             return PreparedCall.Failed(source.Issues[0]);
 
-        if (step.Kind == NoteDerivedStepKind.ImageEvidence)
+        IReadOnlyList<AiVisionImageRequest>? directImages = null;
+        if (step.Kind == NoteDerivedStepKind.ImageEvidence ||
+            step.Kind == NoteDerivedStepKind.RecordSynthesis && step.Images.Count > 0)
         {
-            if (step.Images.Count is < 1 or > NoteDerivedLimits.MaxImagesPerVisionCall)
+            if (step.Images.Count < 1)
                 return PreparedCall.Failed(Issue("vision_batch_invalid",
-                    "视觉批次必须包含 1-4 张图片；不自动拆分或截断", step.Key));
-            if (step.Images.Sum(x => x.SizeBytes) > NoteDerivedLimits.MaxVisionCallBytes)
-                return PreparedCall.Failed(Issue("vision_batch_too_large",
-                    "视觉批次合计超过 8MiB；不压缩、不转码、不截断", step.Key));
+                    "视觉批次没有固定的派生图片视图", step.Key));
+            var capabilities = state.Plan.Input.InputCapabilities;
+            if (capabilities?.MaxBase64ImagePayloadBytes is not > 0 ||
+                capabilities.ApplicationRequestBodyCeilingBytes is not > 0)
+                return PreparedCall.Failed(Issue("model_image_budget_unknown",
+                    "所选模型的单图 Base64 或 PIM 请求资源预算未知；保留旧整理结果", step.Key));
 
-            var images = new List<AiVisionImageRequest>(step.Images.Count);
-            foreach (var image in step.Images.OrderBy(x => x.Ordinal))
+            NoteMaterialVersionDto version;
+            try { version = await materials.GetAsync(state.Owner, state.Request.VersionId, ct); }
+            catch (DomainException error)
+            {
+                return PreparedCall.Failed(Issue("material_unavailable",
+                    "固定材料版本不可读取：" + error.Message, step.Key));
+            }
+
+            var adaptedByOrdinal = new Dictionary<int, NoteDerivedImageAdaptation>();
+            foreach (var plannedSource in step.Images.GroupBy(x => x.Ordinal).Select(x => x.First()))
             {
                 byte[] bytes;
-                try { bytes = await materials.ReadImageBytesAsync(state.Owner, state.Request.VersionId,
-                    image.FileIndex, ct); }
+                try
+                {
+                    bytes = await materials.ReadImageBytesAsync(state.Owner,
+                        state.Request.VersionId, plannedSource.FileIndex, ct);
+                }
                 catch (DomainException error)
                 {
-                    return PreparedCall.Failed(Issue(error.ErrorCode == 41301 ? "image_size_limit" :
-                        error.ErrorCode == 40901 ? "image_changed" : "image_unreadable",
-                        error.Message, step.Key, image.Path));
+                    var code = error.ErrorCode == 41301 ? "image_source_resource_limit" :
+                        error.ErrorCode == 40901 ? "image_source_mismatch" : "image_unreadable";
+                    return PreparedCall.Failed(Issue(code, error.Message, step.Key,
+                        plannedSource.Path, plannedSource.BlockId));
                 }
-                if (bytes.Length != image.SizeBytes || Digest(bytes) != image.Sha256)
+                if (bytes.Length != plannedSource.SizeBytes || Digest(bytes) != plannedSource.Sha256)
                     return PreparedCall.Failed(Issue("image_changed",
-                        "图片实际字节与固定材料摘要不一致，未发送", step.Key, image.Path));
-                images.Add(new(NoteDerivedPrompts.ImageName(image), image.ContentType,
-                    Convert.ToBase64String(bytes)));
+                        "图片实际字节与固定材料摘要不一致，未发送", step.Key,
+                        plannedSource.Path, plannedSource.BlockId));
+
+                string? inkJson;
+                try { inkJson = FixedInkJson(version.InputJson, plannedSource); }
+                catch (Exception error) when (error is JsonException or InvalidOperationException or
+                    InvalidDataException or ArgumentOutOfRangeException)
+                {
+                    return PreparedCall.Failed(Issue("ink_vector_source_mismatch",
+                        "固定 note.json 中的图片或笔迹修订与计划来源不一致：" + error.Message,
+                        step.Key, plannedSource.Path, plannedSource.BlockId));
+                }
+
+                NoteDerivedImageAdaptation adaptation;
+                try
+                {
+                    adaptation = NoteDerivedImageAdapter.Build(plannedSource.Kind,
+                        plannedSource.ContentType, bytes, inkJson, capabilities);
+                }
+                catch (NoteDerivedImageAdaptationException error)
+                {
+                    return PreparedCall.Failed(Issue(error.Code, error.Message, step.Key,
+                        plannedSource.Path, plannedSource.BlockId));
+                }
+                var actualViews = adaptation.Views.Select(view => view.View).ToArray();
+                if (adaptation.WidthPixels != plannedSource.WidthPixels ||
+                    adaptation.HeightPixels != plannedSource.HeightPixels ||
+                    adaptation.EncodedOrigin != plannedSource.EncodedOrigin ||
+                    !actualViews.SequenceEqual(plannedSource.Views))
+                    return PreparedCall.Failed(Issue("image_view_manifest_changed",
+                        "实际重新生成的 whole/overview/tile 视图与固定派生计划的尺寸、方向或摘要不一致",
+                        step.Key, plannedSource.Path, plannedSource.BlockId));
+                adaptedByOrdinal.Add(plannedSource.Ordinal, adaptation);
             }
-            var prompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
-            if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
-                return PreparedCall.Failed(Issue("vision_prompt_too_large",
-                    "视觉提示超过 SDK 实际输入上限；未截断且不会发送", step.Key));
-            return PreparedCall.Vision(prompt, images, prompt.Length);
+
+            var images = new List<AiVisionImageRequest>(step.Images.Count);
+            foreach (var image in step.Images)
+            {
+                if (image.View is null || !adaptedByOrdinal.TryGetValue(image.Ordinal,
+                        out var adaptation))
+                    return PreparedCall.Failed(Issue("image_view_manifest_invalid",
+                        "视觉批次缺少计划中的派生视图身份", step.Key,
+                        image.Path, image.BlockId));
+                var actualView = adaptation.Views.SingleOrDefault(view =>
+                    view.View.ViewId == image.View.ViewId);
+                if (actualView is null || actualView.View != image.View ||
+                    actualView.Bytes.LongLength != image.View.SizeBytes ||
+                    Digest(actualView.Bytes) != image.View.Sha256)
+                    return PreparedCall.Failed(Issue("image_view_receipt_mismatch",
+                        "派生视图实际字节与固定摘要、类型或尺寸不一致", step.Key,
+                        image.Path, image.BlockId));
+                if (AiVisionMaterialService.Base64PayloadByteCount(actualView.Bytes.LongLength) >
+                    capabilities.MaxBase64ImagePayloadBytes.Value)
+                    return PreparedCall.Failed(Issue("image_base64_limit",
+                        "派生视图 Base64 膨胀后超过所选模型单图预算", step.Key,
+                        image.Path, image.BlockId));
+                images.Add(new(NoteDerivedPrompts.ImageName(image), image.View.ContentType,
+                    Convert.ToBase64String(actualView.Bytes)));
+            }
+            if (step.Kind == NoteDerivedStepKind.ImageEvidence)
+            {
+                var prompt = NoteDerivedPrompts.ImageEvidence(step.Key, step.Images);
+                if (prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars)
+                    return PreparedCall.Failed(Issue("vision_prompt_too_large",
+                        "视觉提示超过 SDK 实际输入上限；未截断且不会发送", step.Key));
+                return PreparedCall.Vision(prompt, images, prompt.Length);
+            }
+            directImages = images;
         }
 
         if (step.Kind == NoteDerivedStepKind.AudioBatchEvidence)
@@ -793,7 +916,7 @@ public sealed class NoteDerivedJob(
                 return PreparedCall.Failed(Issue("audio_batch_invalid",
                     "录音批次必须包含 1-5000 个固定片段；不自动拆分或截断", step.Key));
             var perBatchBytes = Math.Clamp(audioContext.Value.MaxBatchBytes, 1024,
-                NoteDerivedAudioContext.MaxBytes);
+                NoteDerivedAudioContext.MaxRawBatchBytes);
             if (step.Audio.Sum(x => x.SizeBytes) > perBatchBytes)
                 return PreparedCall.Failed(Issue("audio_batch_too_large",
                     $"录音批次合计超过 {perBatchBytes} 字节预算；不压缩、不截断", step.Key));
@@ -813,10 +936,27 @@ public sealed class NoteDerivedJob(
             return PreparedCall.Text(audioBatchPrompt, audioBatchPrompt.Length, loaded.Items);
         }
 
+        if (step.Kind == NoteDerivedStepKind.TextEvidence)
+        {
+            if (step.TextRanges.Count == 0 ||
+                step.TextRanges.Any(range => range.Start < 0 || range.Length < 1 ||
+                    range.Start > state.Plan.Input.NoteMarkdown.Length - range.Length))
+                return PreparedCall.Failed(Issue("text_batch_source_range_invalid",
+                    "正文批次没有有效的固定 document.md 原文范围，未发送", step.Key,
+                    "document.md"));
+            var textBatchPrompt = NoteDerivedPrompts.TextBatch(step.Key, state.Plan.Input,
+                step.TextRanges);
+            if (!NoteDerivedPlanner.FitsTextRequest(state.Plan.Input, textBatchPrompt))
+                return PreparedCall.Failed(Issue("text_batch_input_budget",
+                    "固定正文批次连同实际提示、context 和输出预留后超过所选 profile 或 PIM 资源预算；未发送",
+                    step.Key, "document.md"));
+            return PreparedCall.Text(textBatchPrompt, textBatchPrompt.Length, []);
+        }
+
         var evidence = await LoadEvidenceAsync(state, ct);
         if (evidence.Issue is not null) return PreparedCall.Failed(evidence.Issue);
         var audioBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.AudioBatchEvidence);
-        if (step.Kind == NoteDerivedStepKind.RecordSynthesis)
+        if (step.Kind == NoteDerivedStepKind.RecordSynthesis && directImages is null)
         {
             var coverage = await BuildCoverageAsync(state, ct, subjectStepKey: step.Key);
             if (!coverage.Coverage.Complete)
@@ -826,11 +966,52 @@ public sealed class NoteDerivedJob(
 
         var synthesis = await BuildSynthesisPromptAsync(state, step, evidence.Items, ct);
         if (synthesis.Issue is not null) return PreparedCall.Failed(synthesis.Issue);
+        var directMultimodalStep = step.Kind == NoteDerivedStepKind.RecordSynthesis &&
+            step.SingleCall;
         var audio = audioBatched
             ? new AudioCheck([], null)
-            : await LoadAudioContextAsync(state, step.Key, ct);
+            : (directMultimodalStep || step.Audio.Count > 0)
+                ? await LoadPlannedAudioContextAsync(state, step, ct)
+                : await LoadAudioContextAsync(state, step.Key, ct);
         if (audio.Issue is not null) return PreparedCall.Failed(audio.Issue);
+        if (directImages is not null)
+            return PreparedCall.Multimodal(synthesis.Prompt!, directImages, audio.Items);
         return PreparedCall.Text(synthesis.Prompt!, synthesis.Prompt!.Length, audio.Items);
+    }
+
+    private static string? FixedInkJson(string inputJson, NoteDerivedImageInput image)
+    {
+        using var document = JsonDocument.Parse(inputJson);
+        var blocks = document.RootElement.GetProperty("note").GetProperty("blocks");
+        var block = blocks.EnumerateArray().ElementAt(image.Ordinal);
+        if (block.GetProperty("id").GetString() != image.BlockId)
+            throw new InvalidDataException("正文 occurrence BlockId 已改变");
+        var kind = block.GetProperty("kind").GetString();
+        if (image.Kind == "Photo")
+        {
+            if (kind != "photo") throw new InvalidDataException("照片 occurrence 类型已改变");
+            var assetId = block.GetProperty("assetId").GetGuid();
+            var mimeType = block.GetProperty("mimeType").GetString();
+            var extension = mimeType switch
+            {
+                "image/jpeg" => "jpg",
+                "image/png" => "png",
+                "image/webp" => "webp",
+                _ => "bin"
+            };
+            if (mimeType != image.ContentType || image.Path != $"assets/{assetId:D}.{extension}")
+                throw new InvalidDataException("照片资产路径或 MIME 与固定正文块不一致");
+            return null;
+        }
+        if (image.Kind != "InkPreview" || kind != "ink")
+            throw new InvalidDataException("手写 occurrence 类型已改变");
+        var ink = block.GetProperty("ink");
+        var inkJson = ink.GetRawText();
+        var revision = NoteMaterialManifestValidator.Hash(inkJson);
+        if (revision != image.InkRevisionSha256 ||
+            image.Path != $"assets/{image.BlockId}-{revision}.png")
+            throw new InvalidDataException("预览路径与固定笔迹修订摘要不一致");
+        return inkJson;
     }
 
     private async Task<SynthesisPromptCheck> BuildSynthesisPromptAsync(
@@ -838,12 +1019,22 @@ public sealed class NoteDerivedJob(
         IReadOnlyList<NoteDerivedEvidence> evidence, CancellationToken ct)
     {
         var audioBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.AudioBatchEvidence);
+        var textBatched = state.Steps.Any(x => x.Kind == NoteDerivedStepKind.TextEvidence);
         if (step.Kind == NoteDerivedStepKind.RecordSynthesis)
         {
-            var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched);
-            return prompt.Length > NoteDerivedLimits.MaxSynthesisInputChars
+            var directMultimodal = NoteDerivedReceipts.IsSingleCall(
+                state.Plan.PlanVersion, step);
+            var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched,
+                directMultimodal, textBatched,
+                NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
+            IReadOnlyList<NoteDerivedAudioInput> audio = audioBatched ? [] :
+                state.Plan.Input.Audio;
+            var maxAudioBatchBytes = Math.Clamp(audioContext.Value.MaxBatchBytes, 1024,
+                NoteDerivedAudioContextOptions.MaxRawBatchBytes);
+            return !NoteDerivedPlanner.FitsSynthesisRequest(state.Plan.Input, prompt, audio,
+                    step.Images, maxAudioBatchBytes)
                 ? new(null, Issue("record_input_too_large",
-                    $"完整记录输入 {prompt.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
+                    $"完整记录输入 {prompt.Length} 字符，超过所选模型 context/output、实际 SDK 请求或 PIM 资源预算；未截断且不会发送",
                     step.Key))
                 : new(prompt, null);
         }
@@ -876,10 +1067,16 @@ public sealed class NoteDerivedJob(
                 "完整记录具体版本的身份、来源或正文校验失败，独立分析未发送", step.Key));
         var analysis = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersionId,
             recordVersion.ContentMarkdown, evidence, audioBatched,
-            NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion));
-        return analysis.Length > NoteDerivedLimits.MaxSynthesisInputChars
+            NoteDerivedPrompts.IncludesRecommendations(state.Plan.PlanVersion), textBatched,
+            NoteDerivedPrompts.UsesCompactImageInventory(state.Plan.PlanVersion));
+        IReadOnlyList<NoteDerivedAudioInput> analysisAudio = audioBatched ? [] :
+            state.Plan.Input.Audio;
+        var analysisMaxAudioBatchBytes = Math.Clamp(audioContext.Value.MaxBatchBytes, 1024,
+            NoteDerivedAudioContextOptions.MaxRawBatchBytes);
+        return !NoteDerivedPlanner.FitsSynthesisRequest(state.Plan.Input, analysis,
+                analysisAudio, step.Images, analysisMaxAudioBatchBytes)
             ? new(null, Issue("analysis_input_too_large",
-                $"独立分析输入 {analysis.Length} 字符，超过 SDK 实际上限 {NoteDerivedLimits.MaxSynthesisInputChars}；未截断且不会发送",
+                $"独立分析输入 {analysis.Length} 字符，超过所选模型 context/output、实际 SDK 请求或 PIM 资源预算；未截断且不会发送",
                 step.Key))
             : new(analysis, null);
     }
@@ -899,6 +1096,23 @@ public sealed class NoteDerivedJob(
         var denied = await AudioContextDeniedAsync(state, stepKey, ct);
         if (denied is not null) return new([], denied);
         return await LoadAudioSlicesAsync(state, planned, stepKey, ct);
+    }
+
+    private async Task<AudioCheck> LoadPlannedAudioContextAsync(NoteDerivedTaskState state,
+        NoteDerivedStepState step, CancellationToken ct)
+    {
+        var stepAudio = step.Audio.OrderBy(item => item.Ordinal).ToArray();
+        var frozenAudio = state.Plan.Input.Audio.OrderBy(item => item.Ordinal).ToArray();
+        if (!string.Equals(JsonSerializer.Serialize(stepAudio),
+                JsonSerializer.Serialize(frozenAudio), StringComparison.Ordinal))
+            return new([], Issue("audio_context_manifest_mismatch",
+                "完整记录步骤的录音清单与冻结来源不一致，未发送音频上下文",
+                step.Key));
+        if (stepAudio.Length == 0) return new([], null);
+
+        var denied = await AudioContextDeniedAsync(state, step.Key, ct);
+        if (denied is not null) return new([], denied);
+        return await LoadAudioSlicesAsync(state, stepAudio, step.Key, ct);
     }
 
     private async Task<AudioCheck> LoadAudioSlicesAsync(NoteDerivedTaskState state,
@@ -941,9 +1155,11 @@ public sealed class NoteDerivedJob(
                     "固定录音片段摘要与实际 Provider WAV 不一致，未发送音频上下文",
                     stepKey, audio.Path));
             total = checked(total + bytes.Length);
-            if (total > NoteDerivedAudioContext.MaxBytes)
+            var batchBudget = Math.Clamp(audioContext.Value.MaxBatchBytes, 1024,
+                NoteDerivedAudioContext.MaxRawBatchBytes);
+            if (total > batchBudget)
                 return new([], Issue("audio_context_too_large",
-                    $"原始录音上下文合计 {total} 字节，超过单次 {NoteDerivedAudioContext.MaxBytes} 字节上限；未截断、未发送",
+                    $"原始录音批次合计 {total} 字节，超过配置的 {batchBudget} 字节资源预算；未截断、未发送",
                     stepKey, audio.Path));
             items.Add(new AiAudioContextInput(audio.Name, "audio/wav", audio.SourceSha256,
                 digest, bytes.Length, state.Owner, state.NoteId, state.Request.VersionId,
@@ -1059,31 +1275,61 @@ public sealed class NoteDerivedJob(
         }
 
         var consent = state.Request.Consent;
-        if (step.Kind == NoteDerivedStepKind.ImageEvidence)
+        if (step.Kind == NoteDerivedStepKind.ImageEvidence ||
+            step.Kind == NoteDerivedStepKind.RecordSynthesis && prepared.Images.Count > 0)
         {
             var request = new AiVisionCallRequest(requestId, owner, prepared.Prompt!, prepared.Images.Count,
                 prepared.Images, new(consent.ModelId, consent.ModelRevision, consent.Endpoint, consent.Confirmed),
                 ModelId: consent.ModelId);
-            return await calls.CallVisionForOwnerAsync(owner, request, NoteDerivedPrompts.SourceObjectType,
-                state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct,
-                CanSendAndDispatchAsync);
+            if (step.Kind == NoteDerivedStepKind.ImageEvidence)
+            {
+                var visionFingerprint = NoteDerivedReceipts.VisionFingerprint(state, step,
+                    prepared.Prompt!);
+                return await calls.CallVisionForOwnerAsync(owner, request,
+                    NoteDerivedPrompts.SourceObjectType,
+                    state.Request.TaskId.ToString("D"), NoteDerivedPrompts.VisionPurpose, ct,
+                    CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities, visionFingerprint);
+            }
+
+            var synthesisFingerprint = NoteDerivedReceipts.SynthesisInputFingerprint(
+                state, step, prepared.Prompt!);
+            if (prepared.Audio.Count > 0)
+                return await calls.CallVisionWithAudioForOwnerAsync(owner, request, prepared.Audio,
+                    NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"),
+                    NoteDerivedPrompts.RecordPurpose, ct, CanSendAndDispatchAsync,
+                    state.Plan.Input.InputCapabilities, synthesisFingerprint);
+            return await calls.CallVisionForOwnerAsync(owner, request,
+                NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"),
+                NoteDerivedPrompts.RecordPurpose, ct, CanSendAndDispatchAsync,
+                state.Plan.Input.InputCapabilities, synthesisFingerprint);
         }
         var text = new AiTextCallRequest(requestId, owner, prepared.Prompt!, ModelId: consent.ModelId);
         var purpose = step.Kind switch
         {
             NoteDerivedStepKind.AudioBatchEvidence => NoteDerivedPrompts.AudioBatchPurpose,
+            NoteDerivedStepKind.TextEvidence => NoteDerivedPrompts.TextBatchPurpose,
             NoteDerivedStepKind.RecordSynthesis => NoteDerivedPrompts.RecordPurpose,
             _ => NoteDerivedPrompts.AnalysisPurpose
         };
         var destination = new AiVisionDestinationConsent(consent.ModelId, consent.ModelRevision,
             consent.Endpoint, consent.Confirmed);
+        var inputFingerprint = step.Kind switch
+        {
+            NoteDerivedStepKind.AudioBatchEvidence =>
+                NoteDerivedReceipts.AudioBatchInputFingerprint(state, step, prepared.Prompt!),
+            NoteDerivedStepKind.TextEvidence =>
+                NoteDerivedReceipts.TextBatchInputFingerprint(state, step, prepared.Prompt!),
+            NoteDerivedStepKind.RecordSynthesis or NoteDerivedStepKind.AnalysisSynthesis =>
+                NoteDerivedReceipts.SynthesisInputFingerprint(state, step, prepared.Prompt!),
+            _ => null
+        };
         return prepared.Audio.Count > 0
             ? await calls.CallWithAudioForOwnerAsync(owner, text, prepared.Audio, destination,
                 NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct,
-                CanSendAndDispatchAsync)
+                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities, inputFingerprint)
             : await calls.CallForOwnerAsync(owner, text, destination,
                 NoteDerivedPrompts.SourceObjectType, state.Request.TaskId.ToString("D"), purpose, ct,
-                CanSendAndDispatchAsync);
+                CanSendAndDispatchAsync, state.Plan.Input.InputCapabilities, inputFingerprint);
     }
 
     private async Task<StepOutcome> ApplyResultAsync(Guid owner, Guid taskId, string stepKey, Guid requestId,
@@ -1160,20 +1406,54 @@ public sealed class NoteDerivedJob(
                     return StepOutcome.Continue;
                 }
             }
+            else if (step.Kind == NoteDerivedStepKind.TextEvidence)
+            {
+                if (step.MaxOutputCharacters > 0 &&
+                    result.ResponseText.Length > step.MaxOutputCharacters)
+                {
+                    await StopWithIssueAsync(owner, taskId, stepKey, "text_batch_output_too_large",
+                        $"正文批次输出 {result.ResponseText.Length} 字符，超过本批 {step.MaxOutputCharacters} 字符预算；未截断，可显式重试",
+                        "Failed", ct, stopTask: false, cancelDependentsOnly: true);
+                    return StepOutcome.Continue;
+                }
+                var wireIssues = NoteDerivedReceipts.ValidateTextBatchReceipt(
+                    state, step, receipt, receipt.Id);
+                if (wireIssues.Count > 0)
+                {
+                    await StopWithIssueAsync(owner, taskId, stepKey, wireIssues[0].Code,
+                        wireIssues[0].Message, "Failed", ct,
+                        stopTask: false, cancelDependentsOnly: true);
+                    return StepOutcome.Continue;
+                }
+                if (!string.Equals(receipt.ResponseText, result.ResponseText, StringComparison.Ordinal) ||
+                    receipt.OutputHash != resultHash ||
+                    step.Current.ResultSha256 is { } savedHash && savedHash != resultHash)
+                {
+                    await StopWithIssueAsync(owner, taskId, stepKey, "text_batch_output_mismatch",
+                        "正文批次成功回执正文或输出摘要与本次结果不一致；未标记成功，也不会触发下游合成",
+                        "Failed", ct, stopTask: false, cancelDependentsOnly: true);
+                    return StepOutcome.Continue;
+                }
+            }
+            var evidenceOutputLimit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
             if (step.Kind == NoteDerivedStepKind.ImageEvidence &&
-                result.ResponseText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+                result.ResponseText.Length > evidenceOutputLimit)
             {
                 await StopWithIssueAsync(owner, taskId, stepKey, "vision_evidence_too_large",
-                    $"视觉证据 {result.ResponseText.Length} 字符，超过单步上限 {NoteDerivedLimits.MaxEvidenceCharsPerStep}；未截断",
+                    $"视觉证据 {result.ResponseText.Length} 字符，超过本批预算 {evidenceOutputLimit}；未截断",
                     "Blocked", ct);
                 return StepOutcome.Stop;
             }
+            var synthesisOutputLimit = step.MaxOutputCharacters > 0
+                ? Math.Min(step.MaxOutputCharacters, NoteDerivedLimits.MaxDerivedContentCharacters)
+                : NoteDerivedLimits.MaxDerivedContentCharacters;
             if (step.Kind is not (NoteDerivedStepKind.ImageEvidence or
                     NoteDerivedStepKind.AudioBatchEvidence) &&
-                result.ResponseText.Length > NoteDerivedLimits.MaxDerivedContentCharacters)
+                result.ResponseText.Length > synthesisOutputLimit)
             {
                 await StopWithIssueAsync(owner, taskId, stepKey, "derived_content_too_large",
-                    $"模型输出 {result.ResponseText.Length} 字符，超过派生产物上限 {NoteDerivedLimits.MaxDerivedContentCharacters}；未截断",
+                    $"模型输出 {result.ResponseText.Length} 字符，超过本步骤预算 {synthesisOutputLimit}；未截断",
                     "Blocked", ct);
                 return StepOutcome.Stop;
             }
@@ -1181,13 +1461,6 @@ public sealed class NoteDerivedJob(
             if (step.Kind == NoteDerivedStepKind.ImageEvidence)
             {
                 var actual = await ReadActualImagesAsync(state, ct, receipt.Id);
-                if (actual.Issues.Count > 0)
-                {
-                    await StopWithIssueAsync(owner, taskId, stepKey, actual.Issues[0].Code,
-                        actual.Issues[0].Message, "Failed", ct,
-                        stopTask: false, cancelDependentsOnly: true);
-                    return StepOutcome.Continue;
-                }
                 if (!BatchMatchesExactly(step, receipt.Id, actual.Images))
                 {
                     await StopWithIssueAsync(owner, taskId, stepKey, "vision_evidence_missing",
@@ -1195,8 +1468,18 @@ public sealed class NoteDerivedJob(
                         stopTask: false, cancelDependentsOnly: true);
                     return StepOutcome.Continue;
                 }
-                var issues = NoteDerivedReceipts.ValidateImageReceipt(state, step, receipt,
-                    result.LogId, resultHash);
+                if (actual.Issues.Count > 0)
+                {
+                    await StopWithIssueAsync(owner, taskId, stepKey, actual.Issues[0].Code,
+                        actual.Issues[0].Message, "Failed", ct,
+                        stopTask: false, cancelDependentsOnly: true);
+                    return StepOutcome.Continue;
+                }
+                var issues = step.Kind == NoteDerivedStepKind.ImageEvidence
+                    ? NoteDerivedReceipts.ValidateImageReceipt(state, step, receipt,
+                        result.LogId, resultHash)
+                    : NoteDerivedReceipts.ValidateSynthesisImageReceipt(state, step, receipt,
+                        actual.Images, receipt.Id);
                 if (issues.Count > 0)
                 {
                     await StopWithIssueAsync(owner, taskId, stepKey, issues[0].Code,
@@ -1204,7 +1487,8 @@ public sealed class NoteDerivedJob(
                     return StepOutcome.Continue;
                 }
             }
-            else if (step.Kind != NoteDerivedStepKind.AudioBatchEvidence)
+            else if (step.Kind is not (NoteDerivedStepKind.AudioBatchEvidence or
+                    NoteDerivedStepKind.TextEvidence))
             {
                 if (step.Current.ResultSha256 is { } checkpoint)
                 {
@@ -1260,6 +1544,41 @@ public sealed class NoteDerivedJob(
         {
             await tasks.StopTaskAsync(owner, taskId, ct, requestId, result.LogId);
             return StepOutcome.Deferred;
+        }
+
+        if (receipt is not null && result.Status == AiRequestStatus.Failed &&
+            step.Kind == NoteDerivedStepKind.RecordSynthesis && step.SingleCall &&
+            (receipt.ErrorCode is "request_body_too_large" or
+                "provider_request_body_too_large") &&
+            ReadProviderAttempted(receipt) == false)
+        {
+            var rejectedBodyBytes = ReadProviderRequestBodyBytes(receipt);
+            var replanned = new NoteDerivedPlanner(audioContext.Value)
+                .ReplanAfterUnsentSingleCallBodyRejection(state.Plan, rejectedBodyBytes);
+            if (!replanned.Steps.Any(candidate =>
+                    candidate.Kind == NoteDerivedStepKind.RecordSynthesis && candidate.SingleCall))
+            {
+                var applied = false;
+                await tasks.UpdateResultAsync(owner, taskId, current =>
+                {
+                    var currentStep = current.Steps.SingleOrDefault(candidate =>
+                        candidate.Key == stepKey);
+                    if (current.Revision != state.Revision || current.StopRequested ||
+                        currentStep?.Current.RequestId != requestId ||
+                        currentStep.Current.Status != "Running")
+                        return;
+
+                    ApplyPlan(current, replanned, awaitingAsr: false);
+                    applied = true;
+                }, ct);
+                if (applied)
+                {
+                    logger.LogWarning("Derived task {TaskId} replanned rejected unsent SDK body ({BodyBytes} bytes) into {StepCount} budgeted steps",
+                        taskId, rejectedBodyBytes, replanned.Steps.Count);
+                    return StepOutcome.Continue;
+                }
+                return StepOutcome.Deferred;
+            }
         }
 
         var timedOutBeforeSend = result.Status == AiRequestStatus.TimedOut &&
@@ -1371,7 +1690,8 @@ public sealed class NoteDerivedJob(
             !string.Equals(final.Fingerprint, first.Fingerprint, StringComparison.Ordinal))
             return Issue("publish_evidence_changed",
                 "发布边界内回执或证据指纹发生变化；未生成候选版本", stepKey);
-        var coverage = await BuildCoverageAsync(finalState, ct, stepKey, stepKey, transcripts);
+        var coverage = await BuildCoverageAsync(finalState, ct, stepKey, stepKey, transcripts,
+            synthesisLogId);
         if (!coverage.Coverage.Complete)
             return Issue("synthesis_coverage_incomplete",
                 "材料覆盖尚未齐备，模型输出只保留为检查点，不发布为完整版本", stepKey);
@@ -1410,9 +1730,11 @@ public sealed class NoteDerivedJob(
                     state, batch, imageReceipt);
                 if (visionIssues.Count > 0) return PublishEvidenceCheck.Failed(visionIssues[0]);
                 var imageText = imageReceipt.ResponseText ?? string.Empty;
-                if (imageText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+                var imageOutputLimit = batch.MaxOutputCharacters > 0
+                    ? batch.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+                if (imageText.Length > imageOutputLimit)
                     return PublishEvidenceCheck.Failed(Issue("vision_output_too_large",
-                        "图片证据超过单步字符预算；不生成候选版本", step.Key));
+                        "图片证据超过本批字符预算；不生成候选版本", step.Key));
                 keyed.Add((batch.Key, imageReceipt));
                 continue;
             }
@@ -1454,6 +1776,16 @@ public sealed class NoteDerivedJob(
         var wireIssues = NoteDerivedReceipts.ValidateSynthesisAudioWire(
             state, step, synthesisReceipt);
         if (wireIssues.Count > 0) return PublishEvidenceCheck.Failed(wireIssues[0]);
+        if (step.Kind == NoteDerivedStepKind.RecordSynthesis && step.Images.Count > 0)
+        {
+            var actualImages = await ReadActualImagesAsync(state, ct, synthesisLogId);
+            if (actualImages.Issues.Count > 0)
+                return PublishEvidenceCheck.Failed(actualImages.Issues[0]);
+            var imageIssues = NoteDerivedReceipts.ValidateSynthesisImageReceipt(
+                state, step, synthesisReceipt, actualImages.Images, synthesisLogId);
+            if (imageIssues.Count > 0)
+                return PublishEvidenceCheck.Failed(imageIssues[0]);
+        }
         keyed.Add((step.Key, synthesisReceipt));
         return new(PublishFingerprint(keyed, resultText, expected.InputSha256!),
             synthesisReceipt, null);
@@ -1538,6 +1870,7 @@ public sealed class NoteDerivedJob(
         string? overviewHeadline = null;
         string? overviewIntroduction = null;
         IReadOnlyList<NoteDerivedTaskSuggestionDraft>? recommendations = null;
+        NoteDerivedStructuredOverview? singleCallOverview = null;
         var artifactId = kind == NoteDerivedArtifactKind.CompleteRecord
             ? state.CompleteRecordArtifactId : state.IndependentAnalysisArtifactId;
         var artifact = await tasks.GetArtifactAsync(state.Owner, artifactId, ct);
@@ -1549,11 +1882,22 @@ public sealed class NoteDerivedJob(
         }
         if (state.Plan.Input.StructuredOutput && kind == NoteDerivedArtifactKind.CompleteRecord)
         {
-            var record = NoteDerivedStructuredOutput.ParseRecord(content);
+            var singleCall = NoteDerivedReceipts.IsSingleCall(
+                state.Plan.PlanVersion, step);
+            var singleCallOutput = singleCall
+                ? NoteDerivedStructuredOutput.ParseSingleCall(content) : null;
+            var record = singleCallOutput?.Record ?? NoteDerivedStructuredOutput.ParseRecord(content);
+            singleCallOverview = singleCallOutput?.Overview;
             contentMarkdown = record.SummaryMarkdown;
             titleSuggestion = record.Title;
             tags = record.Tags;
             recommendations = record.Recommendations;
+            if (singleCallOverview is not null)
+            {
+                overviewModules = singleCallOverview.Modules;
+                overviewHeadline = singleCallOverview.Headline;
+                overviewIntroduction = singleCallOverview.Introduction;
+            }
         }
         else if (state.Plan.Input.StructuredOutput)
         {
@@ -1608,6 +1952,38 @@ public sealed class NoteDerivedJob(
         // The caller already holds the owner lease, so the final validation and this candidate
         // append cannot be interleaved by a retry, stop or receipt rewrite.
         _ = await tasks.AppendGeneratedLockedAsync(state.Owner, artifactId, draft, ct);
+        if (singleCallOverview is not null)
+        {
+            var analysisArtifact = await tasks.GetArtifactAsync(state.Owner,
+                state.IndependentAnalysisArtifactId, ct);
+            var analysisVersionId = VersionId(state.Request.TaskId,
+                step.Current.RequestId, NoteDerivedArtifactKind.IndependentAnalysis);
+            var analysisDraft = new NoteDerivedVersionDraft(
+                analysisVersionId,
+                NoteDerivedArtifactKind.IndependentAnalysis,
+                analysisArtifact.HeadVersionId,
+                versionId,
+                state.Request.VersionId,
+                state.Request.TaskId,
+                singleCallOverview.Markdown,
+                state.InputSha256,
+                state.ManifestSha256,
+                state.Plan.PlanVersion,
+                promptVersion,
+                receipt.Id,
+                state.Request.Consent.ModelId,
+                state.Request.Consent.ModelRevision,
+                state.Request.Consent.Endpoint,
+                coverage)
+            {
+                OverviewModules = singleCallOverview.Modules,
+                OverviewHeadline = singleCallOverview.Headline,
+                OverviewIntroduction = singleCallOverview.Introduction,
+                Recommendations = singleCallOverview.Recommendations
+            };
+            _ = await tasks.AppendGeneratedLockedAsync(state.Owner,
+                state.IndependentAnalysisArtifactId, analysisDraft, ct);
+        }
         if (kind == NoteDerivedArtifactKind.CompleteRecord && titleSuggestion is not null)
         {
             try
@@ -1799,7 +2175,7 @@ public sealed class NoteDerivedJob(
 
     private async Task<CoverageCheck> BuildCoverageAsync(NoteDerivedTaskState state, CancellationToken ct,
         string? successfulStepKey = null, string? subjectStepKey = null,
-        TranscriptCheck? transcripts = null)
+        TranscriptCheck? transcripts = null, Guid? successfulLogId = null)
     {
         transcripts ??= await ValidateTranscriptsAsync(state, ct);
         var issues = new List<NoteDerivedIssueDto>(state.Plan.InitialCoverage.Issues);
@@ -1812,12 +2188,13 @@ public sealed class NoteDerivedJob(
             issues.Add(Issue("step_" + step.Current.Status.ToLowerInvariant(),
                 step.Current.ErrorMessage ?? "派生步骤未成功", stepKey: step.Key));
         }
-        var actual = await ReadActualImagesAsync(state, ct);
+        var actual = await ReadActualImagesAsync(state, ct, successfulLogId);
         issues.AddRange(actual.Issues);
         var planned = state.Plan.Steps.ToDictionary(x => x.Key, StringComparer.Ordinal);
         var states = state.Steps.ToDictionary(x => x.Key, StringComparer.Ordinal);
         return new(NoteDerivedCoverage.Reconcile(state.Plan.Input, planned, states, actual.Images,
-            transcripts.CompletedLogIds, NoteDerivedCoverage.DistinctIssues(issues)));
+            transcripts.CompletedLogIds, NoteDerivedCoverage.DistinctIssues(issues),
+            successfulStepKey, successfulLogId));
     }
 
     private static HashSet<string> UpstreamStepKeys(NoteDerivedTaskState state, string stepKey)
@@ -1840,15 +2217,19 @@ public sealed class NoteDerivedJob(
     {
         // A sibling may have a cancelled receipt from the dispatch boundary. Verify an
         // incoming batch independently, then count only successful batches for coverage.
+        var imageSteps = state.Steps.Where(x =>
+            x.Kind == NoteDerivedStepKind.ImageEvidence ||
+            x.Kind == NoteDerivedStepKind.RecordSynthesis && x.Images.Count > 0);
         var stepLogIds = pendingLogId is { } pending
             ? new HashSet<Guid> { pending }
-            : state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence &&
+            : imageSteps.Where(x =>
                     x.Current.Status == "Succeeded" && x.Current.LogId is not null)
                 .Select(x => x.Current.LogId!.Value).ToHashSet();
         if (stepLogIds.Count == 0) return new([], []);
         var logs = await db.AiRequestLogs.AsNoTracking()
             .Where(x => x.UserId == state.Owner && stepLogIds.Contains(x.Id) &&
-                x.Purpose == NoteDerivedPrompts.VisionPurpose &&
+                (x.Purpose == NoteDerivedPrompts.VisionPurpose ||
+                    x.Purpose == NoteDerivedPrompts.RecordPurpose) &&
                 x.SourceObjectType == NoteDerivedPrompts.SourceObjectType &&
                 x.SourceObjectId == state.Request.TaskId.ToString("D") && x.Status == "succeeded")
             .ToListAsync(ct);
@@ -1856,8 +2237,15 @@ public sealed class NoteDerivedJob(
         var verifiedLogIds = new HashSet<Guid>();
         foreach (var log in logs)
         {
-            var step = state.Steps.SingleOrDefault(x => x.Current.LogId == log.Id);
-            if (step is not null && log.ClientRequestId != step.Current.RequestId)
+            var step = imageSteps.SingleOrDefault(x => x.Current.LogId == log.Id ||
+                x.Current.RequestId == log.ClientRequestId);
+            if (step is null)
+            {
+                issues.Add(Issue("vision_receipt_step_mismatch",
+                    "视觉成功日志无法绑定到当前固定图片步骤尝试"));
+                continue;
+            }
+            if (log.ClientRequestId != step.Current.RequestId)
                 issues.Add(Issue("vision_receipt_mismatch",
                     "视觉日志的请求身份与当前步骤尝试不一致", stepKey: step.Key));
             else if (!CompleteVisionWireMetadata(log.MetadataJson))
@@ -1868,17 +2256,20 @@ public sealed class NoteDerivedJob(
         }
         foreach (var expectedLogId in stepLogIds.Where(id => !verifiedLogIds.Contains(id)))
         {
-            var step = state.Steps.SingleOrDefault(x => x.Current.LogId == expectedLogId);
+            var requestId = logs.FirstOrDefault(log => log.Id == expectedLogId)?.ClientRequestId;
+            var step = imageSteps.SingleOrDefault(x => x.Current.LogId == expectedLogId ||
+                requestId is { } id && x.Current.RequestId == id);
             if (step is not null)
                 issues.Add(Issue("vision_receipt_missing",
                     "当前视觉步骤的成功日志不可读或缺少完整 wire 证据", stepKey: step.Key));
         }
-        if (verifiedLogIds.Count == 0) return new([], NoteDerivedCoverage.DistinctIssues(issues));
+        if (logs.Count == 0) return new([], NoteDerivedCoverage.DistinctIssues(issues));
+        var imageLogIds = logs.Select(log => log.Id).ToArray();
         var rows = await db.AiCallImages.AsNoTracking()
-            .Where(x => verifiedLogIds.Contains(x.LogId))
+            .Where(x => imageLogIds.Contains(x.LogId))
             .OrderBy(x => x.LogId).ThenBy(x => x.Index)
             .Select(x => new NoteDerivedActualImage(x.LogId, x.Index, x.Name, x.ContentType,
-                x.SizeBytes, x.Sha256, x.ObjectKey != null && x.ProviderKey != null))
+                x.SizeBytes, x.Sha256, x.ObjectKey != null && x.ProviderKey != null, x.Id))
             .ToListAsync(ct);
         if (rows.Any(x => !x.Stored))
             issues.Add(Issue("vision_image_not_stored",
@@ -1896,10 +2287,11 @@ public sealed class NoteDerivedJob(
         {
             var row = rows[index];
             var image = expected[index];
-            if (row.Index != index || !row.Stored ||
+            var view = image.View;
+            if (row.Index != index || !row.Stored || view is null ||
                 row.Name != NoteDerivedPrompts.ImageName(image) ||
-                row.Sha256 != image.Sha256 || row.SizeBytes != image.SizeBytes ||
-                row.ContentType != image.ContentType) return false;
+                row.Sha256 != view.Sha256 || row.SizeBytes != view.SizeBytes ||
+                row.ContentType != view.ContentType) return false;
         }
         return true;
     }
@@ -1911,7 +2303,11 @@ public sealed class NoteDerivedJob(
             using var document = System.Text.Json.JsonDocument.Parse(json);
             var root = document.RootElement;
             return Flag(root, "providerAttempted") && Flag(root, "requestBodyCaptured") &&
-                Flag(root, "responseBodyComplete") && Flag(root, "imageInputsStored");
+                Flag(root, "responseBodyComplete") && Flag(root, "imageInputsStored") &&
+                PositiveLong(root, "providerRequestBodyBytes") &&
+                IsSha256Property(root, "providerRequestBodySha256") &&
+                SameSha256(root, "visionMaterialManifestHash",
+                    "providerRequestImageManifestSha256");
         }
         catch (Exception error) when (error is System.Text.Json.JsonException or
             InvalidOperationException) { return false; }
@@ -1919,6 +2315,31 @@ public sealed class NoteDerivedJob(
         static bool Flag(System.Text.Json.JsonElement root, string name) =>
             root.TryGetProperty(name, out var item) &&
             item.ValueKind == System.Text.Json.JsonValueKind.True;
+
+        static bool PositiveLong(System.Text.Json.JsonElement root, string name) =>
+            root.TryGetProperty(name, out var item) &&
+            item.ValueKind == System.Text.Json.JsonValueKind.Number &&
+            item.TryGetInt64(out var value) && value > 0;
+
+        static bool SameSha256(System.Text.Json.JsonElement root, string leftName, string rightName) =>
+            root.TryGetProperty(leftName, out var left) &&
+            root.TryGetProperty(rightName, out var right) &&
+            left.ValueKind == System.Text.Json.JsonValueKind.String &&
+            right.ValueKind == System.Text.Json.JsonValueKind.String &&
+            IsSha256(left.GetString()) && IsSha256(right.GetString()) &&
+            string.Equals(left.GetString(), right.GetString(), StringComparison.Ordinal);
+
+        static bool IsSha256Property(System.Text.Json.JsonElement root, string name) =>
+            root.TryGetProperty(name, out var item) &&
+            item.ValueKind == System.Text.Json.JsonValueKind.String &&
+            IsSha256(item.GetString());
+
+        static bool IsSha256(string? value)
+        {
+            if (value is null || value.Length != 64) return false;
+            try { _ = Convert.FromHexString(value); return true; }
+            catch (FormatException) { return false; }
+        }
     }
 
     private async Task<EvidenceCheck> LoadEvidenceAsync(NoteDerivedTaskState state, CancellationToken ct)
@@ -1930,7 +2351,9 @@ public sealed class NoteDerivedJob(
         var vision = state.Steps.Where(x => x.Kind == NoteDerivedStepKind.ImageEvidence).ToArray();
         var audioBatches = state.Steps.Where(x =>
             x.Kind == NoteDerivedStepKind.AudioBatchEvidence).ToArray();
-        var logIds = vision.Concat(audioBatches)
+        var textBatches = state.Steps.Where(x =>
+            x.Kind == NoteDerivedStepKind.TextEvidence).ToArray();
+        var logIds = vision.Concat(audioBatches).Concat(textBatches)
             .Where(x => x.Current.Status == "Succeeded" && x.Current.LogId is not null)
             .Select(x => x.Current.LogId!.Value).ToArray();
         var receipts = await db.AiRequestLogs.AsNoTracking()
@@ -1946,10 +2369,12 @@ public sealed class NoteDerivedJob(
                 issues.Add(Issue("vision_evidence_missing", "图片批次缺少成功回执正文", stepKey: step.Key));
                 continue;
             }
-            if (receipt.ResponseText.Length > NoteDerivedLimits.MaxEvidenceCharsPerStep)
+            var limit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+            if (receipt.ResponseText.Length > limit)
             {
                 issues.Add(Issue("vision_evidence_too_large",
-                    "图片证据超过单步字符上限；未截断", stepKey: step.Key));
+                    "图片证据超过本批字符预算；未截断", stepKey: step.Key));
                 continue;
             }
             items.Add(new(step.Key, receipt.Id, receipt.ResponseText, step.Images));
@@ -1987,6 +2412,36 @@ public sealed class NoteDerivedJob(
             }
             items.Add(new(step.Key, receipt.Id, receipt.ResponseText, []));
         }
+        foreach (var step in textBatches)
+        {
+            if (step.Current.Status != "Succeeded" || step.Current.LogId is not { } logId ||
+                !receipts.TryGetValue(logId, out var receipt) ||
+                receipt.Status != "succeeded" ||
+                receipt.Purpose != NoteDerivedPrompts.TextBatchPurpose ||
+                string.IsNullOrWhiteSpace(receipt.ResponseText) ||
+                receipt.OutputHash != Digest(receipt.ResponseText) ||
+                step.Current.ResultSha256 != Digest(receipt.ResponseText))
+            {
+                issues.Add(Issue("text_batch_evidence_missing",
+                    "正文批次缺少可核验的成功回执正文", stepKey: step.Key));
+                continue;
+            }
+            var limit = step.MaxOutputCharacters > 0
+                ? step.MaxOutputCharacters : NoteDerivedLimits.MaxEvidenceCharsPerStep;
+            if (receipt.ResponseText.Length > limit)
+            {
+                issues.Add(Issue("text_batch_evidence_too_large",
+                    "正文批次证据超过本批字符预算；未截断", stepKey: step.Key));
+                continue;
+            }
+            var wireIssues = NoteDerivedReceipts.ValidateTextBatchReceipt(state, step, receipt);
+            if (wireIssues.Count > 0)
+            {
+                issues.AddRange(wireIssues);
+                continue;
+            }
+            items.Add(new(step.Key, receipt.Id, receipt.ResponseText, []));
+        }
         return issues.Count == 0 ? new(items, null) : new(items, issues[0]);
     }
 
@@ -2008,6 +2463,7 @@ public sealed class NoteDerivedJob(
         {
             NoteDerivedStepKind.ImageEvidence => NoteDerivedPrompts.VisionPurpose,
             NoteDerivedStepKind.AudioBatchEvidence => NoteDerivedPrompts.AudioBatchPurpose,
+            NoteDerivedStepKind.TextEvidence => NoteDerivedPrompts.TextBatchPurpose,
             NoteDerivedStepKind.RecordSynthesis => NoteDerivedPrompts.RecordPurpose,
             _ => NoteDerivedPrompts.AnalysisPurpose
         };
@@ -2121,8 +2577,23 @@ public sealed class NoteDerivedJob(
         }
     }
 
+    private static long? ReadProviderRequestBodyBytes(AiRequestLogEntity receipt)
+    {
+        try
+        {
+            var value = JsonNode.Parse(receipt.MetadataJson)?["providerRequestBodyBytes"];
+            var bodyBytes = value?.GetValue<long>();
+            return bodyBytes is > 0 ? bodyBytes : null;
+        }
+        catch (Exception error) when (error is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     private static NoteDerivedIssueDto Issue(string code, string message, string? stepKey = null,
-        string? sourcePath = null) => new(code, message, sourcePath, StepKey: stepKey);
+        string? sourcePath = null, string? blockId = null) =>
+        new(code, message, sourcePath, blockId, stepKey);
 
     private sealed record PreparedCall(string? Prompt, IReadOnlyList<AiVisionImageRequest> Images,
         IReadOnlyList<AiAudioContextInput> Audio, int InputCharacters, NoteDerivedIssueDto? Issue)
@@ -2132,6 +2603,9 @@ public sealed class NoteDerivedJob(
         internal static PreparedCall Text(string prompt, int inputCharacters,
             IReadOnlyList<AiAudioContextInput>? audio = null) =>
             new(prompt, [], audio ?? [], inputCharacters, null);
+        internal static PreparedCall Multimodal(string prompt,
+            IReadOnlyList<AiVisionImageRequest> images, IReadOnlyList<AiAudioContextInput> audio) =>
+            new(prompt, images, audio, prompt.Length, null);
         internal static PreparedCall Failed(NoteDerivedIssueDto issue) => new(null, [], [], 0, issue);
     }
 

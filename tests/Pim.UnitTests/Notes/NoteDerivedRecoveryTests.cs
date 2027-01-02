@@ -7,6 +7,8 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -15,9 +17,11 @@ using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Secrets;
 using Pim.UnitTests.Api;
 using Xunit;
 
@@ -67,6 +71,41 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             var root = document.RootElement;
             var messages = root.GetProperty("messages");
             var content = messages[messages.GetArrayLength() - 1].GetProperty("content");
+            var prompt = PromptText(content);
+            if (prompt.Contains("overview 对象", StringComparison.Ordinal))
+            {
+                var call = Interlocked.Increment(ref _recordCalls);
+                _lastRecordPrompt = prompt;
+                if (call == 1 && _firstRecordOutcome == "failed")
+                    return Results.Json(new
+                    {
+                        error = new { message = "Synthetic upstream failure", type = "server_error" }
+                    }, statusCode: (int)HttpStatusCode.InternalServerError);
+                if (call == 1 && _firstRecordOutcome == "incomplete")
+                    return Results.Ok(Completion("PARTIAL_RECORD", "length"));
+                return Results.Ok(Completion(JsonSerializer.Serialize(new
+                {
+                    title = "恢复测试记录",
+                    tags = Array.Empty<string>(),
+                    summaryMarkdown = $"## {RecordMarker}\n\nComplete source-backed record.",
+                    recommendations = Array.Empty<object>(),
+                    overview = new
+                    {
+                        headline = "恢复测试概览",
+                        introduction = "完整记录与概览来自同一次多模态调用。",
+                        modules = new[]
+                        {
+                            new
+                            {
+                                kind = "text",
+                                title = "固定来源",
+                                contentMarkdown = "完整固定来源已核对。"
+                            }
+                        },
+                        recommendations = Array.Empty<object>()
+                    }
+                })));
+            }
             if (content.ValueKind == JsonValueKind.Array &&
                 content.EnumerateArray().Any(part => part.TryGetProperty("input_audio", out _)))
             {
@@ -82,7 +121,6 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                 return Results.Ok(Completion($"VISION_EVIDENCE_{call}"));
             }
 
-            var prompt = PromptText(content);
             if (prompt.Contains(RecordMarker, StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _analysisCalls);
@@ -126,10 +164,20 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         await _provider.StartAsync();
 
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("derived-recovery"))
-            .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
-                .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
-                .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
-                .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys")));
+            .WithSyntheticAiInputCapabilities()
+            .WithWebHostBuilder(builder =>
+            {
+                builder.UseEnvironment("Test")
+                    .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
+                    .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
+                    .UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"));
+                builder.ConfigureServices(services =>
+                {
+                    services.RemoveAll<IAiModelInputCapabilityResolver>();
+                    services.AddSingleton<IAiModelInputCapabilityResolver>(
+                        new RecoveryImageEvidenceCapabilityResolver());
+                });
+            });
         var session = await AuthRegistrationTestHost.SeedAndLoginAsync(_factory,
             "derived-recovery-owner", "admin");
         _owner = session.UserId;
@@ -216,7 +264,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
 
         await RunDerivedAsync(task.TaskId);
         var completed = await GetDerivedAsync(task.TaskId);
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(string.Equals("Succeeded", completed.Phase, StringComparison.Ordinal),
+            JsonSerializer.Serialize(completed));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.All(completed.Steps, step => Assert.Equal("Succeeded", step.Status));
         Assert.Equal(1, _visionCalls);
@@ -371,7 +420,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         {
             await materials.MarkPurgeStartedAsync(_owner, material.NoteId, deletion.DeletedAt);
             var rejected = await Assert.ThrowsAsync<DomainException>(() => store.UpdateResultAsync(
-                _owner, task.TaskId, current => current.Steps[0].Current.ResultSha256 = "late", default));
+                _owner, task.TaskId, current => current.Steps.Single(step =>
+                    step.Key == NoteDerivedPrompts.RecordKey).Current.ResultSha256 = "late", default));
             Assert.Equal(40901, rejected.ErrorCode);
             File.Delete(chain);
             await RunDerivedAsync(task.TaskId);
@@ -387,7 +437,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         using var lateLease = store.TryRunLease(_owner, task.TaskId);
         Assert.Null(lateLease);
         var missingTask = await Assert.ThrowsAsync<DomainException>(() => store.UpdateResultAsync(
-            _owner, task.TaskId, current => current.Steps[0].Current.Status = "Succeeded", default));
+            _owner, task.TaskId, current => current.Steps.Single(step =>
+                step.Key == NoteDerivedPrompts.RecordKey).Current.Status = "Succeeded", default));
         Assert.Equal(40401, missingTask.ErrorCode);
         Assert.Null(await store.TryReadInitialForVersionAsync(_owner, material.VersionId, default));
         Assert.Empty(await store.ListTasksAsync(_owner, material.NoteId, default));
@@ -706,17 +757,29 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         Assert.Equal(3, asr.TotalSegments);
         Assert.Equal(3, _audioCalls);
 
-        var task = await StartDerivedAsync(material, asr.TaskId);
+        var task = await StartDerivedAsync(material, asr.TaskId,
+            NoteDerivedFixture.SyntheticCapabilities);
         Assert.Equal(task.Steps.Count, task.Steps.Select(x => x.Key).Distinct().Count());
         await RunDerivedAsync(task.TaskId);
         var completed = await GetDerivedAsync(task.TaskId);
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(completed.Phase == "Succeeded", TaskJson(completed));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Equal(3, completed.Coverage.TranscriptSegments);
         Assert.Equal(3, completed.Coverage.CompletedTranscriptSegments);
         Assert.Equal(completed.Steps.Count, completed.Steps.Select(x => x.Key).Distinct().Count());
         Assert.Contains(material.Markdown, _lastRecordPrompt, StringComparison.Ordinal);
-        Assert.Contains(material.Markdown, _lastAnalysisPrompt, StringComparison.Ordinal);
+        Assert.DoesNotContain(completed.Steps, step =>
+            step.Kind == NoteDerivedStepDisplayKind.AnalysisSynthesis);
+        Assert.Single(completed.Steps, step =>
+            step.Kind == NoteDerivedStepDisplayKind.RecordSynthesis);
+        using (var planScope = _factory.Services.CreateScope())
+        {
+            var state = await planScope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+                .ReadTaskAsync(_owner, task.TaskId, default);
+            Assert.True(state.Plan.Steps.Single(step =>
+                step.Key == NoteDerivedPrompts.RecordKey).SingleCall, TaskJson(completed));
+        }
+        Assert.Null(_lastAnalysisPrompt);
         Assert.Equal(3, CountOccurrences(_lastRecordPrompt!, "### ASR "));
 
         using var scope = _factory.Services.CreateScope();
@@ -760,6 +823,8 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                 Id = Guid.NewGuid(),
                 UserId = _owner,
                 ClientRequestId = requestId,
+                InputHash = NoteDerivedReceipts.VisionFingerprint(state, vision,
+                    NoteDerivedPrompts.ImageEvidence(vision.Key, expected))!,
                 Module = "notes",
                 Purpose = NoteDerivedPrompts.VisionPurpose,
                 SourceObjectType = NoteDerivedPrompts.SourceObjectType,
@@ -783,7 +848,11 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                     providerAttempted = true,
                     requestBodyCaptured = true,
                     responseBodyComplete = true,
-                    imageInputsStored = true
+                    imageInputsStored = true,
+                    providerRequestBodyBytes = 4096,
+                    providerRequestBodySha256 = NoteDerivedFixture.Digest([0xA1, 0xB2]),
+                    visionMaterialManifestHash = NoteDerivedFixture.Digest([0xC3, 0xD4]),
+                    providerRequestImageManifestSha256 = NoteDerivedFixture.Digest([0xC3, 0xD4])
                 })
             };
             db.AiRequestLogs.Add(receipt);
@@ -865,8 +934,33 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
     }
 
     private async Task<NoteDerivedTaskDto> StartDerivedAsync(NoteDerivedFixture.Material material,
-        Guid? asrTaskId = null)
+        Guid? asrTaskId = null, AiModelInputCapabilityDto? capabilities = null)
     {
+        if (capabilities is not null)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var services = scope.ServiceProvider;
+            var capabilityResolver = new FixedInputCapabilityResolver(capabilities);
+            var service = new NoteDerivedService(
+                services.GetRequiredService<NoteDerivedStore>(),
+                services.GetRequiredService<NoteDerivedJob>(),
+                services.GetRequiredService<NoteMaterialUploadStore>(),
+                services.GetRequiredService<NoteAsrTaskStore>(),
+                services.GetRequiredService<NoteAsrService>(),
+                services.GetRequiredService<NoteDerivedSnapshotBuilder>(),
+                services.GetRequiredService<PimDbContext>(),
+                services.GetRequiredService<ICurrentUserService>(),
+                services.GetRequiredService<ISecretProtector>(),
+                services.GetRequiredService<IConfiguration>(),
+                Options.Create(new NoteDerivedAudioContextOptions()),
+                capabilityResolver,
+                services.GetRequiredService<ILogger<NoteDerivedService>>());
+            return await service.StartForOwnerAsync(_owner,
+                new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
+                    asrTaskId, _consent),
+                waitForAsr: false, allowIncompleteAsr: false, default);
+        }
+
         return await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
                 asrTaskId, _consent)));
@@ -894,6 +988,25 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             Options.Create(new NoteDerivedAudioContextOptions()),
             logger ?? NullLogger<NoteDerivedJob>.Instance);
         await job.RunAsync(_owner, taskId, default);
+    }
+
+    private sealed class RecoveryImageEvidenceCapabilityResolver
+        : IAiModelInputCapabilityResolver
+    {
+        public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) =>
+            NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes =
+                    NoteDerivedFixture.SyntheticImageEvidenceProviderRequestBodyBudgetBytes,
+                EffectiveOutputTokens = 4_096,
+                ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
+            };
+    }
+
+    private sealed class FixedInputCapabilityResolver(AiModelInputCapabilityDto capabilities)
+        : IAiModelInputCapabilityResolver
+    {
+        public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) => capabilities;
     }
 
     private async Task AssertNoVersionsAsync(NoteDerivedTaskDto task)

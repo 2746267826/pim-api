@@ -18,6 +18,7 @@ using Npgsql;
 using Pim.Core.Ai;
 using Pim.Core.Common;
 using Pim.Core.Notes;
+using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Notes;
 using Pim.Module.Mcp.Services;
@@ -2270,7 +2271,7 @@ public sealed class NativeNoteMcpRealDbTests
     [SkippableFact]
     public async Task TextOnlyProcessingStartsAndRetriesFailedStepWithIdempotentReceipt()
     {
-        await using var host = await McpHost.CreateAsync();
+        await using var host = await McpHost.CreateAsync(useSyntheticAiInputCapabilities: true);
         await host.ConfigureTextModelAsync();
         var fixture = await host.SeedNoteAsync(host.UserA, TextOnlyFixture(Guid.NewGuid()));
         var noteId = fixture.Request.NoteId;
@@ -2870,7 +2871,8 @@ public sealed class NativeNoteMcpRealDbTests
             .OfType<NoteMcpOperationRetentionSweeper>()
             .Single();
 
-        public static async Task<McpHost> CreateAsync(int? maxIdentityRowsPerOwner = null)
+        public static async Task<McpHost> CreateAsync(int? maxIdentityRowsPerOwner = null,
+            bool useSyntheticAiInputCapabilities = false)
         {
             var database = await TempMigrationDatabase.CreateAsync("test_native_note_mcp");
             await database.MigrateAsync();
@@ -2909,6 +2911,9 @@ public sealed class NativeNoteMcpRealDbTests
                     services.RemoveAll<ILoggerFactory>();
                     services.AddSingleton<ILoggerFactory>(_ =>
                         LoggerFactory.Create(logging => logging.AddProvider(logs)));
+                    if (useSyntheticAiInputCapabilities)
+                        services.AddSingleton<IAiModelInputCapabilityResolver,
+                            SyntheticAiModelInputCapabilityResolver>();
                 });
                 builder.ConfigureServices(services =>
                 {

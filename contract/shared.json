@@ -104,6 +104,138 @@
         ],
         "type": "object"
       },
+      "AiModelCapabilityEvidenceDto": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "sha256",
+          "uri"
+        ],
+        "type": "object"
+      },
+      "AiModelInputCapabilityDto": {
+        "additionalProperties": false,
+        "properties": {
+          "applicationRequestBodyCeilingBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "audioInputTransport": {
+            "nullable": true,
+            "type": "string"
+          },
+          "audioMediaTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "audioTokenEstimatorId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "contextWindowTokens": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "documentedOutputLimitParameter": {
+            "nullable": true,
+            "type": "string"
+          },
+          "effectiveOutputTokens": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/AiModelCapabilityEvidenceDto"
+            },
+            "type": "array"
+          },
+          "imageMediaTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "imagePatchSizePixels": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "imageSpatialMergeSize": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "imageTokenEstimatorId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "maxBase64AudioPayloadBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "maxBase64ImagePayloadBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "maxImagePixels": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "minImagePixels": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "providerMaxOutputTokens": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "providerRequestBodyMaxBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          },
+          "textTokenEstimatorId": {
+            "nullable": true,
+            "type": "string"
+          },
+          "unknownReason": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "applicationRequestBodyCeilingBytes",
+          "audioMediaTypes",
+          "evidence",
+          "imageMediaTypes",
+          "status"
+        ],
+        "type": "object"
+      },
       "AuditExportResponse": {
         "additionalProperties": false,
         "properties": {

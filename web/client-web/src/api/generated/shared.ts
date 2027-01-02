@@ -13,6 +13,45 @@ export interface components {
             presetId: string;
             presetVersion: string;
         };
+        AiModelCapabilityEvidenceDto: {
+            revision: string;
+            sha256: string;
+            uri: string;
+        };
+        AiModelInputCapabilityDto: {
+            /** Format: int64 */
+            applicationRequestBodyCeilingBytes: number;
+            audioInputTransport?: string | null;
+            audioMediaTypes: string[];
+            audioTokenEstimatorId?: string | null;
+            /** Format: int64 */
+            contextWindowTokens?: number | null;
+            documentedOutputLimitParameter?: string | null;
+            /** Format: int64 */
+            effectiveOutputTokens?: number | null;
+            evidence: components["schemas"]["AiModelCapabilityEvidenceDto"][];
+            imageMediaTypes: string[];
+            /** Format: int32 */
+            imagePatchSizePixels?: number | null;
+            /** Format: int32 */
+            imageSpatialMergeSize?: number | null;
+            imageTokenEstimatorId?: string | null;
+            /** Format: int64 */
+            maxBase64AudioPayloadBytes?: number | null;
+            /** Format: int64 */
+            maxBase64ImagePayloadBytes?: number | null;
+            /** Format: int64 */
+            maxImagePixels?: number | null;
+            /** Format: int64 */
+            minImagePixels?: number | null;
+            /** Format: int64 */
+            providerMaxOutputTokens?: number | null;
+            /** Format: int64 */
+            providerRequestBodyMaxBytes?: number | null;
+            status: string;
+            textTokenEstimatorId?: string | null;
+            unknownReason?: string | null;
+        };
         AuditExportResponse: {
             content: string;
             contentType: string;

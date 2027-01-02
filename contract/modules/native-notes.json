@@ -6724,6 +6724,15 @@
           "binding": {
             "$ref": "#/components/schemas/NoteDerivedReceiptBindingDto"
           },
+          "estimatedImageTokens": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "imageTokenEstimatorId": {
+            "nullable": true,
+            "type": "string"
+          },
           "issues": {
             "items": {
               "$ref": "#/components/schemas/NoteDerivedIssueDto"
@@ -6732,6 +6741,30 @@
           },
           "plannedImages": {
             "format": "int32",
+            "type": "integer"
+          },
+          "providerCompletionTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "providerPromptTokens": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "providerRequestBodyBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "providerRequestBodySha256": {
+            "nullable": true,
+            "type": "string"
+          },
+          "providerTotalTokens": {
+            "format": "int32",
+            "nullable": true,
             "type": "integer"
           },
           "sourceIds": {
@@ -6839,6 +6872,9 @@
           "endpoint": {
             "type": "string"
           },
+          "inputCapabilities": {
+            "$ref": "../shared.json#/components/schemas/AiModelInputCapabilityDto"
+          },
           "model": {
             "type": "string"
           },
@@ -6941,6 +6977,84 @@
         ],
         "type": "object"
       },
+      "NoteDerivedImageViewReceiptDto": {
+        "additionalProperties": false,
+        "properties": {
+          "adapterPolicyRevision": {
+            "type": "string"
+          },
+          "contentType": {
+            "type": "string"
+          },
+          "estimatedImageTokens": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "heightPixels": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "imageTokenEstimatorId": {
+            "type": "string"
+          },
+          "inkRevisionSha256": {
+            "nullable": true,
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "regionHeight": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "regionWidth": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "regionX": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "regionY": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sourceSha256": {
+            "type": "string"
+          },
+          "viewId": {
+            "type": "string"
+          },
+          "widthPixels": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "contentType",
+          "estimatedImageTokens",
+          "heightPixels",
+          "imageTokenEstimatorId",
+          "kind",
+          "regionHeight",
+          "regionWidth",
+          "regionX",
+          "regionY",
+          "sha256",
+          "sizeBytes",
+          "viewId",
+          "widthPixels"
+        ],
+        "type": "object"
+      },
       "NoteDerivedIssueDto": {
         "additionalProperties": false,
         "properties": {
@@ -6972,6 +7086,10 @@
       "NoteDerivedLimitsDto": {
         "additionalProperties": false,
         "properties": {
+          "applicationRequestBodyCeilingBytes": {
+            "format": "int64",
+            "type": "integer"
+          },
           "maxDerivedContentCharacters": {
             "format": "int32",
             "type": "integer"
@@ -7007,9 +7125,16 @@
           "maxVisionCalls": {
             "format": "int32",
             "type": "integer"
+          },
+          "requiresCalibratedTextTokenEstimator": {
+            "type": "boolean"
+          },
+          "visionBudgetsAreModelSpecific": {
+            "type": "boolean"
           }
         },
         "required": [
+          "applicationRequestBodyCeilingBytes",
           "maxDerivedContentCharacters",
           "maxEvidenceCharsPerStep",
           "maxEvidenceSteps",
@@ -7018,7 +7143,9 @@
           "maxImagesPerVisionCall",
           "maxSynthesisInputChars",
           "maxVisionCallBytes",
-          "maxVisionCalls"
+          "maxVisionCalls",
+          "requiresCalibratedTextTokenEstimator",
+          "visionBudgetsAreModelSpecific"
         ],
         "type": "object"
       },
@@ -7211,6 +7338,7 @@
       "NoteDerivedSourceKind": {
         "enum": [
           "TextBlock",
+          "DocumentMarkdown",
           "TranscriptSegment",
           "Photo",
           "InkPreview",
@@ -7221,7 +7349,15 @@
       "NoteDerivedSourceReceiptDto": {
         "additionalProperties": false,
         "properties": {
+          "afterText": {
+            "nullable": true,
+            "type": "string"
+          },
           "asrReceiptKind": {
+            "nullable": true,
+            "type": "string"
+          },
+          "beforeText": {
             "nullable": true,
             "type": "string"
           },
@@ -7235,6 +7371,21 @@
             "format": "uuid",
             "nullable": true,
             "type": "string"
+          },
+          "contentType": {
+            "nullable": true,
+            "type": "string"
+          },
+          "encodedOrigin": {
+            "nullable": true,
+            "type": "string"
+          },
+          "imageViews": {
+            "items": {
+              "$ref": "#/components/schemas/NoteDerivedImageViewReceiptDto"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "issues": {
             "items": {

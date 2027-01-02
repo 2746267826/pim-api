@@ -25,11 +25,40 @@ public static class AiModelCapabilityFlags
     public static bool Has(int flags, AiModelCapability capability) => (flags & ToFlag(capability)) != 0;
 }
 
+public sealed record AiModelCapabilityEvidenceDto(string Uri, string Revision, string Sha256);
+
+/// <summary>
+/// Server-derived input limits for an exact endpoint/model pair. Null provider limits remain
+/// unknown and must not be replaced by application defaults when planning a provider request.
+/// </summary>
+public sealed record AiModelInputCapabilityDto(
+    string Status,
+    IReadOnlyList<string> ImageMediaTypes,
+    long? MaxBase64ImagePayloadBytes,
+    IReadOnlyList<string> AudioMediaTypes,
+    long? MaxBase64AudioPayloadBytes,
+    long? ProviderRequestBodyMaxBytes,
+    long ApplicationRequestBodyCeilingBytes,
+    long? ContextWindowTokens,
+    long? ProviderMaxOutputTokens,
+    string? DocumentedOutputLimitParameter,
+    string? TextTokenEstimatorId,
+    IReadOnlyList<AiModelCapabilityEvidenceDto> Evidence,
+    string? UnknownReason = null,
+    long? MinImagePixels = null,
+    long? MaxImagePixels = null,
+    int? ImagePatchSizePixels = null,
+    int? ImageSpatialMergeSize = null,
+    string? ImageTokenEstimatorId = null,
+    string? AudioTokenEstimatorId = null,
+    long? EffectiveOutputTokens = null,
+    string? AudioInputTransport = null);
+
 public sealed record AiModelDto(Guid Id, Guid Revision, string Name, string BaseUrl, string Model,
     bool Enabled, IReadOnlyList<AiModelCapability> Capabilities, bool HasApiKey, int TimeoutSeconds,
     int MaxOutputTokens, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string? AsrPresetId = null,
     string? AsrBatchBaseUrl = null, string? AsrPrompt = null, string? AsrPromptRevision = null,
-    Guid? ProviderConnectionId = null);
+    Guid? ProviderConnectionId = null, AiModelInputCapabilityDto? InputCapabilities = null);
 
 public sealed record SaveAiModelRequest(string Name, string BaseUrl, string Model, bool Enabled,
     IReadOnlyList<AiModelCapability> Capabilities, int TimeoutSeconds = 60, int MaxOutputTokens = 1024,

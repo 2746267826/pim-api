@@ -59,6 +59,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ISystemStatusService, SystemStatusService>();
         services.AddScoped<IAiUsageService, AiUsageService>();
         services.AddScoped<AiModelSettingsService>();
+        services.AddSingleton<IAiModelInputCapabilityResolver, AiModelInputCapabilityResolver>();
         services.AddScoped<AiRequestContentService>();
         services.AddHostedService<AiRequestContentRetentionSweeper>();
         services.AddScoped<AiPricingService>();

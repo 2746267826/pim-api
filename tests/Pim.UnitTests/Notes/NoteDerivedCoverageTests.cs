@@ -19,6 +19,7 @@ public sealed class NoteDerivedCoverageTests
         };
         var snapshot = NoteDerivedFixture.Snapshot(material, images);
         var plan = new NoteDerivedPlanner().Build(snapshot);
+        var imageStep = Assert.Single(plan.Steps.Where(step => step.Images.Count > 0));
         var logId = Guid.NewGuid();
         var states = plan.Steps.ToDictionary(x => x.Key, x => new NoteDerivedStepState
         {
@@ -26,22 +27,25 @@ public sealed class NoteDerivedCoverageTests
             Kind = x.Kind,
             DependsOn = x.DependsOn,
             Images = x.Images,
-            Attempts = [new NoteDerivedAttemptState { Status = x.Key == "image-batch:0001" ? "Succeeded" : "Queued",
-                LogId = x.Key == "image-batch:0001" ? logId : null }]
+            Attempts = [new NoteDerivedAttemptState
+            {
+                Status = x.Key == imageStep.Key ? "Succeeded" : "Queued",
+                LogId = x.Key == imageStep.Key ? logId : null
+            }]
         }, StringComparer.Ordinal);
 
         var onlyPhoto = NoteDerivedCoverage.Reconcile(snapshot,
             plan.Steps.ToDictionary(x => x.Key, StringComparer.Ordinal), states,
-            [new(logId, 0, NoteDerivedPrompts.ImageName(images[0]), images[0].ContentType,
-                images[0].SizeBytes, images[0].Sha256, true)], new HashSet<Guid>(), []);
+            [new(logId, 0, NoteDerivedPrompts.ImageName(images[0]), images[0].View!.ContentType,
+                images[0].View.SizeBytes, images[0].View.Sha256, true)], new HashSet<Guid>(), []);
         Assert.Equal(1, onlyPhoto.CompletedPhotos);
         Assert.Equal(0, onlyPhoto.CompletedInkPreviews);
         Assert.Equal(0, onlyPhoto.CompletedVisionBatches);
         Assert.False(onlyPhoto.Complete);
 
         var actual = images.Select((image, index) => new NoteDerivedActualImage(logId, index,
-            NoteDerivedPrompts.ImageName(image), image.ContentType, image.SizeBytes, image.Sha256,
-            true)).ToArray();
+            NoteDerivedPrompts.ImageName(image), image.View!.ContentType, image.View.SizeBytes,
+            image.View.Sha256, true)).ToArray();
         var complete = NoteDerivedCoverage.Reconcile(snapshot,
             plan.Steps.ToDictionary(x => x.Key, StringComparer.Ordinal), states,
             actual, new HashSet<Guid>(), []);

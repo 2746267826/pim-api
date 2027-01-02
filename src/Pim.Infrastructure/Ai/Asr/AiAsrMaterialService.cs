@@ -17,7 +17,8 @@ public sealed class AiAsrMaterialService(PimDbContext db, IFileAttachmentStore f
     // Decoded/persisted URL-audio byte budget, not a guarantee on transient process peak memory.
     public const int MaxRemoteAudioBytes = 100 * 1024 * 1024;
     // Covers a 50 MiB decoded MiMo audio payload after base64 plus a finite JSON envelope.
-    public const long MaxMimoRequestJsonBytes = 72L * 1024 * 1024;
+    public const long MaxMimoRequestJsonBytes =
+        Pim.Infrastructure.Ai.AiTextResponseLimitHandler.AsrRequestBodyResourceLimitBytes;
     public static AiAsrInput Decode(AiAsrAudioRequest? audio, IReadOnlyCollection<string>? formats = null,
         int maxBytes = MaxAudioBytes)
     {

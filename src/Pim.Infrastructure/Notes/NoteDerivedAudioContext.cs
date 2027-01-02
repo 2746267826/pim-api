@@ -1,13 +1,16 @@
 using System.Security.Cryptography;
 using System.Text;
+using Pim.Infrastructure.Ai;
 
 namespace Pim.Infrastructure.Notes;
 
 internal static class NoteDerivedAudioContext
 {
-    // This is the same request boundary enforced by AiTextCallService. Keep the limit
-    // here so planning can block before a task ever attempts a provider call.
-    internal const int MaxBytes = 8 * 1024 * 1024;
+    // Base64 payload expansion is 4/3. Reserve the PIM request-body ceiling as a raw-media
+    // resource bound, then check the exact serialized body, profile cap, and token budget
+    // independently before dispatch. The envelope makes the exact admissible media total lower.
+    internal const int MaxRawBatchBytes =
+        (int)(AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes * 3 / 4);
     internal const int MaxSlices = 5_000;
     // Context slices are one minute; this is the per-call read budget, not a wider ASR budget.
     internal const int MaxSamplesPerSlice = NoteAsrPlan.SamplesPerCall;

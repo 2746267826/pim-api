@@ -22,6 +22,7 @@ public enum NoteDerivedStepKind
 {
     ImageEvidence,
     AudioBatchEvidence,
+    TextEvidence,
     RecordSynthesis,
     AnalysisSynthesis
 }
@@ -69,7 +70,10 @@ public sealed record NoteDerivedLimitsDto(
     int MaxEvidenceCharsPerStep,
     int MaxEvidenceSteps,
     int MaxSynthesisInputChars,
-    int MaxDerivedContentCharacters);
+    int MaxDerivedContentCharacters,
+    long ApplicationRequestBodyCeilingBytes,
+    bool VisionBudgetsAreModelSpecific,
+    bool RequiresCalibratedTextTokenEstimator);
 
 public sealed record NoteDerivedIssueDto(
     string Code,
@@ -95,6 +99,7 @@ public sealed record NoteDerivedCoverageDto(
 public enum NoteDerivedSourceKind
 {
     TextBlock,
+    DocumentMarkdown,
     TranscriptSegment,
     Photo,
     InkPreview,
@@ -141,7 +146,30 @@ public sealed record NoteDerivedSourceReceiptDto(
     string? AsrReceiptKind,
     string Status,
     IReadOnlyList<NoteDerivedReceiptBindingDto> Bindings,
-    IReadOnlyList<NoteDerivedIssueDto> Issues);
+    IReadOnlyList<NoteDerivedIssueDto> Issues,
+    IReadOnlyList<NoteDerivedImageViewReceiptDto>? ImageViews = null,
+    string? ContentType = null,
+    string? EncodedOrigin = null,
+    string? BeforeText = null,
+    string? AfterText = null);
+
+public sealed record NoteDerivedImageViewReceiptDto(
+    string ViewId,
+    string Kind,
+    int RegionX,
+    int RegionY,
+    int RegionWidth,
+    int RegionHeight,
+    int WidthPixels,
+    int HeightPixels,
+    string ContentType,
+    long SizeBytes,
+    string Sha256,
+    string ImageTokenEstimatorId,
+    long EstimatedImageTokens,
+    string SourceSha256 = "",
+    string? InkRevisionSha256 = null,
+    string AdapterPolicyRevision = "");
 
 public sealed record NoteDerivedBatchReceiptDto(
     string StepKey,
@@ -150,7 +178,14 @@ public sealed record NoteDerivedBatchReceiptDto(
     int PlannedImages,
     int ActualImages,
     NoteDerivedReceiptBindingDto? Binding,
-    IReadOnlyList<NoteDerivedIssueDto> Issues);
+    IReadOnlyList<NoteDerivedIssueDto> Issues,
+    string? ImageTokenEstimatorId = null,
+    long? EstimatedImageTokens = null,
+    int? ProviderPromptTokens = null,
+    int? ProviderCompletionTokens = null,
+    int? ProviderTotalTokens = null,
+    long? ProviderRequestBodyBytes = null,
+    string? ProviderRequestBodySha256 = null);
 
 public sealed record NoteDerivedTaskReceiptDto(
     Guid TaskId,
@@ -299,7 +334,8 @@ public sealed record NoteDerivedDestinationDto(
     string Model,
     string Endpoint,
     IReadOnlyList<string> Capabilities,
-    bool BackgroundProcessingAvailable);
+    bool BackgroundProcessingAvailable,
+    Pim.Core.Ai.AiModelInputCapabilityDto? InputCapabilities = null);
 
 public sealed record NoteDerivedDestinationsDto(
     int Total,

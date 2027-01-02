@@ -7,6 +7,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json.Nodes;
+using System.Security.Cryptography;
 using Pim.Core.Ai;
 
 namespace Pim.Infrastructure.Ai;
@@ -52,27 +53,81 @@ public sealed class AiTextWireCapture : IDisposable
         ? AiTextResponseLimitHandler.HardMaxBytes
         : AiTextResponseLimitHandler.MaxBytes;
     public bool RequestRejected { get; private set; }
+    public bool RequestBodyTooLarge { get; private set; }
+    public string? RequestRejectionCode { get; private set; }
+    public string? RequestRejectionMessage { get; private set; }
     public bool ProviderAttempted { get; private set; }
+    public long? ProviderRequestBodyBytes { get; private set; }
+    public string? ProviderRequestBodySha256 { get; private set; }
+    public string? ImageMaterialManifestSha256 { get; private set; }
     // A durable worker commits its send marker and starts HTTP dispatch under one owner lease.
     internal Func<Task>? BeforeFirstSend { private get; set; }
     internal Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
         BeforeProviderDispatch { private get; init; }
     private IReadOnlyList<AiVisionAuditImage>? _images;
+    private IReadOnlySet<string>? _acceptedImageMediaTypes;
+    private long? _maxImageBase64PayloadBytes;
+    private IReadOnlySet<string>? _acceptedAudioMediaTypes;
+    private long? _maxAudioBase64PayloadBytes;
+    private long? _providerRequestBodyLimitBytes;
+    private string? _documentedOutputLimitParameter;
+    private int? _documentedOutputLimitTokens;
     private IReadOnlyList<AiAudioContextInput>? _audio;
     private Func<byte[], string>? _requestAudit;
     private Func<Stream, CancellationToken, Task<AiStoredResponseContent>>? _storeResponse;
     private string? _responseCredential;
     private IReadOnlyList<AiResponseRedactionRule> _responseRedactions = [];
     private long _requestLimitBytes = 8 * 1024 * 1024;
-    public long MaxRequestBytes => _requestAudit is not null ? _requestLimitBytes
-        : _audio is not null ? 16 * 1024 * 1024
-        : _images is null ? 2 * 1024 * 1024 : 12 * 1024 * 1024;
+    private readonly long? _configuredRequestLimitBytes;
+    public bool UsesExplicitRequestBodyBudget { get; private set; }
+    public long MaxRequestBytes => _requestAudit is not null
+        ? Math.Min(_requestLimitBytes, AiTextResponseLimitHandler.AsrRequestBodyResourceLimitBytes)
+        : Math.Min(_configuredRequestLimitBytes ?? (_audio is not null
+            ? 16 * 1024 * 1024
+            : _images is null ? 2 * 1024 * 1024 : AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes),
+            AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes);
     public AiTextWireCapture(IReadOnlyList<AiVisionAuditImage>? images = null,
         IReadOnlyList<AiAudioContextInput>? audio = null,
         Func<CancellationToken, Func<Task<HttpResponseMessage>>, Task<HttpResponseMessage>>?
-            beforeProviderDispatch = null)
-    { _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch; Slot.Value = this; }
+            beforeProviderDispatch = null, long? maxRequestBytes = null,
+        bool useExplicitRequestBodyBudget = false)
+    {
+        if (maxRequestBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(maxRequestBytes));
+        _images = images; _audio = audio; BeforeProviderDispatch = beforeProviderDispatch;
+        _configuredRequestLimitBytes = maxRequestBytes;
+        UsesExplicitRequestBodyBudget = useExplicitRequestBodyBudget;
+        Slot.Value = this;
+    }
     public void SetImages(IReadOnlyList<AiVisionAuditImage> images) => _images = images;
+    public void SetImageInputCapabilities(IReadOnlyList<string> mediaTypes,
+        long? maxBase64PayloadBytes)
+    {
+        _acceptedImageMediaTypes = mediaTypes.ToHashSet(StringComparer.Ordinal);
+        _maxImageBase64PayloadBytes = maxBase64PayloadBytes;
+    }
+    public void SetProviderRequestBodyLimit(long? maxBytes)
+    {
+        if (maxBytes is <= 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        _providerRequestBodyLimitBytes = maxBytes;
+    }
+    public void SetAudioInputCapabilities(IReadOnlyList<string> mediaTypes,
+        long? maxBase64PayloadBytes)
+    {
+        _acceptedAudioMediaTypes = mediaTypes.ToHashSet(StringComparer.Ordinal);
+        _maxAudioBase64PayloadBytes = maxBase64PayloadBytes;
+    }
+    public void SetDocumentedOutputLimitParameter(string parameter, int outputTokens)
+    {
+        if (string.IsNullOrWhiteSpace(parameter) || outputTokens <= 0)
+            throw new ArgumentException("Documented output limit must name a parameter and use a positive token count");
+        _documentedOutputLimitParameter = parameter;
+        _documentedOutputLimitTokens = outputTokens;
+    }
+    public void SetImageMaterialManifestHash(string sha256)
+    {
+        if (!IsSha256(sha256)) throw new ArgumentException("Image manifest hash is invalid", nameof(sha256));
+        ImageMaterialManifestSha256 = sha256;
+    }
     public void SetAudio(IReadOnlyList<AiAudioContextInput> audio) => _audio = audio;
     internal void SetResponseContentStore(string? credential,
         IReadOnlyList<AiResponseRedactionRule> redactions,
@@ -119,22 +174,42 @@ public sealed class AiTextWireCapture : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRequestBytes);
         _requestAudit = audit;
         _requestLimitBytes = maxRequestBytes;
+        UsesExplicitRequestBodyBudget = true;
     }
     public void Request(byte[] bytes)
     {
         if (_requestAudit is not null)
         {
-            try { RequestBody = _requestAudit(bytes); }
+            try
+            {
+                RequestBody = _requestAudit(bytes);
+                RecordProviderRequestBody(bytes);
+            }
             catch (Exception error) when (error is InvalidDataException or System.Text.Json.JsonException or InvalidOperationException or ArgumentException)
             { RequestRejected = true; throw new InvalidDataException("ASR请求与固定输入不一致，本次未发送", error); }
             return;
         }
+        if (_documentedOutputLimitParameter is not null)
+            ValidateDocumentedOutputLimit(bytes);
+        if (_audio is null && _images is null)
+        {
+            RequestBody = System.Text.Encoding.UTF8.GetString(bytes);
+            RecordProviderRequestBody(bytes);
+            return;
+        }
+
+        var body = JsonNode.Parse(bytes) as JsonObject ??
+            throw new InvalidDataException("SDK 请求正文不是 JSON 对象");
+        var messageParts = body["messages"] is JsonArray messages
+            ? messages.SelectMany(message => message?["content"] is JsonArray content
+                ? content.OfType<JsonObject>() : Enumerable.Empty<JsonObject>()).ToArray()
+            : [];
+        var audioParts = messageParts
+            .Where(part => part["type"]?.GetValue<string>() == "input_audio").ToArray();
+        var imageParts = messageParts
+            .Where(part => part["type"]?.GetValue<string>() == "image_url").ToArray();
         if (_audio is not null)
         {
-            var audioBody = JsonNode.Parse(bytes)!;
-            var audioParts = audioBody["messages"]!.AsArray().SelectMany(m => m?["content"] is JsonArray content
-                ? content.OfType<JsonObject>() : Enumerable.Empty<JsonObject>())
-                .Where(p => p["type"]?.GetValue<string>() == "input_audio").ToArray();
             if (audioParts.Length != _audio.Count) RejectAudio();
             for (var index = 0; index < audioParts.Length; index++)
             {
@@ -142,33 +217,125 @@ public sealed class AiTextWireCapture : IDisposable
                 var data = input?["data"]?.GetValue<string>();
                 var expected = Convert.ToBase64String(_audio[index].Bytes);
                 if (data != expected && data != $"data:{_audio[index].ContentType};base64,{expected}") RejectAudio();
+                if (_acceptedAudioMediaTypes is not null &&
+                        !_acceptedAudioMediaTypes.Contains(_audio[index].ContentType) ||
+                    _maxAudioBase64PayloadBytes is { } maxAudio && expected.Length > maxAudio)
+                    RejectAudioBudget();
                 if (input?["format"] is JsonNode format &&
                     format.GetValue<string>() != _audio[index].AudioFormat) RejectAudio();
                 input!["data"] = $"pim-ai-audio:{index + 1:D5}";
             }
-            RequestBody = audioBody.ToJsonString();
-            return;
         }
-        if (_images is null) { RequestBody = System.Text.Encoding.UTF8.GetString(bytes); return; }
+        else if (audioParts.Length > 0)
+        {
+            RejectAudio();
+        }
+
         // Normalize only the SDK's binary image parts for audit storage. Sent bytes remain untouched.
         // All referenced bytes are separately stored and hashed; text is never summarized/replaced.
-        var body = JsonNode.Parse(bytes)!;
-        var parts = body["messages"]!.AsArray().SelectMany(m => m?["content"] is JsonArray content
-            ? content.OfType<JsonObject>() : Enumerable.Empty<JsonObject>())
-            .Where(p => p["type"]?.GetValue<string>() == "image_url").ToArray();
-        if (parts.Length != _images.Count) Reject();
-        for (var index = 0; index < parts.Length; index++)
+        if (_images is not null)
         {
-            if (parts[index]["image_url"]?["url"]?.GetValue<string>() != _images[index].DataUrl) Reject();
-            parts[index]["image_url"]!["url"] = $"pim-ai-image:{_images[index].Id:D}";
+            if (imageParts.Length != _images.Count) Reject();
+            for (var index = 0; index < imageParts.Length; index++)
+            {
+                var dataUrl = imageParts[index]["image_url"]?["url"]?.GetValue<string>();
+                if (dataUrl != _images[index].DataUrl) Reject();
+                if (_acceptedImageMediaTypes is not null || _maxImageBase64PayloadBytes is not null)
+                    ValidateImageInputBudget(dataUrl!);
+                imageParts[index]["image_url"]!["url"] = $"pim-ai-image:{_images[index].Id:D}";
+            }
         }
+        else if (imageParts.Length > 0) Reject();
+
         RequestBody = body.ToJsonString();
+        RecordProviderRequestBody(bytes);
     }
-    private void Reject() { RequestRejected = true; throw new InvalidDataException("SDK图片清单与固定材料不一致，本次未发送模型"); }
+    private void RecordProviderRequestBody(byte[] bytes)
+    {
+        ProviderRequestBodyBytes = bytes.LongLength;
+        ProviderRequestBodySha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    }
+    internal void ValidateProviderRequestBodyLimit(long requestBodyBytes)
+    {
+        if (_providerRequestBodyLimitBytes is not { } maxBytes || requestBodyBytes <= maxBytes)
+            return;
+
+        RequestRejected = true;
+        RequestBodyTooLarge = true;
+        RequestRejectionCode = "provider_request_body_too_large";
+        RequestRejectionMessage =
+            "实际 SDK 请求正文超过所选 profile 声明的 provider 上限；请求摘要已记录，未发送模型";
+        throw new InvalidDataException(RequestRejectionMessage);
+    }
+    private void ValidateDocumentedOutputLimit(byte[] bytes)
+    {
+        using var document = System.Text.Json.JsonDocument.Parse(bytes);
+        var root = document.RootElement;
+        if (root.ValueKind != System.Text.Json.JsonValueKind.Object ||
+            !root.TryGetProperty(_documentedOutputLimitParameter!, out var value) ||
+            !value.TryGetInt32(out var actualTokens) ||
+            actualTokens != _documentedOutputLimitTokens)
+        {
+            RequestRejected = true;
+            RequestRejectionCode = "output_limit_parameter_mismatch";
+            RequestRejectionMessage =
+                "实际 SDK 请求没有按所选模型文档参数提交指定输出 token 上限，本次未发送";
+            throw new InvalidDataException(RequestRejectionMessage);
+        }
+    }
+    private static bool IsSha256(string value)
+    {
+        if (value.Length != 64) return false;
+        try { _ = Convert.FromHexString(value); return true; }
+        catch (FormatException) { return false; }
+    }
+    private void Reject()
+    {
+        RequestRejected = true;
+        RequestRejectionCode = "image_manifest_mismatch";
+        RequestRejectionMessage = "SDK图片清单与固定材料不一致，本次未发送模型";
+        throw new InvalidDataException(RequestRejectionMessage);
+    }
     private void RejectAudio()
     {
         RequestRejected = true;
-        throw new InvalidDataException("SDK音频清单与固定材料不一致，本次未发送模型");
+        RequestRejectionCode = "audio_manifest_mismatch";
+        RequestRejectionMessage = "SDK音频清单与固定材料不一致，本次未发送模型";
+        throw new InvalidDataException(RequestRejectionMessage);
+    }
+    private void RejectAudioBudget()
+    {
+        RequestRejected = true;
+        RequestRejectionCode = "audio_input_budget_exceeded";
+        RequestRejectionMessage = "实际 SDK 音频输入超过所选模型的格式或Base64预算，本次未发送";
+        throw new InvalidDataException(RequestRejectionMessage);
+    }
+    private void ValidateImageInputBudget(string dataUrl)
+    {
+        const string separator = ";base64,";
+        var separatorIndex = dataUrl.IndexOf(separator, StringComparison.Ordinal);
+        if (!dataUrl.StartsWith("data:", StringComparison.Ordinal) || separatorIndex < 5)
+            RejectImageBudget();
+        var mediaType = dataUrl[5..separatorIndex];
+        var payloadLength = dataUrl.Length - separatorIndex - separator.Length;
+        if (_acceptedImageMediaTypes is not null && !_acceptedImageMediaTypes.Contains(mediaType) ||
+            _maxImageBase64PayloadBytes is { } max && payloadLength > max)
+            RejectImageBudget();
+    }
+    private void RejectImageBudget()
+    {
+        RequestRejected = true;
+        RequestRejectionCode = "image_input_budget_exceeded";
+        RequestRejectionMessage = "实际 SDK 图片输入超过所选模型的格式或Base64预算，本次未发送";
+        throw new InvalidDataException(RequestRejectionMessage);
+    }
+    internal void RejectRequestBodyTooLarge(string message =
+        "实际 SDK 请求正文超过当前应用请求体预算；请求未发送")
+    {
+        RequestRejected = true;
+        RequestRejectionCode = "request_body_too_large";
+        RequestRejectionMessage = message;
+        RequestBodyTooLarge = true;
     }
     public void Attempt() => ProviderAttempted = true;
     internal async Task<HttpResponseMessage> DispatchAsync(CancellationToken cancellationToken,
@@ -309,14 +476,41 @@ public sealed class AiProfileChatClientFactory(IHttpClientFactory http) : IAiPro
 public sealed class AiTextResponseLimitHandler : DelegatingHandler
 {
     public const int MaxBytes = 4 * 1024 * 1024;
+    public const long MaxRequestBodyBytes = 12L * 1024 * 1024;
+    public const long DefaultMaxRequestBodyBytes = MaxRequestBodyBytes;
+    public const long PimRequestBodyResourceLimitBytes = 64L * 1024 * 1024;
+    // MiMo's 50 MiB decoded audio expands to about 67 MiB before the finite JSON envelope.
+    public const long AsrRequestBodyResourceLimitBytes = 72L * 1024 * 1024;
     public const long HardMaxBytes = 64L * 1024 * 1024;
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var capture = AiTextWireCapture.Current;
         if (request.Content is { } requestContent)
         {
-            var bytes = await ReadAsync(requestContent, capture?.MaxRequestBytes ?? 2 * 1024 * 1024, ct);
+            byte[] bytes;
+            try
+            {
+                bytes = await ReadAsync(requestContent, capture?.MaxRequestBytes ?? 2 * 1024 * 1024, ct);
+            }
+            catch (InvalidDataException)
+            {
+                capture?.RejectRequestBodyTooLarge();
+                throw new InvalidDataException(
+                    "实际 SDK 请求正文超过所选 provider 或服务端资源上限，未发送模型");
+            }
             capture?.Request(bytes);
+            capture?.ValidateProviderRequestBodyLimit(bytes.LongLength);
+            // H04 profile calls and audited ASR calls supply their own measured request budget.
+            // The 12 MiB ceiling is the fallback for calls without an explicit input budget.
+            if (bytes.LongLength > MaxRequestBodyBytes &&
+                capture?.UsesExplicitRequestBodyBudget != true)
+            {
+                const string message =
+                    "实际 SDK 请求正文超过默认 12 MiB 发送前上限；请求已核验，未发送模型";
+                capture?.RejectRequestBodyTooLarge(message);
+                throw new InvalidDataException(
+                    message);
+            }
             var replacement = new ByteArrayContent(bytes);
             foreach (var header in requestContent.Headers) replacement.Headers.TryAddWithoutValidation(header.Key, header.Value);
             request.Content = replacement; requestContent.Dispose();

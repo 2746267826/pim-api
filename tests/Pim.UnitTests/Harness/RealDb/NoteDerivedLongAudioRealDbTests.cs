@@ -96,7 +96,7 @@ public sealed class NoteDerivedLongAudioRealDbTests
         var settings = new AiModelSettingsService(db, secrets);
         var model = await settings.SaveAsync(null, new SaveAiModelRequest(
             "H03 long audio", "https://fixture.invalid/v1", "fixture-model", true,
-            [AiModelCapability.Text], 60, 123, Key), default);
+            [AiModelCapability.Text, AiModelCapability.AudioUnderstanding], 60, 123, Key), default);
         var runtime = await settings.GetSettingsAsync(default);
         await settings.SaveSettingsAsync(new(runtime.Revision, true, model.Id, null, null), default);
 

@@ -8,6 +8,7 @@ public sealed class NoteDerivedAudioContextOptions
 {
     internal const long DefaultMaxTotalBytes = 256L * 1024 * 1024;
     internal const long HardMaxTotalBytes = 1024L * 1024 * 1024;
+    internal const int MaxRawBatchBytes = NoteDerivedAudioContext.MaxRawBatchBytes;
     internal const int DefaultMaxBatches = 32;
     internal const int HardMaxBatches = 64;
     internal const int DefaultMaxParallelCalls = 2;
@@ -22,10 +23,10 @@ public sealed class NoteDerivedAudioContextOptions
     /// <summary>Maximum concurrent provider calls inside one derived task.</summary>
     public int MaxParallelCalls { get; set; } = DefaultMaxParallelCalls;
     /// <summary>
-    /// Per-call raw-audio budget. Production may lower it, never raise it above the
-    /// hard 8 MiB request boundary enforced by AiTextCallService.
+    /// Per-call raw-audio resource budget. Production may lower it. The profile's per-asset
+    /// Base64 limit and the exact serialized request ceiling still apply independently.
     /// </summary>
-    public int MaxBatchBytes { get; set; } = NoteDerivedAudioContext.MaxBytes;
+    public int MaxBatchBytes { get; set; } = MaxRawBatchBytes;
 
     public bool IsAllowed(Guid modelId, string model, string name) =>
         ModelIds.Any(value => Guid.TryParse(value, out var id) && id == modelId) ||
@@ -37,8 +38,8 @@ public sealed class NoteDerivedAudioContextOptions
         ModelIds.All(value => Guid.TryParse(value, out var id) && id != Guid.Empty) &&
         ModelNames.All(value => !string.IsNullOrWhiteSpace(value) && value.Length <= 128 &&
             !value.Any(char.IsControl)) &&
-        MaxTotalBytes is >= NoteDerivedAudioContext.MaxBytes and <= HardMaxTotalBytes &&
+        MaxTotalBytes is >= 1024 and <= HardMaxTotalBytes &&
         MaxBatches is >= 1 and <= HardMaxBatches &&
         MaxParallelCalls is >= 1 and <= HardMaxParallelCalls &&
-        MaxBatchBytes is >= 1024 and <= NoteDerivedAudioContext.MaxBytes;
+        MaxBatchBytes is >= 1024 and <= MaxRawBatchBytes;
 }

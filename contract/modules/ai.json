@@ -1017,6 +1017,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "inputCapabilities": {
+            "$ref": "../shared.json#/components/schemas/AiModelInputCapabilityDto"
+          },
           "maxOutputTokens": {
             "format": "int32",
             "type": "integer"

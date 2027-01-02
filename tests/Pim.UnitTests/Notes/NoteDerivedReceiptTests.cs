@@ -21,7 +21,7 @@ public sealed class NoteDerivedReceiptTests
         var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
             new HashSet<Guid>(), fixture.Context, []);
 
-        Assert.True(receipt.Complete);
+        Assert.True(receipt.Complete, JsonSerializer.Serialize(receipt.Issues));
         Assert.Equal(3, receipt.Sources.Count);
         Assert.All(receipt.Sources, source => Assert.Equal("Consumed", source.Status));
         Assert.Single(receipt.Batches);
@@ -575,7 +575,16 @@ public sealed class NoteDerivedReceiptTests
                 NoteDerivedFixture.Digest(NoteDerivedFixture.InkBytes),
                 NoteDerivedFixture.InkBytes.Length)
         };
-        var snapshot = NoteDerivedFixture.Snapshot(material, images);
+        var snapshot = NoteDerivedFixture.Snapshot(material, images) with
+        {
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes =
+                    NoteDerivedFixture.SyntheticImageEvidenceProviderRequestBodyBudgetBytes,
+                EffectiveOutputTokens = 4_096,
+                ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
+            }
+        };
         var plan = new NoteDerivedPlanner().Build(snapshot);
         var taskId = Guid.NewGuid();
         var owner = Guid.NewGuid();
@@ -604,6 +613,7 @@ public sealed class NoteDerivedReceiptTests
             DependsOn = step.DependsOn,
             Images = step.Images,
             InputCharacters = step.InputCharacters,
+            SingleCall = step.SingleCall,
             Attempts = [new NoteDerivedAttemptState { Status = "Queued" }]
         }).ToList();
 
@@ -622,7 +632,11 @@ public sealed class NoteDerivedReceiptTests
             providerAttempted = true,
             requestBodyCaptured = true,
             responseBodyComplete = true,
-            imageInputsStored = true
+            imageInputsStored = true,
+            providerRequestBodyBytes = 4096,
+            providerRequestBodySha256 = Hash("synthetic actual SDK request body"),
+            visionMaterialManifestHash = Hash("synthetic image manifest"),
+            providerRequestImageManifestSha256 = Hash("synthetic image manifest")
         }, Json);
         visionStep.Current.Status = "Succeeded";
         visionStep.Current.LogId = visionLog.Id;
@@ -632,10 +646,14 @@ public sealed class NoteDerivedReceiptTests
         {
             new NoteDerivedEvidence(visionStep.Key, visionLog.Id, visionResponse, images)
         };
-        var recordPrompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence);
+        var compactImageInventory = NoteDerivedPrompts.UsesCompactImageInventory(
+            state.Plan.PlanVersion);
+        var recordPrompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence,
+            compactImageInventory: compactImageInventory);
         var recordLog = Log(owner, taskId, recordStep.Current.RequestId,
             NoteDerivedPrompts.RecordPurpose, modelId, modelRevision, endpoint,
             TextFingerprint(state, NoteDerivedPrompts.RecordPurpose, recordPrompt), recordResponse);
+        AddSyntheticWireBodyReceipt(recordLog);
         recordStep.Current.Status = "Succeeded";
         recordStep.Current.LogId = recordLog.Id;
         recordStep.Current.ResultSha256 = Hash(recordResponse);
@@ -644,11 +662,12 @@ public sealed class NoteDerivedReceiptTests
             recordLog, recordResponse);
 
         var analysisPrompt = NoteDerivedPrompts.Analysis(state.Plan.Input, recordVersionId,
-            recordResponse, evidence);
+            recordResponse, evidence, compactImageInventory: compactImageInventory);
         var analysisLog = Log(owner, taskId, analysisStep.Current.RequestId,
             NoteDerivedPrompts.AnalysisPurpose, modelId, modelRevision, endpoint,
             TextFingerprint(state, NoteDerivedPrompts.AnalysisPurpose, analysisPrompt),
             analysisResponse);
+        AddSyntheticWireBodyReceipt(analysisLog);
         analysisStep.Current.Status = "Succeeded";
         analysisStep.Current.LogId = analysisLog.Id;
         analysisStep.Current.ResultSha256 = Hash(analysisResponse);
@@ -676,15 +695,111 @@ public sealed class NoteDerivedReceiptTests
         var actual = new[]
         {
             new NoteDerivedActualImage(visionLog.Id, 0, NoteDerivedPrompts.ImageName(images[0]),
-                images[0].ContentType, images[0].SizeBytes, images[0].Sha256, true),
+                images[0].View!.ContentType, images[0].View.SizeBytes, images[0].View.Sha256, true),
             new NoteDerivedActualImage(visionLog.Id, 1, NoteDerivedPrompts.ImageName(images[1]),
-                images[1].ContentType, images[1].SizeBytes, images[1].Sha256, true)
+                images[1].View!.ContentType, images[1].View.SizeBytes, images[1].View.Sha256, true)
         };
         return new(state, actual, visionLog,
             new NoteDerivedReceiptContext(logsById, logsByRequest, versions,
                 new Dictionary<Guid, AiCallAudioEntity>(), null, null, null,
                 new Dictionary<int, NoteAsrSegmentEvidenceEntity>()),
             material.Markdown, visionResponse);
+    }
+
+    [Theory]
+    [InlineData("missing-body-size")]
+    [InlineData("zero-body-size")]
+    [InlineData("missing-body-digest")]
+    [InlineData("invalid-body-digest")]
+    [InlineData("missing-manifest-digest")]
+    [InlineData("missing-bound-manifest-digest")]
+    [InlineData("invalid-manifest-digest")]
+    [InlineData("different-manifest-digest")]
+    public void VisionReceiptRequiresActualBodyAndMatchingManifestEvidence(string name)
+    {
+        var fixture = CreateCompleteFixture();
+        var validMetadata = fixture.VisionLog.MetadataJson;
+        Assert.NotNull(validMetadata);
+        fixture.VisionLog.MetadataJson = InvalidateVisionWireMetadata(validMetadata, name);
+
+        var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
+            new HashSet<Guid>(), fixture.Context, []);
+
+        Assert.False(receipt.Complete);
+        Assert.Contains(receipt.Issues, issue => issue.Code == "vision_wire_incomplete");
+    }
+
+    [Fact]
+    public void RepeatedImageOccurrencesKeepBlockSpecificIssuesSeparate()
+    {
+        var fixture = CreateCompleteFixture();
+        var first = fixture.State.Plan.Input.Images.Single(image => image.Kind == "Photo");
+        var second = first with
+        {
+            Ordinal = first.Ordinal + 2,
+            BlockId = Guid.NewGuid().ToString("D")
+        };
+        fixture.State.Plan = fixture.State.Plan with
+        {
+            Input = fixture.State.Plan.Input with
+            {
+                Images = [.. fixture.State.Plan.Input.Images, second]
+            }
+        };
+        var issue = new NoteDerivedIssueDto("image_unreadable", "first occurrence failed",
+            first.Path, first.BlockId);
+
+        var receipt = NoteDerivedReceipts.Build(fixture.State, fixture.ActualImages,
+            new HashSet<Guid>(), fixture.Context, [issue]);
+        var sources = receipt.Sources.Where(source => source.Kind == NoteDerivedSourceKind.Photo)
+            .OrderBy(source => source.Ordinal).ToArray();
+
+        Assert.Equal(2, sources.Length);
+        Assert.Equal(sources[0].SourcePath, sources[1].SourcePath);
+        Assert.Contains(sources[0].Issues, candidate => candidate.Code == "image_unreadable");
+        Assert.DoesNotContain(sources[1].Issues, candidate => candidate.Code == "image_unreadable");
+    }
+
+    private static string InvalidateVisionWireMetadata(string validMetadata, string name)
+    {
+        using var document = JsonDocument.Parse(validMetadata);
+        var values = document.RootElement.EnumerateObject()
+            .ToDictionary(property => property.Name, property => property.Value.Clone(),
+                StringComparer.Ordinal);
+        switch (name)
+        {
+            case "missing-body-size":
+                values.Remove("providerRequestBodyBytes");
+                break;
+            case "zero-body-size":
+                values["providerRequestBodyBytes"] = JsonSerializer.SerializeToElement(0);
+                break;
+            case "missing-body-digest":
+                values.Remove("providerRequestBodySha256");
+                break;
+            case "invalid-body-digest":
+                values["providerRequestBodySha256"] = JsonSerializer.SerializeToElement("bad");
+                break;
+            case "missing-manifest-digest":
+                values.Remove("providerRequestImageManifestSha256");
+                break;
+            case "missing-bound-manifest-digest":
+                values.Remove("visionMaterialManifestHash");
+                break;
+            case "invalid-manifest-digest":
+                values["providerRequestImageManifestSha256"] =
+                    JsonSerializer.SerializeToElement("bad");
+                break;
+            case "different-manifest-digest":
+                values["providerRequestImageManifestSha256"] =
+                    JsonSerializer.SerializeToElement(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(name));
+        }
+
+        return JsonSerializer.Serialize(values);
     }
 
     private static NoteDerivedVersionDto Version(NoteDerivedTaskState state, Guid versionId,
@@ -716,6 +831,17 @@ public sealed class NoteDerivedReceiptTests
         ResponseText = response
     };
 
+    private static void AddSyntheticWireBodyReceipt(AiRequestLogEntity log)
+    {
+        log.MetadataJson = JsonSerializer.Serialize(new
+        {
+            providerAttempted = true,
+            requestBodyCaptured = true,
+            providerRequestBodyBytes = 4096L,
+            providerRequestBodySha256 = Hash("synthetic actual SDK request body")
+        }, Json);
+    }
+
     private static string VisionFingerprint(NoteDerivedTaskState state,
         NoteDerivedStepState step, string prompt)
     {
@@ -734,9 +860,10 @@ public sealed class NoteDerivedReceiptTests
             images = step.Images.OrderBy(x => x.Ordinal).Select(x => new
             {
                 Name = NoteDerivedPrompts.ImageName(x),
-                x.ContentType,
-                x.Sha256,
-                size = x.SizeBytes
+                x.Ordinal,
+                x.BlockId,
+                source = new { x.Path, x.ContentType, x.Sha256, size = x.SizeBytes },
+                view = x.View
             })
         }, Json));
     }

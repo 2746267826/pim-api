@@ -167,7 +167,7 @@ beforeEach(() => {
   })
   derived.sources.mockResolvedValue({ total: 1, offset: 0, items: [source] })
   derived.destinations.mockResolvedValue({ total: 1, items: [destination] })
-  derived.limits.mockResolvedValue({ maxImages: 20, maxImagesPerVisionCall: 4, maxImageBytes: 5242880, maxVisionCallBytes: 8388608, maxVisionCalls: 40, maxEvidenceCharsPerStep: 50000, maxEvidenceSteps: 4096, maxSynthesisInputChars: 500000, maxDerivedContentCharacters: 1000000 })
+  derived.limits.mockResolvedValue({ applicationRequestBodyCeilingBytes: 64 * 1024 * 1024, maxEvidenceSteps: 80, maxSynthesisInputChars: 200000, maxDerivedContentCharacters: 1000000, visionBudgetsAreModelSpecific: true, requiresCalibratedTextTokenEstimator: true })
   derived.tasks.mockResolvedValue([]); derived.task.mockResolvedValue(task); derived.steps.mockResolvedValue({ total: 0, offset: 0, items: [] })
   derived.start.mockResolvedValue(task); derived.stop.mockResolvedValue(task); derived.retry.mockResolvedValue(task)
   derived.artifacts.mockResolvedValue([]); derived.version.mockResolvedValue(version)
@@ -220,6 +220,18 @@ it('loads ordinary sources without version controls and never calls admin model 
   expect(assistant.noteAsrTasks).not.toHaveBeenCalled()
   expect(screen.queryByText('模型设置')).toBeNull()
   expect(screen.getByText('隐私与处理说明').closest('details')?.textContent).toContain('普通账号只能使用管理员启用的共享目标')
+})
+
+it('shows model-specific image budgets and the calibrated context-estimator requirement', async () => {
+  page()
+  await chooseSource()
+  await chooseDestination()
+  await userEvent.click(screen.getByText('诊断与高级限制'))
+
+  expect(await screen.findByText(/应用请求正文资源上限 64 MiB · 最多 80 个处理步骤 · 单次提示最多 200,000 字符/)).toBeTruthy()
+  expect(screen.getByText('图片与视觉调用预算由所选模型能力决定')).toBeTruthy()
+  expect(screen.getByText('正文 token 估值未校准时将记录问题并保留既有结果')).toBeTruthy()
+  expect(screen.queryByText(/次图片调用/)).toBeNull()
 })
 
 it('preselects the NoteOrganization purpose default returned by the server', async () => {
@@ -512,6 +524,10 @@ it('shows and submits the explicit retry scope including cancelled downstream st
   }
   const items = [
     {
+      key: 'text-batch:0001', kind: 'ImageEvidence', status: 'Succeeded',
+      dependsOn: [], attempts: [],
+    },
+    {
       key: 'image-batch:0001', kind: 'ImageEvidence', status: 'Succeeded',
       dependsOn: [], attempts: [],
     },
@@ -539,6 +555,7 @@ it('shows and submits the explicit retry scope including cancelled downstream st
   await userEvent.click(await screen.findByText(/更多：历史任务与处理进度/))
   await userEvent.click(await screen.findByRole('button', { name: /有材料缺口/ }))
   await userEvent.click(await screen.findByText(/更多：任务详情、停止与恢复/))
+  expect(screen.getByText('正文分批证据')).toBeTruthy()
   await userEvent.click(await screen.findByRole('checkbox', { name: /录音批次整理/ }))
 
   expect(await screen.findByText(/本次将重发 3 个步骤/)).toBeTruthy()

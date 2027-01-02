@@ -88,6 +88,7 @@ public sealed class NoteAsrTests : IAsyncLifetime
         });
         await _provider.StartAsync();
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("durable-asr"))
+            .WithSyntheticAiInputCapabilities()
             .WithWebHostBuilder(b => b.UseEnvironment("Test").UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary")).UseSetting("DataProtection:KeysPath", Path.Combine(_root, "keys"))
                 .UseSetting("NativeNotes:FfmpegPath", Path.Combine(_root, "missing-ffmpeg")));

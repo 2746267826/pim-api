@@ -62,6 +62,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     private readonly Dictionary<int, int> _audioBatchAttempts = [];
     private readonly List<(int Index, string Body)> _audioBatchBodies = [];
     private readonly List<(int Index, string Text)> _audioBatchResults = [];
+    private readonly List<(int Index, string Body)> _textBatchBodies = [];
 
     public async Task InitializeAsync()
     {
@@ -76,6 +77,24 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var root = document.RootElement;
             var messages = root.GetProperty("messages");
             var content = messages[messages.GetArrayLength() - 1].GetProperty("content");
+            var prompt = PromptText(content);
+            if (prompt.Contains("overview 对象", StringComparison.Ordinal))
+            {
+                lock (_recordBodies) _recordBodies.Add(root.GetRawText());
+                _recordRecordingPrompt = prompt;
+                if (_recordHook is { } hook)
+                {
+                    _recordHook = null;
+                    await hook();
+                }
+                if (_failFirstRecordOnce)
+                {
+                    _failFirstRecordOnce = false;
+                    request.HttpContext.Response.StatusCode = 500;
+                    return Completion(call, "synthetic record failure");
+                }
+                return Completion(call, StructuredSingleCallCompletion());
+            }
             if (content.ValueKind == JsonValueKind.Array &&
                 content.EnumerateArray().Any(part => part.TryGetProperty("image_url", out _)))
             {
@@ -84,7 +103,6 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 return Completion(call, "视觉证据：照片与手写预览均已逐图读取。");
             }
 
-            var prompt = PromptText(content);
             if (prompt.Contains("长录音分批整理器", StringComparison.Ordinal))
             {
                 var batch = AudioBatchNumber(prompt);
@@ -121,6 +139,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 {
                     Interlocked.Decrement(ref _activeAudioBatches);
                 }
+            }
+            if (prompt.Contains("固定正文的分批证据整理器", StringComparison.Ordinal))
+            {
+                var batch = TextBatchNumber(prompt);
+                lock (_textBatchBodies) _textBatchBodies.Add((batch, root.GetRawText()));
+                return Completion(call, $"正文批次证据 {batch}：范围内原文已按顺序完整整理。");
             }
             if (prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal))
             {
@@ -183,6 +207,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await _provider.StartAsync();
 
         _factory = AuthRegistrationTestHost.Create(AuthRegistrationTestHost.NewDbName("derived-job"))
+            .WithSyntheticAiInputCapabilities()
             .WithWebHostBuilder(builder => builder.UseEnvironment("Test")
                 .UseSetting("NativeNotes:StorageRoot", Path.Combine(_root, "materials"))
                 .UseSetting("ManagedStorage:Root", Path.Combine(_root, "binary"))
@@ -256,7 +281,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task RealLoopbackReceivesExactPhotoAndInkBytesAndPublishesTwoIndependentCandidates()
+    public async Task CompleteTextPhotoInkAndAudioReachOneSdkCallAndPublishBoundRecordAndOverview()
     {
         var material = NoteDerivedFixture.CreateMaterial();
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
@@ -269,16 +294,23 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         asr = await Data<NoteAsrTaskDto>(await _client.GetAsync($"{AsrRoute}/{asr.TaskId}"));
         Assert.Equal("Succeeded", asr.Phase);
 
-        var request = new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
-            asr.TaskId, _consent);
-        var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute, request));
-        Assert.Equal(3, task.Steps.Count);
-        Assert.Equal(new[] { "image-batch:0001", "record-synthesis", "analysis-synthesis" },
-            task.Steps.Select(x => x.Key));
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist,
+            asrTaskId: asr.TaskId);
+        var plannedStep = Assert.Single(task.Steps);
+        Assert.Equal("record-synthesis", plannedStep.Key);
+        var plannedReceipt = await Data<NoteDerivedTaskReceiptDto>(await _client.GetAsync(
+            $"{DerivedRoute}/{task.TaskId}/receipt"));
+        Assert.Equal(2, plannedReceipt.Sources.Where(source => source.Kind is
+            NoteDerivedSourceKind.Photo or NoteDerivedSourceKind.InkPreview)
+            .Sum(source => source.ImageViews?.Count ?? 0));
+        Assert.Single(plannedReceipt.Sources.Where(source =>
+            source.Kind == NoteDerivedSourceKind.AudioSegment));
 
-        await Run(task.TaskId);
+        await Run(task.TaskId, allowlist);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase);
+        Assert.True(string.Equals("Succeeded", task.Phase, StringComparison.Ordinal),
+            JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         Assert.Equal(1, task.Coverage.TranscriptSegments);
         Assert.Equal(1, task.Coverage.CompletedTranscriptSegments);
@@ -288,28 +320,30 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal(1, task.Coverage.CompletedInkPreviews);
         Assert.Equal(1, task.Coverage.VisionBatches);
         Assert.Equal(1, task.Coverage.CompletedVisionBatches);
-        Assert.Equal(3, task.Steps.Count(x => x.Status == "Succeeded"));
+        Assert.Single(task.Steps.Where(x => x.Status == "Succeeded"));
 
-        var vision = Assert.Single(_visionBodies);
-        using var visionDocument = JsonDocument.Parse(vision);
-        var imageUrls = ImageUrls(visionDocument.RootElement).ToArray();
+        Assert.Empty(_visionBodies);
+        var multimodalBody = Assert.Single(_recordBodies);
+        using var requestDocument = JsonDocument.Parse(multimodalBody);
+        var imageUrls = ImageUrls(requestDocument.RootElement).ToArray();
         Assert.Equal(2, imageUrls.Length);
         var sentPhoto = Convert.FromBase64String(DataUrlPayload(imageUrls[0]));
         var sentInk = Convert.FromBase64String(DataUrlPayload(imageUrls[1]));
         Assert.Equal(NoteDerivedFixture.PhotoBytes, sentPhoto);
-        Assert.Equal(NoteDerivedFixture.InkBytes, sentInk);
+        Assert.False(NoteDerivedFixture.InkBytes.SequenceEqual(sentInk));
+        Assert.Equal(640, BinaryPrimitives.ReadInt32BigEndian(sentInk.AsSpan(16, 4)));
+        Assert.Equal(360, BinaryPrimitives.ReadInt32BigEndian(sentInk.AsSpan(20, 4)));
         Assert.False(sentPhoto.SequenceEqual(sentInk));
+        var sourceAudio = material.Content.Single(bytes => bytes.Length > 44 &&
+            bytes.AsSpan(0, 4).SequenceEqual("RIFF"u8));
+        Assert.Equal(sourceAudio, Assert.Single(AudioPayloads(multimodalBody)));
 
         Assert.NotNull(_recordRecordingPrompt);
         Assert.Contains(material.Markdown, _recordRecordingPrompt, StringComparison.Ordinal);
         Assert.Contains("Successful ASR transcript for derived fixture", _recordRecordingPrompt,
             StringComparison.Ordinal);
-        Assert.Contains("视觉证据：照片与手写预览均已逐图读取。", _recordRecordingPrompt,
-            StringComparison.Ordinal);
-        Assert.NotNull(_recordAnalysisPrompt);
-        Assert.Contains("## 完整记录", _recordAnalysisPrompt, StringComparison.Ordinal);
-        Assert.Contains("全部 Markdown、ASR 与图片证据均已纳入。", _recordAnalysisPrompt,
-            StringComparison.Ordinal);
+        Assert.Contains("overview 对象", _recordRecordingPrompt, StringComparison.Ordinal);
+        Assert.Null(_recordAnalysisPrompt);
 
         using (var scope = _factory.Services.CreateScope())
         {
@@ -329,28 +363,136 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 analysisVersion.VersionId, default);
             Assert.Equal(recordVersion.VersionId, analysis.SourceCompleteRecordVersionId);
             Assert.Equal(task.TaskId, analysis.GenerationTaskId);
-            Assert.Equal("Schedule follow-up",
+            Assert.Equal("Review the source",
                 Assert.Single(analysis.Recommendations!).Title);
 
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
-            Assert.Equal(2, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
-                (x.Purpose == NoteDerivedPrompts.RecordPurpose ||
-                 x.Purpose == NoteDerivedPrompts.AnalysisPurpose)));
             Assert.Equal(1, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
-                x.Purpose == NoteDerivedPrompts.VisionPurpose &&
-                x.SourceObjectId == task.TaskId.ToString("D")));
-            var visionLog = await db.AiRequestLogs.SingleAsync(x => x.UserId == _owner &&
-                x.Purpose == NoteDerivedPrompts.VisionPurpose);
-            var images = await db.AiCallImages.Where(x => x.LogId == visionLog.Id)
+                x.Purpose == NoteDerivedPrompts.RecordPurpose));
+            Assert.Equal(0, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
+                (x.Purpose == NoteDerivedPrompts.AnalysisPurpose ||
+                 x.Purpose == NoteDerivedPrompts.VisionPurpose)));
+            var multimodalLog = await db.AiRequestLogs.SingleAsync(x => x.UserId == _owner &&
+                x.Purpose == NoteDerivedPrompts.RecordPurpose &&
+                x.SourceObjectId == task.TaskId.ToString("D"));
+            Assert.Equal("succeeded", multimodalLog.Status);
+            var recordStep = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.True(recordStep.SingleCall);
+            Assert.Equal(NoteDerivedReceipts.SynthesisInputFingerprint(state, recordStep,
+                _recordRecordingPrompt!), multimodalLog.InputHash);
+            var images = await db.AiCallImages.Where(x => x.LogId == multimodalLog.Id)
                 .OrderBy(x => x.Index).ToListAsync();
             Assert.Equal(2, images.Count);
             Assert.All(images, image => Assert.NotNull(image.ObjectKey));
             Assert.All(images, image => Assert.NotNull(image.ProviderKey));
+            Assert.Contains("providerRequestBodySha256", multimodalLog.MetadataJson,
+                StringComparison.Ordinal);
+            Assert.Contains("providerRequestBodyBytes", multimodalLog.MetadataJson,
+                StringComparison.Ordinal);
         }
 
         var calls = _calls;
         await Run(task.TaskId);
         Assert.Equal(calls, _calls);
+    }
+
+    [Fact]
+    public async Task CompleteMultimodalAudioAboveLegacyTwelveMiBUsesOneMeasuredSdkBody()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(
+            audioSamples: 16_000 * 320, withVisuals: true);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var audioContext = new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"],
+            MaxBatchBytes = 16 * 1024 * 1024
+        };
+
+        var task = await StartWithAudioContextAsync(material, audioContext,
+            NoteDerivedFixture.SyntheticCapabilities);
+        var recordStep = Assert.Single(task.Steps);
+        Assert.Equal("record-synthesis", recordStep.Key);
+        var plannedReceipt = await Data<NoteDerivedTaskReceiptDto>(await _client.GetAsync(
+            $"{DerivedRoute}/{task.TaskId}/receipt"));
+        Assert.Equal(2, plannedReceipt.Sources.Where(source => source.Kind is
+            NoteDerivedSourceKind.Photo or NoteDerivedSourceKind.InkPreview)
+            .Sum(source => source.ImageViews?.Count ?? 0));
+        Assert.Contains(plannedReceipt.Sources, source =>
+            source.Kind == NoteDerivedSourceKind.AudioSegment);
+
+        await Run(task.TaskId, audioContext);
+
+        task = await Data<NoteDerivedTaskDto>(await _client.GetAsync(
+            $"{DerivedRoute}/{task.TaskId}"));
+        Assert.True(string.Equals("Succeeded", task.Phase, StringComparison.Ordinal),
+            JsonSerializer.Serialize(task));
+        Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
+        var wireBody = Assert.Single(_recordBodies);
+        var wireBytes = Encoding.UTF8.GetBytes(wireBody);
+        Assert.True(wireBytes.LongLength > AiTextResponseLimitHandler.MaxRequestBodyBytes);
+        using var request = JsonDocument.Parse(wireBody);
+        Assert.Equal(2, ImageUrls(request.RootElement).Count());
+        Assert.True(AudioPayloads(wireBody).Count > 1);
+
+        using var scope = _factory.Services.CreateScope();
+        var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+            .ReadTaskAsync(_owner, task.TaskId, default);
+        var step = state.Steps.Single(x => x.Key == "record-synthesis");
+        var log = await scope.ServiceProvider.GetRequiredService<PimDbContext>().AiRequestLogs
+            .AsNoTracking().SingleAsync(x => x.Id == step.Current.LogId && x.UserId == _owner);
+        using var metadata = JsonDocument.Parse(log.MetadataJson);
+        var receipt = metadata.RootElement;
+        Assert.Equal(wireBytes.LongLength,
+            receipt.GetProperty("providerRequestBodyBytes").GetInt64());
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(wireBytes)).ToLowerInvariant(),
+            receipt.GetProperty("providerRequestBodySha256").GetString());
+        Assert.Equal(receipt.GetProperty("visionMaterialManifestHash").GetString(),
+            receipt.GetProperty("providerRequestImageManifestSha256").GetString());
+        Assert.Equal(NoteDerivedReceipts.SynthesisInputFingerprint(state, step,
+            _recordRecordingPrompt!), log.InputHash);
+        Assert.True(wireBytes.LongLength <=
+            NoteDerivedFixture.SyntheticCapabilities.ProviderRequestBodyMaxBytes!.Value);
+        Assert.True(wireBytes.LongLength <=
+            NoteDerivedFixture.SyntheticCapabilities.ApplicationRequestBodyCeilingBytes);
+        Assert.Empty(NoteDerivedReceipts.ValidateSynthesisAudioWire(state, step, log));
+    }
+
+    [Fact]
+    public async Task DirectMultimodalCallRejectsChangedAudioManifestBeforeProviderDispatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+            var initial = await store.ReadTaskAsync(_owner, task.TaskId, default);
+            var record = Assert.Single(initial.Steps);
+            Assert.True(record.SingleCall);
+            Assert.NotEmpty(record.Audio);
+            await store.UpdateTaskAsync(_owner, task.TaskId,
+                current => current.Steps.Single().Audio = [], default);
+        }
+
+        await Run(task.TaskId, allowlist);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+                .ReadTaskAsync(_owner, task.TaskId, default);
+            var record = Assert.Single(state.Steps);
+            Assert.Equal("Blocked", record.Current.Status);
+            Assert.Equal("audio_context_manifest_mismatch", record.Current.ErrorCode);
+            Assert.Empty(await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+                .AiRequestLogs.AsNoTracking().Where(log => log.UserId == _owner &&
+                    log.SourceObjectId == task.TaskId.ToString("D")).ToListAsync());
+        }
+        Assert.Empty(_recordBodies);
+        Assert.Empty(_visionBodies);
     }
 
     [Fact]
@@ -386,6 +528,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 services.GetRequiredService<ISecretProtector>(),
                 services.GetRequiredService<IConfiguration>(),
                 Options.Create(new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] }),
+                services.GetRequiredService<IAiModelInputCapabilityResolver>(),
                 services.GetRequiredService<ILogger<NoteDerivedService>>());
             var version = await materials.GetAsync(_owner, material.VersionId, default);
 
@@ -436,6 +579,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 services.GetRequiredService<ISecretProtector>(),
                 services.GetRequiredService<IConfiguration>(),
                 Options.Create(new NoteDerivedAudioContextOptions()),
+                services.GetRequiredService<IAiModelInputCapabilityResolver>(),
                 services.GetRequiredService<ILogger<NoteDerivedService>>());
             var version = await materials.GetAsync(_owner, material.VersionId, default);
 
@@ -466,14 +610,19 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         Assert.Equal("Queued", task.Phase);
         Assert.DoesNotContain(task.Issues, issue => issue.Code == "asr_required");
-        Assert.Equal(3, task.Steps.Count);
+        Assert.Single(task.Steps);
 
         await Run(task.TaskId, allowlist);
         using var scope = _factory.Services.CreateScope();
         var completed = NoteDerivedStore.DescribeTask(
             await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default));
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(completed.Phase == "Succeeded", JsonSerializer.Serialize(new
+        {
+            completed.Coverage,
+            completed.Steps,
+            completed.Issues
+        }));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Equal(0, completed.Coverage.TranscriptSegments);
 
@@ -488,16 +637,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.True(sent == Convert.ToBase64String(material.Content[5]) ||
             sent == "data:audio/wav;base64," + Convert.ToBase64String(material.Content[5]));
 
-        var analysisBody = Assert.Single(_analysisBodies);
-        using var analysis = JsonDocument.Parse(analysisBody);
-        var analysisMessages = analysis.RootElement.GetProperty("messages");
-        var analysisContent = analysisMessages[analysisMessages.GetArrayLength() - 1]
-            .GetProperty("content");
-        var analysisAudio = analysisContent.EnumerateArray()
-            .Single(part => part.GetProperty("type").GetString() == "input_audio")
-            .GetProperty("input_audio").GetProperty("data").GetString();
-        Assert.True(analysisAudio == Convert.ToBase64String(material.Content[5]) ||
-            analysisAudio == "data:audio/wav;base64," + Convert.ToBase64String(material.Content[5]));
+        Assert.Empty(_analysisBodies);
 
         var receipt = await CreateJob(scope.ServiceProvider, allowlist)
             .ReceiptAsync(_owner, task.TaskId, default);
@@ -511,7 +651,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 (x.Purpose == NoteDerivedPrompts.RecordPurpose ||
                  x.Purpose == NoteDerivedPrompts.AnalysisPurpose))
             .ToListAsync();
-        Assert.Equal(2, audioLogs.Count);
+        Assert.Single(audioLogs);
         Assert.All(audioLogs, log => Assert.Contains("pim-ai-audio:", log.RequestMessagesJson,
             StringComparison.Ordinal));
         Assert.All(audioLogs, log => Assert.DoesNotContain(Convert.ToBase64String(material.Content[5]),
@@ -649,9 +789,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             await asrScope.ServiceProvider.GetRequiredService<NoteAsrJob>()
                 .RunAsync(_owner, asr.TaskId, default);
 
-        var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute,
-            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
-                asr.TaskId, _consent)));
+        var task = await StartWithAudioContextAsync(material, new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"]
+        }, ImageEvidenceCapabilities, asr.TaskId);
         Interlocked.Exchange(ref _calls, 0);
 
         using var scope = _factory.Services.CreateScope();
@@ -756,9 +897,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             await asrScope.ServiceProvider.GetRequiredService<NoteAsrJob>()
                 .RunAsync(_owner, asr.TaskId, default);
 
-        var task = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(DerivedRoute,
-            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
-                asr.TaskId, _consent)));
+        var task = await StartWithAudioContextAsync(material, new NoteDerivedAudioContextOptions
+        {
+            ModelNames = ["derived-model"]
+        }, ImageEvidenceCapabilities, asr.TaskId);
         Interlocked.Exchange(ref _calls, 0);
 
         using var scope = _factory.Services.CreateScope();
@@ -873,14 +1015,27 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     [Fact]
     public async Task RecycleAtFinalDispatchPreservesTheInFlightBatchAndResumesOnlyTheRejectedBatch()
     {
-        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, photoCount: 4);
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false, photoCount: 64);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
-        var task = await StartWithAudioContextAsync(material, new());
+        var batchCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ProviderRequestBodyMaxBytes = NoteDerivedFixture.SyntheticProviderRequestBodyBudgetBytes
+        };
+        var task = await StartWithAudioContextAsync(material, new(), batchCapabilities);
+        Assert.Contains(task.Steps, step => step.Key == "image-batch:0002");
         using var scope = _factory.Services.CreateScope();
         var services = scope.ServiceProvider;
+        var store = services.GetRequiredService<NoteDerivedStore>();
+        var planned = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var imageSteps = planned.Steps.Where(step =>
+                step.Kind == NoteDerivedStepKind.ImageEvidence)
+            .OrderBy(step => step.Key, StringComparer.Ordinal).ToArray();
+        var firstBatchPhotoCount = imageSteps[0].Images.Count(image => image.Kind == "Photo");
+        Assert.True(imageSteps.Length > 1);
         var firstReceived = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recycledAtSecondDispatch = 0;
         _visionHook = () =>
         {
             firstReceived.TrySetResult(true);
@@ -890,7 +1045,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var job = CreateJob(services,
             preProviderSendProbe: (key, ct) => key == secondKey
                 ? firstReceived.Task.WaitAsync(ct) : Task.CompletedTask,
-            beforeProviderDispatchProbe: (key, ct) => key == secondKey
+            beforeProviderDispatchProbe: (key, ct) => key == secondKey &&
+                Interlocked.Exchange(ref recycledAtSecondDispatch, 1) == 0
                 ? materials.SoftDeleteAsync(_owner, material.NoteId, ct) : Task.CompletedTask);
         var running = job.RunAsync(_owner, task.TaskId, default);
         try
@@ -904,13 +1060,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             await running.WaitAsync(TimeSpan.FromSeconds(15));
         }
 
-        var store = services.GetRequiredService<NoteDerivedStore>();
         var stopped = await store.ReadTaskAsync(_owner, task.TaskId, default);
         Assert.True(stopped.StopRequested);
         var first = stopped.Steps.Single(step => step.Key == "image-batch:0001").Current;
         Assert.Equal("Succeeded", first.Status);
         Assert.NotNull(first.LogId);
-        Assert.Equal(4, stopped.Coverage.CompletedPhotos);
+        Assert.Equal(firstBatchPhotoCount, stopped.Coverage.CompletedPhotos);
         Assert.Equal(0, stopped.Coverage.CompletedInkPreviews);
         Assert.Equal(1, stopped.Coverage.CompletedVisionBatches);
         Assert.All(stopped.Steps.Where(step => step.Key != "image-batch:0001"),
@@ -939,9 +1094,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         Assert.Equal(2, vision.Attempts.Count);
         Assert.Equal(rejected.RequestId, vision.Attempts[0].RequestId);
         Assert.NotEqual(rejected.RequestId, vision.Current.RequestId);
-        Assert.Equal(2, completed.Coverage.CompletedVisionBatches);
+        Assert.Equal(imageSteps.Length, completed.Coverage.CompletedVisionBatches);
         Assert.Equal(1, completed.Coverage.CompletedInkPreviews);
-        Assert.Equal(2, _visionBodies.Count);
+        Assert.Equal(imageSteps.Length, _visionBodies.Count);
         Assert.Single(_recordBodies);
         Assert.Single(_analysisBodies);
     }
@@ -1200,7 +1355,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ICurrentUserService>(),
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
-            Options.Create(new NoteDerivedAudioContextOptions()), logger);
+            Options.Create(new NoteDerivedAudioContextOptions()),
+            scope.ServiceProvider.GetRequiredService<IAiModelInputCapabilityResolver>(), logger);
         var task = await service.StartForOwnerAsync(_owner,
             new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),
             waitForAsr: false, allowIncompleteAsr: false, default);
@@ -1243,7 +1399,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
             .ReadTaskAsync(_owner, task.TaskId, default);
         var completed = NoteDerivedStore.DescribeTask(state);
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(completed.Phase == "Succeeded", JsonSerializer.Serialize(new
+        {
+            completed.Coverage,
+            completed.Steps,
+            completed.Issues
+        }));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Equal(3, state.Steps.Count(x =>
             x.Kind == NoteDerivedStepKind.AudioBatchEvidence &&
@@ -1297,6 +1458,69 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             x.Purpose == NoteDerivedPrompts.RecordPurpose));
         Assert.Equal(1, await db.AiRequestLogs.CountAsync(x => x.UserId == _owner &&
             x.Purpose == NoteDerivedPrompts.AnalysisPurpose));
+    }
+
+    [Fact]
+    public async Task OversizedDocumentBatchesReachSdkAndReceiptsBindExactRangesAndWireBodies()
+    {
+        var oversized = string.Concat(Enumerable.Repeat("前置正文😀；连续来源必须完整保留。\n", 12_000)) +
+            "UNIQUE_DOCUMENT_TAIL";
+        var material = WithDocumentMarkdown(
+            NoteDerivedFixture.CreateMaterial(withAudio: false, withVisuals: false), oversized);
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+
+        var task = await StartWithAudioContextAsync(material, new());
+        var initialState = await _factory.Services.GetRequiredService<NoteDerivedStore>()
+            .ReadTaskAsync(_owner, task.TaskId, default);
+        var textBatchCount = initialState.Steps.Count(step =>
+            step.Kind == NoteDerivedStepKind.TextEvidence);
+        Assert.True(textBatchCount > 1);
+        Assert.Empty(NoteDerivedReceipts.ValidateTextBatchCoverage(initialState));
+        var firstBatch = initialState.Steps.First(step =>
+            step.Kind == NoteDerivedStepKind.TextEvidence);
+        var originalRanges = firstBatch.TextRanges;
+        firstBatch.TextRanges = [originalRanges[0] with { Start = originalRanges[0].Start + 1 }];
+        Assert.Contains(NoteDerivedReceipts.ValidateTextBatchCoverage(initialState),
+            issue => issue.Code == "text_batch_source_coverage_gap");
+        firstBatch.TextRanges = originalRanges;
+
+        await Run(task.TaskId);
+
+        using var scope = _factory.Services.CreateScope();
+        var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+        var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
+        var completed = NoteDerivedStore.DescribeTask(state);
+        Assert.Equal("Succeeded", completed.Phase);
+        Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
+        Assert.Empty(NoteDerivedReceipts.ValidateTextBatchCoverage(state));
+        var textBatchIndices = _textBatchBodies.OrderBy(item => item.Index)
+            .Select(item => item.Index).ToArray();
+        Assert.Equal(Enumerable.Range(1, textBatchCount), textBatchIndices);
+        Assert.Contains("UNIQUE_DOCUMENT_TAIL", _textBatchBodies
+            .Single(item => item.Index == textBatchCount).Body, StringComparison.Ordinal);
+        Assert.Single(_recordBodies);
+        Assert.Single(_analysisBodies);
+        Assert.Contains("正文批次证据 1", _recordRecordingPrompt!, StringComparison.Ordinal);
+        Assert.Contains($"正文批次证据 {textBatchCount}", _recordRecordingPrompt!, StringComparison.Ordinal);
+
+        var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
+        foreach (var step in state.Steps.Where(step =>
+                     step.Kind == NoteDerivedStepKind.TextEvidence))
+        {
+            var log = await db.AiRequestLogs.AsNoTracking().SingleAsync(item =>
+                item.Id == step.Current.LogId && item.UserId == _owner);
+            Assert.Empty(NoteDerivedReceipts.ValidateTextBatchReceipt(state, step, log));
+            using var metadata = JsonDocument.Parse(log.MetadataJson);
+            Assert.True(metadata.RootElement.GetProperty("providerRequestBodyBytes").GetInt64() > 0);
+            Assert.False(string.IsNullOrWhiteSpace(metadata.RootElement
+                .GetProperty("providerRequestBodySha256").GetString()));
+        }
+        var receipt = await CreateJob(scope.ServiceProvider)
+            .ReceiptAsync(_owner, task.TaskId, default);
+        Assert.True(receipt.Complete, JsonSerializer.Serialize(receipt.Issues));
+        Assert.Contains(receipt.Sources, source =>
+            source.Kind == NoteDerivedSourceKind.DocumentMarkdown && source.Bindings.Count == 2);
     }
 
     [Fact]
@@ -1444,7 +1668,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         {
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
-            Assert.Equal("Succeeded", NoteDerivedStore.DescribeTask(state).Phase);
+            var completed = NoteDerivedStore.DescribeTask(state);
+            Assert.True(completed.Phase == "Succeeded", JsonSerializer.Serialize(new
+            {
+                completed.Coverage,
+                completed.Steps,
+                completed.Issues
+            }));
             Assert.Single(_recordBodies);
             Assert.Single(_analysisBodies);
             var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
@@ -1520,6 +1750,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
             var record = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.True(record.SingleCall, JsonSerializer.Serialize(state.Plan.Steps));
             Assert.Equal("Blocked", record.Current.Status);
             Assert.Equal(expectedCode, record.Current.ErrorCode);
             Assert.Empty(_analysisBodies);
@@ -1528,19 +1759,20 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("metadata", "vision_wire_incomplete")]
-    [InlineData("delete", "vision_receipt_missing")]
-    [InlineData("purpose", "vision_purpose_mismatch")]
-    [InlineData("input", "vision_input_mismatch")]
-    [InlineData("body", "vision_output_mismatch")]
-    public async Task RecordPublishRejectsVisionReceiptChangeInsidePublishBoundary(
+    [InlineData("metadata", "synthesis_image_wire_incomplete")]
+    [InlineData("delete", "synthesis_receipt_missing")]
+    [InlineData("purpose", "synthesis_purpose_mismatch")]
+    [InlineData("input", "synthesis_input_mismatch")]
+    [InlineData("body", "synthesis_output_mismatch")]
+    public async Task RecordPublishRejectsDirectMultimodalImageReceiptChangeInsidePublishBoundary(
         string corruption, string expectedCode)
     {
-        var material = NoteDerivedFixture.CreateMaterial();
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
         var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
         await NoteDerivedFixture.UploadAsync(materials, _owner, material);
         var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
-        var task = await StartWithAudioContextAsync(material, allowlist);
+        var task = await StartWithAudioContextAsync(material, allowlist,
+            NoteDerivedFixture.SyntheticCapabilities);
         var mutated = 0;
 
         await Run(task.TaskId, allowlist, publishProbe: async _ =>
@@ -1554,6 +1786,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
             var record = state.Steps.Single(x => x.Key == "record-synthesis");
+            Assert.True(record.SingleCall, JsonSerializer.Serialize(state.Plan.Steps));
             Assert.Equal("Blocked", record.Current.Status);
             Assert.Equal(expectedCode, record.Current.ErrorCode);
             Assert.Empty(_analysisBodies);
@@ -1599,7 +1832,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var record = state.Steps.Single(x => x.Key == "record-synthesis").Current;
         Assert.Equal("Succeeded", record.Status);
         Assert.NotNull(record.LogId);
-        Assert.Equal("Cancelled", state.Steps.Single(x => x.Key == "analysis-synthesis").Current.Status);
+        Assert.DoesNotContain(state.Steps, x => x.Key == "analysis-synthesis");
+        Assert.True(state.Steps.Single(x => x.Key == NoteDerivedPrompts.RecordKey).SingleCall);
         var artifact = await store.DescribeArtifactAsync(_owner, state.CompleteRecordArtifactId, default);
         var candidate = Assert.Single(artifact.Versions);
         Assert.Equal(candidate.VersionId, artifact.HeadVersionId);
@@ -1614,11 +1848,11 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         await Run(task.TaskId, allowlist);
         Assert.Equal(state.Revision, (await store.ReadTaskAsync(_owner, task.TaskId, default)).Revision);
         Assert.Single((await store.DescribeArtifactAsync(_owner, artifact.ArtifactId, default)).Versions);
-        Assert.Single(_visionBodies);
+        Assert.Empty(_visionBodies);
         var requestBody = Assert.Single(_recordBodies);
         if (!recycleAtPublication) Assert.Single(AudioPayloads(requestBody));
         Assert.Empty(_analysisBodies);
-        Assert.Equal(2, _calls);
+        Assert.Equal(1, _calls);
 
         using var scope = _factory.Services.CreateScope();
         var recycle = scope.ServiceProvider.GetRequiredService<NativeNoteRecycleService>();
@@ -1792,7 +2026,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         var record = state.Steps.Single(x => x.Key == "record-synthesis");
-        Assert.Equal("Succeeded", record.Current.Status);
+        Assert.True(record.Current.Status == "Succeeded", JsonSerializer.Serialize(new
+        {
+            state.Coverage,
+            state.Steps,
+            state.Issues
+        }));
         Assert.Equal(calls, _recordBodies.Count);
 
         var artifact = await store.DescribeArtifactAsync(_owner,
@@ -1940,9 +2179,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     private async Task<NoteDerivedTaskDto> StartWithAudioContextAsync(
-        NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext)
+        NoteDerivedFixture.Material material, NoteDerivedAudioContextOptions audioContext,
+        AiModelInputCapabilityDto? capabilityOverride = null, Guid? asrTaskId = null)
     {
         using var scope = _factory.Services.CreateScope();
+        IAiModelInputCapabilityResolver capabilityResolver = capabilityOverride is null
+            ? scope.ServiceProvider.GetRequiredService<IAiModelInputCapabilityResolver>()
+            : new FixedInputCapabilityResolver(capabilityOverride);
         var service = new NoteDerivedService(
             scope.ServiceProvider.GetRequiredService<NoteDerivedStore>(),
             scope.ServiceProvider.GetRequiredService<NoteDerivedJob>(),
@@ -1955,10 +2198,27 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             scope.ServiceProvider.GetRequiredService<ISecretProtector>(),
             scope.ServiceProvider.GetRequiredService<IConfiguration>(),
             Options.Create(audioContext),
+            capabilityResolver,
             scope.ServiceProvider.GetRequiredService<ILogger<NoteDerivedService>>());
         return await service.StartForOwnerAsync(_owner,
-            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId, null, _consent),
+            new StartNoteDerivedTaskRequest(Guid.NewGuid(), _owner, material.VersionId,
+                asrTaskId, _consent),
             waitForAsr: false, allowIncompleteAsr: false, default);
+    }
+
+    private static AiModelInputCapabilityDto ImageEvidenceCapabilities =>
+        NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ProviderRequestBodyMaxBytes =
+                NoteDerivedFixture.SyntheticImageEvidenceProviderRequestBodyBudgetBytes,
+            EffectiveOutputTokens = 4_096,
+            ContextWindowTokens = NoteDerivedFixture.SyntheticImageEvidenceContextWindowTokens
+        };
+
+    private sealed class FixedInputCapabilityResolver(AiModelInputCapabilityDto capabilities)
+        : IAiModelInputCapabilityResolver
+    {
+        public AiModelInputCapabilityDto Describe(AiModelProfileEntity profile) => capabilities;
     }
 
     private async Task Run(Guid taskId, NoteDerivedAudioContextOptions? audioContext = null,
@@ -1992,8 +2252,10 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
-        Assert.Equal("Failed",
-            state.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
+        Assert.True(string.Equals("Failed",
+                state.Steps.Single(x => x.Key == "record-synthesis").Current.Status,
+                StringComparison.Ordinal),
+            JsonSerializer.Serialize(state));
         var retry = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(
             $"{DerivedRoute}/{task.TaskId}/retry",
             new RetryNoteDerivedTaskRequest(Guid.NewGuid(), _owner, state.Revision,
@@ -2029,6 +2291,12 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var receipts = await db.AiRequestLogs.AsNoTracking()
             .Where(x => x.UserId == _owner && receiptIds.Contains(x.Id))
             .ToDictionaryAsync(x => x.Id);
+        var dispatchedRecord = await db.AiRequestLogs.AsNoTracking()
+            .Where(x => x.UserId == _owner &&
+                x.SourceObjectId == taskId.ToString("D") &&
+                x.Purpose == NoteDerivedPrompts.RecordPurpose)
+            .OrderByDescending(x => x.StartedAt)
+            .FirstAsync();
         var evidence = vision.Select(step =>
             {
                 var receipt = receipts[step.Current.LogId!.Value];
@@ -2041,7 +2309,9 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
                 return new NoteDerivedEvidence(step.Key, receipt.Id, receipt.ResponseText!, []);
             }))
             .ToArray();
-        var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched: true);
+        var prompt = NoteDerivedPrompts.Record(state.Plan.Input, evidence, audioBatched: true,
+            compactImageInventory: NoteDerivedPrompts.UsesCompactImageInventory(
+                state.Plan.PlanVersion));
         var inputHash = NoteDerivedReceipts.SynthesisInputFingerprint(state, record, prompt);
         var receipt = new AiRequestLogEntity
         {
@@ -2068,11 +2338,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             ResponseText = recoveredRecord,
             OutputHash = Hash(recoveredRecord),
             InputHash = inputHash,
-            MetadataJson = """
-                {"providerAttempted":true,"requestBodyCaptured":true,"responseBodyComplete":true,
-                 "audioInputsReferenced":0,"audioInputsSha256":[],"audioEncoding":null}
-                """,
-            RequestMessagesJson = "[]"
+            MetadataJson = dispatchedRecord.MetadataJson,
+            RequestMessagesJson = dispatchedRecord.RequestMessagesJson
         };
         switch (synthesisCorruption)
         {
@@ -2157,13 +2424,21 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         using var scope = _factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<PimDbContext>();
         var log = await db.AiRequestLogs
-            .SingleAsync(x => x.UserId == _owner &&
-                x.Purpose == NoteDerivedPrompts.VisionPurpose);
+            .Where(x => x.UserId == _owner &&
+                (x.Purpose == NoteDerivedPrompts.VisionPurpose ||
+                 x.Purpose == NoteDerivedPrompts.RecordPurpose))
+            .OrderBy(x => x.Purpose == NoteDerivedPrompts.RecordPurpose ? 1 : 0)
+            .FirstAsync();
         switch (corruption)
         {
             case "metadata":
-                log.MetadataJson = "{}";
+            {
+                var metadata = JsonNode.Parse(log.MetadataJson)!.AsObject();
+                metadata.Remove("visionMaterialManifestHash");
+                metadata.Remove("providerRequestImageManifestSha256");
+                log.MetadataJson = metadata.ToJsonString();
                 break;
+            }
             case "delete":
                 db.AiRequestLogs.Remove(log);
                 break;
@@ -2303,6 +2578,48 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         }
     });
 
+    private string StructuredSingleCallCompletion()
+    {
+        var recommendations = new[]
+        {
+            new
+            {
+                kind = "Task",
+                title = "Review the source",
+                description = (string?)null,
+                priority = 5,
+                due = (string?)null,
+                start = (string?)null,
+                end = (string?)null,
+                timeZoneId = (string?)null,
+                sourceReference = "Every source line must remain visible.",
+                actionReference = "Every source line must remain visible."
+            }
+        };
+        return JsonSerializer.Serialize(new
+        {
+            title = "派生测试标题",
+            tags = Array.Empty<string>(),
+            summaryMarkdown = RecordCompletion(),
+            recommendations,
+            overview = new
+            {
+                headline = "多模态概览",
+                introduction = "概览覆盖同一份固定输入。",
+                modules = new[]
+                {
+                    new
+                    {
+                        kind = "text",
+                        title = "输入范围",
+                        contentMarkdown = "照片、手写图与录音均已读取。"
+                    }
+                },
+                recommendations
+            }
+        });
+    }
+
     private static int AudioBatchNumber(string prompt)
     {
         const string marker = "（第 ";
@@ -2311,6 +2628,56 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         start += marker.Length;
         var end = prompt.IndexOf(" /", start, StringComparison.Ordinal);
         return end > start && int.TryParse(prompt[start..end], out var number) ? number : 0;
+    }
+
+    private static int TextBatchNumber(string prompt)
+    {
+        const string marker = "步骤：text-batch:";
+        var start = prompt.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0) return 0;
+        start += marker.Length;
+        var end = prompt.IndexOf(" |", start, StringComparison.Ordinal);
+        return end > start && int.TryParse(prompt[start..end], out var number) ? number : 0;
+    }
+
+    private static NoteDerivedFixture.Material WithDocumentMarkdown(
+        NoteDerivedFixture.Material material, string markdown)
+    {
+        var note = JsonNode.Parse(material.Content[0])!.AsObject();
+        var blocks = note["blocks"]!.AsArray();
+        var markdownBlock = blocks.Single(block =>
+            block?["kind"]?.GetValue<string>() == "markdown")!.AsObject();
+        markdownBlock["text"] = markdown;
+        var noteJson = note.ToJsonString();
+        var noteBytes = Encoding.UTF8.GetBytes(noteJson);
+        var markdownBytes = Encoding.UTF8.GetBytes(markdown);
+
+        var input = JsonNode.Parse(material.Request.InputJson)!.AsObject();
+        input["note"] = JsonNode.Parse(noteJson);
+        var inputJson = input.ToJsonString();
+        var manifest = JsonNode.Parse(material.Request.ManifestJson)!.AsObject();
+        var files = manifest["files"]!.AsArray();
+        var noteFile = files[0]!.AsObject();
+        noteFile["sha256"] = NoteDerivedFixture.Digest(noteBytes);
+        noteFile["sizeBytes"] = noteBytes.Length;
+        var markdownFile = files[1]!.AsObject();
+        markdownFile["sha256"] = NoteDerivedFixture.Digest(markdownBytes);
+        markdownFile["sizeBytes"] = markdownBytes.Length;
+        manifest["inputSha256"] = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(inputJson));
+
+        var content = material.Content.ToList();
+        content[0] = noteBytes;
+        content[1] = markdownBytes;
+        return material with
+        {
+            Request = material.Request with
+            {
+                InputJson = inputJson,
+                ManifestJson = manifest.ToJsonString()
+            },
+            Content = content,
+            Markdown = markdown
+        };
     }
 
     private static IReadOnlyList<byte[]> AudioPayloads(string body)
