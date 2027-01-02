@@ -353,6 +353,35 @@ public sealed class AiVisionCallTests : IDisposable
     }
 
     [Fact]
+    public async Task ExplicitProfileBudgetRejectsTheActualSerializedSdkBodyBeforeTransport()
+    {
+        var imageBytes = FirstPng;
+        var imageId = Guid.NewGuid();
+        var dataUrl = "data:image/png;base64," + Convert.ToBase64String(imageBytes);
+        var manifestHash = Convert.ToHexString(SHA256.HashData(imageBytes)).ToLowerInvariant();
+        using var capture = new AiTextWireCapture([new(imageId, dataUrl)],
+            maxRequestBytes: 1_024, useExplicitRequestBodyBudget: true);
+        capture.SetImageInputCapabilities(["image/png"], 64 * 1024);
+        capture.SetDocumentedOutputLimitParameter("max_completion_tokens", 64);
+        capture.SetImageMaterialManifestHash(manifestHash);
+        using var client = new AiProfileChatClientFactory(_wire).Create(new(
+            "https://synthetic-provider.invalid/v1/", "fixture-vision", "synthetic-key", 60, 64));
+        var message = new ChatMessage(ChatRole.User, new string('x', 4_096));
+        message.Contents.Add(new DataContent(imageBytes, "image/png"));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.Client.GetResponseAsync(
+            [message], new ChatOptions { MaxOutputTokens = 64 }, default));
+
+        Assert.Equal(0, _wire.Calls);
+        Assert.True(capture.RequestRejected);
+        Assert.True(capture.RequestBodyTooLarge);
+        Assert.Equal("request_body_too_large", capture.RequestRejectionCode);
+        Assert.Equal(manifestHash, capture.ImageMaterialManifestSha256);
+        Assert.Null(capture.ProviderRequestBodyBytes);
+        Assert.False(capture.ProviderAttempted);
+    }
+
+    [Fact]
     public async Task LegacyCallWithoutProfileBodyBudgetKeepsTheDefaultTwelveMiBLimit()
     {
         using var capture = new AiTextWireCapture(maxRequestBytes: 16L * 1024 * 1024);
