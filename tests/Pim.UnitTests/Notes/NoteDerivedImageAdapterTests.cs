@@ -9,6 +9,63 @@ namespace Pim.UnitTests.Notes;
 public sealed class NoteDerivedImageAdapterTests
 {
     [Fact]
+    public void EncodedSourceAboveTheBase64LimitUsesBoundedOverlappingViews()
+    {
+        const int sourceWidth = 80;
+        const int sourceHeight = 60;
+        const long maxBase64PayloadBytes = 8_000;
+        var source = CreateDetailedPng(sourceWidth, sourceHeight);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            MaxImagePixels = 1_000_000,
+            MaxBase64ImagePayloadBytes = maxBase64PayloadBytes
+        };
+
+        Assert.True(Base64PayloadByteCount(source.LongLength) > maxBase64PayloadBytes);
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/png",
+            source, null, capabilities);
+
+        Assert.Equal(sourceWidth, adaptation.WidthPixels);
+        Assert.Equal(sourceHeight, adaptation.HeightPixels);
+        Assert.Equal("overview", adaptation.Views[0].View.Kind);
+        var tiles = adaptation.Views.Where(view => view.View.Kind == "tile").ToArray();
+        Assert.True(tiles.Length > 1);
+        Assert.All(adaptation.Views, view =>
+            Assert.True(Base64PayloadByteCount(view.Bytes.LongLength) <= maxBase64PayloadBytes));
+
+        var covered = new bool[sourceHeight, sourceWidth];
+        foreach (var tile in tiles)
+        {
+            var receipt = tile.View;
+            for (var y = receipt.RegionY; y < receipt.RegionY + receipt.RegionHeight; y++)
+            for (var x = receipt.RegionX; x < receipt.RegionX + receipt.RegionWidth; x++)
+                covered[y, x] = true;
+        }
+        Assert.All(covered.Cast<bool>(), Assert.True);
+        Assert.All(tiles, tile => Assert.Contains(tiles, other =>
+            other != tile && RegionsOverlap(tile.View, other.View)));
+    }
+
+    [Fact]
+    public void InkPreviewUsesTheFrozenRasterAtItsRecordedCanvasSize()
+    {
+        const string frozenInk = """
+            {"width":32,"height":24,"strokes":[]}
+            """;
+        var preview = CreateDetailedPng(32, 24);
+
+        var adaptation = NoteDerivedImageAdapter.Build("InkPreview", "image/png",
+            preview, frozenInk, NoteDerivedFixture.SyntheticCapabilities);
+
+        var view = Assert.Single(adaptation.Views);
+        Assert.Equal(32, view.View.WidthPixels);
+        Assert.Equal(24, view.View.HeightPixels);
+        Assert.Equal(preview, view.Bytes);
+        Assert.Equal(NoteDerivedFixture.Digest(preview), view.View.Sha256);
+    }
+
+    [Fact]
     public void WebpPhotoIsTranscodedWhenTheSelectedProfileAcceptsPngOnly()
     {
         var source = CreateWebp();
@@ -132,6 +189,32 @@ public sealed class NoteDerivedImageAdapterTests
         return encoded?.ToArray() ??
             throw new InvalidOperationException("The WebP fixture could not be encoded");
     }
+
+    private static byte[] CreateDetailedPng(int width, int height)
+    {
+        using var bitmap = new SKBitmap(width, height,
+            SKColorType.Rgba8888, SKAlphaType.Premul);
+        var state = 0x51A7C39D;
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+        {
+            state = unchecked(state * 1_664_525 + 1_013_904_223);
+            bitmap.SetPixel(x, y, new SKColor(
+                (byte)(state >> 24), (byte)(state >> 16), (byte)(state >> 8), 255));
+        }
+        using var image = SKImage.FromBitmap(bitmap);
+        using var encoded = image.Encode(SKEncodedImageFormat.Png, 100);
+        return encoded?.ToArray() ??
+            throw new InvalidOperationException("The detailed PNG fixture could not be encoded");
+    }
+
+    private static long Base64PayloadByteCount(long bytes) => ((bytes + 2) / 3) * 4;
+
+    private static bool RegionsOverlap(NoteDerivedImageView left, NoteDerivedImageView right) =>
+        Math.Min(left.RegionX + left.RegionWidth, right.RegionX + right.RegionWidth) >
+            Math.Max(left.RegionX, right.RegionX) &&
+        Math.Min(left.RegionY + left.RegionHeight, right.RegionY + right.RegionHeight) >
+            Math.Max(left.RegionY, right.RegionY);
 
     private static byte[] CreateJpegWithRightTopOrientation()
     {
