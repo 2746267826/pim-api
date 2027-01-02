@@ -76,8 +76,35 @@ public sealed class NoteProcessingFixture : IDisposable
                         .Where(part => part.TryGetProperty("text", out _))
                         .Select(part => part.GetProperty("text").GetString()))
                     : string.Empty;
-            var output = prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal)
-                ? JsonSerializer.Serialize(new
+            string output;
+            if (prompt.Contains("overview 对象", StringComparison.Ordinal))
+            {
+                output = JsonSerializer.Serialize(new
+                {
+                    title = "合成整理",
+                    tags = Array.Empty<string>(),
+                    summaryMarkdown = "## 合成整理\n\n来自固定材料与合成 ASR 的完整结果。",
+                    recommendations = Array.Empty<object>(),
+                    overview = new
+                    {
+                        headline = "合成概览",
+                        introduction = "来自固定材料与合成 ASR 的完整结果。",
+                        modules = new[]
+                        {
+                            new
+                            {
+                                kind = "text",
+                                title = "来源核对",
+                                contentMarkdown = "固定材料和转写已整理。"
+                            }
+                        },
+                        recommendations = Array.Empty<object>()
+                    }
+                });
+            }
+            else if (prompt.Contains("必须引用的完整记录版本：", StringComparison.Ordinal))
+            {
+                output = JsonSerializer.Serialize(new
                 {
                     headline = "合成概览",
                     introduction = "来自固定材料与合成 ASR 的完整结果。",
@@ -91,14 +118,18 @@ public sealed class NoteProcessingFixture : IDisposable
                         }
                     },
                     recommendations = Array.Empty<object>()
-                })
-                : JsonSerializer.Serialize(new
+                });
+            }
+            else
+            {
+                output = JsonSerializer.Serialize(new
                 {
                     title = "合成整理",
                     tags = Array.Empty<string>(),
                     summaryMarkdown = "## 合成整理\n\n来自固定材料与合成 ASR 的完整结果。",
                     recommendations = Array.Empty<object>()
                 });
+            }
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(JsonSerializer.Serialize(new

@@ -669,7 +669,7 @@ public sealed class NoteDerivedPlanTests
             DocumentSha256 = NoteDerivedFixture.Digest(Encoding.UTF8.GetBytes(markdown)),
             InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
             {
-                ContextWindowTokens = 1_024,
+                ContextWindowTokens = 4_096,
                 EffectiveOutputTokens = 128
             }
         };

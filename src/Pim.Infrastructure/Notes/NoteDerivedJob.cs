@@ -962,7 +962,7 @@ public sealed class NoteDerivedJob(
         var audio = audioBatched
             ? new AudioCheck([], null)
             : step.Audio.Count > 0
-                ? await LoadAudioSlicesAsync(state, step.Audio, step.Key, ct)
+                ? await LoadPlannedAudioContextAsync(state, step, ct)
                 : await LoadAudioContextAsync(state, step.Key, ct);
         if (audio.Issue is not null) return PreparedCall.Failed(audio.Issue);
         if (directImages is not null)
@@ -1075,6 +1075,22 @@ public sealed class NoteDerivedJob(
         var denied = await AudioContextDeniedAsync(state, stepKey, ct);
         if (denied is not null) return new([], denied);
         return await LoadAudioSlicesAsync(state, planned, stepKey, ct);
+    }
+
+    private async Task<AudioCheck> LoadPlannedAudioContextAsync(NoteDerivedTaskState state,
+        NoteDerivedStepState step, CancellationToken ct)
+    {
+        var stepAudio = step.Audio.OrderBy(item => item.Ordinal).ToArray();
+        var frozenAudio = state.Plan.Input.Audio.OrderBy(item => item.Ordinal).ToArray();
+        if (!string.Equals(JsonSerializer.Serialize(stepAudio),
+                JsonSerializer.Serialize(frozenAudio), StringComparison.Ordinal))
+            return new([], Issue("audio_context_manifest_mismatch",
+                "完整记录步骤的录音清单与冻结来源不一致，未发送音频上下文",
+                step.Key));
+
+        var denied = await AudioContextDeniedAsync(state, step.Key, ct);
+        if (denied is not null) return new([], denied);
+        return await LoadAudioSlicesAsync(state, stepAudio, step.Key, ct);
     }
 
     private async Task<AudioCheck> LoadAudioSlicesAsync(NoteDerivedTaskState state,

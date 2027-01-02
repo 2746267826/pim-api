@@ -309,7 +309,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         await Run(task.TaskId, allowlist);
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync($"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase);
+        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         Assert.Equal(1, task.Coverage.TranscriptSegments);
         Assert.Equal(1, task.Coverage.CompletedTranscriptSegments);
@@ -420,7 +420,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
 
         task = await Data<NoteDerivedTaskDto>(await _client.GetAsync(
             $"{DerivedRoute}/{task.TaskId}"));
-        Assert.Equal("Succeeded", task.Phase);
+        Assert.Equal("Succeeded", task.Phase, JsonSerializer.Serialize(task));
         Assert.True(task.Coverage.Complete, JsonSerializer.Serialize(task.Coverage));
         var wireBody = Assert.Single(_recordBodies);
         var wireBytes = Encoding.UTF8.GetBytes(wireBody);
@@ -1697,7 +1697,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("metadata", "vision_wire_incomplete")]
+    [InlineData("metadata", "synthesis_image_wire_incomplete")]
     [InlineData("delete", "synthesis_receipt_missing")]
     [InlineData("purpose", "synthesis_purpose_mismatch")]
     [InlineData("input", "synthesis_input_mismatch")]
@@ -2180,7 +2180,8 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         Assert.Equal("Failed",
-            state.Steps.Single(x => x.Key == "record-synthesis").Current.Status);
+            state.Steps.Single(x => x.Key == "record-synthesis").Current.Status,
+            JsonSerializer.Serialize(state));
         var retry = await Data<NoteDerivedTaskDto>(await _client.PostAsJsonAsync(
             $"{DerivedRoute}/{task.TaskId}/retry",
             new RetryNoteDerivedTaskRequest(Guid.NewGuid(), _owner, state.Revision,
@@ -2352,8 +2353,13 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         switch (corruption)
         {
             case "metadata":
-                log.MetadataJson = "{}";
+            {
+                var metadata = JsonNode.Parse(log.MetadataJson)!.AsObject();
+                metadata.Remove("visionMaterialManifestHash");
+                metadata.Remove("providerRequestImageManifestSha256");
+                log.MetadataJson = metadata.ToJsonString();
                 break;
+            }
             case "delete":
                 db.AiRequestLogs.Remove(log);
                 break;

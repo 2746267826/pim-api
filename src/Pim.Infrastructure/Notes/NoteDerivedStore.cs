@@ -95,6 +95,7 @@ public sealed class NoteDerivedStore(IOptions<NoteMaterialUploadOptions> options
                 Images = step.Images,
                 InputCharacters = step.InputCharacters,
                 Audio = step.Audio ?? [],
+                TextRanges = step.TextRanges ?? [],
                 TranscriptOrdinals = step.TranscriptOrdinals ?? [],
                 MaxOutputCharacters = step.MaxOutputCharacters,
                 SingleCall = step.SingleCall,

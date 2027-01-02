@@ -68,6 +68,41 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
             var root = document.RootElement;
             var messages = root.GetProperty("messages");
             var content = messages[messages.GetArrayLength() - 1].GetProperty("content");
+            var prompt = PromptText(content);
+            if (prompt.Contains("overview 对象", StringComparison.Ordinal))
+            {
+                var call = Interlocked.Increment(ref _recordCalls);
+                _lastRecordPrompt = prompt;
+                if (call == 1 && _firstRecordOutcome == "failed")
+                    return Results.Json(new
+                    {
+                        error = new { message = "Synthetic upstream failure", type = "server_error" }
+                    }, statusCode: (int)HttpStatusCode.InternalServerError);
+                if (call == 1 && _firstRecordOutcome == "incomplete")
+                    return Results.Ok(Completion("PARTIAL_RECORD", "length"));
+                return Results.Ok(Completion(JsonSerializer.Serialize(new
+                {
+                    title = "恢复测试记录",
+                    tags = Array.Empty<string>(),
+                    summaryMarkdown = $"## {RecordMarker}\n\nComplete source-backed record.",
+                    recommendations = Array.Empty<object>(),
+                    overview = new
+                    {
+                        headline = "恢复测试概览",
+                        introduction = "完整记录与概览来自同一次多模态调用。",
+                        modules = new[]
+                        {
+                            new
+                            {
+                                kind = "text",
+                                title = "固定来源",
+                                contentMarkdown = "完整固定来源已核对。"
+                            }
+                        },
+                        recommendations = Array.Empty<object>()
+                    }
+                })));
+            }
             if (content.ValueKind == JsonValueKind.Array &&
                 content.EnumerateArray().Any(part => part.TryGetProperty("input_audio", out _)))
             {
@@ -83,7 +118,6 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
                 return Results.Ok(Completion($"VISION_EVIDENCE_{call}"));
             }
 
-            var prompt = PromptText(content);
             if (prompt.Contains(RecordMarker, StringComparison.Ordinal))
             {
                 Interlocked.Increment(ref _analysisCalls);
@@ -227,7 +261,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
 
         await RunDerivedAsync(task.TaskId);
         var completed = await GetDerivedAsync(task.TaskId);
-        Assert.Equal("Succeeded", completed.Phase);
+        Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(completed));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.All(completed.Steps, step => Assert.Equal("Succeeded", step.Status));
         Assert.Equal(1, _visionCalls);
