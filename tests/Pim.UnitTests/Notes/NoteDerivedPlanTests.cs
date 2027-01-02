@@ -211,6 +211,46 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void ImageEvidenceBatchesReserveTheFinalRecordAndAnalysisBudgetsBeforeDispatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var images = Enumerable.Range(0, 9).Select(index => NoteDerivedFixture.Image(
+            index, index + 2, "Photo", NoteDerivedFixture.Digest([(byte)index]),
+            3 * 1024 * 1024)).ToArray();
+        var input = NoteDerivedFixture.Snapshot(material, images) with
+        {
+            InputCapabilities = NoteDerivedFixture.SyntheticCapabilities with
+            {
+                ProviderRequestBodyMaxBytes = 10L * 1024 * 1024
+            }
+        };
+
+        var plan = new NoteDerivedPlanner().Build(input);
+
+        Assert.Empty(plan.InitialCoverage.Issues);
+        var imageSteps = plan.Steps.Where(step =>
+            step.Kind == NoteDerivedStepKind.ImageEvidence).ToArray();
+        Assert.Equal(5, imageSteps.Length);
+        var recordStep = plan.Steps.Single(step =>
+            step.Kind == NoteDerivedStepKind.RecordSynthesis);
+        Assert.InRange(recordStep.MaxOutputCharacters, 1_000,
+            NoteDerivedLimits.MaxDerivedContentCharacters);
+        Assert.All(imageSteps, step =>
+            Assert.InRange(step.MaxOutputCharacters, 1_000, NoteDerivedLimits.MaxEvidenceCharsPerStep));
+
+        var evidence = imageSteps.Select(step => new NoteDerivedEvidence(step.Key, Guid.Empty,
+            new string('\0', step.MaxOutputCharacters), step.Images)).ToArray();
+        var recordPrompt = NoteDerivedPrompts.Record(input, evidence,
+            compactImageInventory: true);
+        var analysisPrompt = NoteDerivedPrompts.Analysis(input, Guid.Empty,
+            new string('\0', recordStep.MaxOutputCharacters), evidence,
+            compactImageInventory: true);
+
+        Assert.True(NoteDerivedPlanner.FitsTextRequest(input, recordPrompt));
+        Assert.True(NoteDerivedPlanner.FitsTextRequest(input, analysisPrompt));
+    }
+
+    [Fact]
     public void PersistedV9MultimodalRecordRetainsItsSingleCallOutputShape()
     {
         var image = NoteDerivedFixture.Image(0, 2, "Photo",
