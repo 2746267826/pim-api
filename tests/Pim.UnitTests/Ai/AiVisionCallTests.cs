@@ -13,6 +13,7 @@ using Pim.Infrastructure.Ai;
 using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
+using Pim.Infrastructure.Notes;
 using Pim.Infrastructure.Secrets;
 using Xunit;
 
@@ -189,7 +190,8 @@ public sealed class AiVisionCallTests : IDisposable
         request = request with
         {
             ClientRequestId = Guid.NewGuid(),
-            Prompt = "Inspect the full image",
+            Prompt = "Inspect the full image\n中文 \"quoted\" \u0001",
+            SystemPrompt = null,
             ImageCount = 1,
             Images = [new("large-photo.png", "image/png", Convert.ToBase64String(imageBytes))]
         };
@@ -217,6 +219,8 @@ public sealed class AiVisionCallTests : IDisposable
         Assert.True(bodyBytes > AiTextResponseLimitHandler.MaxRequestBodyBytes);
         Assert.True(bodyBytes <= capabilities.ProviderRequestBodyMaxBytes!.Value);
         Assert.True(bodyBytes <= capabilities.ApplicationRequestBodyCeilingBytes);
+        Assert.True(bodyBytes <= NoteDerivedPlanner.EstimateSdkBodyBytesWithEnvelopeReserve(
+            request.Prompt, [(imageBytes.LongLength, "image/png")], []));
         Assert.True(metadata.RootElement.GetProperty("providerAttempted").GetBoolean());
         var bodySha256 = metadata.RootElement.GetProperty("providerRequestBodySha256").GetString();
         Assert.NotNull(bodySha256);
@@ -350,6 +354,9 @@ public sealed class AiVisionCallTests : IDisposable
         Assert.Equal(actualBody.LongLength, capture.ProviderRequestBodyBytes);
         Assert.Equal(Convert.ToHexString(SHA256.HashData(actualBody)).ToLowerInvariant(),
             capture.ProviderRequestBodySha256);
+        Assert.True(actualBody.LongLength <= NoteDerivedPlanner.EstimateSdkBodyBytesWithEnvelopeReserve(
+            "Keep the text, image, and recording together",
+            [(imageBytes.LongLength, "image/png")], [audioBytes.LongLength]));
     }
 
     [Fact]

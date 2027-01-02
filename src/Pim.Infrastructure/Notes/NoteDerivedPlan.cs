@@ -189,7 +189,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         {
             var outputTokens = capabilities.EffectiveOutputTokens ??
                 capabilities.ProviderMaxOutputTokens!.Value;
-            var bodyBytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
+            var bodyBytes = EstimateSdkBodyBytesWithEnvelopeReserve(prompt, [], []);
             var bodyCeiling = Math.Min(capabilities.ApplicationRequestBodyCeilingBytes,
                 Math.Min(capabilities.ProviderRequestBodyMaxBytes ?? long.MaxValue,
                     AiTextResponseLimitHandler.PimRequestBodyResourceLimitBytes));
@@ -393,8 +393,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         try
         {
             long imageTokens = 0;
-            long bodyBytes = 4096L + Encoding.UTF8.GetByteCount(
-                JsonSerializer.Serialize(prompt));
+            var imagePayloads = new List<(long SizeBytes, string ContentType)>(images.Count);
             foreach (var image in images)
             {
                 var view = image.View;
@@ -408,13 +407,12 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                     !ImageTokenEstimateMatches(view, capabilities.ImageTokenEstimatorId))
                     return false;
                 imageTokens = checked(imageTokens + view.EstimatedImageTokens);
-                bodyBytes = checked(bodyBytes +
-                    AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) +
-                    Encoding.UTF8.GetByteCount($"data:{view.ContentType};base64,") + 1024L);
+                imagePayloads.Add((view.SizeBytes, view.ContentType));
             }
 
             long audioTokens = 0;
             long audioBytes = 0;
+            var audioPayloads = new List<long>(audio.Count);
             if (audio.Count > 0)
             {
                 if (capabilities.AudioInputTransport != "base64" ||
@@ -432,10 +430,11 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                         encodedBytes > capabilities.MaxBase64AudioPayloadBytes.Value)
                         return false;
                     audioBytes = checked(audioBytes + item.SizeBytes);
-                    bodyBytes = checked(bodyBytes + encodedBytes + 1024L);
+                    audioPayloads.Add(item.SizeBytes);
                 }
                 if (audioBytes > maxAudioBatchBytes) return false;
             }
+            var bodyBytes = EstimateSdkBodyBytesWithEnvelopeReserve(prompt, imagePayloads, audioPayloads);
 
             var outputTokens = capabilities.EffectiveOutputTokens ??
                 capabilities.ProviderMaxOutputTokens!.Value;
@@ -668,15 +667,16 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
 
         try
         {
-            long bodyBytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
+            var audioPayloads = new List<long>(audio.Count);
             foreach (var item in audio)
             {
                 var encodedBytes = AiVisionMaterialService.Base64PayloadByteCount(item.SizeBytes);
                 if (!capabilities.AudioMediaTypes.Contains("audio/wav", StringComparer.Ordinal) ||
                     encodedBytes > capabilities.MaxBase64AudioPayloadBytes.Value)
                     return false;
-                bodyBytes = checked(bodyBytes + encodedBytes + 1024L);
+                audioPayloads.Add(item.SizeBytes);
             }
+            var bodyBytes = EstimateSdkBodyBytesWithEnvelopeReserve(prompt, [], audioPayloads);
             var outputTokens = capabilities.EffectiveOutputTokens ??
                 capabilities.ProviderMaxOutputTokens!.Value;
             var budgetedTokens = checked(textTokens + audioTokens + outputTokens);
@@ -857,7 +857,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
                     out var estimatedTokens))
             {
                 issues.Add(new("vision_request_body_budget",
-                    $"单张派生图片与完整提示词组合后的预算超过所选 profile 或 PIM 请求正文上限（估算 token {estimatedTokens}、SDK body {EstimatedSdkBodyBytes(input, current)} 字节）；未发送",
+                    $"单张派生图片与完整提示词组合后的预算超过所选 profile 或 PIM 请求正文上限（估算 token {estimatedTokens}、SDK body {EstimatedSdkBodyBytes(current)} 字节）；未发送",
                     image.Path, image.BlockId));
                 current.Clear();
             }
@@ -987,19 +987,30 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         return true;
     }
 
-    private static long EstimatedSdkBodyBytes(NoteDerivedInputSnapshot input,
-        IReadOnlyList<NoteDerivedImageInput> images)
+    internal static long EstimateSdkBodyBytesWithEnvelopeReserve(string prompt,
+        IReadOnlyList<(long SizeBytes, string ContentType)> imagePayloads,
+        IReadOnlyList<long> audioPayloads)
+    {
+        // The prompt JSON and base64 payload lengths are exact. The fixed reserves are local
+        // planner slack for the Chat Completions envelope and content-part fields, not a
+        // provider limit. AiTextWireCapture measures the SDK's final body and enforces the
+        // actual send ceiling before transport.
+        var bytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
+        foreach (var image in imagePayloads)
+            bytes = checked(bytes + AiVisionMaterialService.Base64PayloadByteCount(image.SizeBytes) +
+                Encoding.UTF8.GetByteCount($"data:{image.ContentType};base64,") + 1024L);
+        foreach (var audioBytes in audioPayloads)
+            bytes = checked(bytes + AiVisionMaterialService.Base64PayloadByteCount(audioBytes) +
+                1024L);
+        return bytes;
+    }
+
+    private static long EstimatedSdkBodyBytes(IReadOnlyList<NoteDerivedImageInput> images)
     {
         var stepKey = NoteDerivedPrompts.ImageBatchKey(0);
         var prompt = NoteDerivedPrompts.ImageEvidence(stepKey, images);
-        var bytes = 4096L + Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(prompt));
-        foreach (var image in images)
-        {
-            var view = image.View!;
-            bytes = checked(bytes + AiVisionMaterialService.Base64PayloadByteCount(view.SizeBytes) +
-                Encoding.UTF8.GetByteCount($"data:{view.ContentType};base64,") + 1024L);
-        }
-        return bytes;
+        return EstimateSdkBodyBytesWithEnvelopeReserve(prompt, images.Select(image =>
+            (image.View!.SizeBytes, image.View.ContentType)).ToArray(), []);
     }
 
     private static bool FitsImageCall(NoteDerivedInputSnapshot input,
@@ -1018,7 +1029,7 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
             imageTokens = checked(imageTokens + image.View!.EstimatedImageTokens);
         estimatedTokens = checked(promptTokens + imageTokens +
             (capabilities.EffectiveOutputTokens ?? capabilities.ProviderMaxOutputTokens ?? 0));
-        return EstimatedSdkBodyBytes(input, images) <= requestBodyCeiling &&
+        return EstimatedSdkBodyBytes(images) <= requestBodyCeiling &&
             capabilities.ContextWindowTokens is { } context && estimatedTokens <= context;
     }
 

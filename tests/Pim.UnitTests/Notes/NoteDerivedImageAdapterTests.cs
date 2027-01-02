@@ -172,6 +172,40 @@ public sealed class NoteDerivedImageAdapterTests
     }
 
     [Fact]
+    public void JpegSourceCanBeAdaptedToWebpOnlyProfileForOrientationAndPixelBudget()
+    {
+        var source = CreateJpegWithRightTopOrientation();
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/webp"],
+            MaxImagePixels = 5_000
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/jpeg",
+            source, null, capabilities);
+
+        Assert.Equal(150, adaptation.WidthPixels);
+        Assert.Equal(100, adaptation.HeightPixels);
+        Assert.Equal("RightTop", adaptation.EncodedOrigin);
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "overview");
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "tile");
+        Assert.All(adaptation.Views, view =>
+        {
+            Assert.Equal("image/webp", view.View.ContentType);
+            Assert.NotEqual(NoteDerivedFixture.Digest(source), view.View.Sha256);
+            Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256);
+            Assert.True((long)view.View.WidthPixels * view.View.HeightPixels <=
+                capabilities.MaxImagePixels!.Value);
+            Assert.True(Base64PayloadByteCount(view.Bytes.LongLength) <=
+                capabilities.MaxBase64ImagePayloadBytes!.Value);
+            using var decoded = SKBitmap.Decode(view.Bytes) ??
+                throw new InvalidDataException("The WebP-derived image did not decode");
+            Assert.Equal(view.View.WidthPixels, decoded.Width);
+            Assert.Equal(view.View.HeightPixels, decoded.Height);
+        });
+    }
+
+    [Fact]
     public void OrientedPhotoCanBeAdaptedWhenTheModelOnlyAcceptsJpeg()
     {
         var source = CreateJpegWithRightTopOrientation();
