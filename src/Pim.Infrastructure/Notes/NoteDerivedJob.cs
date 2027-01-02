@@ -959,9 +959,11 @@ public sealed class NoteDerivedJob(
 
         var synthesis = await BuildSynthesisPromptAsync(state, step, evidence.Items, ct);
         if (synthesis.Issue is not null) return PreparedCall.Failed(synthesis.Issue);
+        var directMultimodalStep = step.Kind == NoteDerivedStepKind.RecordSynthesis &&
+            step.SingleCall;
         var audio = audioBatched
             ? new AudioCheck([], null)
-            : step.Audio.Count > 0
+            : (directMultimodalStep || step.Audio.Count > 0)
                 ? await LoadPlannedAudioContextAsync(state, step, ct)
                 : await LoadAudioContextAsync(state, step.Key, ct);
         if (audio.Issue is not null) return PreparedCall.Failed(audio.Issue);

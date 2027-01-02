@@ -451,6 +451,43 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DirectMultimodalCallRejectsChangedAudioManifestBeforeProviderDispatch()
+    {
+        var material = NoteDerivedFixture.CreateMaterial();
+        var materials = _factory.Services.GetRequiredService<NoteMaterialUploadStore>();
+        await NoteDerivedFixture.UploadAsync(materials, _owner, material);
+        var allowlist = new NoteDerivedAudioContextOptions { ModelNames = ["derived-model"] };
+        var task = await StartWithAudioContextAsync(material, allowlist);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
+            var initial = await store.ReadTaskAsync(_owner, task.TaskId, default);
+            var record = Assert.Single(initial.Steps);
+            Assert.True(record.SingleCall);
+            Assert.NotEmpty(record.Audio);
+            await store.UpdateTaskAsync(_owner, task.TaskId,
+                current => current.Steps.Single().Audio = [], default);
+        }
+
+        await Run(task.TaskId, allowlist);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+                .ReadTaskAsync(_owner, task.TaskId, default);
+            var record = Assert.Single(state.Steps);
+            Assert.Equal("Blocked", record.Current.Status);
+            Assert.Equal("audio_context_manifest_mismatch", record.Current.ErrorCode);
+            Assert.Empty(await scope.ServiceProvider.GetRequiredService<PimDbContext>()
+                .AiRequestLogs.AsNoTracking().Where(log => log.UserId == _owner &&
+                    log.SourceObjectId == task.TaskId.ToString("D")).ToListAsync());
+        }
+        Assert.Empty(_recordBodies);
+        Assert.Empty(_visionBodies);
+    }
+
+    [Fact]
     public async Task InheritedTextDefaultIsRejectedForAllowlistedAudioContextWithoutAudioUnderstanding()
     {
         var material = NoteDerivedFixture.CreateMaterial();
