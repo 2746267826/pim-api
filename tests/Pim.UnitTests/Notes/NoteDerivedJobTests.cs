@@ -617,7 +617,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var completed = NoteDerivedStore.DescribeTask(
             await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default));
-        Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(new
+        Assert.True(completed.Phase == "Succeeded", JsonSerializer.Serialize(new
         {
             completed.Coverage,
             completed.Steps,
@@ -1399,7 +1399,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
             .ReadTaskAsync(_owner, task.TaskId, default);
         var completed = NoteDerivedStore.DescribeTask(state);
-        Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(new
+        Assert.True(completed.Phase == "Succeeded", JsonSerializer.Serialize(new
         {
             completed.Coverage,
             completed.Steps,
@@ -1669,7 +1669,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
             var state = await scope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
                 .ReadTaskAsync(_owner, task.TaskId, default);
             var completed = NoteDerivedStore.DescribeTask(state);
-            Assert.Equal("Succeeded", completed.Phase, JsonSerializer.Serialize(new
+            Assert.True(completed.Phase == "Succeeded", JsonSerializer.Serialize(new
             {
                 completed.Coverage,
                 completed.Steps,
@@ -2026,7 +2026,7 @@ public sealed class NoteDerivedJobTests : IAsyncLifetime
         var store = scope.ServiceProvider.GetRequiredService<NoteDerivedStore>();
         var state = await store.ReadTaskAsync(_owner, task.TaskId, default);
         var record = state.Steps.Single(x => x.Key == "record-synthesis");
-        Assert.Equal("Succeeded", record.Current.Status, JsonSerializer.Serialize(new
+        Assert.True(record.Current.Status == "Succeeded", JsonSerializer.Serialize(new
         {
             state.Coverage,
             state.Steps,

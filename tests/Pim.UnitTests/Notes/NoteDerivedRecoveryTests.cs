@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -16,9 +17,11 @@ using Pim.Core.Common;
 using Pim.Core.Exceptions;
 using Pim.Core.Notes;
 using Pim.Infrastructure.Ai;
+using Pim.Infrastructure.Auth;
 using Pim.Infrastructure.Data;
 using Pim.Infrastructure.Data.Entities;
 using Pim.Infrastructure.Notes;
+using Pim.Infrastructure.Secrets;
 using Pim.UnitTests.Api;
 using Xunit;
 
@@ -759,7 +762,7 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         Assert.Equal(task.Steps.Count, task.Steps.Select(x => x.Key).Distinct().Count());
         await RunDerivedAsync(task.TaskId);
         var completed = await GetDerivedAsync(task.TaskId);
-        Assert.Equal("Succeeded", completed.Phase, TaskJson(completed));
+        Assert.True(completed.Phase == "Succeeded", TaskJson(completed));
         Assert.True(completed.Coverage.Complete, JsonSerializer.Serialize(completed.Coverage));
         Assert.Equal(3, completed.Coverage.TranscriptSegments);
         Assert.Equal(3, completed.Coverage.CompletedTranscriptSegments);
@@ -768,7 +771,14 @@ public sealed class NoteDerivedRecoveryTests : IAsyncLifetime
         Assert.DoesNotContain(completed.Steps, step =>
             step.Kind == NoteDerivedStepDisplayKind.AnalysisSynthesis);
         Assert.Single(completed.Steps, step =>
-            step.Kind == NoteDerivedStepDisplayKind.RecordSynthesis && step.SingleCall);
+            step.Kind == NoteDerivedStepDisplayKind.RecordSynthesis);
+        using (var planScope = _factory.Services.CreateScope())
+        {
+            var state = await planScope.ServiceProvider.GetRequiredService<NoteDerivedStore>()
+                .ReadTaskAsync(_owner, task.TaskId, default);
+            Assert.True(state.Plan.Steps.Single(step =>
+                step.Key == NoteDerivedPrompts.RecordKey).SingleCall, TaskJson(completed));
+        }
         Assert.Null(_lastAnalysisPrompt);
         Assert.Equal(3, CountOccurrences(_lastRecordPrompt!, "### ASR "));
 
