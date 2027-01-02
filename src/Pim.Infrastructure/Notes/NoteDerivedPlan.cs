@@ -174,6 +174,41 @@ internal sealed class NoteDerivedPlanner(NoteDerivedAudioContextOptions? audioCo
         return FitsSynthesisRequest(input, prompt, input.Audio, images, MaxBatchBytes);
     }
 
+    internal NoteDerivedPlan ReplanAfterUnsentSingleCallBodyRejection(
+        NoteDerivedPlan plan, long? rejectedBodyBytes = null)
+    {
+        var singleCall = plan.Steps.SingleOrDefault(step =>
+            step.Kind == NoteDerivedStepKind.RecordSynthesis && step.SingleCall);
+        var capabilities = plan.Input.InputCapabilities;
+        if (plan.Steps.Count != 1 || singleCall is null || capabilities is null ||
+            capabilities.ApplicationRequestBodyCeilingBytes <= 1)
+            return plan;
+
+        // The transport check is authoritative. If the one full-record request is rejected
+        // before provider dispatch, lower only this task's application budget below the
+        // estimate so the frozen materials are rebuilt into evidence batches.
+        var prompt = NoteDerivedPrompts.Record(plan.Input, [], directMultimodal: true);
+        var estimatedBodyBytes = EstimateSdkBodyBytesWithEnvelopeReserve(prompt,
+            singleCall.Images.Select(image => (image.View!.SizeBytes, image.View.ContentType))
+                .ToArray(),
+            (singleCall.Audio ?? []).Select(audio => audio.SizeBytes).ToArray());
+        var rejectionThreshold = rejectedBodyBytes is > 0
+            ? Math.Min(estimatedBodyBytes, rejectedBodyBytes.Value)
+            : estimatedBodyBytes;
+        var reducedApplicationCeiling = Math.Min(
+            capabilities.ApplicationRequestBodyCeilingBytes, rejectionThreshold - 1);
+        if (reducedApplicationCeiling <= 0) return plan;
+
+        var narrowedInput = plan.Input with
+        {
+            InputCapabilities = capabilities with
+            {
+                ApplicationRequestBodyCeilingBytes = reducedApplicationCeiling
+            }
+        };
+        return Build(narrowedInput);
+    }
+
     internal static bool FitsTextRequest(NoteDerivedInputSnapshot input, string prompt)
     {
         var capabilities = input.InputCapabilities;

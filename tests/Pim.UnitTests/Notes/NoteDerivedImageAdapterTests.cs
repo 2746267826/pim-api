@@ -153,6 +153,37 @@ public sealed class NoteDerivedImageAdapterTests
     }
 
     [Fact]
+    public void PixelOversizedPngCanBeAdaptedToJpegWhenPngAndBmpAreUnsupported()
+    {
+        var source = CreateDetailedPng(120, 80);
+        var capabilities = NoteDerivedFixture.SyntheticCapabilities with
+        {
+            ImageMediaTypes = ["image/jpeg", "image/webp"],
+            MaxImagePixels = 4_000
+        };
+
+        var adaptation = NoteDerivedImageAdapter.Build("Photo", "image/png",
+            source, null, capabilities);
+
+        Assert.Equal(120, adaptation.WidthPixels);
+        Assert.Equal(80, adaptation.HeightPixels);
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "overview");
+        Assert.Contains(adaptation.Views, view => view.View.Kind == "tile");
+        Assert.All(adaptation.Views, view =>
+        {
+            Assert.Equal("image/jpeg", view.View.ContentType);
+            Assert.NotEqual(NoteDerivedFixture.Digest(source), view.View.Sha256);
+            Assert.Equal(NoteDerivedFixture.Digest(source), view.View.SourceSha256);
+            Assert.True((long)view.View.WidthPixels * view.View.HeightPixels <=
+                capabilities.MaxImagePixels!.Value);
+            using var decoded = SKBitmap.Decode(view.Bytes) ??
+                throw new InvalidDataException("The JPEG-derived image did not decode");
+            Assert.Equal(view.View.WidthPixels, decoded.Width);
+            Assert.Equal(view.View.HeightPixels, decoded.Height);
+        });
+    }
+
+    [Fact]
     public void PixelAdaptationKeepsAnAcceptedWebpFormatForOverviewAndTiles()
     {
         var source = CreateWebp(1500, 1000);

@@ -312,6 +312,42 @@ public sealed class NoteDerivedPlanTests
     }
 
     [Fact]
+    public void RejectedUnsentCompleteCallLargerThanEstimateReplansIntoBudgetedSteps()
+    {
+        var material = NoteDerivedFixture.CreateMaterial(withAudio: false);
+        var image = NoteDerivedFixture.Image(0, 2, "Photo",
+            NoteDerivedFixture.Digest([1, 2, 3]), 1_024 * 1_024);
+        var input = NoteDerivedFixture.Snapshot(material, [image]);
+        var planner = new NoteDerivedPlanner();
+        var original = planner.Build(input);
+
+        var direct = Assert.Single(original.Steps);
+        Assert.Equal(NoteDerivedStepKind.RecordSynthesis, direct.Kind);
+        Assert.True(direct.SingleCall);
+        var prompt = NoteDerivedPrompts.Record(original.Input, [], directMultimodal: true);
+        var estimatedBodyBytes = NoteDerivedPlanner.EstimateSdkBodyBytesWithEnvelopeReserve(
+            prompt, direct.Images.Select(image =>
+                (image.View!.SizeBytes, image.View.ContentType)).ToArray(),
+            (direct.Audio ?? []).Select(audio => audio.SizeBytes).ToArray());
+        var measuredRejectedBodyBytes = estimatedBodyBytes + 128;
+
+        var replanned = planner.ReplanAfterUnsentSingleCallBodyRejection(original,
+            measuredRejectedBodyBytes);
+
+        Assert.True(measuredRejectedBodyBytes > estimatedBodyBytes);
+        Assert.Equal(estimatedBodyBytes - 1,
+            replanned.Input.InputCapabilities!.ApplicationRequestBodyCeilingBytes);
+        Assert.True(replanned.Input.InputCapabilities!.ApplicationRequestBodyCeilingBytes <
+            input.InputCapabilities!.ApplicationRequestBodyCeilingBytes);
+        Assert.Contains(replanned.Steps, step =>
+            step.Kind == NoteDerivedStepKind.ImageEvidence);
+        Assert.Contains(replanned.Steps, step =>
+            step.Kind == NoteDerivedStepKind.RecordSynthesis && !step.SingleCall);
+        Assert.DoesNotContain(replanned.Steps, step => step.SingleCall);
+        Assert.Empty(replanned.InitialCoverage.Issues);
+    }
+
+    [Fact]
     public void WebpAndSourcesAboveLegacyImageLimitRemainPlannableWhenDerivedViewsFit()
     {
         var material = NoteDerivedFixture.CreateMaterial(withAudio: false);

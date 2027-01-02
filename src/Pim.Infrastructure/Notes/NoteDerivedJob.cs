@@ -1546,6 +1546,41 @@ public sealed class NoteDerivedJob(
             return StepOutcome.Deferred;
         }
 
+        if (receipt is not null && result.Status == AiRequestStatus.Failed &&
+            step.Kind == NoteDerivedStepKind.RecordSynthesis && step.SingleCall &&
+            (receipt.ErrorCode is "request_body_too_large" or
+                "provider_request_body_too_large") &&
+            ReadProviderAttempted(receipt) == false)
+        {
+            var rejectedBodyBytes = ReadProviderRequestBodyBytes(receipt);
+            var replanned = new NoteDerivedPlanner(audioContext.Value)
+                .ReplanAfterUnsentSingleCallBodyRejection(state.Plan, rejectedBodyBytes);
+            if (!replanned.Steps.Any(candidate =>
+                    candidate.Kind == NoteDerivedStepKind.RecordSynthesis && candidate.SingleCall))
+            {
+                var applied = false;
+                await tasks.UpdateResultAsync(owner, taskId, current =>
+                {
+                    var currentStep = current.Steps.SingleOrDefault(candidate =>
+                        candidate.Key == stepKey);
+                    if (current.Revision != state.Revision || current.StopRequested ||
+                        currentStep?.Current.RequestId != requestId ||
+                        currentStep.Current.Status != "Running")
+                        return;
+
+                    ApplyPlan(current, replanned, awaitingAsr: false);
+                    applied = true;
+                }, ct);
+                if (applied)
+                {
+                    logger.LogWarning("Derived task {TaskId} replanned rejected unsent SDK body ({BodyBytes} bytes) into {StepCount} budgeted steps",
+                        taskId, rejectedBodyBytes, replanned.Steps.Count);
+                    return StepOutcome.Continue;
+                }
+                return StepOutcome.Deferred;
+            }
+        }
+
         var timedOutBeforeSend = result.Status == AiRequestStatus.TimedOut &&
             ReadProviderAttempted(receipt) == false;
         var status = result.Status switch
@@ -2535,6 +2570,20 @@ public sealed class NoteDerivedJob(
         try
         {
             return JsonNode.Parse(receipt.MetadataJson)?["providerAttempted"]?.GetValue<bool>();
+        }
+        catch (Exception error) when (error is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static long? ReadProviderRequestBodyBytes(AiRequestLogEntity receipt)
+    {
+        try
+        {
+            var value = JsonNode.Parse(receipt.MetadataJson)?["providerRequestBodyBytes"];
+            var bodyBytes = value?.GetValue<long>();
+            return bodyBytes is > 0 ? bodyBytes : null;
         }
         catch (Exception error) when (error is System.Text.Json.JsonException or InvalidOperationException)
         {
